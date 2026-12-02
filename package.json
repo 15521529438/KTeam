@@ -29,7 +29,10 @@
     "build:desktop": "npm run build && npm run typecheck:desktop && node scripts/build-desktop.mjs",
     "pack:desktop": "node scripts/pack-desktop.mjs",
     "pack:windows": "npm run build:desktop && node scripts/pack-windows.mjs",
-    "mobile:relay": "node dist/src/mobile/relay-main.js"
+    "mobile:relay": "node dist/src/mobile/relay-main.js",
+    "docker:setup": "npm run build && node scripts/docker-setup.mjs",
+    "docker:up": "docker compose -f docker/compose.yaml up -d --build",
+    "docker:verify": "node scripts/docker-verify.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.65.0",

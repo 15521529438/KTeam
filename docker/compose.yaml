@@ -1,0 +1,86 @@
+# Local auxiliary services for KTeam: intent-broker owns rooms/members/group
+# messages, kswarm owns agents/projects. KTeam's own host and desktop app keep
+# running on the host and connect over loopback, which is the only upstream
+# address KTeam accepts.
+#
+#   node scripts/docker-setup.mjs
+#   docker compose -f docker/compose.yaml up -d --build
+#
+# The generated docker/.env holds the shared tokens; docker/data and
+# docker/build are local-only. Published ports stay on 127.0.0.1 on purpose.
+#
+# intent-broker only enables its shared-group authority when it listens on
+# loopback, which a published container port cannot satisfy, so this mode runs
+# without that key: cross-machine shared groups stay unavailable while the
+# single-machine desktop workflow uses the same protocol routes.
+name: kteam-services
+
+services:
+  broker:
+    build:
+      context: ./build/intent-broker
+    image: kteam-intent-broker:local
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    working_dir: /data
+    command: ["node", "--experimental-sqlite", "/app/src/cli.js"]
+    environment:
+      PORT: "4318"
+      INTENT_BROKER_CONFIG: /data/intent-broker.config.json
+      INTENT_BROKER_DB: /data/broker.sqlite
+      INTENT_BROKER_SOCKET_PATH: ""
+      INTENT_BROKER_AIMP_ENABLED: "1"
+      ENABLE_HUMAN_ESCALATION: "0"
+      INTENT_BROKER_DESKTOP_TOKEN: ${KTEAM_BROKER_TOKEN:?run node scripts/docker-setup.mjs first}
+      INTENT_BROKER_KSWARM_TOKEN: ${KTEAM_KSWARM_TOKEN:?run node scripts/docker-setup.mjs first}
+    volumes:
+      - ./data/broker:/data
+      - ./broker/intent-broker.config.json:/data/intent-broker.config.json:ro
+    ports:
+      - "127.0.0.1:${KTEAM_BROKER_PORT:-8801}:4318"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:4318/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  kswarm:
+    build:
+      context: ./build/kswarm
+    image: kteam-kswarm:local
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    working_dir: /app
+    command: ["node", "src/server/index.js"]
+    environment:
+      KSWARM_PORT: "4400"
+      KSWARM_DATA_ROOT: /data
+      BROKER_URL: http://broker:4318
+      KSWARM_DESKTOP_MUTATION_TOKEN: ${KTEAM_KSWARM_TOKEN:?run node scripts/docker-setup.mjs first}
+      KSWARM_RUNTIME_TOKEN: ${KTEAM_KSWARM_TOKEN:?run node scripts/docker-setup.mjs first}
+      INTENT_BROKER_KSWARM_TOKEN: ${KTEAM_KSWARM_TOKEN:?run node scripts/docker-setup.mjs first}
+      ENABLE_HUMAN_ESCALATION: "0"
+    volumes:
+      - ./data/kswarm:/data
+    ports:
+      - "127.0.0.1:${KTEAM_KSWARM_PORT:-8802}:4400"
+    depends_on:
+      broker:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:4400/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s

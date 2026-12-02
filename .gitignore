@@ -9,5 +9,8 @@ dist/
 .xiaok/
 build/
 release/
+docker/.env
+docker/build/
+docker/data/
 
 desktop/renderer/public/brand/motion/
