@@ -8,6 +8,7 @@ const BUILTIN_AGENTS_DIR = join(__dirname, '../../../data/agents');
 
 export interface CustomAgentDef {
   name: string;
+  description?: string;
   systemPrompt: string;
   allowedTools?: string[];
   model?: string;
@@ -39,6 +40,7 @@ export function parseAgentFile(name: string, raw: string): CustomAgentDef {
 
   return {
     name,
+    description: metadata.get('description') || undefined,
     systemPrompt: (match?.[2] ?? raw).trim(),
     allowedTools: metadata.get('tools')?.split(',').map((value) => value.trim()).filter(Boolean),
     model: metadata.get('model') || undefined,

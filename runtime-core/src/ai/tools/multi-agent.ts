@@ -66,12 +66,11 @@ export function createMultiAgentTools(options: CreateMultiAgentToolsOptions): To
 }
 
 function createSpawnAgentTool(options: CreateMultiAgentToolsOptions): Tool {
-  const configuredAgents = options.agents.map((agent) => agent.name).join(', ') || '(none)';
   return {
     permission: 'safe',
     definition: {
       name: 'spawn_agent',
-      description: `启动一个可寻址、可续轮的后台 Subagent，并立即返回 Agent ID。可用预定义 Agent：${configuredAgents}。初步定位后，若任务已有多个独立审查方向且你仍需整合，应先分派有明确边界的部分，再深入其他分支；无需用户点名子 Agent。不要用它替代同一 Agent 的 followup_task。Follow the CLI delegation policy when present: clear independent work can be delegated without the user naming an agent; simple or dependent work stays with the caller. Honor user opt-out and ask-first instructions. Never spawn alongside an unanswered question about this delegation.`,
+      description: '启动一个可寻址、可续轮的后台 Subagent，并立即返回 Agent ID。需要预定义 Agent 时，用 search_agent_templates 找到准确名称。初步定位后，若任务已有多个独立审查方向且你仍需整合，应先分派有明确边界的部分，再深入其他分支；无需用户点名子 Agent。不要用它替代同一 Agent 的 followup_task。Follow the CLI delegation policy when present: clear independent work can be delegated without the user naming an agent; simple or dependent work stays with the caller. Honor user opt-out and ask-first instructions. Never spawn alongside an unanswered question about this delegation.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -265,7 +264,7 @@ function resolveCollaborativeAgentDef(
   if (invocation.agent) {
     const configured = agents.find((agent) => agent.name === invocation.agent);
     if (!configured) {
-      throw new Error(`unknown agent "${invocation.agent}". Available: ${agents.map((agent) => agent.name).join(', ')}`);
+      throw new Error('unknown agent template. Use search_agent_templates to find a valid name.');
     }
     return {
       ...configured,

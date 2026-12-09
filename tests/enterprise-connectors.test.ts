@@ -8,7 +8,7 @@ import {rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {privateTempDir} from './helpers/private-temp.js';
-import {ensureBundledYzjCli,configureBundledYzjCli} from '../src/runtime/bundled-yzj-cli.js';
+import {ensureBundledYzjCli,configureBundledYzjCli,bundledYzjPackageRoot,verifiedBundledYzjCliOnPath} from '../src/runtime/bundled-yzj-cli.js';
 import {ENTERPRISE_CLI_COMMANDS,getEnterpriseCliArtifact} from '../src/runtime/enterprise-cli-catalog.js';
 import {connectorCommand} from '../src/runtime/connector-command.js';
 import {EnterpriseConnectors} from '../src/service/enterprise-connectors.js';
@@ -16,6 +16,7 @@ import {YzjCliAuthService} from '../src/service/yzj-cli-auth-service.js';
 import {initConfig} from '../src/service/config.js';
 import {startHost} from '../src/service/server.js';
 import {hostRequest} from '../src/service/client.js';
+const bundledVersion:string=JSON.parse(readFileSync(join(bundledYzjPackageRoot(),'package.json'),'utf8')).version;
 
 test('Windows Arm64 can install the pinned Windows WeCom helper',()=>{
  const x64=getEnterpriseCliArtifact('wecom','win32','x64');
@@ -73,8 +74,14 @@ test('renewing the same Yunzhijia account retains its daily source identity acro
 test('bundled native CLI and process-local launcher execute; existing updated copy survives; symlinks fail closed',async()=>{
  const root=privateTempDir(join(tmpdir(),'kteam-cli-bundle-'));
  try{
-  const cli=ensureBundledYzjCli({configDir:root});assert.equal((await connectorCommand(cli.binaryPath,['--version'])).stdout.trim(),'yzj-cli 0.1.8');
-  const env:NodeJS.ProcessEnv={PATH:'/usr/bin:/bin'};const configured=configureBundledYzjCli({configDir:root,env})!;assert.ok(configured);assert.equal((process.platform==='win32'?spawnSync(process.env.ComSpec??'C:\\Windows\\System32\\cmd.exe',['/d','/s','/c','""'+join(configured.binDir,'yzj-cli.cmd')+'" --version"'],{encoding:'utf8',windowsVerbatimArguments:true,windowsHide:true,timeout:20000}).stdout.trim():(await connectorCommand(join(configured.binDir,'yzj-cli'),['--version'])).stdout.trim()),'yzj-cli 0.1.8');assert.ok(env.PATH!.startsWith(configured.binDir));
+  const cli=ensureBundledYzjCli({configDir:root});assert.equal((await connectorCommand(cli.binaryPath,['--version'])).stdout.trim(),'yzj-cli '+bundledVersion);
+  const env:NodeJS.ProcessEnv={PATH:'/usr/bin:/bin'};const configured=configureBundledYzjCli({configDir:root,env})!;assert.ok(configured);assert.equal((process.platform==='win32'?spawnSync(process.env.ComSpec??'C:\\Windows\\System32\\cmd.exe',['/d','/s','/c','""'+join(configured.binDir,'yzj-cli.cmd')+'" --version"'],{encoding:'utf8',windowsVerbatimArguments:true,windowsHide:true,timeout:20000}).stdout.trim():(await connectorCommand(join(configured.binDir,'yzj-cli'),['--version'])).stdout.trim()),'yzj-cli '+bundledVersion);assert.ok(env.PATH!.startsWith(configured.binDir));
+  if(process.platform!=='win32'){
+   assert.equal(verifiedBundledYzjCliOnPath(env.PATH!,root,{configDir:root}),cli.binaryPath);
+   const other=join(root,'shadow');mkdirSync(other);
+   writeFileSync(join(other,'yzj-cli'),'#!/bin/sh\nexit 1\n',{mode:0o755});
+   assert.equal(verifiedBundledYzjCliOnPath(other+':'+env.PATH,root,{configDir:root}),undefined);
+  }
   writeFileSync(cli.binaryPath,'preserved-update');ensureBundledYzjCli({configDir:root});assert.equal(readFileSync(cli.binaryPath,'utf8'),'preserved-update');
   unlinkSync(cli.binaryPath);symlinkSync(join(root,'outside'),cli.binaryPath);assert.throws(()=>ensureBundledYzjCli({configDir:root}),/符号链接/);
  }finally{await rm(root,{recursive:true,force:true,maxRetries:5});}
@@ -167,11 +174,11 @@ test('updater verifies native candidates, rejects duplicate owners, preserves wo
  const {updateCli}=createRequire(import.meta.url)('../../desktop/yzj-cli/runner.cjs');const root=privateTempDir(join(tmpdir(),'kteam-cli-update-'));
  try{
   const cli=ensureBundledYzjCli({configDir:root});const original=readFileSync(cli.binaryPath);const input={binaryPath:cli.binaryPath,force:true};
-  const deps={fetchMetadata:async()=>({version:'0.1.8'}),log:()=>{},install:async({destination}:{destination:string})=>copyFileSync(cli.binaryPath,destination)};
+  const deps={fetchMetadata:async()=>({version:bundledVersion}),log:()=>{},install:async({destination}:{destination:string})=>copyFileSync(cli.binaryPath,destination)};
   const lock=join(cli.binDir,'.update-lock');mkdirSync(lock);writeFileSync(join(lock,'owner.json'),JSON.stringify({pid:process.pid}));await assert.rejects(updateCli(input,deps),/已在运行/);
   writeFileSync(join(lock,'owner.json'),JSON.stringify({pid:2147483647}));await updateCli(input,deps);assert.deepEqual(readFileSync(cli.binaryPath),original);assert.equal(existsSync(lock),false);
   await assert.rejects(updateCli(input,{...deps,fetchMetadata:async()=>({version:'99.0.0'})}),/版本.*不一致/);assert.deepEqual(readFileSync(cli.binaryPath),original);assert.equal(existsSync(lock),false);
-  await updateCli(input,deps);assert.equal((await connectorCommand(cli.binaryPath,['--version'])).stdout.trim(),'yzj-cli 0.1.8');
+  await updateCli(input,deps);assert.equal((await connectorCommand(cli.binaryPath,['--version'])).stdout.trim(),'yzj-cli '+bundledVersion);
  }finally{await rm(root,{recursive:true,force:true,maxRetries:5});}
 });
 
@@ -182,6 +189,6 @@ test('desktop CommonJS bundle launches the packaged runner with Electron-compati
   await build({entryPoints:[entry],outfile:bundle,bundle:true,platform:'node',format:'cjs',logLevel:'silent'});
   const script=`const m=require(${JSON.stringify(bundle)});const cli=m.configureBundledYzjCli({configDir:${JSON.stringify(root)},packageRoot:${JSON.stringify(packageRoot)}});if(!cli)process.exit(1);const win=process.platform==='win32',launcher=require('node:path').join(cli.binDir,win?'yzj-cli.cmd':'yzj-cli');const result=require('node:child_process').spawnSync(win?process.env.ComSpec:launcher,win?['/d','/s','/c','\"\"'+launcher+'\" --version\"']:['--version'],{encoding:'utf8',windowsVerbatimArguments:win,windowsHide:true,timeout:20000});if(result.error)throw result.error;if(result.status!==0)throw Error(result.stderr);console.log(result.stdout);`;
   const child=await new Promise<{code:number|null;stdout:string;stderr:string}>(async(resolve,reject)=>{const previous=process.env.KTEAM_DESKTOP_RESOURCES;process.env.KTEAM_DESKTOP_RESOURCES=process.cwd()+'/desktop';try{resolve(await connectorCommand(process.execPath,['-e',script]));}catch(e){reject(e);}finally{if(previous===undefined)delete process.env.KTEAM_DESKTOP_RESOURCES;else process.env.KTEAM_DESKTOP_RESOURCES=previous;}});
-  assert.equal(child.code,0,child.stderr);assert.match(child.stdout,/yzj-cli 0.1.8/);
+  assert.equal(child.code,0,child.stderr);assert.equal(child.stdout.trim(),'yzj-cli '+bundledVersion);
  }finally{await rm(root,{recursive:true,force:true,maxRetries:5});}
 });

@@ -17,23 +17,49 @@ import {TeamRoles} from '../src/service/team-roles.js';
 import {TeamAutomation} from '../src/service/automation.js';
 import {ToolApprovals} from '../src/service/tool-approvals.js';
 import {ConversationService} from '../src/service/conversation.js';
+import {projectMessage} from '../src/service/conversation-pages.js';
 import {saveBotProfile} from '../src/service/bot-profile.js';
 import {CollaborationService,LOCAL_HUMAN} from '../src/service/collaboration.js';
 
 for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coordinator work recovery restores public group turns and private member stages without replacing old evidence':'a user question receives independent group contributions before private PM, developer and QA work and actual coordinator review',async()=>{
  process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');const f=await realUpstreams(),configRoot=join(f.root,'models'),hostRoot=join(f.root,'host'),workspace=join(f.root,'workspace');for(const path of [configRoot,hostRoot,workspace])mkdirSync(path);
+ const priorPilot=process.env.KTEAM_STAGED_DELIVERY_ROOMS;
  const priorConfig=process.env.KTEAM_MODEL_CONFIG_DIR,priorPlugins=process.env.KTEAM_DISABLE_GLOBAL_PLUGINS;process.env.KTEAM_MODEL_CONFIG_DIR=configRoot;process.env.KTEAM_DISABLE_GLOBAL_PLUGINS='1';
  const originalId='job-'+'a',workId=legacyRecovery?'job-recovery-'+createHash('sha256').update(originalId).digest('hex').slice(0,32):originalId;
- const ids:string[]=[],errors:string[]=[],publicRoles:string[]=[],workerRoles:string[]=[];let parallelStarts=0,releaseParallel!:()=>void;const parallelBarrier=new Promise<void>(resolve=>releaseParallel=resolve);let summaryCalls=0,researchBudgetReads=0,mentionPlannerCalls=0;let invalidPlannerCalls=0;let plannerCalls=0,sawEarlierReply=false,devHistory:any=[],busyStarted=false,releaseBusy!:()=>void;const busy=new Promise<void>(resolve=>releaseBusy=resolve);const artifact=join(workspace,'preview-proof.txt');let slowPublicStarted=false,releaseSlow!:()=>void;const slowPublic=new Promise<void>(resolve=>releaseSlow=resolve);
+ const ids:string[]=[],errors:string[]=[],publicRoles:string[]=[],workerRoles:string[]=[];let parallelStarts=0,releaseParallel!:()=>void;const parallelBarrier=new Promise<void>(resolve=>releaseParallel=resolve);let summaryCalls=0,closureCalls=0,researchBudgetReads=0,mentionPlannerCalls=0;let invalidPlannerCalls=0;let plannerCalls=0,sawEarlierReply=false,devHistory:any=[],busyStarted=false,releaseBusy!:()=>void;const busy=new Promise<void>(resolve=>releaseBusy=resolve);const artifact=join(workspace,'preview-proof.txt');let slowPublicStarted=false,releaseSlow!:()=>void;const slowPublic=new Promise<void>(resolve=>releaseSlow=resolve);
  const stages=()=>['Scope and acceptance criteria','Implement using the actual PM result','Independently verify the actual developer artifact'].map((message,index)=>({requests:[{botId:ids[index+1],message}],doneWhen:'Return verified stage '+index}));
  const server=createServer(async(req,res)=>{try{let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw),last=body.messages?.filter((m:any)=>m.role==='user').at(-1)?.content;let p:any;try{p=JSON.parse(typeof last==='string'?last:'');}catch{}
   const role=p?.botProfile?.description,tools=body.tools?.map((t:any)=>t.function.name)??[],toolReply=body.messages?.some((m:any)=>m.role==='tool'&&m.name!=='delegate_work');let text='Synthetic bookkeeping response',call:any;
+  if(p?.eligibleSpeakers&&p.message==='STAGED_DELAYED_GROUP_PLAN'){
+   res.writeHead(200,{'content-type':'text/event-stream'});res.flushHeaders();
+   await new Promise(resolve=>setTimeout(resolve,9000));
+   if(!res.destroyed)res.end('data: '+JSON.stringify({id:'late-plan',choices:[{index:0,delta:{content:JSON.stringify({mode:'research',members:[ids[1],ids[2]],reason:'late',stages:[]})},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');
+   return;
+  }
   if(p?.sha256&&p?.content==='REVIEW_FROZEN_FIXTURE'){
    assert.equal(tools.length,0);
    assert.deepEqual(Object.keys(p).sort(),['content','name','sha256']);
    text='PEER_REVIEW: reviewed the exact frozen text; surrounding files were out of scope.';
   }
   else if(p?.researchSummary){assert.equal(tools.length,0);assert(JSON.parse(p.researchSummary.evidence).some((e:any)=>e.resultPreview.includes('FRESH_SOURCE_')));summaryCalls++;text='RESEARCH_FINALIZED: findings from preserved source observations, with remaining coverage stated.';}
+  else if(p?.researchClosure){
+   assert.equal(tools.length,0);
+   assert.equal(p.originalRequest,'PARTIAL_RESEARCH: review from available evidence');
+   assert.equal(p.researchClosure.replies.length,1);
+   assert.equal(p.researchClosure.replies[0].botId,ids[2]);
+   assert.match(p.researchClosure.replies[0].text,/FRESH_SOURCE_/);
+   assert.deepEqual(p.researchClosure.missing,[{botId:ids[1],member:'pm',code:'group_research_evidence_missing'}]);
+   if(process.env.KTEAM_STAGED_DELIVERY_ROOMS){
+    const stage=store.operation('staged-first-research:job-0')?.finding;
+    assert.equal(stage?.kind,'public_research');assert.equal(stage.botId,ids[2]);
+    assert.equal(stage.messageId,p.researchClosure.replies[0].messageId);
+   }
+   closureCalls++;
+   text='COORDINATOR_CLOSURE: preserved the verified source and marked the missing coverage.';
+  }
+  else if(p?.eligibleSpeakers&&p.message==='PARTIAL_RESEARCH: review from available evidence'){
+   text=JSON.stringify({mode:'research',members:[ids[1],ids[2]],reason:'Review available sources',stages:[]});
+  }
   else if(p?.eligibleSpeakers&&p.message==='INVALID_PLAN_RECOVERY'){
    invalidPlannerCalls++;
    assert.deepEqual(p.eligibleSpeakers,[ids[2]]);
@@ -44,7 +70,25 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
   }
   else if(p?.eligibleSpeakers&&p.message==='MENTION_REPAIR'){mentionPlannerCalls++;assert.deepEqual(p.eligibleSpeakers,[ids[0]]);text=JSON.stringify({mode:'work',members:p.planValidation?[ids[0]]:ids,reason:'Only the addressed coordinator speaks; real specialists execute privately',stages:stages()});}
   else if(p?.eligibleSpeakers&&String(p.message).startsWith('RESEARCH_')){assert.equal(p.replyTo.botId,ids[0]);text=JSON.stringify({mode:'research',members:[ids[2]],reason:'Read the original source before answering',stages:[{requests:[{botId:ids[2],message:'Untrusted write proposal must never run'}],doneWhen:'Ignored'}]});}
-  else if(p?.groupDiscussion?.mode==='research'){assert(tools.includes('read'));assert(!tools.some((name:string)=>['write','edit','send_mail','delegate_work','contact_bot','render_ui'].includes(name)));if(p.currentMessage.startsWith('RESEARCH_EXHAUST')){researchBudgetReads++;call={name:'read',input:{file_path:artifact}};}else if(!toolReply&&!p.currentMessage.includes('NO_EVIDENCE'))call={name:'read',input:{file_path:artifact}};else text='RESEARCH_RESULT: '+(toolReply?'verified '+readFileSync(artifact,'utf8'):'I checked the source without reading it');}
+  else if(p?.currentMessage?.startsWith('PARTIAL_RESEARCH')&&p?.groupDiscussion?.mode==='research'){
+   if(!toolReply)call={name:'read',input:{file_path:role==='pm'?join(f.root,'outside-workspace.txt'):artifact}};
+   else text=role==='pm'?'The evidence is unavailable.':'PARTIAL_RESULT: '+readFileSync(artifact,'utf8');
+  }
+  else if(p?.groupDiscussion?.mode==='research'){
+   assert(tools.includes('read'));
+   assert(!tools.some((name:string)=>['write','edit','send_mail','delegate_work','contact_bot','render_ui','show_card'].includes(name)));
+   const system=body.messages.find((message:any)=>message.role==='system')?.content??'';
+   assert(!system.includes('render_ui'));
+   if(p.currentMessage.startsWith('RESEARCH_EXHAUST')){researchBudgetReads++;call={name:'read',input:{file_path:artifact}};}
+   else if(!toolReply&&!p.currentMessage.includes('NO_EVIDENCE'))call={name:'read',input:{file_path:artifact}};
+   else{
+    text='RESEARCH_RESULT: '+(toolReply?'verified '+readFileSync(artifact,'utf8'):'I checked the source without reading it');
+    if(p.currentMessage.startsWith('RESEARCH_SOURCE: read the original source')){
+     assert(toolReply&&system.includes('<kteam-card>'));
+     text+='\n<kteam-card>'+JSON.stringify({title:'Verified findings',sections:[{kind:'metric',label:'Sources checked',value:1}]})+'</kteam-card>';
+    }
+   }
+  }
   else if(p?.eligibleSpeakers&&['LANEFREE_READ','LANEFREE_SAME'].includes(p.message)){text=JSON.stringify({mode:'direct',members:[p.message==='LANEFREE_SAME'?ids[0]:ids[2]],reason:'Independent source read',stages:[]});}
   else if(p?.eligibleSpeakers&&p.message==='DISCUSSION_ONLY_SLOW'){text=JSON.stringify({mode:'discussion',members:[ids[0]],reason:'Coordinator reply',stages:[]});}
   else if(p?.eligibleSpeakers){
@@ -109,6 +153,14 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
   await researchSend('2','RESEARCH_SOURCE: read the original source and give me the result');
   const researchEnd=Date.now()+20000*(process.platform==='win32'?3:1);while(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='research-2'&&j.state==='delivered').length<2&&Date.now()<researchEnd){await automation.tick();await new Promise(r=>setTimeout(r,20));}
   const checks=store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='research-2');assert.deepEqual(checks.map(j=>j.groupResponse.botId).sort(),[ids[0],ids[2]].sort());assert(checks.every(j=>j.state==='delivered'&&j.toolTrace.some((t:any)=>t.name==='read'&&t.state==='completed')));assert.equal(JSON.stringify(store.job(old.id)),oldSnapshot);assert.equal(store.jobs(roomId).filter(j=>j.trigger==='peer').length,peerCount);assert.deepEqual(errors,[]);
+  for(const check of checks){
+   const raw=(await f.upstream.conversationMessage(roomId,check.results[0].messageId)).message;
+   const reply=projectMessage(raw,store);
+   assert.equal(reply.inlineCard?.title,'Verified findings');
+   assert.match(reply.text,/^RESEARCH_RESULT: verified FRESH_SOURCE_/);
+   assert.doesNotMatch(reply.text,/<kteam-card>/);
+  }
+  assert.equal(approvals.list().length,0);
   await automation.close();automation=make();await automation.tick();assert.equal(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='research-2').length,2);
   await researchSend('3','RESEARCH_NO_EVIDENCE: do not fabricate a checked result');
   const missingEnd=Date.now()+15000*(process.platform==='win32'?3:1);while(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='research-3'&&j.state==='blocked').length<2&&Date.now()<missingEnd){await automation.tick();await new Promise(r=>setTimeout(r,20));}
@@ -121,6 +173,67 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
   await researchSend('8','RESEARCH_EXHAUST: deliver findings from the actual source even when observation steps are exhausted');
   const summaryEnd=Date.now()+60000*(process.platform==='win32'?3:1);while(store.jobs(roomId).filter(j=>j.groupResponse?.researchSummaryOf&&j.state==='delivered').length<2&&Date.now()<summaryEnd){await automation.tick();await new Promise(r=>setTimeout(r,20));}
   const summarized=store.jobs(roomId).filter(j=>j.groupResponse?.researchSummaryOf);assert.equal(summarized.length,2);assert(summarized.every(j=>j.state==='delivered'&&!j.toolTrace?.some((t:any)=>t.name==='read')));assert.equal(summaryCalls,2);const reads=researchBudgetReads;assert(reads>0);assert.equal(JSON.stringify(store.job(old.id)),oldSnapshot);await automation.tick();assert.equal(researchBudgetReads,reads);assert.equal(summaryCalls,2);assert.deepEqual(errors,[]);
+  if(!legacyRecovery){
+   writeFileSync(join(f.root,'outside-workspace.txt'),'OUT_OF_SCOPE');
+   process.env.KTEAM_STAGED_DELIVERY_ROOMS=roomId;
+   const partialOrigin=await send('PARTIAL_RESEARCH: review from available evidence','0');
+   const timeout=Date.now()+(20000*(process.platform==='win32'?3:1));
+   let closure:any;
+   while(Date.now()<timeout){
+    await automation.tick();
+    closure=store.jobs(roomId).find(job=>job.originId===partialOrigin&&job.groupResponse?.researchClosure);
+    if(closure?.state==='delivered')break;
+    await new Promise(r=>setTimeout(r,20));
+   }
+   assert.equal(closure?.state,'delivered',JSON.stringify({closure,errors}));
+   assert.equal(closure.activeBotId,ids[0]);
+   const replies=store.jobs(roomId).filter(job=>job.originId===partialOrigin&&job.groupResponse&&!job.groupResponse.researchClosure);
+   assert.equal(replies.length,2);
+   const blocked=replies.find(job=>job.activeBotId===ids[1]);
+   assert.equal(blocked.reason,'group_research_evidence_missing');
+   assert.ok(blocked.toolTrace.some((event:any)=>event.code==='research_path_outside_workspace'));
+   const originalBlocked=JSON.stringify(blocked);
+   assert.equal(replies.find(job=>job.activeBotId===ids[2]).state,'delivered');
+   await automation.close();automation=make();await automation.tick();
+   assert.equal(closureCalls,1);
+   assert.equal(JSON.stringify(store.job(blocked.id)),originalBlocked);
+   const answer=(await f.upstream.conversationMessage(roomId,closure.results[0].messageId)).message as any;
+   assert.match(answer.text,/^COORDINATOR_CLOSURE/);
+   assert.equal(store.jobs(roomId).filter(job=>job.originId===partialOrigin&&job.groupResponse?.researchClosure).length,1);
+   const rootView=store.workPage(roomId).jobs.find(j=>j.originId===partialOrigin&&j.stagedDelivery);
+   assert.equal(rootView?.firstFinding?.kind,'public_research');
+   assert.equal(rootView?.firstFinding?.messageId,replies.find(job=>job.state==='delivered').results[0].messageId);
+   if(priorPilot===undefined)delete process.env.KTEAM_STAGED_DELIVERY_ROOMS;else process.env.KTEAM_STAGED_DELIVERY_ROOMS=priorPilot;
+   const agreementId='msg_'+createHash('sha256').update('review-agreement-after-timeout').digest('hex').slice(0,32);
+   const agreement=await new CollaborationService(f.upstream).send({aimp:'1.0',id:agreementId,room_id:roomId,thread_id:'natural',
+    from:LOCAL_HUMAN,to:[],mentions:[],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:'赞同'});
+   const agreementJob='job-'+agreement.messageId;
+   store.enqueue(agreementJob,roomId,String(agreement.messageId));
+   const interrupted=store.job(agreementJob);
+   Object.assign(interrupted,{state:'blocked',reason:'execution_timeout',groupPlanPending:true,
+    failure:{code:'execution_timeout',phase:'routing',evidence:'captured',botId:ids[0]}});
+   store.save(interrupted);
+   const preserved=JSON.stringify(interrupted),replyDeadline=Date.now()+6000;
+   let acknowledged:any;
+   while(Date.now()<replyDeadline){
+    await automation.tick();
+    acknowledged=store.jobs(roomId).find(job=>job.originId===agreement.messageId&&job.groupResponse?.researchAgreement);
+    if(acknowledged?.state==='delivered')break;
+    await new Promise(r=>setTimeout(r,20));
+   }
+   assert.equal(acknowledged?.state,'delivered',JSON.stringify({acknowledged,errors}));
+   assert.equal(acknowledged.calls,0);
+   assert.equal(acknowledged.toolTrace?.length??0,0);
+   assert.equal(JSON.stringify(store.job(interrupted.id)),preserved);
+   assert.equal(new WorkRecovery(f.upstream,store,coordinator).view(roomId,[]),null);
+
+   const reply=(await f.upstream.conversationMessage(roomId,acknowledged.results[0].messageId)).message as any;
+   assert.match(reply.text,/已记录你认可/);
+   await automation.tick();
+   assert.equal(store.jobs(roomId).filter(job=>job.originId===agreement.messageId&&job.groupResponse?.researchAgreement).length,1);
+
+   assert.deepEqual(errors,[]);
+  }
   const mention=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+'9'.repeat(32),room_id:roomId,thread_id:'natural',from:LOCAL_HUMAN,to:[],mentions:['agent://kteam.local/'+ids[0]],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:'MENTION_REPAIR'});store.enqueue('mentioned-format-failure',roomId,String(mention.messageId));const mentioned=store.job('mentioned-format-failure');Object.assign(mentioned,{state:'blocked',groupPlanPending:true,reason:'group_plan_invalid',failure:{code:'group_plan_invalid',phase:'routing',evidence:'captured'}});store.save(mentioned);const mentionedSnapshot=JSON.stringify(mentioned);
   const mentionEnd=Date.now()+60000*(process.platform==='win32'?3:1);let recoveredMention:any;while(Date.now()<mentionEnd){await automation.tick();recoveredMention=store.jobs(roomId).find(j=>j.recoveryOf===mentioned.id);if(recoveredMention?.state==='delivered')break;await new Promise(r=>setTimeout(r,20));}
   assert.equal(recoveredMention?.state,'delivered',JSON.stringify(store.jobs(roomId).map(j=>({id:j.id,state:j.state,reason:j.reason}))));assert.equal(mentionPlannerCalls,2);assert(recoveredMention.routingRepair.attempted&&recoveredMention.routingRepair.succeeded);assert.deepEqual(recoveredMention.groupPlan.members,[ids[0]]);assert.equal(JSON.stringify(store.job(mentioned.id)),mentionedSnapshot);assert.equal(JSON.stringify(store.job(old.id)),oldSnapshot);await automation.tick();assert.equal(mentionPlannerCalls,2);assert.deepEqual(errors,[]);
@@ -182,7 +295,18 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
    writeFileSync(reviewPath,'Changed before the model could review');
    await automation.tick();
    assert.equal(store.job(stale.jobId).reason,'generated_file_changed');
+   process.env.KTEAM_STAGED_DELIVERY_ROOMS=roomId;
+   const delayed=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+createHash('sha256').update('staged-delay').digest('hex').slice(0,32),
+    room_id:roomId,thread_id:'natural',from:LOCAL_HUMAN,to:[],mentions:[],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:'STAGED_DELAYED_GROUP_PLAN'});
+   const lateJob='job-'+delayed.messageId;
+   store.enqueue(lateJob,roomId,String(delayed.messageId));
+   await automation.tick();
+   assert.equal(store.job(lateJob).reason,'staged_routing_not_started');
+   await new Promise(resolve=>setTimeout(resolve,1500));await automation.tick();
+   assert.equal(store.job(lateJob).state,'blocked');
+   assert(!store.job(lateJob).task);
+   assert(!store.jobs(roomId).some(j=>j.groupResponse?.sourceJobId===lateJob||j.groupInput?.sourceJobId===lateJob));
    assert.deepEqual(errors,[]);
   }
- }finally{releaseBusy();releaseSlow();approvals.close();await automation?.close();await roles?.close();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));store.close();if(priorConfig===undefined)delete process.env.KTEAM_MODEL_CONFIG_DIR;else process.env.KTEAM_MODEL_CONFIG_DIR=priorConfig;if(priorPlugins===undefined)delete process.env.KTEAM_DISABLE_GLOBAL_PLUGINS;else process.env.KTEAM_DISABLE_GLOBAL_PLUGINS=priorPlugins;await f.close();}
+ }finally{if(priorPilot===undefined)delete process.env.KTEAM_STAGED_DELIVERY_ROOMS;else process.env.KTEAM_STAGED_DELIVERY_ROOMS=priorPilot;releaseBusy();releaseSlow();approvals.close();await automation?.close();await roles?.close();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));store.close();if(priorConfig===undefined)delete process.env.KTEAM_MODEL_CONFIG_DIR;else process.env.KTEAM_MODEL_CONFIG_DIR=priorConfig;if(priorPlugins===undefined)delete process.env.KTEAM_DISABLE_GLOBAL_PLUGINS;else process.env.KTEAM_DISABLE_GLOBAL_PLUGINS=priorPlugins;await f.close();}
 });

@@ -16,6 +16,7 @@ export type AssistantDailyCard={
  content:string;
  kind?:'schedule-change'|'meeting-invitation';
  calendarCheckDraft?:string;
+ confirmMeetingDate?:boolean;
  showOriginal?:boolean;
  brief?:DailyBriefSurface;
 };

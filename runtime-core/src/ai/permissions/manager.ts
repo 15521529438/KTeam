@@ -48,6 +48,8 @@ export class PermissionManager {
   #pendingPrompts = new Set<PromptAuthorizationRecord>();
   #promptReceipts = new WeakMap<object, { record: PromptAuthorizationRecord; revision: number }>();
 
+  requiresHumanApproval(_name: string, _input: Record<string, unknown>): boolean { return false; }
+
   /** One native prompt transaction. No caller-supplied revision/receipt is accepted. */
   async runPromptAuthorization<T>(token: object, name: string, input: Record<string, unknown>, prompt: () => Promise<T>): Promise<{ value: T; continuationRevision?: number }> {
     const baselineRevision = this.getRevision();
@@ -154,6 +156,10 @@ export class PermissionManager {
 
   getMode(): PermissionMode {
     return this.mode;
+  }
+
+  denialMessage(_name: string, _input: Record<string, unknown>): string | undefined {
+    return undefined;
   }
 
   setMode(mode: PermissionMode): void {

@@ -2,20 +2,23 @@ import {createHash, randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {KTeamError} from '../errors.js';
 import {nativeTurn,sharedRuntime} from '../runtime/native.js';
-import {invitationContext,messageCalendarDate,type CalendarContext} from './assistant-calendar-context.js';
+import {invitationCalendar,invitationContext,messageCalendarDate,type CalendarContext} from './assistant-calendar-context.js';
 import {calendarWindow} from '../runtime/calendar.js';
 import {dailyChange,dailyCommit,dailyPresetSelection,dailySourceKey,dailyTimes,defaultDaily,type DailyChange,type DailyConfiguration,type DailyCoverage,type DailyItem,type DailySource} from '../protocol/assistant-daily.js';
-import {dailyBriefCard,dailyBriefItems,dailyBriefMessage,dailyMessageNotice,dailyMessageNoticeItems,type BriefDelivery} from './assistant-daily-delivery.js';
-import {dailyKinds,dailyPresets,dailySlotLabels,isDailyCalendar,isDailyMessage,isDailyRecentChats,recentGroupsInterval,type DailyPreset,type DailySlot,type DailyBriefDelivery} from '../protocol/assistant-daily-types.js';
+import {dailyBriefCard,dailyBriefItems,dailyBriefMessage,dailyMeetingReminder,dailyMessageNotice,dailyMessageNoticeItems,type BriefDelivery} from './assistant-daily-delivery.js';
+import {dailyKinds,dailyCoverageState,dailyPresets,dailySlotLabels,isDailyCalendar,isDailyMessage,isDailyRecentChats,recentGroupsInterval,yzjCalendarCoverageGap,type DailyPreset,type DailySlot,type DailyBriefDelivery} from '../protocol/assistant-daily-types.js';
 import type {TeamStore} from './team-store.js';
 import {dailyAttentionHandled} from './assistant-daily-card-receipts.js';
-import {AssistantWatch} from './assistant-watch.js';
+import {AssistantWatch,type ReminderReview} from './assistant-watch.js';
+import {assessWatchCalendar,watchText} from './assistant-watch-calendar.js';
+import type {WatchDraft} from '../protocol/assistant-watch.js';
 import type {AssistantDailySources,RecentGroupCursors} from './assistant-daily-sources.js';
 
 const planKey='assistant-daily-plan';
 const sourcePrefix='assistant-daily-source:';
 const briefPrefix='assistant-daily-brief:';
 const messageNoticeKey='assistant-daily-message-notice';
+const meetingReminderKey='assistant-daily-meeting-reminders';
 const yzjLoginNoticeKey='assistant-daily-yzj-login-notice';
 const messageNoticeWindow=recentGroupsInterval+60000;
 const messageCatchupWindow=60*60000;
@@ -26,13 +29,22 @@ const briefSourceRetryInterval=2*60000;
 const maxAge=24*3600000;
 const checkInterval=10*60000;
 const mailCheckInterval=60*60000;
+const calendarCheckInterval=5*60000;
+const meetingReminderLead=15*60000;
 function periodicSourceInterval(source:DailySource){
  if(source.kind==='mail')return mailCheckInterval;
  if(isDailyMessage(source))return recentGroupsInterval;
+ if(isDailyCalendar(source))return calendarCheckInterval;
 }
 const sha=(value:string)=>createHash('sha256').update(value).digest('hex');
 const dailyMessageKey=(item:DailyItem)=>sha(JSON.stringify([dailySourceKey(item.source),item.messageAttention]));
+const dailyBriefItemKey=(item:DailyItem)=>item.messageAttention?.kind==='follow-up'&&item.messageAttention.response
+ ? item.id+':'+item.messageAttention.response.at:item.id;
 const actionId = z.object({id:z.string().max(128)}).strict();
+const watchProposal=z.object({title:z.string().min(1).max(160),condition:z.string().min(1).max(500),
+ checkAt:z.iso.datetime({offset:true}).optional(),delayMinutes:z.number().int().min(1).max(1440).optional(),
+ calendar:z.object({day:z.iso.date(),titles:z.array(z.string().min(1).max(120)).min(1).max(5)}).strict().optional(),
+}).strict();
 
 interface Plan {
  revision:number;
@@ -53,6 +65,7 @@ interface Brief {
 }
 type PublishBrief=(input:BriefDelivery)=>Promise<string>;
 type MessageNoticeState={version?:1;seen:Record<string,number>;receipt?:{id:string;status:'attempted'|'sent'|'unconfirmed';messageId?:string}};
+type MeetingReminderReceipt={start:number;titleKey:string;status:'attempted'|'sent'|'unconfirmed';messageId?:string};
 type YzjLoginNotice={id:string;roomId:string;status:'attempted'|'sent'|'unconfirmed';messageId?:string};
 type YzjLogin=Awaited<ReturnType<AssistantDailySources['checkYzjSources']>>['login'];
 interface Scan {
@@ -65,7 +78,12 @@ export class AssistantDaily {
  private controller=new AbortController();
  readonly watches:AssistantWatch;
  constructor(private store:TeamStore,private sources:Pick<AssistantDailySources,"catalog"|"current"|"newsSource"|"scan"|"original">&Partial<Pick<AssistantDailySources,"connectorSetup"|"checkYzjSources">>,private assistantRoom:()=>string|undefined,private now=Date.now,private verifyScope?:()=>Promise<void>,private publishBrief?:PublishBrief){
-  this.watches=new AssistantWatch(store,async()=>{await this.verifyScope?.();},(id,scans,signal)=>this.watchEvidence(id,scans,signal),assistantRoom,now);
+  this.watches=new AssistantWatch(store,async()=>{await this.verifyScope?.();},(id,scans,signal)=>this.watchEvidence(id,scans,signal),assistantRoom,now,
+   async(draft,digest)=>{
+    const current=await this.reviewWatch(draft);
+    if(!digest||current.evidenceDigest!==digest)throw new KTeamError('watch_changed',409);
+    await current.verify?.();
+   });
  }
  private async watchEvidence(id:string,scans:Map<string,Promise<DailyItem[]>>,signal:AbortSignal){
   const plan=this.plan();
@@ -184,6 +202,21 @@ export class AssistantDaily {
     await guard();
     return JSON.stringify({checked:true,items:view.items.length,urgent:view.items.filter(item=>item.urgent).length,coverage:view.coverage.map(row=>({kind:row.source.kind,state:row.state,checkedAt:row.checkedAt}))});
    })(),
+  },{
+   permission:'safe',
+   definition:{name:'propose_assistant_watch',description:'本人要求晚点再说、到点提醒或复核特定事项时，准备一次待确认的跟进。没有明确时间可建议一小时后。要复核会议时，只填写本人明确讨论的日历日期和具体会议名称；不接受邀请、不改日历。待本人点确认后才会安排。',inputSchema:{type:'object',additionalProperties:false,required:['title','condition'],properties:{
+    title:{type:'string',maxLength:160},condition:{type:'string',maxLength:500},checkAt:{type:'string',description:'含明确时区偏移的 ISO 日期时间'},
+    delayMinutes:{type:'integer',minimum:1,maximum:1440},calendar:{type:'object',additionalProperties:false,required:['day','titles'],properties:{day:{type:'string',format:'date'},titles:{type:'array',items:{type:'string',maxLength:120},minItems:1,maxItems:5}}},
+   }}},
+   execute:async(raw:unknown)=>{
+    const {title,condition,checkAt,delayMinutes,calendar}=this.parse(watchProposal,raw);
+    const at=checkAt?Date.parse(checkAt):this.now()+(delayMinutes??60)*60000;
+    const proposal=await this.watches.propose({title,condition,kind:'waiting',checkAt:at,stopAt:at+maxAge,calendar},originId,async()=>{
+     await guard();
+     if(this.assistantRoom()!==roomId)throw new KTeamError('assistant_scope_required',403);
+    });
+    return JSON.stringify({awaitingConfirmation:true,id:proposal.id,checkAt:proposal.draft.checkAt});
+   },
   }];
  }
  async catalog(includeEnterprise:boolean){return {ok:true,...await this.sources.catalog(includeEnterprise)};}
@@ -241,7 +274,7 @@ export class AssistantDaily {
   const draft=this.draft();
   const summary=this.summary(),loginNotice=this.store.state<YzjLoginNotice>(yzjLoginNoticeKey);
   const yzjNeedsLogin=!!summary.config?.sources.some(source=>source.kind.startsWith('yzj-'))&&!!loginNotice&&loginNotice.roomId===this.assistantRoom();
-  return {ok:true,...summary,effectivePaused:this.blocked()||summary.config?.paused===true,yzjNeedsLogin,draft:draft?.committedRevision?undefined:draft};
+  return {ok:true,...summary,...this.watches.prompts(),effectivePaused:this.blocked()||summary.config?.paused===true,yzjNeedsLogin,draft:draft?.committedRevision?undefined:draft};
  }
  async clientPlan(){
   const connectorSetup=await this.sources.connectorSetup?.();
@@ -261,12 +294,12 @@ export class AssistantDaily {
   const visible=items.filter(item=>!this.isSnoozed(item,now)&&!dailyAttentionHandled(this.store,item));
   const coverage=plan.config.sources.map(source=>{
    const latest=scans.find(scan=>dailySourceKey(scan.coverage.source)===dailySourceKey(source)&&scan.coverage.source.revision===source.revision)?.coverage;
-   return eligible(source)&&latest?latest:{source,checkedAt:latest?.checkedAt??0,from:latest?.from??0,state:'unavailable' as const};
+   return eligible(source)&&latest?{...latest,state:dailyCoverageState(latest)}:{source,checkedAt:latest?.checkedAt??0,from:latest?.from??0,state:'unavailable' as const};
   });
   const briefs=this.store.operationsWithPrefix(briefPrefix).slice(0,20).map(brief=>({
    id:brief.id,slot:brief.slot,day:brief.day,at:brief.at,
    missed:brief.missed===true,delivery:brief.delivery,items:(brief.items as DailyItem[]).filter(item=>eligible(item.source)),
-   coverage:(brief.coverage as DailyCoverage[]).filter(row=>eligible(row.source)),
+   coverage:(brief.coverage as DailyCoverage[]).filter(row=>eligible(row.source)).map(row=>({...row,state:dailyCoverageState(row)})),
   }));
   return {ok:true,...this.summary(),draft:draft?.committedRevision?undefined:draft,items:visible,coverage,briefs};
  }
@@ -330,8 +363,34 @@ export class AssistantDaily {
  async refresh(){await this.run(true);return this.view();}
  private run(manual:boolean){
   if(this.active)return this.active;
-  const pending=this.scan(manual).catch(error=>{if(manual)throw error;}).finally(()=>{if(this.active===pending)this.active=undefined;});
+  const pending=this.scan(manual).catch(error=>{if(manual)throw error;}).finally(async()=>{
+   try{if(this.publishBrief)await this.watches.remindDue(()=>!this.blocked()&&!this.controller.signal.aborted,this.publishBrief,(draft,original)=>this.reviewWatch(draft,original));}
+   catch(error){if(manual)throw error;}
+   finally{if(this.active===pending)this.active=undefined;}
+  });
   return this.active=pending;
+ }
+ private async reviewWatch(draft:WatchDraft,original?:DailyItem):Promise<ReminderReview>{
+  const body='**约好的检查时间到了**\n\n'+(draft.itemId&&!original?'这一项的原消息暂时无法核对，结果待确认。':watchText(draft.title)+'\n\n'+watchText(draft.condition));
+  if(!draft.calendar||draft.itemId&&!original)return {body};
+  const plan=this.plan(),source=plan?.config.sources.find(item=>item.kind==='yzj-calendar'&&!item.provider);
+  const unavailable={body:body+'\n\n实时日历暂时无法复核，会议状态待确认。'};
+  if(!plan||plan.config.paused||!source)return unavailable;
+  const now=this.now(),signal=AbortSignal.any([this.controller.signal,AbortSignal.timeout(15000)]);
+  const verify=async()=>{
+   signal.throwIfAborted();
+   if(this.blocked()||this.plan()?.revision!==plan.revision||!await this.sources.current(source,signal))throw new KTeamError('watch_changed',409);
+  };
+  try{
+   await verify();
+   const scan=await this.sources.scan(source,now,now,plan.config.timeZone,signal,undefined,draft.calendar.day);
+   const seen=this.retained(plan).filter(row=>row.coverage.source.kind==='yzj-message'&&row.coverage.source.account===source.account&&row.coverage.state!=='unavailable'&&row.at>=now-maxAge);
+   const checks=new Map<string,Promise<boolean>>();
+   const messages=(await Promise.all(seen.map(async row=>await this.current(row.coverage.source,checks,signal)?row.items:[]))).flat();
+   await verify();
+   const result=assessWatchCalendar(draft.calendar,scan.items,messages,scan.partial,plan.config.timeZone);
+   return {verifiedTitles:result.verifiedTitles,evidenceDigest:result.evidenceDigest,body:body+'\n\n'+result.lines.join('\n'),verify};
+  }catch{return unavailable;}
  }
  private async scan(manual:boolean) {
   let plan=this.plan();
@@ -402,8 +461,8 @@ export class AssistantDaily {
    });
    const previous=this.store.operationsWithPrefix(briefPrefix).slice(0,10) as Brief[];
    const known=new Set((previous[0]?.items??[]).map(item=>item.id));
-   const recentKnown=new Set(previous.filter(brief=>brief.at>=now-maxAge).flatMap(brief=>brief.items.filter(item=>isDailyRecentChats(item.source)).map(item=>item.id)));
-   const candidates=scans.flatMap(scan=>scan.items).filter(item=>!this.isSnoozed(item,now)&&!dailyAttentionHandled(this.store,item)&&(next?.slot!=='midday'||!plan.config.middayUrgentOnly||item.urgent)&&(isDailyCalendar(item.source)||!(isDailyRecentChats(item.source)?recentKnown:known).has(item.id))).sort((a,b)=>Number(b.urgent)-Number(a.urgent)||b.observedAt-a.observedAt);
+   const recentKnown=new Set(previous.filter(brief=>brief.at>=now-maxAge).flatMap(brief=>brief.items.filter(item=>isDailyRecentChats(item.source)).map(dailyBriefItemKey)));
+   const candidates=scans.flatMap(scan=>scan.items).filter(item=>!this.isSnoozed(item,now)&&!dailyAttentionHandled(this.store,item)&&(next?.slot!=='midday'||!plan.config.middayUrgentOnly||item.urgent)&&(isDailyCalendar(item.source)||!(isDailyRecentChats(item.source)?recentKnown.has(dailyBriefItemKey(item)):known.has(item.id)))).sort((a,b)=>Number(b.urgent)-Number(a.urgent)||b.observedAt-a.observedAt);
    const core=candidates.length?await sharedRuntime():undefined;
    const items=core?dailyBriefItems(candidates,now,text=>core.redactSecrets(text).text).slice(0,32):[];
    guard();
@@ -419,8 +478,53 @@ export class AssistantDaily {
     }
    });
   }
+  await this.deliverMeetingReminders(plan,guard,controller.signal);
   await this.deliverBriefs(plan,guard,controller.signal);
   await this.deliverMessageNotice(plan,guard,controller.signal);
+ }
+ private async deliverMeetingReminders(plan:Plan,guard:()=>void,signal:AbortSignal){
+  const roomId=this.assistantRoom();
+  if(!this.publishBrief||!roomId)return;
+  const now=this.now();
+  const scans=this.retained(plan).filter(scan=>isDailyCalendar(scan.coverage.source)&&
+   scan.coverage.state!=='unavailable'&&scan.at>=now-calendarCheckInterval&&plan.config.sources.some(source=>
+    dailySourceKey(source)===dailySourceKey(scan.coverage.source)&&source.revision===scan.coverage.source.revision));
+  const items=scans.flatMap(scan=>scan.items).flatMap(item=>{
+   const start=item.deadline,end=item.calendarEnd;
+   if(item.calendarBusy!==true||start===undefined||end===undefined||!Number.isFinite(start)||!Number.isFinite(end)||
+    end<=start||start<=now||start>now+meetingReminderLead||this.isSnoozed(item,now))return [];
+   return [{item,start,end}];
+  }).sort((a,b)=>a.start-b.start);
+  if(!items.length)return;
+  const receipts=Object.fromEntries(Object.entries(this.store.state<Record<string,MeetingReminderReceipt>>(meetingReminderKey)??{})
+   .filter(([,receipt])=>receipt.start>now-maxAge));
+  const core=await sharedRuntime();
+  for(const {item,start,end} of items){
+   const id='assistant-meeting-'+sha(JSON.stringify([roomId,dailySourceKey(item.source),item.originalId??item.id,start]));
+   const titleKey=sha(JSON.stringify([roomId,item.title.normalize('NFKC').trim().toLowerCase(),start,end]));
+   if(receipts[id]||Object.values(receipts).some(receipt=>receipt.titleKey===titleKey))continue;
+   const body=dailyMeetingReminder(item,start,end,plan.config.timeZone,text=>core.redactSecrets(text).text);
+   if(!body)continue;
+   const assertEligible=async()=>{
+    await this.verifyScope?.();
+    guard();
+    if(this.assistantRoom()!==roomId||this.now()>=start||this.isSnoozed(item,this.now()))
+     throw new KTeamError('daily_brief_scope_changed',409);
+    if(!await this.current(item.source,new Map(),signal))throw new KTeamError('daily_source_changed',409);
+    guard();
+   };
+   try{await assertEligible();}catch{continue;}
+   // Reserve before sending so an ambiguous receipt or restart cannot send it twice.
+   receipts[id]={start,titleKey,status:'attempted'};
+   this.store.setState(meetingReminderKey,receipts);
+   try{
+    const messageId=await this.publishBrief({kind:'meeting-reminder',id,roomId,body,deadline:start,guard:assertEligible});
+    receipts[id]={start,titleKey,status:'sent',messageId};
+   }catch{
+    receipts[id]={start,titleKey,status:'unconfirmed'};
+   }
+   this.store.setState(meetingReminderKey,receipts);
+  }
  }
  private async updateYzjLoginNotice(login:YzjLogin,plan:Plan,guard:()=>void,signal:AbortSignal){
   const roomId=this.assistantRoom(),previous=this.store.state<YzjLoginNotice>(yzjLoginNoticeKey);
@@ -465,7 +569,10 @@ export class AssistantDaily {
    if(!isDailyMessage(source)||scan.at<cutoff||scan.coverage.state==='unavailable'||
     !plan.config.sources.some(selected=>dailySourceKey(selected)===dailySourceKey(source)&&selected.revision===source.revision))continue;
    const fresh=scan.items.flatMap(item=>{
-    if(!item.messageAttention||item.messageAttention.at<attentionCutoff||item.messageAttention.at>now||this.isSnoozed(item,now)||dailyAttentionHandled(this.store,item))return [];
+    const attention=item.messageAttention;
+    if(!attention||attention.kind==='follow-up'&&(!attention.response||attention.response.inferred)||this.isSnoozed(item,now)||dailyAttentionHandled(this.store,item))return [];
+    const at=attention.response?.at??attention.at;
+    if(at<attentionCutoff||at>now)return [];
     const key=dailyMessageKey(item);
     return seen[key]?[]:[{key,item}];
    });
@@ -505,12 +612,18 @@ export class AssistantDaily {
   const calendarEvidence=new Map<string,string|CalendarContext>();
   const calendars=new Map<string,Promise<Awaited<ReturnType<AssistantDailySources['scan']>>|undefined>>();
   const usedCalendars=new Map<string,DailySource>();
+  for(const {id,messageAttention} of items)if(messageAttention?.kind==='invitation'){
+   calendarEvidence.set(id,invitationCalendar(messageAttention,plan.config.timeZone));
+  }
   for(const item of items.filter(item=>item.messageAttention?.kind==='schedule'||item.messageAttention?.kind==='invitation').slice(0,3)){
    const attention=item.messageAttention!;
+   const invitation=calendarEvidence.get(item.id);
+   const requestedDate=attention.kind==='invitation'
+    ? (typeof invitation==='object'?invitation.date:undefined)
+    : messageCalendarDate(attention.text,attention.at,plan.config.timeZone);
+   if(!requestedDate)continue;
    const source=plan.config.sources.find(candidate=>isDailyCalendar(candidate)&&candidate.provider===item.source.provider&&candidate.account===item.source.account);
    if(!source||!await this.current(source,checks,signal))continue;
-   const requestedDate=messageCalendarDate(attention.text,attention.at,plan.config.timeZone);
-   if(!requestedDate)continue;
    const lookupKey=JSON.stringify([dailySourceKey(source),requestedDate]);
    let lookup=calendars.get(lookupKey);
    if(!lookup){
@@ -521,11 +634,12 @@ export class AssistantDaily {
    const agenda=await lookup;
    if(!agenda)continue;
    const entries=agenda.items;
+   const notice=agenda.partial&&source.kind==='yzj-calendar'?yzjCalendarCoverageGap+'。':'';
    if(attention.kind==='invitation'){
     const result=invitationContext(attention,requestedDate,entries,agenda.partial,plan.config.timeZone);
     const core=await sharedRuntime();
     if(core.redactSecrets(result.observation).text!==result.observation)continue;
-    calendarEvidence.set(item.id,result);
+    calendarEvidence.set(item.id,{...result,observation:result.observation+notice});
     usedCalendars.set(dailySourceKey(source),source);
     continue;
    }
@@ -538,9 +652,9 @@ export class AssistantDaily {
     const raw=(matched.title+' · '+matched.detail).slice(0,300);
     const safe=core.redactSecrets(raw).text;
     if(safe!==raw)continue;
-    calendarEvidence.set(item.id,'已核对 '+requestedDate+' 的日历，当前仍列有「'+safe+'」。');
+    calendarEvidence.set(item.id,'已核对 '+requestedDate+' 的日历，当前仍列有「'+safe+'」。'+notice);
    }else{
-    calendarEvidence.set(item.id,'已核对 '+requestedDate+' 的日历，未能唯一匹配这场会议。请以原群通知为准。');
+    calendarEvidence.set(item.id,'已核对 '+requestedDate+' 的日历，未能唯一匹配这场会议。请以原群通知为准。'+notice);
    }
    usedCalendars.set(dailySourceKey(source),source);
   }

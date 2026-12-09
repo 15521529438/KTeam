@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
-import {writeFileSync,rmSync} from 'node:fs';
+import {writeFileSync,rmSync,mkdirSync} from 'node:fs';
 import {privateTempDir} from './helpers/private-temp.js';
+import {createHarness} from '../src/runtime/harness.js';
 import {sharedRuntime,nativeTurn} from '../src/runtime/native.js';
 for(const mode of ['shadow','enforce'] as const)test(`real SDK physical retries, same-origin web tools and explicit embedding reconcile in ${mode} mode`,async()=>{
  process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');const root=privateTempDir(join(tmpdir(),'request-accounting-')),prior=process.env.KTEAM_MODEL_CONFIG_DIR;process.env.KTEAM_MODEL_CONFIG_DIR=root;
@@ -20,7 +21,23 @@ for(const mode of ['shadow','enforce'] as const)test(`real SDK physical retries,
 });
 for(const protocol of ['anthropic','openai_responses'] as const)test(`original ${protocol} transport reserves and records one real provider request`,async()=>{
  process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');const root=privateTempDir(join(tmpdir(),'typed-provider-')),prior=process.env.KTEAM_MODEL_CONFIG_DIR;process.env.KTEAM_MODEL_CONFIG_DIR=root;let requests=0,reserved=0;const observations:any[]=[];
- const server=createServer(async(req,res)=>{requests++;for await(const chunk of req){}if(protocol==='openai_responses'){res.setHeader('content-type','application/json');res.end(JSON.stringify({status:'completed',output:[{type:'message',content:[{type:'output_text',text:'Synthetic response'}]}],usage:{input_tokens:2,output_tokens:3}}));return;}res.writeHead(200,{'content-type':'text/event-stream'});const events=[{type:'message_start',message:{id:'synthetic',type:'message',role:'assistant',content:[],model:'fixture',usage:{input_tokens:2,output_tokens:0}}},{type:'content_block_start',index:0,content_block:{type:'text',text:''}},{type:'content_block_delta',index:0,delta:{type:'text_delta',text:'Synthetic response'}},{type:'content_block_stop',index:0},{type:'message_delta',delta:{stop_reason:'end_turn',stop_sequence:null},usage:{output_tokens:3}},{type:'message_stop'}];for(const event of events)res.write('event: '+event.type+'\ndata: '+JSON.stringify(event)+'\n\n');res.end();});await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
- try{const core=await sharedRuntime(),config=await core.loadConfig();config.providers['synthetic']={protocol,apiKey:'fixture',baseUrl:'http://127.0.0.1:'+(server.address() as any).port+'/v1'};config.models['typed']={provider:'synthetic',model:'fixture'};config.defaultModelId='typed';writeFileSync(join(root,'config.json'),JSON.stringify(config));const result=await nativeTurn({modelId:'typed',system:'Return synthetic text.',prompt:'Synthetic request',tools:[],maxIterations:1,onRequest:()=>{reserved++;},onRequestWitness:w=>{observations.push(w);},signal:AbortSignal.timeout(10000)});assert.match(result.text,/Synthetic response/);assert.equal(requests,1);assert.equal(reserved,1);assert.equal(observations.filter(w=>w.phase==='reserved').length,1);assert.equal(observations.filter(w=>w.phase==='responded').length,1);
+ let sent:any;
+ const server=createServer(async(req,res)=>{requests++;let raw='';for await(const chunk of req)raw+=chunk;sent=JSON.parse(raw);if(protocol==='openai_responses'){res.setHeader('content-type','application/json');res.end(JSON.stringify({status:'completed',output:[{type:'message',content:[{type:'output_text',text:'Synthetic response'}]}],usage:{input_tokens:2,output_tokens:3}}));return;}res.writeHead(200,{'content-type':'text/event-stream'});const events=[{type:'message_start',message:{id:'synthetic',type:'message',role:'assistant',content:[],model:'fixture',usage:{input_tokens:2,output_tokens:0}}},{type:'content_block_start',index:0,content_block:{type:'text',text:''}},{type:'content_block_delta',index:0,delta:{type:'text_delta',text:'Synthetic response'}},{type:'content_block_stop',index:0},{type:'message_delta',delta:{stop_reason:'end_turn',stop_sequence:null},usage:{output_tokens:3}},{type:'message_stop'}];for(const event of events)res.write('event: '+event.type+'\ndata: '+JSON.stringify(event)+'\n\n');res.end();});await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
+ try{const core=await sharedRuntime(),config=await core.loadConfig();config.providers['synthetic']={protocol,apiKey:'fixture',baseUrl:'http://127.0.0.1:'+(server.address() as any).port+'/v1'};config.models['typed']={provider:'synthetic',model:protocol==='anthropic'?'claude-opus-fixture':'fixture'};config.defaultModelId='typed';writeFileSync(join(root,'config.json'),JSON.stringify(config));const workspace=join(root,'workspace');
+  const skillDir=join(workspace,'.kteam','skills','scoped-fixture');
+  mkdirSync(skillDir,{recursive:true});
+  writeFileSync(join(skillDir,'SKILL.md'),'---\nname: scoped-fixture\ndescription: CATALOG_MARK_92\n---\nPRIVATE_BODY_77');
+  const harness=await createHarness({workspace,signal:AbortSignal.timeout(15000),assertCurrent:async()=>{},
+   scope:{root:join(root,'store'),botId:'bot',roomId:'room',bindingRevision:1,profileRevision:1,fingerprint:'fixture'}});
+  assert.match(harness.system,/CATALOG_MARK_92/);
+  const result=await nativeTurn({modelId:'typed',prepareRuntime:harness.prepare,system:harness.sessionInstructions+'\nHOST_ROOM_MARK_71',prompt:'Synthetic request',tools:[],maxIterations:1,onRequest:()=>{reserved++;},onRequestWitness:w=>{observations.push(w);},signal:AbortSignal.timeout(10000)});assert.match(result.text,/Synthetic response/);assert.equal(requests,1);assert.equal(reserved,1);assert.equal(observations.filter(w=>w.phase==='reserved').length,1);assert.equal(observations.filter(w=>w.phase==='responded').length,1);
+  const wire=JSON.stringify(sent);
+  assert.equal(wire.split('CATALOG_MARK_92').length-1,1);
+  assert.match(wire,/HOST_ROOM_MARK_71/);assert.match(wire,/当前主机时间/);
+  assert.doesNotMatch(wire,/PRIVATE_BODY_77/);
+  if(protocol==='anthropic'){
+   const lastCache=sent.system.findLastIndex((block:any)=>block.cache_control);
+   assert.ok(lastCache>=0);assert.doesNotMatch(JSON.stringify(sent.system.slice(0,lastCache+1)),/HOST_ROOM_MARK_71|当前主机时间/);
+  }
  }finally{server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));if(prior===undefined)delete process.env.KTEAM_MODEL_CONFIG_DIR;else process.env.KTEAM_MODEL_CONFIG_DIR=prior;rmSync(root,{recursive:true,force:true});}
 });

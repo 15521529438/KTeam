@@ -17,11 +17,12 @@ import {MobileFacade} from '../mobile/facade.js';
 import {RewardMemory} from './reward-memory.js';
 import {GroupMembers} from './group-members.js';
 import {InboxState,projectInbox} from './inbox.js';
+import {StatusBoard} from './status-board.js';
 import {MailConnectors} from './mail-connectors.js';
 import https from 'node:https';
 import {ConversationSidebar} from './sidebar.js';
 import {join} from 'node:path';
-import {windowsCertificate,windowsEndpointPath,publishWindowsEndpoint} from './windows-transport.js';
+import {windowsCertificate,windowsEndpointPath,publishWindowsEndpoint,windowsPipe} from './windows-transport.js';
 import {ToolOutput} from './tool-output.js';
 import {originalSequences} from './room-reads.js';
 import {ConversationUpdates} from './conversation-updates.js';
@@ -31,7 +32,7 @@ import {ComposerAttachments} from './composer-attachments.js';
 import {generatedFileRecords} from '../runtime/generated-file-receipts.js';
 import {ArtifactReview} from './artifact-review.js';
 import {generatedFileBytes,generatedFilePath,generatedFilePreview} from '../runtime/generated-files.js';
-import {artifactDownloadIdentity,artifactDownloadRoute} from '../protocol/artifact-download.js';
+import {artifactDownloadIdentity,artifactDownloadRoute,artifactLocationRoute} from '../protocol/artifact-download.js';
 import {TeamRecipes} from './team-recipes.js';
 import {BotToolScopes} from './bot-tool-scopes.js';
 import {SkillLearning} from './skill-learning.js';
@@ -67,9 +68,11 @@ import {PeerExchanges} from './peer-exchanges.js';
 import {LocalAgents} from './local-agents.js';
 import {BuiltinAgent} from './builtin-agent.js';
 import {ConversationService} from './conversation.js';
-import {isNativeModel} from '../runtime/local-agents.js';
+import {isLocalAgent,isNativeModel} from '../runtime/local-agents.js';
 import { AgentLinks,type AgentCredential } from './agent-links.js';
+import {isSessionAgentSource} from '../session-agent-sources.js';
 import { OnboardingService } from './onboarding.js';
+import { LocalDiscovery } from './local-discovery.js';
 import { TeamCoordinator } from './coordination.js';
 import { modelCatalog, modelIdentity } from '../runtime/native.js';
 import { createHash } from 'node:crypto';
@@ -105,7 +108,7 @@ function page(value: string | null, fallback: number, max: number): number {
 export async function startHost(options: { root: string; upstream: UpstreamOptions; sharedGroups?:SharedTLS; managedSharedListener?:boolean }) {
   ensurePrivateRoot(options.root);
   const windows=process.platform==='win32';
-  const path = windows?windowsEndpointPath(options.root):socketPath(options.root);
+  const path = windows?windowsPipe('host'):socketPath(options.root);
   const certificate=windows?windowsCertificate():undefined;
   const tokens = CLIENTS.map(id => ({ id, token: clientToken(options.root, id) }));
   if (tokens.some(v => v.token.length < 32) || new Set(tokens.map(v => v.token)).size !== tokens.length) throw new KTeamError('client_credentials_invalid');
@@ -115,6 +118,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
   const teamStore = new TeamStore(options.root);
   initializeSpace(teamStore);
   const localAgents=new LocalAgents(options.root,teamStore,upstream);
+  const localDiscovery=new LocalDiscovery();
   void localAgents.rememberBoundInstallations().catch(()=>{/* An unavailable CLI stays visible through normal diagnostics. */});
   const builtinAgent=new BuiltinAgent(teamStore);
   const modelSettings=new ModelSettings(undefined,()=>onboarding.ensureConfigured()),integrationSettings=new IntegrationSettings(),enterpriseConnectors=new EnterpriseConnectors({configRoot:process.env.KTEAM_MODEL_CONFIG_DIR??join(options.root,'runtime')}),mailConnectors=new MailConnectors();
@@ -159,6 +163,17 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
         if(managed) {const settings=teamStore.settings(input.room_id)!;const membership=await upstream.membership(input.room_id);const hasHosted=(membership.members as any[]).some(m=>m.status==='active'&&m.subject?.kind==='agent'&&teamStore.binding(m.subject.logicalAgentId));if(hasHosted&&settings.delivery!=='external-agent')await automation.automatic!.accept(input.room_id,input.id,String(result.messageId));else teamStore.completeSubmission(input.id,String(result.messageId),false);void automation.tick();}
         return result;
   };
+  const statusBoard=new StatusBoard({
+    store:teamStore,
+    approvals:()=>approvals.list(),
+    questions:()=>automation.privateChats?.questions()??[],
+    proposals:()=>coordinator.proposals().filter(p=>!p.operation&&p.expiresAt>Date.now()),
+    creations:()=>coordinator.pendingCreations(),
+    workingBotIds:()=>teamStore.workingBotIds(),
+    rooms:async()=>((await collaboration.teams()).rooms as any[]).filter(room=>room.status==='active'&&teamStore.settings(room.roomId)&&!teamStore.state('deleted-conversation:'+room.roomId)),
+    bots:async()=>((await upstream.listBots()).agents as any[]).filter(bot=>!bot.archivedAt),
+    now:Date.now,
+  });
   const mobileDevices=new MobileDevices(teamStore);
   const sharedDevices=new SharedDevices(teamStore);
   const sharedGateway=new SharedGateway(sharedDevices,upstream);
@@ -208,12 +223,12 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
 
   approvals.setApprovalDeviceGuard(device=>mobileDevices.assert({kind:'device',...device},true));
   approvals.setMailAuthority(id=>mailConnectors.sendAuthority(id));
-  const mobileFacade=new MobileFacade({coordinator,collaboration,sidebar,upstream,conversations,conversationUpdates,automation,approvals,composerAttachments,artifactReview,mailConnectors,inboxSource,inboxState,sendHumanMessage,epoch:owner.epoch},teamStore,mobileDevices);
+  const mobileFacade=new MobileFacade({coordinator,collaboration,sidebar,upstream,conversations,conversationUpdates,automation,approvals,composerAttachments,artifactReview,mailConnectors,inboxSource,inboxState,statusBoard,sendHumanMessage,epoch:owner.epoch},teamStore,mobileDevices);
   const mobileGateway=new MobileGateway(mobileDevices,(p,method,input)=>mobileFacade.call(p,method,input));
   const instanceId = randomUUID();
   const directoryMembers=new Map<string,{revision:number;at:number;ids:string[]}>();
   const sourceChanges=new Set<string>();
-  const changeSource=async<T>(botId:string,action:()=>Promise<T>)=>{if(sourceChanges.has(botId))throw new KTeamError('source_change_pending',409);sourceChanges.add(botId);teamStore.setState('source-changing:'+botId,{instanceId});try{await automation.quiesceBot(botId);return await action();}finally{teamStore.setState('source-changing:'+botId,null);sourceChanges.delete(botId);}};
+  const changeSource=async<T>(botId:string,action:()=>Promise<T>,preserveRoomSettings=false)=>{if(sourceChanges.has(botId))throw new KTeamError('source_change_pending',409);sourceChanges.add(botId);teamStore.setState('source-changing:'+botId,{instanceId});try{await automation.quiesceBot(botId,preserveRoomSettings);return await action();}finally{teamStore.setState('source-changing:'+botId,null);sourceChanges.delete(botId);}};
   // A previous process's gate cannot outlive its fenced model calls.
   teamStore.resetSourceGates();
 
@@ -296,6 +311,18 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
         }
         throw new KTeamError('route_not_found',404);
       }
+      if(url.pathname===artifactLocationRoute&&req.method==='POST'){
+        if(client.id!=='kteam-main')throw new KTeamError('artifact_location_forbidden',403);
+        const source=artifactDownloadIdentity(await body(req));
+        if('toolCallId' in source){
+          await conversations.scope(source.roomId);
+          const path=generatedFilePath(teamStore,source.roomId,source.toolCallId);
+          await conversations.scope(source.roomId);
+          return send(res,200,{ok:true,path});
+        }
+        const file=await composerAttachments.publishedFile(source);
+        return send(res,200,{ok:true,path:file.path});
+      }
       if(url.pathname===artifactDownloadRoute&&req.method==='POST'){
         if(client.id!=='kteam-main')throw new KTeamError('artifact_download_forbidden',403);
         const source=artifactDownloadIdentity(await body(req));
@@ -329,6 +356,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
       }
       if(url.pathname.startsWith('/v1/app/')){
         if(client.id!=='kteam-main')throw new KTeamError('app_settings_forbidden',403);
+        if(url.pathname==='/v1/app/local-discovery'&&req.method==='GET')return send(res,200,await localDiscovery.catalog());
         if(url.pathname==='/v1/app/github-member/bridge'&&req.method==='POST')return send(res,200,automation.githubReads.exchange(await body(req,128*1024)));
         if(url.pathname==='/v1/app/obsidian-member/bridge'&&req.method==='POST')return send(res,200,automation.obsidianReads.exchange(await body(req,1024*1024)));
         if(url.pathname==='/v1/app/mac-personal/bridge'&&req.method==='POST')return send(res,200,await automation.macPersonal.exchange(await body(req,512*1024)));
@@ -362,7 +390,11 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
         if(url.pathname==='/v1/app/tool-permissions'&&req.method==='GET')return send(res,200,{ok:true,permissions:approvals.permissions.list()});
         if(url.pathname==='/v1/app/tool-permissions/revoke'&&req.method==='POST')return send(res,200,approvals.permissions.revoke(await body(req)));
         if(url.pathname==='/v1/app/integrations'&&req.method==='GET')return send(res,200,await integrationSettings.view());
-        if(url.pathname==='/v1/app/integrations'&&req.method==='POST')return send(res,200,await integrationSettings.save(await body(req)));
+        if(url.pathname==='/v1/app/integrations'&&req.method==='POST'){
+          const input=record(await body(req)),result=await integrationSettings.save(input);
+          if(input.section==='approval')await approvals.invalidateApprovalSettings();
+          return send(res,200,result);
+        }
         if(url.pathname==='/v1/app/integrations/import-mcp'&&req.method==='POST')return send(res,200,await integrationSettings.importMcp(await body(req,512*1024)));
         if(url.pathname==='/v1/app/integrations/test'&&req.method==='POST')return send(res,200,await integrationSettings.test(await body(req)));
         if(url.pathname==='/v1/app/resources'&&req.method==='GET')return send(res,200,{ok:true,...await appResources()});
@@ -386,7 +418,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
       if(url.pathname==='/v1/builtin-agent/probe'&&req.method==='POST')return send(res,202,{ok:true,agent:await builtinAgent.start(await body(req))});
       if(url.pathname==='/v1/local-agents'&&req.method==='GET')return send(res,200,await localAgents.catalog());
       if(url.pathname==='/v1/local-agents/probe'&&req.method==='POST')return send(res,202,{ok:true,probe:await localAgents.startProbe(await body(req))});
-      const nativeProbe=/^\/v1\/local-agents\/(xiaok-cli|codex|kimi|zcode)\/probe$/.exec(url.pathname);if(nativeProbe&&req.method==='GET')return send(res,200,{ok:true,probe:localAgents.probeView(nativeProbe[1] as any)});
+      const nativeProbe=/^\/v1\/local-agents\/([a-z0-9-]+)\/probe$/.exec(url.pathname)?.[1];if(isLocalAgent(nativeProbe)&&req.method==='GET')return send(res,200,{ok:true,probe:localAgents.probeView(nativeProbe)});
       if(url.pathname==='/v1/local-agents/bind'&&req.method==='POST'){const input=record(await body(req));if(typeof input.botId!=='string')throw new KTeamError('invalid_bot_id');return send(res,200,await changeSource(input.botId,()=>localAgents.bind(input,links)));}
       if(url.pathname==='/v1/local-agents/create'&&req.method==='POST')return send(res,201,await localAgents.create(await body(req),coordinator));
       if(url.pathname==='/v1/conversations/new'&&req.method==='POST')return send(res,201,await coordinator.newConversation(await body(req),{requestSource:'user'}));
@@ -396,11 +428,11 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
       if(url.pathname==='/v1/onboarding/create'&&req.method==='POST')return send(res,201,{ok:true,...await onboarding.create(await body(req))});
       if(url.pathname==='/v1/onboarding/finish'&&req.method==='POST')return send(res,200,{ok:true,onboarding:await onboarding.finish(await body(req))});
       if(url.pathname==='/v1/agent-links'&&req.method==='GET')return send(res,200,{ok:true,connections:links.list()});
-      if(url.pathname==='/v1/agent-links'&&req.method==='POST'){const input=record(await body(req));if(input.driver!=='other')throw new KTeamError('native_known_requires_direct',409);return send(res,201,{ok:true,connection:await links.invite(input),dataRoot:options.root});}
+      if(url.pathname==='/v1/agent-links'&&req.method==='POST'){const input=record(await body(req));if(!isSessionAgentSource(input.driver))throw new KTeamError('native_known_requires_direct',409);return send(res,201,{ok:true,connection:await links.invite(input),dataRoot:options.root});}
       const linkRoute=/^\/v1\/agent-links\/(invite-[a-f0-9]{32})\/(status|approve|revoke)$/.exec(url.pathname);
       if(linkRoute){const id=linkRoute[1]!,action=linkRoute[2];if(action==='status'&&req.method==='GET')return send(res,200,{ok:true,connection:links.view(id),dataRoot:options.root});if(action==='approve'&&req.method==='POST'){const value=record(await body(req));if(Object.keys(value).some(k=>k!=='expectedHash'))throw new KTeamError('unknown_field');const current=links.view(id) as any;const op=teamStore.operation('agent-link:'+id);const activate=()=>links.approve({id,expectedHash:value.expectedHash});return send(res,200,{ok:true,connection:op.existingBotId?await changeSource(op.existingBotId,activate):await activate()});}if(action==='revoke'&&req.method==='POST')return send(res,200,{ok:true,connection:await links.revoke(id)});}
       if(url.pathname==='/v1/bot-profile'&&req.method==='POST'){const value=record(await body(req));if(typeof value.botId!=='string')throw new KTeamError('invalid_bot_id');return send(res,200,await changeSource(value.botId,()=>saveBotProfile(upstream,teamStore,value)));}
-      if(url.pathname==='/v1/bot-source'&&req.method==='POST'){const value=record(await body(req));if(typeof value.botId!=='string')throw new KTeamError('invalid_bot_id');return send(res,200,await changeSource(value.botId,()=>links.useSystem(value)));}
+      if(url.pathname==='/v1/bot-source'&&req.method==='POST'){const value=record(await body(req));if(typeof value.botId!=='string')throw new KTeamError('invalid_bot_id');return send(res,200,await changeSource(value.botId,()=>links.useSystem(value),teamStore.binding(value.botId)?.kind==='xiaok-hosted'));}
       if(url.pathname==='/v1/tool-approvals'&&req.method==='GET')return send(res,200,{ok:true,approvals:approvals.list(),recent:approvals.recent(),...(client.id==='kteam-main'?{statistics:approvals.statistics()}:{})});
       if(url.pathname==='/v1/tool-approvals/decide'&&req.method==='POST'){if(client.id!=='kteam-main')throw new KTeamError('app_settings_forbidden',403);return send(res,200,await approvals.decide(await body(req)));}
       if(url.pathname==='/v1/decision-models'&&req.method==='GET')return send(res,200,{ok:true,...await decisionModels()});
@@ -449,6 +481,13 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
       if(url.pathname==='/v1/bot-followups'&&req.method==='GET'){if(client.id!=='kteam-main')throw new KTeamError('app_settings_forbidden',403);return send(res,200,await new Followups(upstream,teamStore).list(url.searchParams.get('botId')??'',url.searchParams.get('roomId')??undefined));}
       if(url.pathname==='/v1/bot-followups/cancel'&&req.method==='POST'){if(client.id!=='kteam-main')throw new KTeamError('app_settings_forbidden',403);return send(res,200,await new Followups(upstream,teamStore).cancel(await body(req)));}
       if(url.pathname==='/v1/bot-questions'&&req.method==='GET')return send(res,200,{ok:true,workingBotIds:teamStore.workingBotIds(),questions:automation.privateChats?.questions()??[]});
+      if(url.pathname==='/v1/status-board'||url.pathname==='/v1/status-board/share'){
+        if(client.id!=='kteam-main')throw new KTeamError('status_board_forbidden',403);
+        if(url.pathname==='/v1/status-board/share'){if(req.method!=='GET')throw new KTeamError('route_not_found',404);return send(res,200,statusBoard.share());}
+        if(req.method==='GET')return send(res,200,statusBoard.view());
+        if(req.method==='POST'){fields(record(await body(req)),[]);return send(res,200,await statusBoard.refresh());}
+        throw new KTeamError('route_not_found',404);
+      }
       if(url.pathname==='/v1/inbox'&&req.method==='GET')return send(res,200,projectInbox(inboxState,inboxSource()));
       if(url.pathname==='/v1/inbox/change'&&req.method==='POST'){if(client.id!=='kteam-main')throw new KTeamError('inbox_client_forbidden',403);const input=record(await body(req));const current=input.collection==='attention'?(await automation.assistant.workbench(true)).items:Object.entries(inboxSource()).flatMap(([key,rows])=>Array.isArray(rows)&&['questions','approvals','proposals','creations','jobs'].includes(key)?rows.map(item=>inboxState.project(({questions:'question',approvals:'approval',proposals:'proposal',creations:'creation',jobs:'job'} as Record<string,string>)[key]!,item)):[]);return send(res,200,inboxState.change(input,current));}
       if(url.pathname==='/v1/creations/resume'&&req.method==='POST'){const result=await coordinator.resumeCreation(await body(req),{requestSource:'user'});return send(res,200,{...result,roomId:result.roomId??result.room?.roomId});}
@@ -601,8 +640,8 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
       if (!lstatSync(path).isSocket()) throw new KTeamError('host_socket_path_occupied');
       unlinkSync(path);
     }
-    await new Promise<void>((resolve, reject) => { server.once('error', reject); if(windows)server.listen(0,'127.0.0.1',resolve);else server.listen(path, resolve); });
-    if(windows){const address=server.address();if(!address||typeof address==='string')throw new KTeamError('host_endpoint_invalid');await publishWindowsEndpoint(options.root,address.port,certificate!.ca,owner.epoch);}
+    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(path, resolve); });
+    if(windows)await publishWindowsEndpoint(options.root,path,certificate!.ca,owner.epoch);
     else chmodSync(path, 0o600);
     await mobileGateway.start();
     if(options.sharedGroups)sharedListener=await sharedGateway.listen(options.sharedGroups);
@@ -616,6 +655,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
     sharedPendingCleanup=setInterval(()=>sharedClient.prune(),60*60_000).unref();
     automation.start();
     dailyWork.start();
+    void localDiscovery.catalog().catch(()=>{/* Onboarding can retry discovery independently. */});
   } catch (error) { clearInterval(sharedPendingCleanup);sharedClient.close();await sharedListener?.close();await mobileGateway.close();server.close();teamStore.close(); owner.release(); throw error; }
   let closePromise: Promise<void> | undefined;
   const host={ epoch: owner.epoch, instanceId, path,
@@ -629,7 +669,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
         links.close();approvals.close();automation.githubReads.close();automation.obsidianReads.close();automation.macPersonal.close();await enterpriseConnectors.close();await mailConnectors.close();await integrationSettings.close();
         await Promise.all([builtinAgent.close(),localAgents.close(),automation.close(),teamRoles.close()]);
         await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-        if(windows&&existsSync(path))unlinkSync(path);
+        if(windows&&existsSync(windowsEndpointPath(options.root)))unlinkSync(windowsEndpointPath(options.root));
         clearInterval(sharedPendingCleanup);
         sharedClient.close();
         teamStore.close();

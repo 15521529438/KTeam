@@ -18,7 +18,7 @@ import {hostRequest} from '../src/service/client.js';
 import {createDesktopAPI,dispatchDesktop} from '../desktop/semantic-api.js';
 import {KTeamError} from '../src/errors.js';
 import {artifactSaveName,saveArtifact} from '../desktop/artifact-download.js';
-import {artifactDownloadRoute} from '../src/protocol/artifact-download.js';
+import {artifactDownloadRoute,artifactLocationRoute} from '../src/protocol/artifact-download.js';
 async function fixture(){process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');const f=await realUpstreams(),root=join(f.root,'host'),config=join(f.root,'config'),previous=process.env.KTEAM_MODEL_CONFIG_DIR;mkdirSync(root,{mode:0o700});mkdirSync(config);process.env.KTEAM_MODEL_CONFIG_DIR=config;const store=new TeamStore(root),coordinator=new TeamCoordinator(f.upstream,store,1,{catalog:async()=>({defaultModelId:'fixture'}),identity:async()=>({model:'fixture',fingerprint:'fixture'})}),conversations=new ConversationService(root,f.upstream,store);try{const a=await coordinator.createMember({name:'附件验收员',modelId:'fixture',requestId:'attachment-a'},{requestSource:'user'}),b=await coordinator.createMember({name:'另一合成成员',modelId:'fixture',requestId:'attachment-b'},{requestSource:'user'}),automation=new TeamAutomation(f.upstream,store,1,undefined,coordinator),attachments=new ComposerAttachments(root,f.upstream,store,conversations,room=>automation.reconcileSubmissions(room));store.setState('assistant-proactivity',{enabled:false});return {...f,root,store,coordinator,conversations,a,b,automation,attachments,async close(){await automation.close();store.close();if(previous===undefined)delete process.env.KTEAM_MODEL_CONFIG_DIR;else process.env.KTEAM_MODEL_CONFIG_DIR=previous;await f.close();}};}catch(error){store.close();if(previous===undefined)delete process.env.KTEAM_MODEL_CONFIG_DIR;else process.env.KTEAM_MODEL_CONFIG_DIR=previous;await f.close();throw error;}}
 const upload=(roomId:string,letter='a',extra={})=>({roomId,id:'upload_'+letter.repeat(32),name:'fictional-'+letter+'.txt',data:Buffer.from('FICTIONAL_ATTACHMENT_'+letter).toString('base64'),...extra});
 const send=(roomId:string,ids:string[],extra={})=>({roomId,id:'msg_'+'e'.repeat(32),text:'请核对这些合成附件。',uploadIds:ids,...extra});
@@ -113,6 +113,11 @@ test('downloading an attachment saves all original bytes to the chosen directory
   await assert.rejects(hostRequest(f.root,'kteam-companion',artifactDownloadRoute,source),/artifact_download_forbidden/);
   await assert.rejects(saveArtifact(f.root,{...source,roomId:f.b.roomId},async()=>assert.fail('chooser opened for another Room')));
   await assert.rejects(hostRequest(f.root,'kteam-main',artifactDownloadRoute,{...source,path:name}),/unknown_field/);
+  const path=join(f.conversations.libraryDirectory(roomId),fileId+'.md');
+  assert.equal((await hostRequest(f.root,'kteam-main',artifactLocationRoute,source)).path,path);
+  await assert.rejects(hostRequest(f.root,'kteam-companion',artifactLocationRoute,source),/artifact_location_forbidden/);
+  await assert.rejects(hostRequest(f.root,'kteam-main',artifactLocationRoute,{...source,roomId:f.b.roomId}));
+  await assert.rejects(hostRequest(f.root,'kteam-main',artifactLocationRoute,{...source,path:name}),/unknown_field/);
   const folder=join(f.root,'手动选择目录');
   mkdirSync(folder);
   const destination=join(folder,'改名后的报告.md');
@@ -124,8 +129,8 @@ test('downloading an attachment saves all original bytes to the chosen directory
   await saveArtifact(f.root,source,async()=>destination);
   assert.deepEqual(readFileSync(destination),original);
   await assert.rejects(saveArtifact(f.root,source,async()=>join(folder,'missing',name)),/artifact_save_failed/);
-  const path=join(f.conversations.libraryDirectory(roomId),fileId+'.md');
   await assert.rejects(saveArtifact(f.root,source,async()=>{writeFileSync(path,Buffer.alloc(original.length));return destination;}),/library_file_changed/);
+  await assert.rejects(hostRequest(f.root,'kteam-main',artifactLocationRoute,source),/library_file_changed/);
   assert.deepEqual(readFileSync(destination),original);
   assert.deepEqual(readdirSync(folder),['改名后的报告.md']);
   assert.equal(artifactSaveName(name,'win32'),name);

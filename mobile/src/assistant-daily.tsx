@@ -3,16 +3,15 @@ import {Linking,Pressable,ScrollView,StyleSheet,Text,TextInput,View} from "react
 import {AssistantWatches} from "./assistant-watch";
 import * as Clipboard from "expo-clipboard";
 import {ToolButton,type ToolProps} from "./conversation-tools";
-import {dailyBriefDeliveryLabels,type DailyBriefDelivery,type AssistantConnectorSetup,dailySlots,dailySlotLabels as labels,dailyPresetIds,dailyPresets,type DailyPreset,type DailySlot as Slot,type DailyChange,type DailyConfiguration,type DailyCoverage,type DailyItem,type DailyMessageAttention,type DailySource} from "../../src/protocol/assistant-daily-types";
+import {dailyBriefDeliveryLabels,dailyCoverageDescription,type DailyBriefDelivery,type AssistantConnectorSetup,dailySlots,dailySlotLabels as labels,dailyPresetIds,dailyPresets,type DailyPreset,type DailySlot as Slot,type DailyChange,type DailyConfiguration,type DailyCoverage,type DailyItem,type DailyMessageAttention,type DailySource} from "../../src/protocol/assistant-daily-types";
 
 type Draft={id:string;previousRevision:number;config:DailyConfiguration;change:DailyChange;preset?:DailyPreset};
 type Plan={config:DailyConfiguration|null;draft?:Draft;revision:number;next?:{slot:Slot;next:number}};
 type Today=Plan&{items:DailyItem[];coverage:DailyCoverage[];briefs:{id:string;slot:Slot;day:string;items:DailyItem[];coverage:DailyCoverage[];missed?:boolean;delivery?:DailyBriefDelivery}[]};
 type RoomTarget={roomId:string;title:string;kind?:string};
 const sourceLabel:Record<DailySource["kind"],string>={mail:"邮件","yzj-message":"云之家消息","yzj-calendar":"云之家日程","yzj-doc":"云之家知识库",news:"公开资讯","enterprise-message":"企业消息","enterprise-calendar":"企业日程"};
-const states:Record<DailyCoverage["state"],string>={ok:"已核对",partial:"覆盖不完整",unavailable:"暂不可用"};
 const attentionLabels:Record<DailyMessageAttention["kind"],string>={
- schedule:"日程变更",invitation:"参会待确认",deadline:"截止或到期",decision:"需要确认",reply:"待回复",
+ schedule:"日程变更",invitation:"参会待确认",deadline:"截止或到期",decision:"需要确认",reply:"待回复","follow-up":"待跟进",
 };
 const errors:Record<string,string>={
  upstream_rejected:"电脑暂时无法完成这项简报操作。",
@@ -186,7 +185,7 @@ export function AssistantDailyPanel({roomId,rooms,onDraft,onAttention,...props}:
   </View>
  </View>);
  const coverage=(rows:DailyCoverage[])=>rows.map(row=><Text key={sourceKey(row.source)} style={{color:colors.muted}}>
-  {row.source.label} · {states[row.state]}{row.checkedAt?" · "+clock(row.checkedAt,tz):""}{row.from?" · 起点 "+clock(row.from,tz):""}
+  {row.source.label} · {dailyCoverageDescription(row)}{row.checkedAt?" · "+clock(row.checkedAt,tz):""}{row.from?" · 起点 "+clock(row.from,tz):""}
  </Text>);
  return <ScrollView style={{flex:1}} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
   {error&&<Text accessibilityRole="alert" style={{color:colors.text}}>{error}</Text>}
@@ -271,7 +270,7 @@ export function AssistantDailyPanel({roomId,rooms,onDraft,onAttention,...props}:
   {view?.briefs.map(brief=><View key={brief.id} style={[styles.card,{borderColor:colors.line}]}>
    <ToolButton colors={colors} onPress={()=>setExpanded(id=>id===brief.id?undefined:brief.id)}>{brief.day+" "+labels[brief.slot]+(brief.missed?" · 已错过":brief.delivery?" · "+dailyBriefDeliveryLabels[brief.delivery]:"")}</ToolButton>
    {expanded===brief.id&&<>
-    {brief.items.length?items(brief.items):<Text style={{color:colors.muted}}>{brief.missed?"本期未补投。":brief.coverage.some(row=>row.state==="ok")?"已核对的范围内没有新增事项。":"本期没有可确认的来源结果。"}</Text>}
+    {brief.items.length?items(brief.items):<Text style={{color:colors.muted}}>{brief.missed?"本期未补投。":brief.coverage.some(row=>row.state!=="unavailable")?"已核对的范围内没有新增事项。":"本期没有可确认的来源结果。"}</Text>}
     {coverage(brief.coverage)}
    </>}
   </View>)}

@@ -1,7 +1,6 @@
-import {approvalReceiptSummary} from '../src/protocol/tool-approval-summary.js';
+import {approvalNotificationPreview,approvalReceiptSummary,toolApprovalSummary} from '../src/protocol/tool-approval-summary.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {toolApprovalSummary} from '../src/protocol/tool-approval-summary.js';
 const bash=(command:string)=>toolApprovalSummary('bash',JSON.stringify({command,timeout_ms:15000,workdir:'/fictional/home'}));
 test('approval explains the complete Git read shown to the user without showing command arguments',()=>{
  const result=bash('git -C /fictional/project log -3 --oneline && git -C /fictional/project branch --show-current');
@@ -26,4 +25,31 @@ test('shared approval copy distinguishes permission from the execution result',(
  assert.equal(approvalReceiptSummary({status:'allowed',execution:'failed'})?.title,'执行失败');
  assert.equal(approvalReceiptSummary({status:'allowed',execution:'unknown'})?.title,'正在核对结果');
  assert.equal(toolApprovalSummary('kteam_computer_use',JSON.stringify({action:'list_windows'})).summary,'列出窗口');
+});
+
+test('notification previews explain the approved operation without exposing shell syntax, paths, or secret fields',()=>{
+ const bashPreview=(command:string,context:Partial<Parameters<typeof approvalNotificationPreview>[0]>={})=>
+  approvalNotificationPreview({toolName:'bash',display:JSON.stringify({command}),...context});
+ const network='终端网络请求的目标或方法需要核对，需要单独确认。';
+ assert.equal(bashPreview('for address in addresses; do curl "$address"; done',{reason:network}),'请求通过终端访问网络，待你批准');
+ assert.equal(bashPreview('curl https://example.test/private?token=SECRET',{reason:'网络请求携带写入方法或上传内容，需要单独确认。'}),'请求通过终端发送网络请求（可能写入或上传），待你批准');
+ assert.equal(bashPreview('ls -l /private/fixture'),'请求查看目录内容，待你批准');
+ assert.equal(bashPreview('find . -name "*.md"'),'请求查找文件，待你批准');
+ assert.equal(bashPreview('find . -exec rm {} +',{operationFacts:[{kind:'delete'}]}),'请求通过终端删除或清空文件，待你批准');
+ for(const command of ['find . -exec rm {} +','find . -fprint output','ls; touch file','ls & touch file','date -s now','file -C -m magic','cat $(touch file)','ls > output'])
+  assert.equal(bashPreview(command),'请求在电脑上运行终端命令，待你批准');
+ const file={toolName:'write',display:JSON.stringify({file_path:'/private/fixture/report.md',content:'PRIVATE_BODY'})};
+ assert.equal(approvalNotificationPreview({...file,change:{kind:'create'}}),'请求新建文件（report.md），待你批准');
+ assert.equal(approvalNotificationPreview({...file,fileMutation:{operation:'overwrite'}}),'请求覆盖文件（report.md），待你批准');
+ assert.equal(approvalNotificationPreview({...file,riskTags:['sensitive-access']}),'请求访问敏感信息，待你批准');
+ assert.equal(approvalNotificationPreview({toolName:'kteam_computer_use',display:JSON.stringify({action:'set_value',app:'Browser',value:'PRIVATE_VALUE'})}),'请求修改窗口字段（Browser），待你批准');
+ assert.equal(approvalNotificationPreview({toolName:'toString',display:'{}'}),'有一项工具操作需要你批准');
+ assert.equal(approvalNotificationPreview({toolName:'bash',display:'invalid'}),'有一项工具操作需要你批准');
+});
+
+test('enterprise approval notices describe the business action without showing document identifiers',()=>{
+ const approval={toolName:'bash',display:JSON.stringify({command:'yzj-cli approval flow approve --form-inst-id private-record'}),
+  riskTags:['enterprise-approval'],operationFacts:[{kind:'unknown'},{kind:'unknown'}]};
+ assert.equal(approvalNotificationPreview(approval),'请求推进 2 条云之家审批，待你批准');
+ assert.equal(approvalNotificationPreview({...approval,operationFacts:[]}),'请求推进云之家审批，待你批准');
 });

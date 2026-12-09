@@ -135,6 +135,24 @@ test("redacted approval keeps its input and hash, and mixed inspection permits o
     assert.deepEqual(approvals.permissions.list(), []);
 
     if(process.platform!=="win32"){
+      const scriptInput={command:[
+        `cd "${root}" && python3 - <<'PY'`,
+        "text = re.sub(r'<script.*?</script>', '', text)",
+        "text = re.sub(r'<[^>]+>', '', text)",
+        "PY",
+        "printf receipt > actual.txt",
+      ].join("\n")};
+      const script=approvals.ask({roomId:"room",botId:"bot",jobId:"job-python-review",cwd:root},
+        "bash",scriptInput,AbortSignal.timeout(5000),async()=>{});
+      const scriptCard=await listed(approvals,"job-python-review");
+      const shellWrites=scriptCard.operationFacts.filter((fact:{kind:string})=>fact.kind==="overwrite");
+      assert.deepEqual(shellWrites.map((fact:{target:string})=>fact.target),[join(root,'actual.txt')]);
+      assert.ok(scriptCard.operationFacts.some((fact:{kind:string;target:string})=>fact.kind==='unknown'&&fact.target.includes('Python')));
+      assert.deepEqual(store.operation(scriptCard.id).input,scriptInput);
+      assert.equal(store.operation(scriptCard.id).hash,scriptCard.hash);
+      await approvals.decide({id:scriptCard.id,expectedHash:scriptCard.hash,decision:"deny"});
+      assert.equal(await script,false);
+
       const reportInput={command:reportWorkflow};
       const report=approvals.ask({roomId:"room",botId:"bot",jobId:"job-report",cwd:root},
         "bash",reportInput,AbortSignal.timeout(5000),async()=>{});

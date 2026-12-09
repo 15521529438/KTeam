@@ -98,7 +98,7 @@ export class ConversationUpdates {
     const jobs=[...new Map([...active.jobs,...page.jobs].map(job=>[job.id,job])).values()].sort((a,b)=>String(b.createdAt??'').localeCompare(String(a.createdAt??'')));
     const wanted=new Set(jobs.map(job=>job.task?.taskRef));
     const tasks=(snapshot.tasks??[]).filter((task:any)=>wanted.has(task.taskRef)||!['accepted','halted','cancelled'].includes(task.state)).slice(-50).map((task:any)=>({taskRef:task.taskRef,threadId:task.threadId,state:task.state,revision:task.revision,headId:task.headId,headHash:task.headHash,terms:{description:String(task.terms?.description??'').slice(0,1024)}}));
-    work={ok:true,jobs,tasks,recordCursor:page.nextBefore,activeLimited:active.nextBefore!==undefined,tasksLimited:(snapshot.tasks??[]).length>tasks.length,
+    work={ok:true,jobs,tasks,stagedInputReceipts:this.store.stagedInputReceipts(roomId,[...ids]),recordCursor:page.nextBefore,activeLimited:active.nextBefore!==undefined,tasksLimited:(snapshot.tasks??[]).length>tasks.length,
      workingBotIds:this.store.workingBotIds(),questions:this.automation.privateChats?.questions(roomId)??[],approvals:this.approvals.list(roomId),connection:this.links.forRoom(roomId),
      recovery:jobs.some(job=>['unknown','blocked','stopped'].includes(job.state))?this.recovery.view(roomId,snapshot.tasks??[]):undefined,
      pendingSubmissions:this.store.pendingSubmissions(roomId),inputReceipts:[...this.automation.automatic?.receipts(roomId)??[],...this.automation.inputs?.receipts(roomId)??[]],

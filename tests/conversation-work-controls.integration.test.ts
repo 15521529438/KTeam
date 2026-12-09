@@ -9,15 +9,73 @@ import {TeamCoordinator} from '../src/service/coordination.js';
 import {CollaborationService,LOCAL_HUMAN} from '../src/service/collaboration.js';
 import {previewMessageReference} from '../src/service/message-references.js';
 import {conversationWork} from '../src/protocol/conversation-work.js';
+import {currentRecoveryJob} from '../src/protocol/work-recovery-view.js';
 
 test('conversation header shows each active job once and prioritizes its existing approval',()=>{
  const rows=conversationWork('one',[
   {id:'running',roomId:'one',state:'running',toolTrace:[{name:'read',state:'completed'}]},
+  {id:'model',roomId:'one',state:'running',toolTrace:[{name:'model_request_started',state:'running'}]},
   {id:'waiting',roomId:'one',state:'waiting'},
   {id:'done',roomId:'one',state:'delivered'},
   {id:'other',roomId:'two',state:'running'},
  ],[{id:'approval',roomId:'peer',rootJobId:'waiting'}]);
- assert.deepEqual(rows.map(row=>[row.job.id,row.attention?.id,row.progress]),[['waiting','approval',undefined],['running',undefined,'read']]);
+ assert.deepEqual(rows.map(row=>[row.job.id,row.attention?.id,row.progress]),[['waiting','approval',undefined],['running',undefined,'read'],['model',undefined,'正在等待模型响应']]);
+});
+
+test('the header renders a current timeout only until the conversation work resumes or is delivered',async()=>{
+ const {build}=await import('esbuild');
+ const {renderToStaticMarkup}=await import('react-dom/server');
+ const {createElement}=await import('react');
+ const {mkdtempSync,writeFileSync,rmSync}=await import('node:fs');
+ const {pathToFileURL}=await import('node:url');
+ const output=await build({stdin:{contents:"export {stagedControlLabel} from './desktop/renderer/src/work-control-symbol';export {ConversationWorkControls} from './desktop/renderer/src/conversation-work-controls';export {WorkRecoveryNotice} from './desktop/renderer/src/work-recovery';",resolveDir:process.cwd(),loader:'tsx'},bundle:true,platform:'node',format:'esm',write:false,packages:'external'});
+ const directory=mkdtempSync(join(process.cwd(),'node_modules/.kteam-work-header-')),file=join(directory,'render.mjs');
+ const previous=(globalThis as any).window;
+ (globalThis as any).window={kteam:{}};
+ try{
+  writeFileSync(file,output.outputFiles[0]!.text);
+  const {ConversationWorkControls,WorkRecoveryNotice,stagedControlLabel}=await import(pathToFileURL(file).href);
+  const roomId='product',stop={id:'original',roomId,state:'blocked',stopNotice:{confirmed:true,cause:'timeout',lastProgressAt:'2026-12-03T00:59:43Z'}};
+  const reply={id:'discussion-reply',roomId,state:'delivered',trigger:'group-response'};
+  const recovery={jobId:stop.id};
+  const render=(jobs:any[])=>renderToStaticMarkup(createElement(ConversationWorkControls,{
+   roomId,jobs,attention:[],bots:[],disabled:false,recoveryJob:currentRecoveryJob(roomId,jobs,recovery),
+   onOpen(){},onAttention(){},onAppend(){},onStop(){},
+  }));
+  assert.match(render([reply,stop]),/工作已停止 · 执行超时/);
+  assert.match(render([reply,stop]),/查看工作/);
+  const running=render([{id:'retry',roomId,state:'running',trigger:'recovery'},reply,stop]);
+  assert.match(running,/1 项工作进行中/);
+  assert.doesNotMatch(running,/执行超时/);
+  assert.equal(render([reply,{id:'retry',roomId,state:'delivered',trigger:'recovery'},stop]),'');
+  const manual={...stop,state:'stopped',reason:'team_stopped',stopNotice:{...stop.stopNotice,cause:'manual'}};
+  const summary={jobId:manual.id,canContinue:true,hasGeneratedFiles:true};
+  const header=(job:any,disabled=false)=>renderToStaticMarkup(createElement(ConversationWorkControls,{
+   roomId,jobs:[job],attention:[],bots:[],disabled,recoveryJob:job,
+   onOpen(){},onAttention(){},onAppend(){},onStop(){},onContinue(){},onFiles(){},
+  }));
+  const notice=(job:any)=>renderToStaticMarkup(createElement(WorkRecoveryNotice,{
+   recovery:summary,job,bots:[],reconnecting:false,busy:false,onContinue(){},
+  }));
+  assert.match(header(manual),/role="img" aria-label="工作已手动停止"[^>]*>⏹️<\/span>/);
+  assert.match(header(manual),/查看工作/);
+  assert.match(header(manual),/aria-label="继续这项工作"[^>]*>▶️<\/button>/);
+  assert.match(header(manual),/查看已生成的文件/);
+  assert.match(header(manual,true),/disabled="">▶️<\/button>/);
+  assert.match(renderToStaticMarkup(stagedControlLabel('stop')),/aria-label="已停止"[^>]*>⏹️<\/span>/);
+  for(const status of ['continue','resumed'])assert.match(renderToStaticMarkup(stagedControlLabel(status)),/>▶️<\/span>/);
+  assert.equal(stagedControlLabel('stop_requested'),'停止结果待确认');
+  assert.equal(stagedControlLabel('review'),'需核对执行结果');
+  assert.equal(notice(manual),'');
+  const uncertain={...manual,stopNotice:{...manual.stopNotice,confirmed:false}};
+  assert.match(header(uncertain),/停止结果待核对/);
+  assert.doesNotMatch(header(uncertain),/继续这项工作/);
+  assert.match(notice(uncertain),/工作中断了/);
+
+ }finally{
+  rmSync(directory,{recursive:true,force:true});
+  if(previous===undefined)delete (globalThis as any).window;else (globalThis as any).window=previous;
+ }
 });
 
 test('an original message is checked across real rooms at preview and send, preserving idempotency',async()=>{

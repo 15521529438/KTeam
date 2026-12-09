@@ -309,7 +309,7 @@ export class AgentRuntime {
           this.pendingSubtaskBoundary = false;
           if (this.semanticCompactionOwner && !autoCompactionBlocked) {
             const outcome = await this.semanticCompactionOwner.tryCompact({invocationId:run.runId,sourceRevision,
-              adapter:this.adapter,tools:this.registry.getToolDefinitions(),systemPrompt:this.systemPrompt,signal:mergedSignal});
+              adapter:this.adapter,tools:this.registry.getModelToolDefinitions(),systemPrompt:this.systemPrompt,signal:mergedSignal});
             if(outcome.attempted)autoCompactionBlocked=true;
             try { this.onSemanticCompactionOutcome?.(outcome); } catch { /* Host diagnostics do not alter the result. */ }
             if(outcome.status==='compacted' && outcome.record){onEvent({type:'compact_triggered',runId:run.runId,summary:outcome.record.summary,compactionId:outcome.record.id});if(this.contextRecovery)this.session.appendUserText(await this.contextRecovery());}
@@ -337,7 +337,7 @@ export class AgentRuntime {
           && shouldCompact(
             Math.max(
               estimateTokens(this.session.getMessages())
-                + estimateRequestOverheadTokens(this.systemPrompt, this.registry.getToolDefinitions()),
+                + estimateRequestOverheadTokens(this.systemPrompt, this.registry.getModelToolDefinitions()),
               getContextTokens(this.session.getUsage()),
             ),
             this.contextLimit,
@@ -393,7 +393,7 @@ export class AgentRuntime {
                 usage: {
                   ...this.session.getUsage(),
                   inputTokens: estimateTokens(this.session.getMessages())
-                    + estimateRequestOverheadTokens(this.systemPrompt, this.registry.getToolDefinitions()),
+                    + estimateRequestOverheadTokens(this.systemPrompt, this.registry.getModelToolDefinitions()),
                 },
               });
               if(this.contextRecovery)this.session.appendUserText(await this.contextRecovery());
@@ -435,7 +435,7 @@ export class AgentRuntime {
             return (async function* () {
               const logicalInvocationId = `${run.runId}:${iteration}:recovery-${recoveryAttempt}`;
               toolProviderInvocationId = logicalInvocationId;
-              const tools = finalAnswer ? [] : runtime.registry.getToolDefinitions();
+              const tools = finalAnswer ? [] : runtime.registry.getModelToolDefinitions();
               const systemPrompt = finalAnswer ? `${runtime.systemPrompt}\n\n${finalAnswer}` : runtime.systemPrompt;
               const view=prepareCompoundRootIntentStageView(runtime.session,logicalInvocationId);
               try {
@@ -778,7 +778,7 @@ export class AgentRuntime {
     signal?: AbortSignal,
     invocationContext?: RunInvocationContext,
     messages: Message[] = this.session.getMessages(),
-    tools = this.registry.getToolDefinitions(),
+    tools = this.registry.getModelToolDefinitions(),
     extraSystemInstruction?: string,
   ): StreamOptions | undefined {
     const options: StreamOptions = {
@@ -818,7 +818,7 @@ export class AgentRuntime {
   }
 
   private buildToolExecutionContext(signal?: AbortSignal): ToolExecutionContext {
-    const toolDefinitions = this.registry.getToolDefinitions()
+    const toolDefinitions = this.registry.getModelToolDefinitions()
       .slice()
       .sort((left, right) => left.name.localeCompare(right.name));
 

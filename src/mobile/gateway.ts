@@ -222,31 +222,37 @@ export class MobileGateway {
               socket.close(4403, "device revoked");
               return;
             }
-            try {
-              if (principal!.kind === "invite" && request.method !== "pair")
-                throw new KTeamError("mobile_pair_required", 403);
-              const value =
-                principal!.kind === "invite" && request.method === "pair"
-                  ? this.devices.pair(
-                      principal!,
-                      noise.remoteKey,
-                      request.input,
-                    )
-                  : await this.call(principal!, request.method, request.input);
-              if (principal!.kind === "device") this.devices.assert(principal!);
-              send({ id: request.id, ok: true, value });
-            } catch (error) {
-              send({
-                id: request.id,
-                ok: false,
-                code:
-                  error instanceof KTeamError
-                    ? error.code
-                    : error instanceof Error
-                      ? error.message
-                      : "mobile_operation_failed",
-              });
+            const caller = principal!, peerKey = noise.remoteKey;
+            const respond = async () => {
+              try {
+                if (caller.kind === "invite" && request.method !== "pair")
+                  throw new KTeamError("mobile_pair_required", 403);
+                const value =
+                  caller.kind === "invite"
+                    ? this.devices.pair(caller, peerKey, request.input)
+                    : await this.call(caller, request.method, request.input);
+                if (caller.kind === "device") this.devices.assert(caller);
+                send({ id: request.id, ok: true, value });
+              } catch (error) {
+                send({
+                  id: request.id,
+                  ok: false,
+                  code:
+                    error instanceof KTeamError
+                      ? error.code
+                      : error instanceof Error
+                        ? error.message
+                        : "mobile_operation_failed",
+                });
+              }
+            };
+            if (caller.kind === "device" && request.method === "statusBoard.refresh") {
+              // Keep frame decoding ordered while overlapping refreshes join the shared run.
+              queuedBytes += size;
+              void respond().finally(() => { queuedBytes -= size; }).catch(() => socket.close());
+              return;
             }
+            await respond();
           } catch {
             socket.close(4401, "connection refused");
           }

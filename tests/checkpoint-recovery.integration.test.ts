@@ -28,3 +28,24 @@ test('legacy checkpoint-only fences reconcile after the real scope is drained; l
   await recovery.wakeSafe();assert.equal(store.state('harness-fence:'+botId),null);assert(store.state('harness-checkpoint-reconciled:'+job.id));const receipt=store.operation('work-recovery:'+job.id);assert(receipt);assert.equal(store.job(receipt.jobId).state,'queued');assert.equal(store.job(receipt.jobId).recoveryOf,job.id);await recovery.wakeSafe();assert.equal(store.operationsWithPrefix('work-recovery:').length,1);
  }finally{await owner?.close();store.close();await f.close();}
 });
+
+test('the same checkpoint failure gets one automatic continuation across replacement jobs',async()=>{
+ const f=await realUpstreams(),store=new TeamStore(f.root);
+ const models={catalog:async()=>({defaultModelId:'fixture'}),identity:async()=>({model:'fixture',fingerprint:'frozen'})};
+ const coordinator=new TeamCoordinator(f.upstream,store,1,models);
+ try{
+  const {bot,roomId}=await coordinator.createMember({name:'重试验证员',modelId:'fixture',requestId:'checkpoint-retry'},{requestSource:'user'});
+  const sent=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_cccccccccccccccccccccccccccccccc',room_id:roomId,thread_id:'checkpoint',from:LOCAL_HUMAN,to:[],mentions:[],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:'核对重试上限。'});
+  store.enqueue('failed-checkpoint',roomId,String(sent.messageId));
+  const fail=(job:any,createdAt:string)=>{Object.assign(job,{state:'blocked',reason:'harness_session_persist_failed',activeBotId:bot.id,createdAt});store.save(job);};
+  const recovery=new WorkRecovery(f.upstream,store,coordinator);
+  fail(store.job('failed-checkpoint'),'2026-01-01T00:00:00.000Z');
+  await recovery.wakeSafe();
+  const receipt=store.operation('work-recovery:failed-checkpoint');assert(receipt);
+  const replacement=store.job(receipt.jobId);
+  fail(replacement,'2026-01-01T00:00:01.000Z');
+  await new WorkRecovery(f.upstream,store,coordinator).wakeSafe();
+  assert.equal(store.operationsWithPrefix('work-recovery:').length,1);
+  assert.equal(recovery.view(roomId,[])?.canContinue,true);
+ }finally{store.close();await f.close();}
+});

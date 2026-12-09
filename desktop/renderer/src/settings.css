@@ -32,7 +32,7 @@
 
 /* Theme surfaces and foregrounds share tokens; nested textareas stay transparent. */
 [data-app-theme=dark]{color-scheme:dark;--settings-surface:#20251e;--composer-menu-surface:#2b3325;--surface-panel:#252d20;--panel:#2b3325;--rail:#1b2019;--line:#46513e;--green:#a0c880;--muted:#a8b49d;--text-primary:#e5eadf;--text-secondary:#b9c8ab;--danger:#efbfa6;background:#20251e;color:var(--text-primary)}
-[data-app-theme=dark] :is(.app-shell,.main-area,.modal,.conversation-workspace,.inspector,.titlebar,.conversation-header,.composer-area){background:#20251e;color:var(--text-primary)}
+[data-app-theme=dark] :is(.app-shell,.main-area,.modal,.conversation-workspace,.inspector,.conversation-header,.composer-area){background:#20251e;color:var(--text-primary)}
 [data-app-theme=dark] .sidebar{background:var(--rail)}
 [data-app-theme=dark] :is(.composer,.composer-mentions,.message-menu,.conversation-menu,.tool-approval,.proposal-card,.settings-editor){background:var(--panel);border-color:var(--line);color:var(--text-primary)}
 [data-app-theme=dark] :is(.tool-approval pre,.tool-trace pre,.message-text pre,.raw-markdown){background:#1b2019;color:var(--text-primary)}
@@ -72,11 +72,17 @@
 /* Integration toggles are block rows so a following button never sits flush against them. */
 .integration-panel .model-default{display:flex;align-items:center;gap:9px}
 .integration-panel .model-default input{flex:none}
+.onboarding-discovery-agents{margin-bottom:18px}
+.onboarding-actions .onboarding-discovery-row{padding:8px 0}
+.onboarding-discovery-row>div{min-width:0}
+.onboarding-discovery-row .form-note{margin:4px 0 0;overflow-wrap:anywhere}
+.onboarding-discovery-row button{flex-shrink:0}
 .computer-control-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:14px;padding:16px;border:1px solid var(--line);border-radius:12px}
 .computer-control-icon{display:grid;place-items:center;width:40px;height:40px;border-radius:9px;background:var(--surface-panel);color:var(--green)}
 .computer-control-label h3{margin:0 0 4px;font-size:14px;font-weight:600}
 .computer-control-label p{margin:0;color:var(--text-secondary);font-size:12px}
 .computer-control-label p[data-ready=true]{color:var(--green)}
+.computer-control-label .computer-control-version{margin-top:4px;font-variant-numeric:tabular-nums}
 .computer-control-actions{display:flex;justify-content:flex-end;align-items:center;gap:12px}
 .computer-control-actions .text-link{padding:8px 4px;font-size:12px}
 @media(max-width:540px){.computer-control-row{grid-template-columns:auto minmax(0,1fr)}.computer-control-actions{grid-column:1/-1}}
@@ -110,3 +116,22 @@
 .shared-history li{border-top:1px solid var(--line);padding:10px 0}
 .shared-history small{color:var(--text-secondary)}
 .shared-history p{white-space:pre-wrap;overflow-wrap:anywhere;margin:5px 0}
+
+.settings-tabs-heading{padding-bottom:0;margin-bottom:24px;border-bottom:0}
+.settings-tabs-heading .settings-tabbar{margin-bottom:0}
+@media(max-width:850px){.settings-tabs-heading .settings-tabbar{flex-wrap:wrap;gap:0}.settings-tabs-heading .settings-tabbar>button{padding-inline:10px}}
+.approval-policy{display:grid;gap:18px}
+.approval-policy-card{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;padding:17px 19px;border:1px solid var(--line);border-radius:12px;background:var(--surface-panel)}
+.approval-policy-rule{padding:4px 19px;min-width:0}
+.approval-rule-heading,.approval-rule-buttons{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.approval-rule-buttons{justify-content:flex-start}
+.approval-policy-card select,.approval-rule-form select,.approval-rule-form input{border:1px solid var(--line);border-radius:8px;background:var(--surface-panel);color:inherit;padding:8px 10px;font:inherit}
+.approval-policy-rule .settings-list,.approval-rule-form{margin-top:12px}
+.approval-policy-rule .settings-row p{overflow-wrap:anywhere}
+.approval-rule-form{display:grid;gap:11px;padding:14px;border:1px solid var(--line);border-radius:10px}
+
+.approval-policy h3{margin:0;font-weight:600}
+.approval-policy p{margin:6px 0 0;color:var(--muted);font-size:12px;line-height:1.7}
+.authorization-grants .settings-row>div{min-width:0}
+.authorization-grants .settings-row button{flex-shrink:0}
+.authorization-grants pre{white-space:pre-wrap;overflow-wrap:anywhere}

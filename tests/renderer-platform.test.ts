@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {clientPlatform,speechSupported} from '../desktop/renderer/src/platform.js';
+import {SESSION_AGENT_SOURCES} from '../src/session-agent-sources.js';
 
 const windows={userAgent:'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) KTeam/0.4.0 Chrome/140 Electron/42.11.16 Safari/537.36',platform:'Win32'};
 const mac={userAgent:'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) KTeam/0.4.0 Chrome/140 Electron/42.11.16 Safari/537.36',platform:'MacIntel'};
@@ -33,4 +34,13 @@ test('mail settings gate OAuth credential inputs and submission on host availabi
  assert.match(panel,/officialOAuth=data\?\.oauthAvailability\?\.\[selected\?\.provider\]===true/);
  assert.match(panel,/officialOAuth\?\{\}:\{clientId:draft\.clientId,\.\.\.\(draft\.clientSecret\?/);
  assert.match(panel,/\{!officialOAuth&&<><label>Client ID[\s\S]*?<label>Client Secret[\s\S]*?<\/label><\/>\}/);
+});
+
+test('external Agent setup retains existing sources and shows Build guidance for Lingee',()=>{
+ const flows=readFileSync('desktop/renderer/src/flows.tsx','utf8');
+ const connect=flows.slice(flows.indexOf('export function AgentConnect'),flows.indexOf('export function WelcomeFlow'));
+ assert.deepEqual(SESSION_AGENT_SOURCES.map(source=>source.id),['lingee','workbuddy','doubao-work','qwen-work','other']);
+ assert.match(connect,/<select value=\{driver\}[^>]*>[\s\S]*?SESSION_AGENT_SOURCES\.map\(/);
+ assert.match(connect,/api\.inviteAgent\(\{name,driver,requestId:/);
+ assert.match(connect,/driver===LINGEE_SESSION_AGENT\s*\?'[^']*开发（Build）/);
 });

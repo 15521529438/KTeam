@@ -76,7 +76,7 @@ test('a changed, missing or revoked source cannot disclose linked details or sil
  }finally{store.close();rmSync(root,{recursive:true,force:true});}
 });
 
-test('calendar coverage ignores expected exclusions but reports malformed or explicitly paginated results',async()=>{
+test('Yunzhijia calendar accepts a missing count and leaves the event feed marked partial',async()=>{
  const now=Date.parse('2026-11-23T09:00:00Z');
  const future={id:'meeting',title:'决定接口',startDate:Date.parse('2026-11-23T10:00:00Z'),endDate:Date.parse('2026-11-23T11:00:00Z')};
  const withdrawn={...future,id:'withdrawn',cancelDate:Date.parse('2026-11-23T08:10:00Z')};
@@ -88,7 +88,9 @@ test('calendar coverage ignores expected exclusions but reports malformed or exp
  }} as never);
  const scan=()=>source.scan({kind:'yzj-calendar',id:'calendar',label:'日程',account:'test',revision:'1'},now,now,'UTC',new AbortController().signal);
  assert.deepEqual((await scan()).items.map(item=>item.originalId),['meeting']);
- assert.equal((await scan()).partial,false);
+ assert.equal((await scan()).partial,true);
+ data={list:[]};
+ assert.deepEqual(await scan(),{items:[],partial:true});
  data={events:[future,{id:'malformed'}]};
  assert.equal((await scan()).partial,true);
  data={list:[future],count:2};
@@ -222,7 +224,9 @@ test('only the separately selected Yunzhijia direct source reads p2p messages an
    if(args[0]==='whoami')return {orgId:'fixture-org',openId:'me'};
    if(args[0]==='doc')return {list:[]};
    if(args[1]==='group')return {list:[
-    {groupType:1,groupId:'me-colleague',groupName:'样例联系人',lastMsgId:'outgoing'},
+    {groupType:1,groupId:'me-colleague',groupName:'样例联系人',lastMsgId:'response'},
+    {groupType:1,groupId:'me-reviewer',groupName:'样例同事',lastMsgId:'unrelated'},
+    {groupType:1,groupId:'me-owner',groupName:'样例负责人',lastMsgId:'topic-update'},
     {groupType:1,groupId:'me-idle',groupName:'其他联系人',lastMsgId:'idle'},
     {groupType:1,groupId:'me-me',lastMsgId:'self'},
     {groupType:2,groupId:'group',lastMsgId:'group-msg'},
@@ -231,8 +235,19 @@ test('only the separately selected Yunzhijia direct source reads p2p messages an
    const id=args[4]!;
    reads.push(id);
    if(id==='me-colleague')return {list:[
-    {msgId:'incoming',fromOpenId:'colleague',sendTime:now-2000,content:'请确认交付范围'},
-    {msgId:'outgoing',fromOpenId:'me',sendTime:now-1000,content:'请确认我的回复'},
+    {msgId:'incoming',fromOpenId:'colleague',sendTime:now-3000,content:'请确认交付范围'},
+    {msgId:'outgoing',fromOpenId:'me',sendTime:now-2000,content:'请同步测试进展'},
+    {msgId:'response',fromOpenId:'colleague',sendTime:now-1000,content:'测试还有两项待验证',replyMsgId:'outgoing'},
+   ]};
+   if(id==='me-reviewer')return {list:[
+    {msgId:'follow-up',fromOpenId:'me',sendTime:now-2000,content:'数据迁移进展怎么样了？'},
+    {msgId:'unrelated',fromOpenId:'reviewer',sendTime:now-1000,content:'演示页面已经上线'},
+   ]};
+   if(id==='me-owner')return {list:[
+    {msgId:'data-request',fromOpenId:'me',sendTime:now-4000,content:'数据迁移进展怎么样了？'},
+    {msgId:'topic-update',fromOpenId:'owner',sendTime:now-3000,content:'迁移已经开始排期，周五复核'},
+    {msgId:'another-topic',fromOpenId:'me',sendTime:now-2000,content:'周报的目录有更新'},
+    {msgId:'after-topic',fromOpenId:'owner',sendTime:now-1000,content:'迁移相关的周报已经发了'},
    ]};
    return {list:[{msgId:'idle',fromOpenId:'colleague',sendTime:now-1000,content:'收到，谢谢'}]};
   },
@@ -246,11 +261,21 @@ test('only the separately selected Yunzhijia direct source reads p2p messages an
  await adapter.scan(normal,now-60000,now,'UTC',signal);
  assert.deepEqual(reads.splice(0),['group']);
  const result=await adapter.scan(direct,now-60000,now,'UTC',signal);
- assert.deepEqual(reads,['me-colleague','me-idle']);
- assert.equal(result.items.length,1);
+ assert.deepEqual(reads.splice(0),['me-colleague','me-reviewer','me-owner','me-idle']);
+ assert.equal(result.items.length,4);
  assert.equal(result.items[0]?.originalId,'incoming');
  assert.equal(result.items[0]?.urgent,true);
  assert.equal(result.items[0]?.messageAttention?.group,'样例联系人');
+ assert.equal(result.items[1]?.title,'我催办 · 样例联系人');
+ assert.equal(result.items[1]?.originalId,undefined);
+ assert.equal(result.items[1]?.urgent,false);
+ assert.deepEqual(result.items[1]?.messageAttention?.response,{at:now-1000,text:'测试还有两项待验证'});
+ assert.match(result.items[2]!.detail,/暂未看到关联回复/);
+ assert.match(result.items[3]!.detail,/有后续进展待核对/);
+ assert.deepEqual(result.items[3]?.messageAttention?.response,{at:now-3000,text:'迁移已经开始排期，周五复核',inferred:true});
+ const cached=await adapter.scan(direct,now-60000,now,'UTC',signal,{items:result.items,cursors:result.recentCursors!});
+ assert.deepEqual(reads,[]);
+ assert.deepEqual(cached.items,result.items);
 });
 
 

@@ -95,12 +95,11 @@ export function AssistantDigestCard({messageId,card,text,onOpen,onDraft}:Props){
    fallback={<Markdown text={text}/>}/>}
   <footer>
    {card.calendarCheckDraft
-    ? <button type="button" className="secondary assistant-card-action" onClick={onDraft}><CalendarSearch size={15} aria-hidden="true"/>{invitation?'核对我的日程':'准备日历核对'}<ArrowRight size={14} aria-hidden="true"/></button>
+    ? <button type="button" className="secondary assistant-card-action" onClick={onDraft}><CalendarSearch size={15} aria-hidden="true"/>{card.confirmMeetingDate?'确认会议日期':invitation?'核对我的日程':'准备日历核对'}<ArrowRight size={14} aria-hidden="true"/></button>
     : <button type="button" className="secondary assistant-card-action" onClick={onOpen}>查看简报<ArrowRight size={14} aria-hidden="true"/></button>}
    {!rich&&attention.map(row=><span key={row.id} className="brief-review-inline">
     {stateFor(row).handled&&<span role="status">已处理</span>}{reviewButton(row)}
-   </span>)}
-  </footer>
+   </span>)}  </footer>
   {error&&<p className="flow-error" role="alert">{error}</p>}
   {(invitation||card.showOriginal||rich)&&<details className="assistant-invitation-original">
    <summary>{rich?'查看文字简报':'查看通知详情'}</summary><div><Markdown text={text}/></div>

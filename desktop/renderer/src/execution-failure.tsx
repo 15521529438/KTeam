@@ -21,6 +21,6 @@ export function ExecutionFailureDetails({job,bots}:{job:any;bots:Bot[]}){
 }
 
 export function ModelFailureNotice({notice,bots,onSettings,onDetails}:{notice:{job:any;failure:any};bots:Bot[];onSettings:()=>void;onDetails:()=>void}){
- const {failure}=notice,routingProblem=['group_plan_invalid','group_dependency_cycle','routing_invalid','iteration_budget_exhausted','group_research_evidence_missing'].includes(failure.code),name=bots.find(bot=>bot.id===failure.botId)?.name.replace(/ · KTeam .+$/,'')??'成员',message=modelFailureMessage(failure.code,failure.phase);
+ const {failure}=notice,routingProblem=failure.phase==='routing'&&['execution_timeout','model_request_timeout'].includes(failure.code)||['group_plan_invalid','group_dependency_cycle','routing_invalid','iteration_budget_exhausted','group_research_evidence_missing'].includes(failure.code),name=bots.find(bot=>bot.id===failure.botId)?.name.replace(/ · KTeam .+$/,'')??'成员',message=modelFailureMessage(failure.code,failure.phase);
  return <section className="work-recovery" role="alert" aria-label="处理请求失败"><strong>{message.title}</strong><p>{name}{failure.model?' · '+failure.model:''}：{message.reason}{failure.httpStatus?'（HTTP '+failure.httpStatus+'）':''}。</p><p>{message.guidance}{routingProblem?'请查看失败详情和已有执行记录。':'请在模型设置中检查配置，或为成员选择可用模型。'}</p>{!routingProblem&&<button className="secondary" onClick={onSettings}>{failure.code==='model_tool_approval_unavailable'?'调整成员模型':'打开模型设置'}</button>}<button className="secondary" onClick={onDetails}>查看失败详情</button></section>;
 }

@@ -6,6 +6,8 @@ import type {Upstreams} from '../adapters/upstream.js';
 import type {WorkInputs} from './work-inputs.js';
 import {LOCAL_HUMAN} from './collaboration.js';
 import {groupWorkFacts} from './group-conversation.js';
+import {WorkRecovery} from './work-recovery.js';
+import {stagedDeliveryEnabled} from './staged-delivery.js';
 import {ownerPage} from './room-reads.js';
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const backgroundOrigin=(job:any)=>['assistant-notice','followup','regenerate'].includes(job?.trigger);
@@ -16,7 +18,7 @@ export class AutomaticInputs {
  private repairing?:Promise<void>;
  private roots(roomId:string,exclude?:string){return this.store.jobs(roomId).filter(job=>job.originId!==exclude&&!job.peer&&!job.codexDispatch&&!job.groupResponse&&!job.groupInput&&!backgroundOrigin(job)&&!(['queued','held'].includes(job.state)&&job.afterJobId));}
  private running=new Map<string,Promise<void>>();private controllers=new Set<AbortController>();private closed=false;
- constructor(private upstream:Upstreams,private store:TeamStore,private coordinator:TeamCoordinator,private inputs:WorkInputs,private decide:InputDecision,private wake:()=>void=()=>{}){}
+ constructor(private upstream:Upstreams,private store:TeamStore,private coordinator:TeamCoordinator,private inputs:WorkInputs,private decide:InputDecision,private wake:()=>void=()=>{},private interruptStaged?:(roomId:string,jobId:string)=>Promise<void>){}
  private save(op:any,changes:any){const current=this.store.operation(op.id);return this.store.saveOperation({...current,...changes},current.revision);}
  private records(roomId?:string){return this.store.automaticInputRecords(roomId);}
  busyRooms(){return this.store.automaticInputRooms();}
@@ -28,6 +30,23 @@ export class AutomaticInputs {
   if(!submission||submission.roomId!==roomId||message?.sender?.kind!=='user'||message.sourceRef?.kind!=='aimp_l0'||message.sourceRef.envelope?.from!==LOCAL_HUMAN||message.sourceRef.envelope?.id!==id||message.sourceRef.intentHash!==this.store.submissionIntent(id))throw new KTeamError('work_input_source_changed',409);
   return message;
  }
+ private async stagedTarget(roomId:string,message:any,implicit:boolean){
+  let reference=message.replyToMessageId;
+  if(!reference&&implicit&&stagedDeliveryEnabled(roomId)&&this.store.settings(roomId)?.kind==='direct'){
+   const previous=await ownerPage(this.upstream,roomId,{before:message.roomSequence,tail:true,limit:16});
+   let expected=message.roomSequence-1;
+   for(const entry of (previous.messages as any[]).sort((a,b)=>b.roomSequence-a.roomSequence)){
+    if(entry.roomSequence!==expected--)break;
+    if(entry.sourceRef?.kind==='aimp_event')continue;
+    if(entry.sender?.kind==='user'&&entry.sourceRef?.kind==='aimp_l0')reference=entry.messageId;
+    break;
+   }
+  }
+  if(typeof reference!=='string')return;
+  const receipt=this.store.stagedInputReceipts(roomId,[reference])[0];
+  const root=this.store.job(receipt?.jobId??'job-'+reference);
+  if(root?.stagedDelivery&&root.roomId===roomId)return this.store.latestStagedJob(roomId,root.id);
+ }
  async accept(roomId:string,id:string,messageId:string){
   if(this.closed)throw new KTeamError('host_stopping',503);await this.repairQueues();await this.coordinator.guardConversation(roomId);const message=await this.source(roomId,id,messageId),key='message-handling:'+id,known=this.store.operation(key);
   if(known){if(known.roomId!==roomId||known.messageId!==messageId||known.bodyHash!==hash(message.text))throw new KTeamError('work_input_id_conflict',409);if(pending.has(known.status))this.start(roomId);return;}
@@ -38,6 +57,61 @@ export class AutomaticInputs {
   const hosted=members.some(member=>member.status==='active'&&member.subject?.kind==='agent'&&this.store.binding(member.subject.logicalAgentId));
   if(!settings||!hosted||settings.delivery==='external-agent'){this.store.completeSubmission(id,messageId,false);return;}
   if(this.store.operation('codex-dispatch:'+id)){this.store.completeSubmission(id,messageId,true);return;}
+  const stop=/^(?:算了|先别发|别发了|停止|取消)[。！!\s]*$/.test(message.text);
+  const narrow=/^(?:只查|只核对|只比较|只看)\s*\S/.test(message.text);
+  const keep=/^继续[。！!\s]*$/.test(message.text);
+  const linked=stop||narrow||keep?await this.stagedTarget(roomId,message,stop||keep):undefined;
+  const fence=linked?'staged-interrupt:'+linked.id:'';
+  const existing=linked?this.store.operation(fence):undefined;
+  const activeLinked=linked&&['queued','held','routing','running','waiting','stopping'].includes(linked.state);
+  const control=(chosen:string,stagedControl:string)=>({id:key,roomId,envelopeId:id,messageId,bodyHash:hash(message.text),
+   status:'applied',chosen,stagedControl,targets:[{jobId:linked.id}],createdAt:Date.now()});
+  if(linked&&keep){
+   let status='finished';
+   if(existing){
+    status='review';
+    if(existing.kind==='stop'&&linked.state==='stopped'&&!linked.stopResultUnknown){
+     try{
+      await new WorkRecovery(this.upstream,this.store,this.coordinator).continue(roomId,{jobId:linked.id,requestId:id});
+      status='resumed';
+     }catch(error){
+      if(!(error instanceof KTeamError)||error.status!==409)throw error;
+      status=error.code==='team_paused'?'paused':error.code==='recovery_superseded'?'superseded':'review';
+     }
+    }
+   }else if(linked.state==='held'||this.store.workPaused())status='paused';
+   else if(['waiting','stopping'].includes(linked.state))status='review';
+   else if(activeLinked||this.store.stagedActiveJobs(linked.id).length)status='continue';
+   else if(!['delivered','noop'].includes(linked.state))status='review';
+   this.store.completeSubmission(id,messageId,false,control('continue',status));
+   if(status==='resumed')this.wake();
+   return;
+  }
+  if(this.interruptStaged&&linked?.stagedDelivery&&linked.roomId===roomId&&(stop||narrow)&&
+     (existing||activeLinked||
+       linked.groupPlan?.discussionQueued&&this.store.stagedActiveJobs(linked.id).length>0)){
+   if(!existing)this.store.saveOperation({id:fence,roomId,jobId:linked.id,messageId,status:'fenced',kind:stop?'stop':'narrow',
+    beforeExecution:!linked.task&&!linked.executionScope&&!linked.harness&&!linked.groupPlan?.discussionQueued&&
+      !linked.results?.length&&!linked.toolTrace?.length&&['queued','routing'].includes(linked.state)},0);
+   else if(existing.messageId!==messageId){
+    // A second correction before a replacement is committed must fence the first request's pending resume.
+    this.store.saveOperation({...existing,kind:stop?'stop':existing.kind,beforeExecution:false},existing.revision);
+   }
+   await this.interruptStaged(roomId,linked.id);
+   const receipt=this.store.operation(fence);
+   // A narrowed request may start automatically only when the old run never dispatched work.
+   const ended=this.store.job(linked.id);
+   const resume=narrow&&receipt?.messageId===messageId&&receipt.beforeExecution&&ended?.state==='stopped'&&
+    !ended.task&&!ended.executionScope&&!ended.groupPlan?.discussionQueued&&!ended.stopResultUnknown;
+   const chosen=resume?'narrowed':stop?'stop':'scope_change_held';
+   const confirmed=ended?.state==='stopped'&&!ended.stopResultUnknown&&!this.store.stagedActiveJobs(linked.id).length;
+   this.store.completeSubmission(id,messageId,resume,control(chosen,stop&&!confirmed?'stop_requested':chosen));
+   if(resume)this.markGroupPlanning(roomId,messageId);
+   return;
+  }
+  if(linked&&stop&&['delivered','noop'].includes(linked.state)){
+   this.store.completeSubmission(id,messageId,false,control('stop','finished'));return;
+  }
   const jobs=this.roots(roomId,messageId),active=jobs.filter(job=>['routing','running','waiting','stopping','queued'].includes(job.state));const targets=(active.length?active:jobs.slice(0,1).filter(job=>['unknown','blocked','held'].includes(job.state))).slice(0,3).map(job=>({jobId:job.id,originId:job.originId,botId:job.activeBotId,state:job.state}));
   if(!targets.length&&!this.busyRooms().includes(roomId)){this.store.completeSubmission(id,messageId,true);this.markGroupPlanning(roomId,messageId);return;}
   const bindings=members.filter(member=>member.status==='active'&&member.subject?.kind==='agent').flatMap(member=>{const binding=this.store.binding(member.subject.logicalAgentId);return binding?[{botId:binding.botId,revision:binding.revision,fingerprint:binding.fingerprint}]:[];});

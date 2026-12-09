@@ -9,7 +9,7 @@ type RecoveryCandidate = {
  afterJobId?:string;
 };
 
-const background = new Set(['assistant-notice','peer','followup','regenerate']);
+const background = new Set(['assistant-notice','peer','followup','regenerate','group-response']);
 const interrupted = new Set(['blocked','unknown','stopped']);
 const dispatchedDiscussion = (job:RecoveryCandidate) => job.state==='noop'&&job.reason==='group_discussion_dispatched';
 
@@ -32,6 +32,10 @@ export function currentRecoveryJob<T extends RecoveryCandidate>(roomId:string|un
  if(!roomId||!recovery?.jobId)return;
  const job=latestWorkRoot(jobs.filter(job=>job.roomId===roomId));
  if(job?.id===recovery.jobId&&interrupted.has(job.state))return job;
+}
+
+export function confirmedManualWorkStop(job?:{stopNotice?:{confirmed?:boolean;cause?:string}}){
+ return job?.stopNotice?.confirmed===true&&job.stopNotice.cause==='manual';
 }
 
 /** Phone notice uses the same root as the desktop. The newest job is not the root. */

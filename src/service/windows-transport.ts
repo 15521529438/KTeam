@@ -23,6 +23,7 @@ try {
  $request.CertificateExtensions.Add(([System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(([System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyCertSign -bor [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature -bor [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyEncipherment),$true)))
  $eku=[System.Security.Cryptography.OidCollection]::new()
  [void]$eku.Add(([System.Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.1')))
+ [void]$eku.Add(([System.Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.2')))
  $request.CertificateExtensions.Add(([System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($eku,$false)))
  [byte[]]$san=0x30,0x11,0x82,0x09,0x6c,0x6f,0x63,0x61,0x6c,0x68,0x6f,0x73,0x74,0x87,0x04,0x7f,0,0,1
  $request.CertificateExtensions.Add(([System.Security.Cryptography.X509Certificates.X509Extension]::new('2.5.29.17',$san,$false)))
@@ -36,13 +37,20 @@ try {
 } finally {$rsa.Dispose()}
 `;
 export const windowsEndpointPath=(root:string)=>join(root,'host-endpoint.json');
+type PipeRole='host'|'broker'|'kswarm';
+const pipePrefix=(role:PipeRole)=>'\\\\.\\pipe\\kteam-'+role+'-';
+export const windowsPipe=(role:PipeRole)=>pipePrefix(role)+randomUUID().replace(/-/g,'');
+export function isWindowsPipe(value:unknown,role:PipeRole):value is string{
+ const prefix=pipePrefix(role);
+ return typeof value==='string'&&value.startsWith(prefix)&&/^[a-f0-9]{32}$/.test(value.slice(prefix.length));
+}
 export function windowsCertificate(){
  try{const data=JSON.parse(windowsPowerShell(certificateScript));const cert=new X509Certificate(Buffer.from(data.certificate,'base64'));return {pfx:Buffer.from(data.pfx,'base64'),passphrase:String(data.password),ca:cert.toString()};}catch{throw new KTeamError('windows_tls_unavailable',503);}
 }
-export async function publishWindowsEndpoint(root:string,port:number,ca:string,epoch:number){
- const path=windowsEndpointPath(root),temporary=path+'.'+randomUUID();
+export async function publishWindowsDescriptor(path:string,value:unknown){
+ const temporary=path+'.'+randomUUID();
  try{
-  writeFileSync(temporary,JSON.stringify({version:1,port,ca,epoch}),{flag:'wx',mode:0o600});
+  writeFileSync(temporary,JSON.stringify(value),{flag:'wx',mode:0o600});
   // Windows ACL readers may briefly open the old descriptor without FILE_SHARE_DELETE.
   // Retry only a known failed atomic rename; never unlink the old endpoint as a fallback.
   const deadline=Date.now()+1500;
@@ -56,14 +64,22 @@ export async function publishWindowsEndpoint(root:string,port:number,ca:string,e
   }
  }finally{if(existsSync(temporary))unlinkSync(temporary);}
 }
+export async function publishWindowsEndpoint(root:string,pipe:string,ca:string,epoch:number){
+ if(!isWindowsPipe(pipe,'host'))throw new KTeamError('host_endpoint_invalid');
+ await publishWindowsDescriptor(windowsEndpointPath(root),{version:2,pipe,ca,epoch});
+}
 export function readWindowsEndpoint(root:string){
  const value=parseDataJson(privateRead(windowsEndpointPath(root)),64*1024) as any;
- if(!value||Object.keys(value).some(key=>!['version','port','ca','epoch'].includes(key))||value.version!==1||!Number.isInteger(value.port)||value.port<1||value.port>65535||!Number.isSafeInteger(value.epoch)||value.epoch<1||typeof value.ca!=='string'||Buffer.byteLength(value.ca)>16384)throw new KTeamError('host_endpoint_invalid');
+ if(value?.version===1)throw Object.assign(new Error('Previous Windows TCP endpoint'),{code:'ENOENT'});
+ if(!value||Object.keys(value).some(key=>!['version','pipe','ca','epoch'].includes(key))||value.version!==2||!isWindowsPipe(value.pipe,'host')||!Number.isSafeInteger(value.epoch)||value.epoch<1||typeof value.ca!=='string'||Buffer.byteLength(value.ca)>16384)throw new KTeamError('host_endpoint_invalid');
  try{new X509Certificate(value.ca);}catch{throw new KTeamError('host_endpoint_invalid');}
- return value as {version:1;port:number;ca:string;epoch:number};
+ return value as {version:2;pipe:string;ca:string;epoch:number};
 }
-/** No plaintext token is sent to a Windows local listener without pinned TLS verification. */
+export function pipeRequestOptions(socketPath:string,ca:string){
+ return {socketPath,ca,host:'localhost',hostname:'localhost',servername:'localhost',checkServerIdentity,rejectUnauthorized:true,minVersion:'TLSv1.2' as const,agent:false as const,createConnection:undefined};
+}
+/** Authenticate the IPC listener before sending any token. */
 export function localRequest(root:string,options:http.RequestOptions,callback:(response:http.IncomingMessage)=>void){
- if(process.platform==='win32'){const endpoint=readWindowsEndpoint(root);return https.request({...options,host:'127.0.0.1',hostname:'127.0.0.1',port:endpoint.port,socketPath:undefined,createConnection:undefined,ca:endpoint.ca,servername:'localhost',checkServerIdentity,rejectUnauthorized:true,minVersion:'TLSv1.2',agent:false},callback);}
+ if(process.platform==='win32'){const endpoint=readWindowsEndpoint(root);return https.request({...options,...pipeRequestOptions(endpoint.pipe,endpoint.ca),port:undefined},callback);}
  return http.request({...options,socketPath:socketPath(root),agent:false},callback);
 }

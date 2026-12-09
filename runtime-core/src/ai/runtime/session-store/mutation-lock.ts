@@ -18,7 +18,7 @@ function statKind(stat:any,kind:'file'|'symlink',context?:object){if(context===u
 const requireOptional = createRequire(import.meta.url);
 const originalKill=process.kill;
 interface SaveLockMarker { version: 1; pid: number; hostname: string; nonce: string }
-function readSaveLock(path: string,context?:object) {
+function readSaveLock(path: string,context?:object,expectedHostname?:string) {
   const stat:any = call(context,'stat',originalLstat,[path]);
   if (!statKind(stat,'file',context) || statKind(stat,'symlink',context) || stat.size > 2048) throw new Error('session_save_locked');
   const bytes = call<string>(context,'string',originalRead,[path,'utf8']);
@@ -27,7 +27,7 @@ function readSaveLock(path: string,context?:object) {
   const marker = parse(bytes) as SaveLockMarker;
   if (!marker || typeof marker!=='object'||keys(marker).length!==4||!own(marker,'version')||!own(marker,'pid')||!own(marker,'hostname')||!own(marker,'nonce')
     || marker.version !== 1 || !integer(marker.pid) || marker.pid < 1
-    || marker.hostname !== call(context,'string',originalHostname,[]) || typeof marker.nonce !== 'string'
+    || marker.hostname !== (expectedHostname??call(context,'string',originalHostname,[])) || typeof marker.nonce !== 'string'
     || !apply(exec,/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/,[marker.nonce])) throw new Error('session_save_locked');
   return { stat, bytes, marker };
 }
@@ -84,11 +84,12 @@ export function acquireSaveLock(path: string,context?:object): () => void {
         throw retryError;
       }
     }
-    const owned = readSaveLock(path,context);
+    // The name can change while this process owns the lock, including during a save.
+    const owned = readSaveLock(path,context,marker.hostname);
     release = () => {
       // Never unlink a replacement lock, including after a failed save.
       if (!call(context,'boolean',originalExists,[path])) return;
-      const current = readSaveLock(path,context);
+      const current = readSaveLock(path,context,marker.hostname);
       if (current.marker.nonce === nonce && current.stat.ino === owned.stat.ino && current.stat.dev === owned.stat.dev && current.bytes === owned.bytes)call(context,'lock-release',originalUnlink,[path,current.stat.dev,current.stat.ino,current.bytes]);
     };
   } catch(error){bodyFailure={error};}

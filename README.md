@@ -10,7 +10,7 @@ KTeam's collaboration is built on **AIMP (Agent Intent Messaging Protocol)**. Th
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Current version: 0.10.6.** Get the installer from [GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest). Available for macOS on Apple silicon (arm64), Windows x64, and Windows ARM64. Mac and Windows installer builds support auto-update; the portable build updates manually. See [Version History](#version-history) for changes.
+**Current version: 0.10.10.** Get the installer from [GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest). Available for macOS on Apple silicon (arm64), Windows x64, and Windows ARM64. Mac and Windows installer builds support auto-update; the portable build updates manually. See [Version History](#version-history) for changes.
 
 ---
 
@@ -37,6 +37,46 @@ Current reference: **[AIMP Design Specification v3.2](spec/aimp/aimp-design-spec
 **KTeam does not yet claim full AIMP v3.2 compliance or Core-L2 certification.** A production identity root, receipt activation and complete state transitions are still unavailable. This release adds scoped effect observation and verified host receipts for typed HTML and mail paths; these do not certify every tool or replace business acceptance. The verification script `verify_v31_vectors.py` mentioned in the spec is not shipped in this repository. The v3.2 specification is the reference for incremental implementation. Standard session negotiation, Templates and FastJoin are currently unavailable; existing local discussion remains experimental.
 
 ---
+
+## What's in 0.10.10
+
+- In opted-in rooms only, verified staged results can appear under the original message before the final answer. This is room-gated: set `KTEAM_STAGED_DELIVERY_ROOMS` to enable it. New sessions keep the previous behavior by default; it is not on for every room.
+- When parallel group research only partly succeeds, the lead posts one summary from replies already delivered, and missing evidence stays unverified. During routing, the title bar and the conversation body show the same progress; after a timeout, the UI states that the message was delivered but execution has not been dispatched. Short acknowledgements no longer send a separate system notification.
+- The desktop group header shows authorized members’ activity. More local agents can be discovered and bound, and chat text can be sent into a chosen desktop assistant’s draft for the user to submit in the target app.
+- Plugin, MCP, and skill management move into tool settings, with authorization under general settings. Approval mode can be saved as Auto-review or Run all, with custom rules. Mandatory confirmation checks still apply if routine review is off or Run all is selected.
+- Read-only paths such as built-in skill lists, current-account and document reads, fixed queries in scripts, and command discovery need fewer repeated confirmations. Loading earlier messages keeps your reading position, and earlier chat still appears on the first screen after a new reply. The computer badge is removed from the conversation header, and the external-draft entry moves to session details.
+- Work and tool records collapse into the message action bar and expand in place, distinguishing historical events from current execution status. The computer-use page in tool management shows the installed driver version and any available update.
+- In-group read-only research is shown on a verified reply card. Approval summaries more accurately mark scripts that need review. Chat-card tags accept case variants, and card markup is hidden in lists and history.
+- Known limits: staged results apply only in listed pilot rooms and are not a default for every room; structured in-group mentions and draft replies on a chosen email thread are not in this release; comprehensive handoff receipts and a general workspace recovery interface are not in this release; the status board has no scheduled refresh, no unattended commands, no separate mobile home, no “ready for your review” queue, and no chart library; outbound actions still need approval and cannot be bypassed by voice or any other channel; fewer prompts for read-only work apply only in the described scopes; the limitations for local Mail and Notes, WhatsApp, and iMessage are unchanged from 0.10.9; GitHub Connect stays unavailable until the official Client ID is configured; if Outlook has no preconfigured official Client ID, enter your own app Client ID; Gmail one-click authorization is unchanged. The Mac voice-interaction verification build is not part of this official release. See the [0.10.10 release notes](release-notes/0.10.10.md).
+
+## What's in 0.10.9
+
+- Public GitHub API anonymous GET requests and limited JSON projections run in the isolated executor, still subject to network limits and explicit denials. A listed directory cleanup is summarized into one confirmation card for that batch only.
+- Automation can keep running within already granted permissions. Public quota and repository reads are treated as controlled reads. Scripts whose impact cannot be checked return a replan state; previously paused requests of the same kind can resume after an upgrade. Ordinary unattended file cleanup keeps a recoverable copy. Routines show their permission scope, delivery location, and pending-confirmation boundary.
+- Xiao K’s read-only device diagnostics in a user-started private task no longer need repeated confirmation for version, device list, and wireless status checks; pairing, choosing a target, and changing control settings still follow the high-risk checks.
+- When message summaries are on, system notifications describe the pending approval with a readable action, and tapping the notification opens the original confirmation card. Routine queries on a connected account avoid repeated confirmation; advancing an approval remains a separate business confirmation.
+- Known limits: structured in-group mentions and draft replies on a chosen email thread are not in this release; comprehensive handoff receipts and a general workspace recovery interface are not in this release; the status board has no scheduled refresh, no unattended commands, no separate mobile home, and no chart library; outbound actions still need approval and cannot be bypassed by voice or any other channel; fewer prompts for ordinary files apply only in allocated workspaces and the described read-only diagnostics; the limitations for local Mail and Notes, WhatsApp, and iMessage are unchanged from 0.10.8; GitHub Connect stays unavailable until the official Client ID is configured; if Outlook has no preconfigured official Client ID, enter your own app Client ID; Gmail one-click authorization is unchanged. The separate Mac voice-interaction verification build is not part of this official release. See the [0.10.9 release notes](release-notes/0.10.9.md).
+
+## What's in 0.10.8
+
+- Open the team status board from the mobile inbox to see Waiting for your approval, In progress, Blocked, key numbers, and the last refresh time. Approvals and questions under Waiting for your approval keep using the inbox flow. Refresh is manual only, reusing the desktop board’s read-only snapshot; a failed refresh keeps the last snapshot and says what failed.
+- The desktop sidebar shows the same statuses and key numbers, with manual refresh and a shareable static page that contains no commands or secrets.
+- When the preview sidebar is expanded, the chat pane keeps at least 480 pixels; narrow windows stack the chat, the input, and the preview. The preview toolbar can open the folder of a verified attachment or generated artifact.
+- The approval-card summary treats a static document written by `cat` as a document, and does not treat quote-delimited body text as a command. Real redirections and commands after the body are still kept.
+- Setup discovers local agents and configured model names. Scoped diagnostics and temporary downloads ask for approval less often. Routines keep their schedules when you change a built-in model. Agent templates and MCP tools are discovered on demand.
+- Known limits: structured in-group mentions and draft replies on a chosen email thread are not in this release; comprehensive handoff receipts and a general workspace recovery interface are not in this release; the status board has no scheduled refresh, no unattended commands, no separate mobile home, and no chart library; outbound actions still need approval; fewer prompts for ordinary files apply only in allocated workspaces and the described read-only diagnostics; the limitations for local Mail and Notes, WhatsApp, and iMessage are unchanged from 0.10.7; GitHub Connect stays unavailable until the official Client ID is configured; if Outlook has no preconfigured official Client ID, enter your own app Client ID; Gmail one-click authorization is unchanged. See the [0.10.8 release notes](release-notes/0.10.8.md).
+
+## What's in 0.10.7
+
+- First-time setup uses `~/KTeamSpace`. Workspaces already assigned, and any root you set yourself, stay where they are. In KTeam-allocated bot and group workspaces, writing, editing, creating folders, copying, moving, and deleting ordinary files can run without a prompt; deleting a folder still needs one confirmation. If the default root was renamed, the old default root is gone, and the matching workspace already exists complete under the new root, KTeam updates that assignment so tasks are not blocked as unavailable.
+- Clear assignments that start with 确认 or 确定 are accepted in group chat, including messages with @mentions and punctuation. Quoted, interrogative, negative, and vague wording does not change the coordinator. You can also choose the coordinator from the group chat header or session details.
+- On macOS you can authorize an app for the current task, or grant a member long-term app access after signature verification (revocable in Settings). Ordinary new files can be created directly in a system-assigned workspace; workspace file lists and SHA-256 checks can run directly. In-progress work and the latest stop reason are combined into a single status bar at the top of the session. The Codex dispatch entry is in group details.
+- A meeting with the same start and end time and a uniquely matching title is shown as already on the calendar; other overlaps still show as conflicts. Every 5 minutes, Xiao K checks authorized calendars and sends one reminder to the private chat within 15 minutes of the meeting start.
+- If you tell Xiao K “later” or ask for a timed follow-up in the private chat, a draft follow-up is saved first; confirmed items remind you in the same private chat when due. You can record attendance intent, defer, recheck, or close a verified meeting.
+- Meeting invitations use the local date when the notification arrived, then check the nearest month-day and the weekday in the message; if the date is ambiguous, KTeam asks you first. Xiao K’s proactive cards keep their own border and drop the outer ordinary-message bubble’s background, border, and padding.
+- A successful Yunzhijia calendar read is treated as partial coverage; briefings and calendar checks say that Work Assistant or other calendars may be missing.
+- When an authorized terminal command successfully creates or overwrites a readable file in the workspace, KTeam writes an artifact receipt and can deliver the attachment on the existing channel. The sidebar and chat body share receipt-verified attachment presentation, and standalone attachment messages show a single-layer file card.
+- Known limits: structured in-group mentions and draft replies on a chosen email thread are not in this release; outbound actions still need approval; fewer prompts for ordinary files apply only in allocated workspaces and the described read-only diagnostics; the limitations for local Mail and Notes, WhatsApp, and iMessage are unchanged from 0.10.6; GitHub Connect stays unavailable until the official Client ID is configured; if Outlook has no preconfigured official Client ID, enter your own app Client ID; Gmail one-click authorization is unchanged. See the [0.10.7 release notes](release-notes/0.10.7.md).
 
 ## What's in 0.10.6
 
@@ -255,6 +295,22 @@ Never put credentials in command arguments or commit them to Git.
 Official releases are published automatically by GitHub Actions after Mac and Windows builds, cross-platform checks and artifact verification pass. Failed builds remain drafts.
 
 ## Version History
+
+### v0.10.10
+
+See the [0.10.10 release notes](release-notes/0.10.10.md) and [What's in 0.10.10](#whats-in-01010) for group routing and research progress, the room-gated staged-result pilot, consolidated tool and authorization settings, saved approval modes and custom rules, local agents and desktop drafts, fewer read-only confirmations, reading-position fixes, removal of the conversation computer badge, the external-draft entry move, work records in the message action bar, computer-use driver version display, and fixes for read-only research cards, script approval summaries, and chat-card tags.
+
+### v0.10.9
+
+See the [0.10.9 release notes](release-notes/0.10.9.md) and [What's in 0.10.9](#whats-in-0109) for fewer repeated confirmations on public queries, batch cleanup, and Xiao K’s read-only device diagnostics, for automation that keeps running within already granted permissions, and for pending-approval wording in system notifications.
+
+### v0.10.8
+
+See the [0.10.8 release notes](release-notes/0.10.8.md) and [What's in 0.10.8](#whats-in-0108) for the desktop and mobile team status board with manual refresh, the preview sidebar and open-folder fix, local agent discovery, scoped diagnostic approvals, and the approval-card summary for documents written with `cat`.
+
+### v0.10.7
+
+See the [0.10.7 release notes](release-notes/0.10.7.md) and [What's in 0.10.7](#whats-in-0107) for the unified default workspace and ordinary-file confirmation, group coordinator assignment, session authorization and the status bar, and Xiao K meeting reminders and follow-ups.
 
 ### v0.10.6
 

@@ -227,3 +227,30 @@ test('transient checkpoint locks retry without losing history, and permanent che
   mode='normal';owner=await f.open();assert.match(JSON.stringify(owner.session.getMessages()),/CHECKPOINT_RETRY_HISTORY/);await owner.close();owner=undefined;
  }finally{mode='normal';prototype.save=original;await owner?.close();f.close();}
 });
+
+test('a hostname change during a save leaves no checkpoint lock behind',()=>{
+ const root=mkdtempSync(join(tmpdir(),'kteam-host-rename-'));
+ try{
+  execFileSync(process.execPath,['--preserve-symlinks','--input-type=module','-e',`
+   import assert from 'node:assert/strict';
+   import os from 'node:os';
+   import {syncBuiltinESMExports} from 'node:module';
+   import {readdirSync,writeFileSync} from 'node:fs';
+   import {pathToFileURL} from 'node:url';
+   import {resolve} from 'node:path';
+   let name='test-host-before';
+   os.hostname=()=>name;
+   syncBuiltinESMExports();
+   const {FileSessionStore,AgentSessionState}=await import(pathToFileURL(resolve('build/shared/kteam-runtime.mjs')));
+   const root=process.argv[1];
+   const store=new FileSessionStore(root,(path,bytes)=>{writeFileSync(path,bytes);name='test-host-after';});
+   const session=new AgentSessionState();
+   session.appendUserText('Preserved checkpoint');
+   const snapshot=session.exportSnapshot();
+   await store.save(snapshot);
+   await store.save(snapshot);
+   assert.deepEqual((await store.load(snapshot.sessionId)).messages,snapshot.messages);
+   assert.equal(readdirSync(root).some(path=>path.endsWith('-lock')),false);
+  `,root],{env:{...process.env,KTEAM_MODEL_CONFIG_DIR:join(root,'profile')}});
+ }finally{rmSync(root,{recursive:true,force:true});}
+});

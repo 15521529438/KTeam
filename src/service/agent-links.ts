@@ -7,10 +7,11 @@ import {TeamStore} from './team-store.js';
 import {TeamCoordinator} from './coordination.js';
 import {modelIdentity} from '../runtime/native.js';
 import {CollaborationService} from './collaboration.js';
+import {SESSION_AGENT_SOURCES} from '../session-agent-sources.js';
 /** The pinned KSwarm now detects Windows CLIs via PATH/PATHEXT. Installation,
  * external-message capability and explicit candidate approval are still checked below. */
-export const agentLinkSupported=(driver:string,_platform:NodeJS.Platform=process.platform)=>['xiaok','codex','kimi','zcode','other'].includes(driver);
-export const AGENT_DRIVERS=['xiaok','codex','kimi','zcode','other'] as const;
+export const AGENT_DRIVERS=['xiaok','codex','kimi','zcode',...SESSION_AGENT_SOURCES.map(source=>source.id)] as const;
+export const agentLinkSupported=(driver:string,_platform:NodeJS.Platform=process.platform)=>(AGENT_DRIVERS as readonly string[]).includes(driver);
 const hash=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const same=(a:string,b:string)=>a.length===b.length&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
 export interface AgentCredential{id:string;token:string}

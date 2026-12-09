@@ -20,6 +20,52 @@ test('voice transcription uses the saved endpoint and secure key, rejects disabl
 test('saved web provider drives the real tool HTTP request and stale configurations cannot execute',async()=>{const f=fixture();let requests=0,auth='';const server=http.createServer(async(req,res)=>{requests++;auth=String(req.headers.authorization);for await(const _ of req){}res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({success:true,data:{markdown:'FIRECRAWL_CONFIGURED_REAL_HTTP'}}));});await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));try{let state=await f.settings.view();state=await f.settings.save({expectedRevision:state.revision,section:'web',value:{search:{provider:'duckduckgo'},fetch:{provider:'firecrawl',firecrawlBaseUrl:'http://127.0.0.1:'+(server.address() as any).port,firecrawlApiKey:'FICTIONAL_FETCH_KEY'}}});const h=await createHarness({workspace:f.root,signal:AbortSignal.timeout(10000),assertCurrent:async()=>{}}),core=await sharedRuntime(),registry=new core.ToolRegistry(h.registryOptions,h.tools);try{assert.match(await registry.executeTool('web_fetch',{url:'https://example.invalid'}),/FIRECRAWL_CONFIGURED_REAL_HTTP/);assert.equal(requests,1);assert.equal(auth,'Bearer FICTIONAL_FETCH_KEY');state=await f.settings.save({expectedRevision:state.revision,section:'voice',value:{...integrationDefaults().voice,rate:200}});await h.assertCurrent();state=await f.settings.save({expectedRevision:state.revision,section:'web',value:{search:{provider:'duckduckgo'},fetch:{provider:'basic'}}});await assert.rejects(h.assertCurrent(),/integration_changed/);}finally{registry.dispose();}}finally{server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));f.close();}});
 test('memory embedding settings reach the production memory store and changing models keeps notes while replacing vector cache',async()=>{const f=fixture();let owner:any;const seen:string[]=[];const server=http.createServer(async(req,res)=>{let body='';for await(const chunk of req)body+=chunk;seen.push(JSON.parse(body).model);res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({data:[{embedding:[1,0,0]}]}));});await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));const scope={root:join(f.root,'state'),botId:'fixture',roomId:'vectors',bindingRevision:1,fingerprint:'test',profileRevision:1};const open=async()=>{const h=await createHarness({workspace:f.root,scope,signal:AbortSignal.timeout(15000),assertCurrent:async()=>{}});return h.prepare!({getModelName:()=> 'fixture',getModelPolicy:()=>({contextLimit:200000,compactThreshold:0.85})},'fixture','test',[]);};try{let state=await f.settings.view();const memory={enabled:true,autoCompact:false,retrievalLimit:3,embedding:{provider:'api',model:'embedding-one',apiUrl:'http://127.0.0.1:'+(server.address() as any).port+'/v1',dimensions:3}};state=await f.settings.save({expectedRevision:state.revision,section:'memory',value:memory});owner=await open();assert.equal(owner.memoryStore.constructor.name,'LayeredMemoryStore');await owner.memoryStore.save({id:'fixture-note',scope:'global',title:'Team preference fixture',summary:'Fictional long term note',tags:[],updatedAt:Date.now()});await owner.close();owner=undefined;assert(seen.includes('embedding-one'));state=await f.settings.save({expectedRevision:state.revision,section:'memory',value:{...memory,embedding:{...memory.embedding,model:'embedding-two'}}});owner=await open();const notes=await owner.memoryStore.search('',10);assert(notes.some((n:any)=>n.title.includes('Team preference fixture')));await owner.memoryStore.search('preference',10);assert(seen.includes('embedding-two'));await owner.close();owner=undefined;}finally{await owner?.close();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));f.close();}});
 
+test('MCP settings checks reap an uncooperative server launched by a wrapper',async()=>{
+ const f=fixture();
+ const pidFile=join(f.root,'mcp-pid'),wrapper=join(f.root,'wrapper.mjs');
+ try{
+  writeFileSync(wrapper,`import {spawn} from 'node:child_process';
+const service=spawn(process.execPath,process.argv.slice(2),{stdio:'inherit'});
+service.on('exit',code=>process.exit(code??1));
+`);
+  const view=await f.settings.view();
+  const saved=await f.settings.save({expectedRevision:view.revision,section:'mcp',value:{
+   name:'wrapped',type:'stdio',enabled:true,command:process.execPath,
+   args:[wrapper,resolve('tests/fixtures/harness-mcp-sentinel.mjs'),pidFile],
+  }});
+  const id=Object.keys(saved.settings.mcp)[0]!;
+  for(let attempt=0;attempt<2;attempt++){
+   const report=await f.settings.test({expectedRevision:saved.revision,kind:'mcp',id});
+   assert.deepEqual(report.tools,['proof']);
+   const pid=Number(readFileSync(pidFile,'utf8'));
+   assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
+  }
+  const stalled=join(f.root,'stalled.mjs');
+  writeFileSync(stalled,`import {writeFileSync} from 'node:fs';
+writeFileSync(process.argv[2],String(process.pid));
+process.on('SIGTERM',()=>{});
+process.stdin.resume();
+setInterval(()=>{},1000);
+`);
+  const revision=await f.settings.save({expectedRevision:saved.revision,section:'mcp',id,value:{
+   name:'wrapped',type:'stdio',enabled:true,command:process.execPath,args:[wrapper,stalled,pidFile],
+  }});
+  rmSync(pidFile);
+  const checking=f.settings.test({expectedRevision:revision.revision,kind:'mcp',id});
+  const interrupted=assert.rejects(checking,/integration_test_failed|integration_busy/);
+  const spawnDeadline=Date.now()+5000;
+  while(!existsSync(pidFile)&&Date.now()<spawnDeadline)await new Promise(resolve=>setTimeout(resolve,25));
+  const pid=Number(readFileSync(pidFile,'utf8'));
+  await f.settings.close();
+  await interrupted;
+  assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
+ }finally{
+  await f.settings.close();
+  if(existsSync(pidFile)){try{process.kill(Number(readFileSync(pidFile,'utf8')),'SIGKILL');}catch{}}
+  f.close();
+ }
+});
+
 test('MCP JSON import is atomic, preserves duplicates, starts disabled and retains protected credentials for explicit connection tests',async()=>{
  const f=fixture();try{
   let state=await f.settings.view();const before=state.revision;
@@ -73,4 +119,58 @@ test('voice profiles keep independent protected credentials and use only the sel
   delete clean.profiles.first;state=await f.settings.save({expectedRevision:state.revision,section:'voice',value:clean});assert.equal(state.settings.voice.profiles.first,undefined);assert.equal(state.settings.voice.profiles.second.hasApiKey,true);
   assert(!readFileSync(join(f.root,'config/integrations.json'),'utf8').includes('FICTIONAL_PROFILE_'));
  }finally{server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));f.close();}
+});
+
+test('saved human approval rules affect real tools, preserve ask-first precedence and pause in run-all',async()=>{
+ const f=fixture(),approved: string[]=[];
+ let owner:any,accept=false;
+ try{
+  const file=join(f.root,'report.txt'),other=join(f.root,'outside.txt');
+  writeFileSync(file,'original');
+  let state=await f.settings.view();
+  assert.equal(state.settings.approval.mode,'auto-review');
+  const rules=[
+   {id:'allow-file',decision:'allow',action:'file',target:file},
+   {id:'ask-file',decision:'ask',action:'file',target:f.root},
+   {id:'ask-read',decision:'ask',action:'tool',target:'read'},
+  ];
+  const toggle=async(mode:string,next=rules)=>{
+   state=await f.settings.save({expectedRevision:state.revision,section:'approval',value:{mode,rules:next}});
+  };
+  const open=async()=>{
+   const h=await createHarness({
+    workspace:f.root,scope:{root:join(f.root,'state'),botId:'fixture',roomId:'approval-rules',bindingRevision:1,fingerprint:'fixture',profileRevision:1},
+    signal:AbortSignal.timeout(25000),assertCurrent:async()=>{},
+    onPrompt:async(name,_args,meta)=>{assert.equal(meta.customAsk,true);approved.push(name);return accept;},
+   });
+   owner=await h.prepare!({getModelName:()=> 'fixture',getModelPolicy:()=>({contextLimit:200000,compactThreshold:0.85})},'fixture','test',[]);
+   return h;
+  };
+  await toggle('auto-review');
+  const h=await open();
+  assert.match(await owner.registry.executeTool('write',{file_path:file,content:'refused'}),/已取消/);
+  assert.equal(readFileSync(file,'utf8'),'original');
+  assert.match(await owner.registry.executeTool('read',{file_path:file}),/已取消/);
+  assert.deepEqual(approved,['write','read']);
+  accept=true;
+  await owner.registry.executeTool('write',{file_path:file,content:'approved'});
+  assert.equal(readFileSync(file,'utf8'),'approved');
+  await owner.close();owner=undefined;
+  await toggle('run-all');
+  assert.deepEqual(state.settings.approval.rules,rules);
+  await assert.rejects(h.assertCurrent(),/integration_changed/);
+  const runAll=await open();
+  assert.notEqual(await runAll.registryOptions.permissionManager.check('bash',{command:'rm -rf -- ./drafts',workdir:f.root}),'allow');
+  await owner.registry.executeTool('write',{file_path:other,content:'run all'});
+  assert.equal(readFileSync(other,'utf8'),'run all');
+  assert.doesNotMatch(await owner.registry.executeTool('read',{file_path:file}),/Error/);
+  assert.deepEqual(approved,['write','read','write']);
+  await owner.close();owner=undefined;
+  await toggle('auto-review',[rules[0]!]);
+  await open();
+  await owner.registry.executeTool('write',{file_path:file,content:'automatically allowed'});
+  assert.equal(readFileSync(file,'utf8'),'automatically allowed');
+  assert.deepEqual(approved,['write','read','write']);
+  await assert.rejects(toggle('auto-review',[{id:'unsafe',decision:'allow',action:'terminal',target:''}]),/approval_settings_invalid/);
+ }finally{await owner?.close();f.close();}
 });

@@ -73,6 +73,20 @@ test('staging omits dangling documentation links and leaves the source tree unto
   }finally{remove(dir);remove(outside);remove(stage);}
 });
 
+test('staging preserves the macOS packaging hook and its Swift source',()=>{
+  const dir=tree(),stage=mkdtempSync(join(tmpdir(),'kteam-pack-mac-'));
+  try{
+    mkdirSync(join(dir,'scripts'));
+    mkdirSync(join(dir,'desktop','mac-personal'),{recursive:true});
+    for(const rel of ['scripts/pack-mac-personal.mjs','desktop/mac-personal/bridge.swift','scripts/another-script.mjs'])
+      writeFileSync(join(dir,rel),rel);
+    pack.stagePackTree(dir,stage);
+    for(const rel of ['scripts/pack-mac-personal.mjs','desktop/mac-personal/bridge.swift'])
+      assert.equal(readFileSync(join(stage,rel),'utf8'),rel);
+    assert.equal(existsSync(join(stage,'scripts','another-script.mjs')),false);
+  }finally{remove(dir);remove(stage);}
+});
+
 test('a reachable documentation link stays in the plan, and an unknown dangling link fails closed',()=>{
   const dir=tree();
   try{

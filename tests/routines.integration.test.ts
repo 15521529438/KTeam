@@ -8,6 +8,7 @@ import {TeamStore} from '../src/service/team-store.js';
 import {TeamCoordinator} from '../src/service/coordination.js';
 import {TeamAutomation} from '../src/service/automation.js';
 import {Routines} from '../src/service/routines.js';
+import {AgentLinks} from '../src/service/agent-links.js';
 import {saveBotProfile} from '../src/service/bot-profile.js';
 import {KTeamError} from '../src/errors.js';
 import {ToolApprovals} from '../src/service/tool-approvals.js';
@@ -81,6 +82,60 @@ test('named routines persist definitions, deduplicate saves and due keys, and ne
   const reopened=new TeamStore(f.store.root);try{assert.equal(new Routines(f.upstream,reopened,()=>now).assertJob({...first,trigger:undefined}),undefined);assert.equal((await new Routines(f.upstream,reopened).list(f.member.roomId)).items[0]!.runs.length,2);}finally{reopened.close();}
  }finally{await f.end();}
 });
+test('a built-in model switch preserves routine schedules and runs queued work once with the new model',async()=>{
+ process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');
+ const f=await setup();let now=Date.now(),automation:TeamAutomation|undefined;
+ const identity=async(modelId:string)=>({model:modelId,fingerprint:modelId});
+ const coordinator=new TeamCoordinator(f.upstream,f.store,1,{catalog:models.catalog,identity});
+ const links=new AgentLinks(f.upstream,f.store,coordinator,()=>now,identity);
+ try{
+  const called:string[]=[];
+  automation=new TeamAutomation(f.upstream,f.store,1,async turn=>{
+   await turn.onRequest?.();called.push(turn.modelId);
+   return {text:'新模型已完成例行检查。',model:turn.modelId,fingerprint:turn.modelId,usage:{inputTokens:1,outputTokens:1}};
+  },coordinator,undefined,undefined,undefined,undefined,undefined,()=>now);
+  const request=input(f,now),routines=automation.routines;
+  const {routine}=await routines.save(request);
+  const paused=(await routines.save({...request,enabled:false,requestId:'manually-paused'})).routine;
+  now=routine.nextAt!+1;
+  await routines.wake();
+  const queued=f.store.jobs()[0],schedule=f.store.operation(routine.id);
+  await assert.rejects(links.useSystem({botId:request.botId,modelId:'next-model',expectedFingerprint:'wrong'}),/model_binding_changed/);
+  assert.equal(f.store.operation(routine.id).revision,schedule.revision);
+  await links.useSystem({botId:request.botId,modelId:'next-model',expectedFingerprint:'next-model'});
+  const switched=f.store.operation(routine.id);
+  assert.equal(switched.enabled,true);
+  assert.equal(switched.nextAt,schedule.nextAt);
+  assert.equal(switched.runCount,schedule.runCount);
+  assert.equal(f.store.operation(paused.id).reason,'user_paused');
+  await automation.tick();
+  assert.deepEqual(called,['next-model']);
+  const delivered=f.store.job(queued.id);
+  assert.equal(delivered.state,'delivered');
+  assert.match((await f.upstream.conversationMessage(request.roomId,delivered.results[0].messageId)).message.text,/新模型已完成/);
+
+  now=switched.nextAt+1;
+  const sourceGate='source-changing:'+request.botId;
+  f.store.setState(sourceGate,{instanceId:'model-switch-in-progress'});
+  await routines.wake();
+  assert.equal(f.store.operation(routine.id).nextAt,switched.nextAt);
+  assert.equal(f.store.operation(routine.id).enabled,true);
+  assert.equal(f.store.jobs().length,1);
+  await links.useSystem({botId:request.botId,modelId:'third-model',expectedFingerprint:'third-model'});
+  f.store.setState(sourceGate,null);
+  assert.throws(()=>routines.assertJob(delivered),/routine_scope_changed/);
+  await automation.tick();await automation.tick();
+  assert.deepEqual(called,['next-model','third-model']);
+  assert.equal(f.store.operation(routine.id).runCount,2);
+
+  now=f.store.operation(routine.id).nextAt+1;
+  f.store.switchSource(request.botId,null,'external');
+  await automation.tick();
+  assert.equal(f.store.operation(routine.id).reason,'routine_scope_changed');
+  assert.equal(f.store.operation(routine.id).enabled,false);
+  assert.deepEqual(called,['next-model','third-model']);
+ }finally{links.close();await automation?.close();await f.end();}
+});
 test('pause wins over an awaited due snapshot, and source read failures back off without advancing a successful cursor',async()=>{
  const f=await setup();let now=Date.now();const routines=new Routines(f.upstream,f.store,()=>now);
  try{const created=await routines.save(input(f,now)),before=f.store.operation(created.routine.id);now+=61000;
@@ -105,7 +160,7 @@ test('routines skip overlapping work, freeze uncertain results, require explicit
 test('a due routine uses the original AIMP queue and real file tool, delivers one answer, and rejects stale profiles',async()=>{
  process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');const f=await setup();let now=Date.now(),turns=0;let automation:TeamAutomation|undefined;
  try{const workspace=join(f.root,'materials');mkdirSync(workspace);writeFileSync(join(workspace,'weekly.md'),'合成周报材料：本周完成两项核对，剩余一项待确认。');await saveBotProfile(f.upstream,f.store,{botId:f.member.bot.id,expectedRevision:0,description:'核对周报',instructions:'使用真实材料',participation:'mentions',workspace,followup:false});
-  automation=new TeamAutomation(f.upstream,f.store,1,async turn=>{turns++;await turn.onRequest?.();assert.equal(JSON.parse(turn.prompt).routine.source,'用户在KTeam设置的例行任务');const tool=turn.tools!.find(tool=>tool.definition.name==='read');assert.ok(tool);const result=await tool.execute({file_path:join(workspace,'weekly.md')},{});assert.match(result,/合成周报材料/);return {text:'已核对周报材料：完成两项，剩余一项待确认。',model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};},f.coordinator,undefined,undefined,undefined,undefined,undefined,()=>now);
+  automation=new TeamAutomation(f.upstream,f.store,1,async turn=>{turns++;await turn.onRequest?.();const prompt=JSON.parse(turn.prompt);assert.equal(prompt.routine.source,'用户在KTeam设置的例行任务');assert.match(turn.system,/本轮由 KTeam 例行任务触发/);assert.equal(prompt.executionStatus.routines[0].name,'核对材料形成周报');assert.equal(prompt.executionStatus.routines[0].prompt,undefined);const tool=turn.tools!.find(tool=>tool.definition.name==='read');assert.ok(tool);const result=await tool.execute({file_path:join(workspace,'weekly.md')},{});assert.match(result,/合成周报材料/);return {text:'已核对周报材料：完成两项，剩余一项待确认。',model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};},f.coordinator,undefined,undefined,undefined,undefined,undefined,()=>now);
   await automation.routines.save({...input(f,now),schedule:{kind:'once',at:now+60000},maxRuns:1});now+=61000;await automation.tick();assert.equal(turns,1,JSON.stringify(f.store.jobs()));const job=f.store.jobs()[0];assert.equal(job.trigger,'routine');assert.equal(job.state,'delivered',JSON.stringify(job));assert.equal(job.toolTrace[0].name,'read');assert.ok(job.results[0].messageId);assert.match((await f.upstream.conversationMessage(f.member.roomId,job.results[0].messageId)).message.text,/完成两项/);await automation.tick();assert.equal(turns,1);
   await automation.routines.save(input(f,now,'profile-fence'));now+=61000;await automation.routines.wake();await saveBotProfile(f.upstream,f.store,{botId:f.member.bot.id,expectedRevision:1,description:'新职责',instructions:'不同范围',participation:'auto',workspace,followup:false});await automation.tick();assert.equal(turns,1);assert.equal(f.store.jobs()[0].reason,'routine_scope_changed');
  }finally{await automation?.close();await f.end();}

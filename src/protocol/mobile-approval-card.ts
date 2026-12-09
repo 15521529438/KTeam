@@ -8,7 +8,7 @@ export type MobileApprovalView = {
   parameters: string;
   directories: string[];
   expiresAt?: number;
-  decisions: Array<"deny" | "allow_once">;
+  decisions: Array<"deny" | "allow_once" | "allow_window">;
   hash: string;
 };
 
@@ -19,6 +19,7 @@ export function mobileApprovalCard(approval: {
   toolName?: unknown;
   reason?: unknown;
   highRisk?: unknown;
+  canAllowWindow?: unknown;
   riskTags?: unknown;
   inspectionRequired?: unknown;
   operationFacts?: unknown;
@@ -40,7 +41,7 @@ export function mobileApprovalCard(approval: {
   return {
     toolName: typeof approval.toolName === "string" && approval.toolName ? approval.toolName : "操作",
     reason: typeof approval.reason === "string" ? approval.reason : undefined,
-    risk: approval.highRisk === true ? "高风险，需要单独确认" : tags.length ? tags.join("、") : undefined,
+    risk: approval.canAllowWindow === true ? undefined : approval.highRisk === true ? "高风险，需要单独确认" : tags.length ? tags.join("、") : undefined,
     mixedInspection: approval.inspectionRequired === true,
     targets: facts.flatMap((fact) => {
       if (!fact || typeof fact !== "object") return [];
@@ -53,7 +54,7 @@ export function mobileApprovalCard(approval: {
     expiresAt: typeof approval.expiresAt === "number" && Number.isFinite(approval.expiresAt)
       ? approval.expiresAt
       : undefined,
-    decisions: ["deny", "allow_once"],
+    decisions: ["deny", approval.canAllowWindow === true ? "allow_window" : "allow_once"],
     hash: typeof approval.hash === "string" ? approval.hash : "",
   };
 }

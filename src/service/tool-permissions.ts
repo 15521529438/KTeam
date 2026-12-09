@@ -1,4 +1,5 @@
-import {computerUseTool} from './tool-approval-policy.js';
+import {computerUseTool,type ApplicationSigningIdentity} from './tool-approval-policy.js';
+import type {FileMutation,FileOperation} from './file-mutation-approval.js';
 import {toolDirectoryAccesses} from './tool-access.js';
 import {commandAccess,commandAccessCurrent,type CommandAccess} from './terminal-access.js';
 import {terminalRequiresConfirmation} from './terminal-permissions.js';
@@ -8,6 +9,8 @@ import {realpathSync} from 'node:fs';
 import {TeamStore} from './team-store.js';
 import {KTeamError,record,fields,text} from '../errors.js';
 export type PermissionScope={botId:string;cwd:string;bindingRevision?:number};
+type ApplicationGrant=ApplicationSigningIdentity&{id:string;kind:'application';botId:string;appName?:string;toolName:string;createdAt:string;revokedAt?:string};
+type FileGrant={id:string;kind:'file';botId:string;path:string;operation:FileOperation;parent:FileMutation['parent'];toolName:string;createdAt:string;revokedAt?:string};
 export function persistentToolEligible(core:any,name:string,input:Record<string,unknown>){return name!==computerUseTool&&!sensitiveFileInvocation(core,name,input,String(input.workdir??process.cwd()))&&!['export_redacted_evidence','backup_database','send_mail','send_connected_mail','install_skill','uninstall_skill'].includes(name)&&!core.isSensitiveToolInvocation(name,input)&&!(name==='bash'&&terminalRequiresConfirmation(core,String(input.command??'')));}
 /** Human grants only: creation is private to the live approval decision path. */
 export class ToolPermissions{
@@ -42,7 +45,56 @@ export class ToolPermissions{
  private commandKey(scope:PermissionScope,access:CommandAccess){return 'tool-command-permission:'+createHash('sha256').update(JSON.stringify([this.scope({...scope,cwd:realpathSync(scope.cwd)}),access.commandHash])).digest('hex');}
  rememberCommand(scope:PermissionScope,access:CommandAccess,display=''){if(!commandAccessCurrent(access))throw new KTeamError('tool_command_changed',409);const grant={id:randomUUID(),...this.scope(scope),kind:'command',toolName:'bash',access,display,createdAt:new Date().toISOString()};this.store.setState(this.commandKey(scope,access),grant);return grant;}
  findCommand(scope:PermissionScope,input:Record<string,unknown>,core:any){const access=commandAccess(core,String(input.command??''),scope.cwd);if(!access)return null;const grant=this.store.state<any>(this.commandKey(scope,access));return grant&&!grant.revokedAt&&JSON.stringify(grant.access)===JSON.stringify(access)&&commandAccessCurrent(grant.access)?grant:null;}
+ private applicationKey(botId:string,bundleId:string){return 'tool-application-permission:'+createHash('sha256').update(JSON.stringify([botId,bundleId])).digest('hex');}
+ findApplication(botId:string,bundleId:string){
+  const grant=this.store.state<ApplicationGrant>(this.applicationKey(botId,bundleId));
+  return grant&&!grant.revokedAt?grant:undefined;
+ }
+ rememberApplication(botId:string,identity:ApplicationSigningIdentity,appName?:string){
+  const old=this.findApplication(botId,identity.bundleId);
+  if(old?.signer===identity.signer)return old;
+  const grant:ApplicationGrant={id:randomUUID(),kind:'application',botId,appName,...identity,toolName:computerUseTool,createdAt:new Date().toISOString()};
+  this.store.setState(this.applicationKey(botId,identity.bundleId),grant);
+  return grant;
+ }
+ private fileKey(botId:string,operation:FileOperation,path:string){return 'tool-file-permission:'+createHash('sha256').update(JSON.stringify([botId,operation,path])).digest('hex');}
+ findFile(botId:string,file:FileMutation){
+  const grant=this.store.state<FileGrant>(this.fileKey(botId,file.operation,file.path));
+  return grant&&!grant.revokedAt&&grant.parent.path===file.parent.path&&
+   grant.parent.dev===file.parent.dev&&grant.parent.ino===file.parent.ino?grant:undefined;
+ }
+ rememberFile(botId:string,file:FileMutation){
+  const old=this.findFile(botId,file);
+  if(old)return old;
+  const {operation,path,parent}=file;
+  const grant:FileGrant={id:randomUUID(),botId,kind:'file',toolName:'files',operation,path,parent,createdAt:new Date().toISOString()};
+  this.store.setState(this.fileKey(botId,operation,path),grant);
+  return grant;
+ }
 
- list(){return [...this.store.stateEntries('tool-permission:'),...this.store.stateEntries('tool-directory-permission:'),...this.store.stateEntries('tool-command-permission:')].map(row=>row.value).filter(v=>v&&!v.revokedAt);}
- revoke(value:unknown){const input=record(value);fields(input,['id']);const id=text(input.id,'permission_id'),grant=this.list().find(v=>v.id===id);if(!grant)throw new KTeamError('tool_permission_changed',409);const scope={...grant,bindingRevision:grant.bindingRevision??undefined};this.store.transaction(()=>{this.store.setState(grant.kind==='directory'?this.directoryKey(scope,grant.directory):grant.kind==='command'?this.commandKey(scope,grant.access):this.key(scope,grant.toolName),{...grant,revokedAt:new Date().toISOString()});const epoch=grant.kind==='directory'?this.directoryEpoch(scope):this.epochKey(scope);this.store.setState(epoch,(this.store.state<number>(epoch)??0)+1);const actor=this.actorEpoch(scope);this.store.setState(actor,(this.store.state<number>(actor)??0)+1);});return {ok:true,permissions:this.list()};}
+ list(){return [...this.store.stateEntries('tool-permission:'),...this.store.stateEntries('tool-directory-permission:'),...this.store.stateEntries('tool-command-permission:'),...this.store.stateEntries('tool-application-permission:'),...this.store.stateEntries('tool-file-permission:')].map(row=>row.value).filter(v=>v&&!v.revokedAt);}
+ revoke(value:unknown){
+  const input=record(value);fields(input,['id']);const id=text(input.id,'permission_id');
+  const grant=this.list().find(v=>v.id===id);
+  if(!grant)throw new KTeamError('tool_permission_changed',409);
+  const scope={...grant,bindingRevision:grant.bindingRevision??undefined};
+  let key:string;
+  switch(grant.kind){
+   case 'application':key=this.applicationKey(scope.botId,grant.bundleId);break;
+   case 'file':key=this.fileKey(scope.botId,grant.operation,grant.path);break;
+   case 'directory':key=this.directoryKey(scope,grant.directory);break;
+   case 'command':key=this.commandKey(scope,grant.access);break;
+   default:key=this.key(scope,grant.toolName);
+  }
+  this.store.transaction(()=>{
+   this.store.setState(key,{...grant,revokedAt:new Date().toISOString()});
+   if(grant.kind!=='application'&&grant.kind!=='file'){
+    const epoch=grant.kind==='directory'?this.directoryEpoch(scope):this.epochKey(scope);
+    this.store.setState(epoch,(this.store.state<number>(epoch)??0)+1);
+   }
+   const actor=this.actorEpoch(scope);
+   this.store.setState(actor,(this.store.state<number>(actor)??0)+1);
+  });
+  return {ok:true,permissions:this.list()};
+ }
 }

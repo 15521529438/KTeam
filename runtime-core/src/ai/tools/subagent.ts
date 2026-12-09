@@ -68,7 +68,7 @@ export function createSubAgentTool(options: SubAgentToolOptions): Tool {
     permission: 'safe',
     definition: {
       name: 'subagent',
-      description: buildSubAgentDescription(options.agents),
+      description: buildSubAgentDescription(),
       inputSchema: {
         type: 'object',
         properties: {
@@ -96,7 +96,7 @@ export function createSubAgentTool(options: SubAgentToolOptions): Tool {
       // Build agent definition: either pre-defined or inline
       const agentDef = buildAgentDef(options.agents, invocation);
       if (!agentDef) {
-        return `Error: unknown agent "${invocation.agent}". Available: ${options.agents.map(a => a.name).join(', ')}`;
+        return 'Error: unknown agent template. Use search_agent_templates to find a valid name.';
       }
 
       // Validate: need at least prompt
@@ -177,14 +177,13 @@ function buildAgentDef(agents: CustomAgentDef[], invocation: SubAgentInvocation)
 /**
  * Build a description that tells the LLM about both pre-defined and inline agent modes.
  */
-function buildSubAgentDescription(agents: CustomAgentDef[]): string {
-  const preDefined = agents.map(a => a.name).join(', ');
+function buildSubAgentDescription(): string {
   return `Spawn a subagent to execute an independent task.
 
 Follow the CLI delegation policy when present: clear independent work can be delegated without the user naming an agent; simple or dependent work stays with the caller. Honor user opt-out and ask-first instructions, including background mode. Never spawn alongside an unanswered question about this delegation. Prefer spawn_agent when addressable parallel work or follow-up is needed.
 
 Two modes:
-1. Pre-defined agent: agent="${preDefined}", prompt="..."
+1. Pre-defined agent: use search_agent_templates to find the exact name, then pass it as agent with a prompt.
    Uses a pre-configured agent with its own system prompt and tool restrictions.
 
 2. Inline agent: description="...", prompt="...", tools=["read","grep",...]

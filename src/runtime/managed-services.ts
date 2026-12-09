@@ -1,13 +1,14 @@
 import {createServer,connect} from 'node:net';
 import {join,dirname,resolve,sep,isAbsolute} from 'node:path';
 import {existsSync,writeFileSync,openSync,closeSync,renameSync,unlinkSync,linkSync} from 'node:fs';
-import {randomBytes} from 'node:crypto';
+import {randomBytes,randomInt} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {ensurePrivateRoot,initConfig,privateRead,CLIENTS,loadConfig,upstreamOptions,readRawConfig,isLegacySharedConfig,type Config} from '../service/config.js';
 import {recordLegacySharedServicesDropped} from '../service/legacy-notice.js';
 import {Upstreams} from '../adapters/upstream.js';
 import {KTeamError} from '../errors.js';
 import {writeServiceEndpoints,portOf} from '../service/service-endpoints.js';
+import {managedServiceFetch} from '../service/windows-service-transport.js';
 export interface ServicePlan{version:1;broker:{cwd:string;env:Record<string,string>};kswarm:{cwd:string;env:Record<string,string>}}
 export const sharedAuthorityEnv='INTENT_BROKER_SHARED_ROOM_AUTHORITY_KEY';
 
@@ -62,7 +63,9 @@ ensurePrivateRoot(serviceRoot);const brokerRoot=join(serviceRoot,'broker'),kswar
  const brokerTokenFile=join(serviceRoot,'broker.token'),kswarmTokenFile=join(serviceRoot,'kswarm.token'),managedServiceConfig=join(serviceRoot,'config.json');let plan:ServicePlan;
  if(existsSync(managedServiceConfig)){plan=readServicePlan(managedServiceConfig);}else{
   if(existsSync(join(brokerRoot,'broker.sqlite')))throw new KTeamError('managed_services_history_unconfigured');
-  const brokerPort=await freePort();let kswarmPort=await freePort();while(kswarmPort===brokerPort)kswarmPort=await freePort();
+  // The pinned Windows services use distinct logical origins. Reserve no TCP listeners.
+  const localOriginPort=process.platform==='win32'?async()=>randomInt(49152,65536):freePort;
+  const brokerPort=await localOriginPort();let kswarmPort=await localOriginPort();while(kswarmPort===brokerPort)kswarmPort=await localOriginPort();
   const token=(path:string)=>{if(existsSync(path))return privateRead(path);const value=randomBytes(32).toString('base64url');writeFileSync(path,value,{mode:0o600,flag:'wx'});return value;};
   const brokerToken=token(brokerTokenFile),kswarmToken=token(kswarmTokenFile),brokerUrl='http://127.0.0.1:'+brokerPort;
   plan={version:1,broker:{cwd:brokerRoot,env:{PORT:String(brokerPort),INTENT_BROKER_DB:join(brokerRoot,'broker.sqlite'),INTENT_BROKER_SOCKET_PATH:join(brokerRoot,'broker.sock'),[sharedAuthorityEnv]:randomBytes(32).toString('hex'),INTENT_BROKER_DESKTOP_TOKEN:brokerToken,INTENT_BROKER_KSWARM_TOKEN:kswarmToken,INTENT_BROKER_AIMP_ENABLED:'1',ENABLE_HUMAN_ESCALATION:'0'}},kswarm:{cwd:kswarmRoot,env:{KSWARM_PORT:String(kswarmPort),KSWARM_DATA_ROOT:kswarmRoot,BROKER_URL:brokerUrl,KSWARM_DESKTOP_MUTATION_TOKEN:kswarmToken,KSWARM_RUNTIME_TOKEN:kswarmToken,INTENT_BROKER_KSWARM_TOKEN:kswarmToken,ENABLE_HUMAN_ESCALATION:'0'}}};
@@ -95,7 +98,7 @@ function archiveLegacySharedConfig(root:string,serviceRoot:string){
  process.emitWarning('KTeam moved a 0.2 shared-service config to '+target+' and is creating its own services.',{code:'KTEAM_LEGACY_SHARED_CONFIG_ARCHIVED'});
 }
 /** Publish the ports KTeam's own services use to KTeam's discovery file for the CLI and clients. */
-function recordEndpoints(root:string,config:Config){writeServiceEndpoints(root,{broker:portOf(config.brokerUrl),kswarm:portOf(config.kswarmUrl)});}
+function recordEndpoints(root:string,config:Config){if(process.platform!=='win32')writeServiceEndpoints(root,{broker:portOf(config.brokerUrl),kswarm:portOf(config.kswarmUrl)});}
 export function readServicePlan(path:string):ServicePlan{const plan=JSON.parse(privateRead(path));if(plan?.version!==1||!plan.broker||!plan.kswarm)throw new KTeamError('managed_services_config_invalid');for(const part of [plan.broker,plan.kswarm])if(typeof part.cwd!=='string'||!isAbsolute(part.cwd)||!part.env||Object.values(part.env).some(v=>typeof v!=='string'))throw new KTeamError('managed_services_config_invalid');return plan;}
 export async function portOccupied(url:string){const address=new URL(url);return new Promise<boolean>(accept=>{const socket=connect({host:address.hostname,port:Number(address.port)});socket.setTimeout(700);socket.once('connect',()=>{socket.destroy();accept(true);});socket.once('error',()=>accept(false));socket.once('timeout',()=>{socket.destroy();accept(true);});});}
 export async function ensureManagedServices(config:Config,options:ConstructorParameters<typeof Upstreams>[0],root:string){
@@ -115,11 +118,12 @@ export async function ownServicesReady(options:ConstructorParameters<typeof Upst
 }
 async function kswarmAcceptsToken(options:ConstructorParameters<typeof Upstreams>[0]):Promise<boolean|undefined>{
  if(!options.kswarmToken)return false;
- try{const response=await fetch(new URL('/projects/kteam-owner-check/activity-identity',options.kswarmUrl),{redirect:'error',signal:AbortSignal.timeout(3000),headers:{'x-kswarm-mutation-token':options.kswarmToken}});await response.body?.cancel();return response.status!==401&&response.status!==403;}catch{return undefined;}
+ try{const response=await managedServiceFetch(options,'kswarm','/projects/kteam-owner-check/activity-identity',{redirect:'error',signal:AbortSignal.timeout(3000),headers:{'x-kswarm-mutation-token':options.kswarmToken}});await response.body?.cancel();return response.status!==401&&response.status!==403;}catch{return undefined;}
 }
 async function foreignServiceOnPort(options:ConstructorParameters<typeof Upstreams>[0]){
- for(const [url,header,token,route] of [[options.brokerUrl,'x-intent-broker-room-token',options.brokerToken,'/rooms/workspace-protocol'],[options.kswarmUrl,'x-kswarm-mutation-token',options.kswarmToken,'/projects/kteam-owner-check/activity-identity']] as [string,string,string|undefined,string][]){
-  try{const response=await fetch(new URL(route,url),{redirect:'error',signal:AbortSignal.timeout(3000),headers:token?{[header]:token}:{}});await response.body?.cancel();if(response.status===401||response.status===403)return true;}catch{}
+ if(options.windowsServiceFile)return false;
+ for(const [service,header,token,route] of [['broker','x-intent-broker-room-token',options.brokerToken,'/rooms/workspace-protocol'],['kswarm','x-kswarm-mutation-token',options.kswarmToken,'/projects/kteam-owner-check/activity-identity']] as const){
+  try{const response=await managedServiceFetch(options,service,route,{redirect:'error',signal:AbortSignal.timeout(3000),headers:token?{[header]:token}:{}});await response.body?.cancel();if(response.status===401||response.status===403)return true;}catch{}
  }
  return false;
 }

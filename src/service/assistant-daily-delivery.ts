@@ -1,18 +1,18 @@
 import {createHash} from 'node:crypto';
 import type {Upstreams} from '../adapters/upstream.js';
 import {KTeamError} from '../errors.js';
-import {dailySlotLabels,dailyEnterpriseLabels,isDailyCalendar,isDailyDirectChats,isDailyMessage,type DailyMessageAttention,type DailyItem,type DailyCoverage,type DailySlot} from '../protocol/assistant-daily-types.js';
+import {dailySlotLabels,dailyCoverageState,dailyEnterpriseLabels,dailyFollowUpStatus,isDailyCalendar,isDailyDirectChats,isDailyMessage,yzjCalendarCoverageGap,type DailyMessageAttention,type DailyItem,type DailyCoverage,type DailySlot} from '../protocol/assistant-daily-types.js';
 import type {AssistantDailyCard,DailyBriefSurface} from '../protocol/assistant-daily-card.js';
 import type {RenderUISection} from '../../runtime-core/src/a2ui/protocol.js';
 import {agentAddress,LOCAL_HUMAN} from './collaboration.js';
 import type {TeamCoordinator} from './coordination.js';
-import type {CalendarContext} from './assistant-calendar-context.js';
+import {invitationCalendar,invitationCalendarPending,invitationDateQuestion,type CalendarContext} from './assistant-calendar-context.js';
 import {transcriptExcerpt} from './assistant-message-attention.js';
 import {findOwnerMessage} from './room-reads.js';
 import type {TeamStore} from './team-store.js';
 import {dailyAttentionId,rememberAssistantDailyCard} from './assistant-daily-card-receipts.js';
 import {compileDailyCardSurface} from './assistant-daily-card-layout.js';
-import {invitationCalendarPending,invitationCardContent} from './assistant-invitation-card.js';
+import {invitationCardContent} from './assistant-invitation-card.js';
 
 const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
 
@@ -22,32 +22,47 @@ const attentionLabels:Record<DailyMessageAttention['kind'],{label:string;priorit
  deadline:{label:'截止或到期',priority:1},
  decision:{label:'需要确认',priority:2},
  reply:{label:'待回复',priority:3},
+ 'follow-up':{label:'我催办',priority:4},
 };
 const plain=(text:string)=>text.replace(/[<&>]/g,value=>({'<':'＜','>':'＞','&':'＆'})[value]!).replace(/[\x5c`*_{}\[\]()#!|~]/g,value=>'\\'+value);
+function attentionLabel(item:DailyItem){
+ const attention=item.messageAttention!;
+ if(attention.kind==='follow-up')return '我催办 · '+dailyFollowUpStatus(attention);
+ const label=attentionLabels[attention.kind].label;
+ return isDailyDirectChats(item.source)?'对方找我 · '+label:label;
+}
 function sortMessageAttention(a:DailyItem,b:DailyItem){
  return Number(isDailyDirectChats(b.source))-Number(isDailyDirectChats(a.source))||
   attentionLabels[a.messageAttention!.kind].priority-attentionLabels[b.messageAttention!.kind].priority||
-  b.messageAttention!.at-a.messageAttention!.at;
+  (b.messageAttention!.response?.at??b.messageAttention!.at)-(a.messageAttention!.response?.at??a.messageAttention!.at);
+}
+function messageCalendarContext(item:DailyItem,timeZone:string,evidence?:string|CalendarContext){
+ return item.messageAttention?.kind==='invitation'&&typeof evidence!=='object'
+  ? invitationCalendar(item.messageAttention,timeZone):evidence;
 }
 function describeAttention(item:DailyItem,time:Intl.DateTimeFormat,evidence?:string|CalendarContext,escape=plain){
  const attention=item.messageAttention!;
  const provider=item.source.provider?dailyEnterpriseLabels[item.source.provider]:'云之家';
  const source=provider+(isDailyDirectChats(item.source)?'单聊':'')+' · '+time.format(attention.at);
- const context=attentionLabels[attention.kind].label+' · '+escape(attention.group);
+ const label=attentionLabel(item);
+ const context=label+' · '+escape(attention.group);
  const ask=attention.text.match(/(?:请(?:你|您)?|麻烦(?:你|您)?|等你)([^。！？\n]{2,100})/)?.[1]?.trim();
  const ack=/请(?:你|您|大家)?(?:在群里)?回复[「“”'"]?收到|请确认收到/.test(attention.text);
  const meeting=typeof evidence==='object'?evidence:undefined;
- const followUp=attention.kind==='schedule'
+ const followUp=attention.kind==='follow-up'
+  ? attention.response?.text?[(attention.response.inferred?'同一单聊后续':'对方回复')+' '+time.format(attention.response.at)+'「'+attention.response.text+'」']:[]
+  : attention.kind==='schedule'
   ? [typeof evidence==='string'?evidence:'请核对原会话通知中的新安排。']
   : attention.kind==='invitation'
-   ? [meeting?.observation??invitationCalendarPending, '可选回复  '+(meeting?.choices??['收到议程','我核对安排后再确认']).join(' / ')]
+   ? [meeting?.observation??invitationDateQuestion,...(meeting?.date
+     ? ['可选回复  '+(meeting.choices??['收到议程','我核对安排后再确认']).join(' / ')]:[])]
   : attention.kind==='decision'||attention.kind==='reply'
    ? [...(ask?['对方请你'+ask.replace(/[，、；：;]+$/,'')+'。']:[]),
      ack?'回复草稿「收到，谢谢通知。」':attention.kind==='decision'
       ?'可选回复  我核对后再确认 / 请先把相关材料发我'
       :'可引用这条提醒，补上你的回复口径。']
    : [];
- return {context,source,text:escape(attention.text),followUp:followUp.map(escape)};
+ return {context,label,source,text:escape(attention.text),followUp:followUp.map(escape)};
 }
 const dateAndTime=(timeZone:string)=>new Intl.DateTimeFormat('zh-CN',{timeZone,month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
 const itemLabels={mail:'待阅邮件','yzj-doc':'知识库更新',news:'公开资讯'};
@@ -59,7 +74,8 @@ function coverageLabel(source:DailyCoverage['source']){
 }
 
 export function dailyMessageNoticeItems(items:DailyItem[]){
- return items.filter(item=>item.messageAttention).sort(sortMessageAttention);
+ return items.filter(item=>item.messageAttention&&(item.messageAttention.kind!=='follow-up'||
+  item.messageAttention.response&&!item.messageAttention.response.inferred)).sort(sortMessageAttention);
 }
 
 export function dailyMessageNotice(items:DailyItem[],timeZone:string,calendarEvidence:ReadonlyMap<string,string|CalendarContext>=new Map()){
@@ -67,7 +83,7 @@ export function dailyMessageNotice(items:DailyItem[],timeZone:string,calendarEvi
  if(!actionable.length)return undefined;
  const time=dateAndTime(timeZone);
  const entries=actionable.slice(0,3).map(item=>{
-  const {context,source,text,followUp}=describeAttention(item,time,calendarEvidence.get(item.id));
+  const {context,source,text,followUp}=describeAttention(item,time,messageCalendarContext(item,timeZone,calendarEvidence.get(item.id)));
   return ['**'+context+'**',source,'消息要点「'+text+'」',...followUp].join('\n\n');
  });
  return ['**消息里需要关注的事项**',...entries,
@@ -79,7 +95,20 @@ export function dailyBriefItems(items:DailyItem[],at:number,redact:(text:string)
   transcriptExcerpt(item.messageAttention.text,redact,180)).sort(sortMessageAttention);
  const others=items.filter(item=>!isDailyMessage(item.source)&&(!isDailyCalendar(item.source)||(item.deadline??0)>=at)&&
   item.title!=='无主题'&&transcriptExcerpt(item.title,redact,90));
+ const firstFollowUp=actionable.findIndex(item=>item.messageAttention?.kind==='follow-up');
+ if(firstFollowUp>1){
+  const [followUp]=actionable.splice(firstFollowUp,1);
+  actionable.splice(1,0,followUp!);
+ }
  return [...actionable,...others];
+}
+
+function redactedAttention(attention:DailyMessageAttention,redact:(text:string)=>string):DailyMessageAttention|undefined {
+ const text=transcriptExcerpt(attention.text,redact,180);
+ if(!text)return undefined;
+ const group=transcriptExcerpt(attention.group,redact,70)??'原会话';
+ const response=attention.response?{...attention.response,text:transcriptExcerpt(attention.response.text,redact,120)}:undefined;
+ return {...attention,text,group,response};
 }
 
 /** Only include bounded excerpts from sources confirmed for the assistant's private chat. */
@@ -88,12 +117,11 @@ export function dailyBriefMessage(day:string,slot:DailySlot,items:DailyItem[],ti
  const times=dateAndTime(timeZone);
  const entries=items.map(item=>{
   if(item.messageAttention){
-   const preview=transcriptExcerpt(item.messageAttention.text,redact,180);
-   if(!preview)return;
-   const group=transcriptExcerpt(item.messageAttention.group,redact,70)??'原会话';
-   const safe={...item,messageAttention:{...item.messageAttention,text:preview,group}};
-   const {context,source,text,followUp}=describeAttention(safe,times,calendarEvidence.get(item.id));
-   const next=followUp.filter(value=>/^(?:回复草稿|已核对|已查看|日历暂未|会议时间|会议的|可选回复)/.test(value));
+   const attention=redactedAttention(item.messageAttention,redact);
+   if(!attention)return;
+   const safe={...item,messageAttention:attention};
+   const {context,source,text,followUp}=describeAttention(safe,times,messageCalendarContext(safe,timeZone,calendarEvidence.get(item.id)));
+   const next=followUp.filter(value=>/^(?:同一单聊后续|对方回复|回复草稿|已核对|已查看|日历暂未|会议时间|会议的|可选回复|请确认会议日期)/.test(value));
    return '- **'+context+'**（'+source+'）'+text+(next.length?' '+next.join(' '):'');
   }
   const title=transcriptExcerpt(item.title,redact,90);
@@ -119,6 +147,7 @@ export function dailyBriefCard(input:{
  const scheduleGroups=new Set<string>();
  const invitationDrafts=new Set<string>();
  let hasInvitation=false;
+ let confirmMeetingDate=false;
  const calendarRows=items.filter(item=>isDailyCalendar(item.source)&&Number.isFinite(item.deadline))
   .sort((a,b)=>a.deadline!-b.deadline!).flatMap(item=>{
    const title=transcriptExcerpt(item.title,redact,90);
@@ -132,12 +161,13 @@ export function dailyBriefCard(input:{
  if(calendarRows.length)sections.push({kind:'heading',text:'日程安排',level:3},{kind:'table',columns:['时间','事项'],rows:calendarRows});
  for(const item of items.filter(item=>!isDailyCalendar(item.source))){
   if(item.messageAttention){
-   const snippet=transcriptExcerpt(item.messageAttention.text,redact,180);
-   if(!snippet)continue;
-   const safeGroup=transcriptExcerpt(item.messageAttention.group,redact,70);
-   const group=safeGroup??'原会话';
-   const attention=describeAttention({...item,messageAttention:{...item.messageAttention,text:snippet,group}},times,evidence.get(item.id),value=>value);
-   brief.attention.push({id:dailyAttentionId(item),label:attentionLabels[item.messageAttention.kind].label,title:group,
+   const redacted=redactedAttention(item.messageAttention,redact);
+   if(!redacted)continue;
+   const {text:snippet,group}=redacted;
+   const safeGroup=group!=='原会话';
+   const safe={...item,messageAttention:redacted};
+   const attention=describeAttention(safe,times,evidence.get(item.id),value=>value);
+   brief.attention.push({id:dailyAttentionId(item),label:attention.label,title:group,
     detail:attention.source+' · '+snippet,next:attention.followUp.map(value=>redact(value).slice(0,240)),
     urgent:item.urgent,state:{handled:false,revision:0}});
    if(item.messageAttention.kind==='schedule'){
@@ -156,13 +186,14 @@ export function dailyBriefCard(input:{
      {kind:'metric',label:isDailyDirectChats(item.source)?'单聊消息状态':'群消息状态',value:status,change:calendar?'已有核对记录':'日历尚未核对'},
      {kind:'text',content:source+'「'+snippet+'」'});
     if(calendar)sections.push({kind:'text',content:calendar});
-    if(safeGroup)scheduleGroups.add(safeGroup);
+    if(safeGroup)scheduleGroups.add(group);
     continue;
    }
-   const row=attention;
-   if(item.messageAttention.kind==='invitation'){
-    const invitation=invitationCardContent({group,text:snippet,source:singleKind==='invitation'?row.source:undefined,
-     observation:transcriptExcerpt(row.followUp[0],redact,180)??invitationCalendarPending,at:item.messageAttention.at,timeZone});
+   const calendar=messageCalendarContext(safe,timeZone,evidence.get(item.id));
+   const row=describeAttention(safe,times,calendar,text=>text);
+   if(item.messageAttention.kind==='invitation'&&typeof calendar==='object'){    const invitation=invitationCardContent({group,text:snippet,source:singleKind==='invitation'?row.source:undefined,
+     calendar:{date:calendar.date,observation:transcriptExcerpt(calendar.observation,redact,180)??(calendar.date?invitationCalendarPending:invitationDateQuestion)}});
+    if(singleKind==='invitation'&&!calendar.date)confirmMeetingDate=true;
     if(singleKind==='invitation')sections[0]={kind:'heading',text:invitation.title,level:2};
     else sections.push({kind:'heading',text:'会议邀请 · '+invitation.title,level:3});
     sections.push(...invitation.sections);
@@ -183,8 +214,10 @@ export function dailyBriefCard(input:{
  }
  if(sections.length===1)return;
  const gaps=coverage.flatMap(row=>{
-  const label=coverageLabel(row.source);
-  return row.state==='ok'||!label?[]:[label+(row.state==='partial'?'未查全':'暂不可用')];
+  const label=coverageLabel(row.source),state=dailyCoverageState(row);
+  if(state==='ok'||!label)return [];
+  if(state==='unavailable')return [label+'暂不可用'];
+  return [label+'未查全'+(row.source.kind==='yzj-calendar'?'（'+yzjCalendarCoverageGap+'）':'')];
  });
  brief.coverage=[...new Set(gaps)].slice(0,4);
  if(brief.coverage.length)sections.push({kind:'divider'},{kind:'text',content:brief.coverage.join(' · ')});
@@ -193,14 +226,22 @@ export function dailyBriefCard(input:{
   const kind=singleKind==='schedule'?'schedule-change':singleKind==='invitation'?'meeting-invitation':undefined;
   const subjects=[...scheduleGroups].map(group=>'「'+group+'」').join('、');
   const calendarCheckDraft=[...invitationDrafts,...(subjects?['请核对日历里是否仍有 '+subjects+' 对应的安排。如仍保留，请列出时间范围和来源供我确认。']:[])].join('\n');
-  return {...card,brief,...(kind?{kind}:{}),...(hasInvitation?{showOriginal:true}:{}),...(calendarCheckDraft?{calendarCheckDraft}:{})};
+  return {...card,brief,...(kind?{kind}:{}),...(hasInvitation?{showOriginal:true}:{}),
+   ...(calendarCheckDraft?{calendarCheckDraft,...(confirmMeetingDate?{confirmMeetingDate:true}:{})}:{})};
  }catch{
   // The original Markdown remains available even if the card fails validation.
   return undefined;
  }
 }
 
-export type BriefDelivery={kind?:'message-notice'|'connector-notice';id:string;roomId:string;body:string;card?:AssistantDailyCard;deadline:number;guard:()=>Promise<void>};
+export function dailyMeetingReminder(item:DailyItem,start:number,end:number,timeZone:string,redact:(text:string)=>string){
+ const title=transcriptExcerpt(item.title,redact,90);
+ if(!title)return;
+ const times=new Intl.DateTimeFormat('zh-CN',{timeZone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+ return '**会议即将开始**\n\n'+times.formatRange(start,end)+' · '+plain(title);
+}
+
+export type BriefDelivery={kind?:'message-notice'|'connector-notice'|'meeting-reminder'|'watch-notice';id:string;roomId:string;body:string;card?:AssistantDailyCard;deadline:number;guard:()=>Promise<void>};
 
 /** Publish with the same host-owned admission as other assistant chat replies. */
 export function dailyBriefPublisher(upstream:Upstreams,store:TeamStore,coordinator:TeamCoordinator,assistant:()=>{roomId:string;botId:string}|undefined,hostFence:number){
@@ -220,7 +261,7 @@ export function dailyBriefPublisher(upstream:Upstreams,store:TeamStore,coordinat
   await current();
   const eventId=(kind:string)=>'msg_'+hash(id+':'+kind).slice(0,32);
   const threadId='assistant-daily-'+hash(id).slice(0,24);
-  const topic=kind==='connector-notice'?'连接提醒':kind==='message-notice'?'新消息提醒':'简报';
+  const topic=kind==='watch-notice'?'跟进提醒':kind==='connector-notice'?'连接提醒':kind==='message-notice'?'新消息提醒':kind==='meeting-reminder'?'会前提醒':'简报';
   const description='在小 K 私聊中投递'+topic;
   const expires=new Date(Math.min(deadline,Date.now()+300000)).toISOString();
   let task=(await upstream.aimp(roomId,'event',{id:eventId('request'),roomId,threadId,act:'request',body:description,

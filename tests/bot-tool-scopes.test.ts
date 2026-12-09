@@ -50,3 +50,66 @@ test('inherited file scopes span drives while none and selected modes retain str
   if(process.platform==='win32')for(const path of ['C:\\ordinary.txt','D:\\ordinary.txt','Z:\\ordinary.txt','\\\\fixture-server\\share\\ordinary.txt'])assert.equal(inherited.sandbox.checkPath(path).allowed,true,path);
  }finally{f.close();}
 });
+
+test('a large Agent and MCP catalog stays out of model requests until a specific tool is selected',async()=>{
+ const f=await fixture();let owner:any;
+ try{
+  const agents=join(f.cwd,'.kteam','agents');mkdirSync(agents,{recursive:true});
+  for(let index=0;index<120;index++){
+   writeFileSync(join(agents,'fixture_template_'+index+'.md'),
+    '---\ndescription: Template description '+index+'\n---\nPRIVATE_TEMPLATE_INSTRUCTIONS fixture '+index);
+  }
+  const sentinel=resolve('tests/fixtures/harness-mcp-sentinel.mjs');
+  writeFileSync(join(f.config,'settings.json'),JSON.stringify({mcpServers:{
+   available:{type:'stdio',command:process.execPath,args:[sentinel,join(f.root,'available.pid'),'120']},
+   excluded:{type:'stdio',command:process.execPath,args:[sentinel,join(f.root,'excluded.pid')]},
+  }}));
+  const selected='mcp__available__bulk_119';
+  const calls=[
+   {name:'tool_search',input:{query:'bulk fixture'}},
+   {name:'tool_search',input:{query:'select:'+selected}},
+   {name:selected,input:{probe:'actual invocation'}},
+  ];
+  const requests:{names:string[];bytes:number;serialized:string}[]=[];
+  const adapter={getModelName:()=>'fixture',getModelPolicy:()=>({contextLimit:100000}),
+   async*stream(messages:any[],tools:any[],systemPrompt:string){
+    const serialized=JSON.stringify({tools,systemPrompt});
+    const index=requests.length;
+    requests.push({names:tools.map(tool=>tool.name),bytes:Buffer.byteLength(serialized),serialized});
+    if(calls[index])yield {type:'tool_use',id:'catalog-call-'+index,...calls[index]};
+    else yield {type:'text',delta:JSON.stringify(messages).includes('MCP_REAL_PROCESS_92')?'Verified real MCP result.':'Missing MCP result.'};
+    yield {type:'done'};
+   }};
+  owner=await f.open({...defaultToolScope(),mcp:{mode:'selected',servers:['available']}},{adapter});
+  const entries=JSON.parse(await owner.registry.executeTool('search_agent_templates',{query:'description 119'}));
+  assert.deepEqual(entries.agents,[{name:'fixture_template_119',description:'Template description 119'}]);
+  const first=JSON.parse(await owner.registry.executeTool('search_agent_templates',{query:'fixture_template_'}));
+  const second=JSON.parse(await owner.registry.executeTool('search_agent_templates',{query:'fixture_template_',offset:first.nextOffset}));
+  assert.equal(first.total,120);assert.equal(first.agents.length,8);assert.equal(second.agents.length,8);
+  assert.ok(!second.agents.some((entry:any)=>first.agents.some((prior:any)=>entry.name===prior.name)));
+  assert.doesNotMatch(JSON.stringify(entries),/PRIVATE_TEMPLATE_INSTRUCTIONS/);
+  const catalog=JSON.parse(await owner.registry.executeTool('tool_search',{query:'bulk fixture'}));
+  assert.equal(catalog.total,120);assert.equal(catalog.tools.length,8);assert.equal(catalog.nextOffset,8);
+  assert.doesNotMatch(JSON.stringify(catalog),/inputSchema|Complete schema fixture/);
+  assert.equal(JSON.parse(await owner.registry.executeTool('tool_search',{query:'select:mcp__excluded__proof'})).total,0);
+  assert.equal(existsSync(join(f.root,'excluded.pid')),false);
+  const runtime=new f.core.AgentRuntime({adapter,registry:owner.registry,session:owner.session,
+   controller:new f.core.AgentRunController(),systemPrompt:owner.system,maxIterations:5});
+  const events:any[]=[];
+  await owner.runOwned(()=>runtime.run('Use the selected fixture tool.',(event:any)=>events.push(event)));
+  assert.equal(requests.length,4,JSON.stringify(events.filter(event=>event.type==='run_failed')));
+  assert.ok(requests[0]!.names.includes('search_agent_templates'));
+  assert.ok(!requests[0]!.names.some(name=>name.startsWith('mcp__')));
+  assert.ok(!requests[1]!.names.some(name=>name.startsWith('mcp__')));
+  assert.deepEqual(requests[2]!.names.filter(name=>name.startsWith('mcp__')),[selected]);
+  assert.match(requests[2]!.serialized,/Complete schema fixture 119/);
+  assert.doesNotMatch(requests[0]!.serialized,/fixture_template_\d+|PRIVATE_TEMPLATE_INSTRUCTIONS|Complete schema fixture/);
+  const unfiltered=Buffer.byteLength(JSON.stringify(owner.registry.getToolDefinitions()));
+  const firstRequest=requests[0]!.bytes;
+  assert.ok(unfiltered-firstRequest>40000,JSON.stringify({unfiltered,firstRequest}));
+  for(let index=0;index<10;index++)await owner.registry.executeTool('tool_search',{query:'select:mcp__available__bulk_'+index});
+  assert.deepEqual(owner.registry.getModelToolDefinitions().filter((tool:any)=>tool.name.startsWith('mcp__'))
+   .map((tool:any)=>tool.name),Array.from({length:8},(_,index)=>'mcp__available__bulk_'+(index+2)));
+  assert.ok(events.some(event=>event.type==='assistant_text'&&event.delta.includes('Verified real MCP result')));
+ }finally{await owner?.close();f.close();}
+});

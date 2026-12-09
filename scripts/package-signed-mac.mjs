@@ -15,7 +15,7 @@ export async function withSigningTimestampRetry(run,{wait=delay,report=()=>{}}={
  throw Error('signing_retry_state_invalid');
 }
 function packageMac(projectRoot){return new Promise((resolveRun,reject)=>{
- const args=[join(projectRoot,'node_modules/electron-builder/out/cli/cli.js'),'--projectDir',projectRoot,'--config','electron-builder.yml','--mac','dir','--arm64','--publish','never','-c.mac.forceCodeSigning=true','-c.mac.notarize=false','-c.mac.entitlements='+join(projectRoot,'desktop/assets/entitlements.mac.plist'),'-c.mac.entitlementsInherit='+join(projectRoot,'desktop/assets/entitlements.mac.inherit.plist')];
+ const args=[join(projectRoot,'node_modules/electron-builder/out/cli/cli.js'),'--projectDir',projectRoot,'--config',join(projectRoot,'electron-builder.yml'),'--mac','dir','--arm64','--publish','never','-c.mac.forceCodeSigning=true','-c.mac.notarize=false','-c.mac.entitlements='+join(projectRoot,'desktop/assets/entitlements.mac.plist'),'-c.mac.entitlementsInherit='+join(projectRoot,'desktop/assets/entitlements.mac.inherit.plist'),'-c.afterPack='+join(projectRoot,'scripts/pack-mac-personal.mjs')];
  const child=spawn(process.execPath,args,{stdio:['ignore','pipe','pipe']});let output='';
  const append=(target,data)=>{target.write(data);output=(output+data.toString()).slice(-2*1024*1024);};child.stdout.on('data',data=>append(process.stdout,data));child.stderr.on('data',data=>append(process.stderr,data));child.once('error',reject);child.once('close',(status,signal)=>resolveRun({status,signal,output}));
 });}

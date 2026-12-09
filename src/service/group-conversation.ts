@@ -70,7 +70,7 @@ export const GROUP_CONVERSATION_INSTRUCTIONS='你是群聊参与和分工调度�
 export function queueGroupDiscussion(store:any,job:any,plan:GroupConversationPlan){
  const responseId=(botId:string)=>'job-group-response:'+createHash('sha256').update(JSON.stringify([job.id,botId])).digest('hex');
  store.transaction(()=>{
-  for(const botId of plan.members){const id=responseId(botId),mode=plan.mode==='research'&&store.binding(botId)?.kind!=='xiaok-hosted'?'discussion':plan.mode;store.enqueueFollowup({id,dependsOnJobIds:(plan.dependencies?.[botId]??[]).map(responseId),roomId:job.roomId,originId:job.originId,trigger:'group-response',groupResponse:{sourceJobId:job.id,botId,mode,plannedStages:plan.stages,...(job.routingRepair?.fallback==='discussion'?{planningBlocked:true}:{})}});}
+  for(const botId of plan.members){const id=responseId(botId),mode=plan.mode==='research'&&store.binding(botId)?.kind!=='xiaok-hosted'?'discussion':plan.mode;store.enqueueFollowup({id,dependsOnJobIds:(plan.dependencies?.[botId]??[]).map(responseId),roomId:job.roomId,originId:job.originId,trigger:'group-response',groupResponse:{sourceJobId:job.id,botId,mode,plannedStages:plan.stages,...(job.routingRepair?.fallback==='discussion'?{planningBlocked:true}:{}),...(job.researchAgreement?{researchAgreement:job.researchAgreement}:{}),...(job.groupInput?.reason==='routing_timeout'?{routingTimeoutFollowup:true}:{})}});}
   job.groupPlan={...plan,discussionQueued:true};
   job.routing={...job.routing,members:plan.members,mode:plan.mode};
   if(job.routingRepair?.fallback==='discussion'){
@@ -122,6 +122,40 @@ export function reviewUnansweredGroupTurns(store:any,now=Date.now()){
   if(job.groupPlan.members.length){const replies=store.jobs(job.roomId).filter((row:any)=>row.groupResponse?.sourceJobId===job.id);if(!replies.some((row:any)=>row.reason==='iteration_budget_exhausted')||replies.some((row:any)=>row.state==='delivered'||!['blocked','noop'].includes(row.state)))continue;}
   const id='job-group-engagement:'+createHash('sha256').update(job.id).digest('hex');if(store.job(id))continue;
   store.enqueueFollowup({id,roomId:job.roomId,originId:job.originId,trigger:'group-discussion',groupInput:{sourceJobId:job.id,handlingId:id,reason:'unanswered_feedback'}});
+ }
+}
+
+export function routingAcknowledgementDelivered(source:any,jobs:any[]){
+ if(source?.state!=='blocked'||source.failure?.phase!=='routing')return false;
+ return jobs.some(reply=>{
+  const response=reply.groupResponse;
+  if(reply.roomId!==source.roomId||reply.originId!==source.originId||reply.state!=='delivered'||
+     !response?.researchAgreement||!response.routingTimeoutFollowup||!reply.results?.some((result:any)=>
+     result.botId===response.botId&&typeof result.messageId==='string'&&typeof result.taskRef==='string'))return false;
+  return jobs.some(followup=>followup.id===response.sourceJobId&&followup.roomId===source.roomId&&
+   followup.originId===source.originId&&followup.groupInput?.reason==='routing_timeout'&&followup.groupInput.sourceJobId===source.id);
+ });
+}
+
+/** Recover a known, tool-free root routing timeout with a single scoped discussion. */
+export function reviewTimedOutGroupRouting(store:any,now=Date.now()){
+ const latest=new Set<string>();
+ for(const source of store.jobs()){
+  if(source.trigger||latest.has(source.roomId))continue;
+  latest.add(source.roomId);
+  const team=store.settings(source.roomId),failure=executionFailure(source),at=Date.parse(source.createdAt);
+  if(team?.kind!=='group'||team.mode!=='auto'||team.paused||team.quiet||
+     store.state('team-role-policy:'+source.roomId)?.status!=='ready'||
+     source.reason==='staged_routing_not_started'||!source.groupPlanPending||source.state!=='blocked'||failure?.phase!=='routing'||
+     !['execution_timeout','model_request_timeout'].includes(failure.code)||failure.evidence!=='captured'||
+     source.stopResultUnknown||source.task||source.harness||source.executionScope||source.results?.length||
+     source.answerDraft||source.partialText||source.toolTrace?.length||
+     !Number.isFinite(at)||now<at||now-at>86400000)continue;
+  const id='job-routing-timeout:'+createHash('sha256').update(source.id).digest('hex');
+  if(store.job(id)||store.operation('work-recovery:'+source.id)||
+     store.jobs(source.roomId).some((job:any)=>job.id!==source.id&&job.originId===source.originId))continue;
+  store.enqueueFollowup({id,roomId:source.roomId,originId:source.originId,trigger:'group-discussion',
+   groupInput:{sourceJobId:source.id,reason:'routing_timeout'}});
  }
 }
 

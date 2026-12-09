@@ -42,7 +42,7 @@ export class MobileFacade {
     const payload = { ...input };
     delete payload.operationId;
     if (method === "approvals.decide") {
-      if (!["allow_once", "deny"].includes(String(payload.decision)))
+      if (!["allow_once", "allow_window", "deny"].includes(String(payload.decision)))
         throw new KTeamError("mobile_approval_scope_forbidden", 403);
       const approvalId = text(payload.id, "approval_id");
       if (!approvalId.startsWith("tool-approval:") || operationId !== mobileApprovalOperationId(approvalId))
@@ -140,7 +140,7 @@ export class MobileFacade {
     if (approval?.hash !== operation.expectedHash) return undefined;
     const decision = approval.decision;
     if (!Number.isFinite(approval.decidedAt) ||
-      !["allow_once", "allow_always", "allow_directory", "allow_directory_routine", "deny"].includes(decision)) {
+      !["allow_once", "allow_window", "allow_application", "allow_file", "allow_always", "allow_directory", "allow_directory_routine", "deny"].includes(decision)) {
       if (approval.status === "cancelled" || (approval.status === "pending" && approval.expiresAt <= Date.now()))
         return {ok:true,status:"rejected",code:"tool_approval_expired",result:undefined};
       return undefined;
@@ -269,6 +269,16 @@ export class MobileFacade {
           attentionCursor: { epoch: d.epoch, sequence: ++this.inboxSequence },
         };
       }
+      case "statusBoard.view":
+        fields(i, []);
+        return d.statusBoard.view();
+      case "statusBoard.refresh":
+        fields(i, []);
+        try {
+          return await d.statusBoard.refresh();
+        } catch {
+          throw new KTeamError("status_board_refresh_failed", 500);
+        }
       case "group.members": {
         fields(i, ["roomId"]);
         const roomId = text(i.roomId, "room_id");
@@ -505,7 +515,7 @@ export class MobileFacade {
       }
       case "approvals.decide": {
         fields(i, ["id", "expectedHash", "decision"]);
-        if (!["allow_once", "deny"].includes(i.decision))
+        if (!["allow_once", "allow_window", "deny"].includes(i.decision))
           throw new KTeamError("mobile_approval_scope_forbidden", 403);
         const result = await d.approvals.decide(i, () => this.assert(p, true), {id:p.id,epoch:p.epoch});
         void d.automation.tick();

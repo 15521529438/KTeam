@@ -1,6 +1,6 @@
-import { constants, copyFileSync, chmodSync, lstatSync, linkSync, mkdirSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, copyFileSync, chmodSync, lstatSync, linkSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, existsSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter as pathDelimiter, dirname, join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { getConfigDir } from './connector-paths.js';
@@ -30,7 +30,7 @@ export function getYzjCliLaunchArgs(cli: BundledYzjCli, packageRoot?: string): s
   return [runner, cli.binaryPath, join(root, 'scripts', 'install.js')];
 }
 
-function prepareLauncher(cli: BundledYzjCli, packageRoot?: string): string {
+function launcherDefinition(cli: BundledYzjCli, packageRoot?: string) {
   const windows = cli.binaryPath.endsWith('.exe');
   const args = [process.execPath, ...getYzjCliLaunchArgs(cli, packageRoot)];
   if (args.some(arg => /[\r\n\0]/.test(arg))) throw new Error('云之家 CLI launcher 路径无效');
@@ -43,6 +43,11 @@ function prepareLauncher(cli: BundledYzjCli, packageRoot?: string): string {
   const id = createHash('sha256').update(content).digest('hex').slice(0, 16);
   const directory = join(cli.binDir, 'launchers', id);
   const launcher = join(directory, windows ? 'yzj-cli.cmd' : 'yzj-cli');
+  return { launcher, directory, content };
+}
+
+function prepareLauncher(cli: BundledYzjCli, packageRoot?: string): string {
+  const {launcher,directory,content}=launcherDefinition(cli,packageRoot);
   if (!regularFile(launcher)) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const staged = join(directory, `.launcher-${randomUUID()}`);
@@ -67,11 +72,41 @@ function regularFile(path: string): boolean {
   }
 }
 
+function managedYzjCli(options: YzjCliOptions = {}): BundledYzjCli {
+  const platform = options.platform ?? process.platform;
+  const binDir = resolve(options.configDir ?? getConfigDir(), 'tools', 'yzj-cli', `${platform}-${options.arch ?? process.arch}`);
+  return {binDir,binaryPath:join(binDir,platform === 'win32' ? 'yzj-cli.exe' : 'yzj-cli')};
+}
+
+/** Resolve the first executable as a shell would, then verify its relationship
+ * to the bundled launcher before routing a diagnostic to the native binary. */
+export function verifiedBundledYzjCliOnPath(pathValue:string,cwd:string,options:YzjCliOptions={}){
+ if(process.platform==='win32'||!pathValue)return;
+ try{
+  const cli=managedYzjCli(options);
+  if(!regularFile(cli.binaryPath)||realpathSync(cli.binaryPath)!==cli.binaryPath)return;
+  for(const directory of pathValue.split(pathDelimiter)){
+   const candidate=resolve(cwd,directory,'yzj-cli');
+   try{
+    if(!statSync(candidate).isFile())continue;
+    accessSync(candidate,constants.X_OK);
+   }catch(error){
+    if(['ENOENT','ENOTDIR','EACCES'].includes((error as NodeJS.ErrnoException).code??''))continue;
+    return;
+   }
+   const actual=realpathSync(candidate);
+   if(actual===cli.binaryPath)return cli.binaryPath;
+   const {launcher,content}=launcherDefinition(cli,options.packageRoot);
+   if(actual!==launcher||!regularFile(actual)||lstatSync(actual).size!==Buffer.byteLength(content))return;
+   return readFileSync(actual,'utf8')===content?cli.binaryPath:undefined;
+  }
+ }catch{return;}
+}
+
 /** Seed once. The native CLI updates this user copy, never the signed app or npm package. */
 export function ensureBundledYzjCli(options: YzjCliOptions = {}): BundledYzjCli {
   const platform = options.platform ?? process.platform;
-  const binDir = resolve(options.configDir ?? getConfigDir(), 'tools', 'yzj-cli', `${platform}-${options.arch ?? process.arch}`);
-  const binaryPath = join(binDir, platform === 'win32' ? 'yzj-cli.exe' : 'yzj-cli');
+  const {binDir,binaryPath}=managedYzjCli(options);
   if (regularFile(binaryPath)) return { binaryPath, binDir };
 
   // On Windows a self-update can leave only .old after an interrupted rename.

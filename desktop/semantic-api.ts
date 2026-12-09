@@ -1,12 +1,35 @@
 import {randomBytes} from 'node:crypto';
+import {LINGEE_SESSION_AGENT} from '../src/session-agent-sources.js';
 export {DESKTOP_METHODS} from './semantic-methods.js';
 type Call=(route:string,value?:unknown)=>Promise<any>;
 const text=(value:unknown)=>{if(typeof value!=='string'||!value||value.length>32768)throw Error('invalid_input');return value;};
 const room=(value:unknown)=>encodeURIComponent(text(value));
 const quote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'";
 const messageEnvelope=(input:any)=>({aimp:'1.0',id:input.id??'msg_'+randomBytes(16).toString('hex'),room_id:text(input.roomId),thread_id:'thread-'+text(input.roomId),from:'human://kteam.local/user.local',to:[],mentions:input.mentions??[],ts:new Date().toISOString(),act:'chat',source_level:'principal',classification:'internal',...(input.replyToMessageId?{reply_to:text(input.replyToMessageId)}:{}),body:text(input.text)});
-export function createDesktopAPI(call:Call,options:{agentLauncher?:string[];nativeActions?:Record<string,(input?:any)=>Promise<any>>}={}){
- const invitation=async(result:any)=>{const command=[...(options.agentLauncher??['kteam']),'agent','connect','--root',result.dataRoot,'--invite',result.connection.id].map(quote).join(' ');return {...result,command,instruction:'请将当前Agent会话接入KTeam，保留当前模型、工作区和权限。先执行下面的命令：\n\n'+command+'\n\n将返回的确认码告诉我；我会在KTeam确认接入。然后阅读命令返回的Skill，用listen/reply在当前会话持续收发KTeam消息。不要新建替身模型或更改原有工具批准策略。'};};
+export function createDesktopAPI(call:Call,options:{agentLauncher?:string[];agentLauncherShell?:'powershell'|'electron-posix';nativeActions?:Record<string,(input?:any)=>Promise<any>>}={}){
+ const powershell=options.agentLauncherShell==='powershell';
+ const commandLine=(args:string[])=>{
+  const parts=[...(options.agentLauncher??['kteam']),'agent',...args];
+  return powershell
+   ?"$env:ELECTRON_RUN_AS_NODE = '1'; & "+parts.map(value=>"'"+value.replaceAll("'","''")+"'").join(' ')
+   :(options.agentLauncherShell==='electron-posix'?'ELECTRON_RUN_AS_NODE=1 ':'')+parts.map(quote).join(' ');
+ };
+ const invitation=(result:any)=>{
+  const {connection,dataRoot}=result;
+  const lingee=connection.driver===LINGEE_SESSION_AGENT;
+  const common=['--root',dataRoot,'--invite',connection.id];
+  if(connection.status==='connected'&&connection.candidate?.clientId){
+   const command=commandLine(['resume',...common,'--client-id',connection.candidate.clientId]);
+   const instruction=(lingee?'KTeam 已确认接入。请在 Lingee（灵基）的原「开发（Build）」任务中运行以下命令，恢复已有连接。':'KTeam 已确认接入。请在原 Agent 会话的本机工作环境运行以下命令，恢复已有连接。')+'\n\n'
+    +command+'\n\n如果原会话保留了同一连接的 connectionFile，也可以直接复用。阅读 skillFile，运行 listen 接收待回复的消息，处理后用 reply 回传。请保持接收，不要输出连接文件的令牌。';
+   return {...result,command,instruction};
+  }
+  const command=commandLine(['connect',...common]);
+  const location=lingee?'Lingee（灵基）的「开发（Build）」任务':'当前 Agent 的本机工作会话';
+  const instruction='请在'+location+'中执行以下'+(powershell?' PowerShell':'')+'命令。\n\n'
+   +command+'\n\n先告诉我返回的确认码，然后在当前任务用同一个连接文件运行 agent await-approval --connection CONNECTION_FILE --wait 60，等待我在 KTeam 确认。确认后阅读 Skill，立刻用 listen/reply 开始收发。连接文件的令牌应保留在本机。';
+  return {...result,command,instruction};
+ };
  return {
  macPersonalSettings:()=>options.nativeActions?.macPersonalSettings?.()??Promise.reject(Error('mac_personal_unavailable')),
  controlMacPersonal:(input:unknown)=>options.nativeActions?.controlMacPersonal?.(input)??Promise.reject(Error('mac_personal_unavailable')),
@@ -82,12 +105,13 @@ export function createDesktopAPI(call:Call,options:{agentLauncher?:string[];nati
  computer:(id:unknown)=>call(`/v1/teams/${room(id)}/computer`),usage:(id:unknown)=>call(`/v1/teams/${room(id)}/usage`),
  regenerate:(input:any)=>{const{roomId,...value}=input;return call(`/v1/teams/${room(roomId)}/regenerate`,value);},
  newConversation:(input:unknown)=>call('/v1/conversations/new',input),
- ...Object.fromEntries(['obsidianVault','controlObsidianVault','copyMobileInvitation','openWebLink','pasteAttachments','openMemberWorkspace','voiceOptions','previewVoice','openGeneratedFile','downloadArtifact','openLibrary','readAloud','stopSpeech','speechStatus','exportConversation','chooseWorkspace','openSettingsLocation','updateStatus','checkForUpdates','downloadUpdate','installUpdate','openKTeamReleases'].map(name=>[name,(input?:unknown)=>{if(!options.nativeActions?.[name])throw Object.assign(Error('desktop_action_unavailable'),{code:'desktop_action_unavailable'});return options.nativeActions[name]!(input);}])) as any,
+ ...Object.fromEntries(['obsidianVault','controlObsidianVault','copyMobileInvitation','openWebLink','openGrokBotDraft','pasteAttachments','openMemberWorkspace','voiceOptions','previewVoice','openGeneratedFile','downloadArtifact','openArtifactFolder','openLibrary','readAloud','stopSpeech','speechStatus','exportConversation','chooseWorkspace','openSettingsLocation','updateStatus','checkForUpdates','downloadUpdate','installUpdate','openKTeamReleases'].map(name=>[name,(input?:unknown)=>{if(!options.nativeActions?.[name])throw Object.assign(Error('desktop_action_unavailable'),{code:'desktop_action_unavailable'});return options.nativeActions[name]!(input);}])) as any,
  builtinAgent:(id?:unknown)=>call('/v1/builtin-agent'+(id?'?modelId='+room(id):'')),probeBuiltinAgent:(input:unknown)=>call('/v1/builtin-agent/probe',input),
  localAgents:()=>call('/v1/local-agents'),probeLocalAgent:(input:unknown)=>call('/v1/local-agents/probe',input),localAgentProbe:(id:unknown)=>call(`/v1/local-agents/${room(id)}/probe`),bindLocalAgent:(input:unknown)=>call('/v1/local-agents/bind',input),createLocalBot:(input:unknown)=>call('/v1/local-agents/create',input),saveBot:(input:unknown)=>call('/v1/bot-profile',input),ensureAssistant:()=>call('/v1/onboarding/ensure',{}),onboarding:()=>call('/v1/onboarding'),saveOnboarding:(input:unknown)=>call('/v1/onboarding',input),createFirstBot:(input:unknown)=>call('/v1/onboarding/create',input),finishOnboarding:(input:unknown)=>call('/v1/onboarding/finish',input),
  agentConnections:()=>call('/v1/agent-links'),inviteAgent:async(input:unknown)=>invitation(await call('/v1/agent-links',input)),agentInvitation:async(id:unknown)=>invitation(await call(`/v1/agent-links/${room(id)}/status`)),approveAgent:(input:any)=>call(`/v1/agent-links/${room(input.id)}/approve`,{expectedHash:input.expectedHash}),revokeAgent:(id:unknown)=>call(`/v1/agent-links/${room(id)}/revoke`,{}),useSystemAgent:(input:unknown)=>call('/v1/bot-source',input),editGroup:(input:any)=>{const{roomId,...value}=input;return call(`/v1/teams/${room(roomId)}/edit`,value);},
- resumeCreation:(input:any)=>call('/v1/creations/resume',{id:text(input.id)}),inbox:()=>call('/v1/inbox'),changeInbox:(input:unknown)=>call('/v1/inbox/change',input),bootstrap:()=>call('/v1/bootstrap',{}),direct:(input:any)=>call('/v1/direct',{botId:text(input.botId)}),proposals:(id:unknown)=>call(`/v1/teams/${room(id)}/proposals`),acceptProposal:(input:unknown)=>call('/v1/proposals/accept',input),
+ resumeCreation:(input:any)=>call('/v1/creations/resume',{id:text(input.id)}),inbox:()=>call('/v1/inbox'),statusBoard:()=>call('/v1/status-board'),refreshStatusBoard:()=>call('/v1/status-board',{}),changeInbox:(input:unknown)=>call('/v1/inbox/change',input),bootstrap:()=>call('/v1/bootstrap',{}),direct:(input:any)=>call('/v1/direct',{botId:text(input.botId)}),proposals:(id:unknown)=>call(`/v1/teams/${room(id)}/proposals`),acceptProposal:(input:unknown)=>call('/v1/proposals/accept',input),
  reconnectServices:()=>call('/v1/services/ensure',{}),
+ localDiscovery:()=>call('/v1/app/local-discovery'),
  modelSettings:()=>call('/v1/model-settings'),importXiaokModels:(input:unknown)=>call('/v1/model-settings/import-xiaok',input),saveModel:(input:unknown)=>call('/v1/model-settings/model',input),setCredentialStorage:(input:unknown)=>call('/v1/model-settings/storage',input),saveDecisionModels:(input:unknown)=>call('/v1/model-settings/decision',input),
  conversationAction:(input:any)=>{const{roomId,...value}=input;return call(`/v1/teams/${room(roomId)}/sidebar`,value);},
  pinConversation:(input:any)=>call(`/v1/teams/${room(input.roomId)}/sidebar`,{pinned:input.pinned}),

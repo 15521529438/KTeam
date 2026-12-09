@@ -1,3 +1,4 @@
+import {isSessionAgentSource} from '../session-agent-sources.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {Upstreams} from '../adapters/upstream.js';
 import {KTeamError,fields,record,text} from '../errors.js';
@@ -53,11 +54,12 @@ export class TeamCoordinator{
  private async ensureMember(op:any,member:Member,index:number,validate:()=>Promise<void>){
   const nativeId=member.modelId.startsWith('local-agent:')?member.modelId.slice('local-agent:'.length):undefined;
   const native=nativeId?(await this.currentIdentity(member)).native:undefined;
+  // Original-session providers are recorded on the link. KSwarm keeps the delegated Bot entry.
+  const runtimeType=member.external&&!isSessionAgentSource(member.external.driver)?member.external.driver:'xiaok';
   const verify=(agent:any)=>{
    if(!agent||agent.archivedAt||agent.name!==member.name)throw new KTeamError('member_identity_changed',409);
    if(member.existing)return {botId:agent.id};
    const runtimeSource=member.external?'kteam-external-agent':nativeId?'kteam-native-agent':'desktop-agent-runtime';
-   const runtimeType=member.external&&member.external.driver!=='other'?member.external.driver:'xiaok';
    if((!member.unbound||member.external)&&(agent.runtimeType!==runtimeType||agent.runtimeSource!==runtimeSource))
     throw new KTeamError('member_identity_changed',409);
    if(agent.provisioning?.operationId!==op.id+':member:'+index)throw new KTeamError('member_identity_changed',409);
@@ -66,7 +68,7 @@ export class TeamCoordinator{
     throw new KTeamError('member_identity_changed',409);
    return {botId:agent.id};
   };
-  await this.stage(op,'member:'+index,async()=>{const agents=(await this.upstream.listBots()).agents as any[];const agent=agents.find(a=>a.id===member.botId);return agent?verify(agent):null;},async()=>{if(member.existing)throw new KTeamError('agent_not_found',404);return verify(record((await this.upstream.createBot({id:member.botId,name:member.name,description:member.setup?.description??'KTeam 团队成员',...(member.setup?{instructions:member.setup.instructions,kteamProfile:initialPresetProfile}:{}),runtimeType:member.external&&member.external.driver!=='other'?member.external.driver:'xiaok',runtimeSource:member.external?'kteam-external-agent':nativeId?'kteam-native-agent':'desktop-agent-runtime',...(nativeId?{kteamNativeDriver:nativeId}:{}),capabilities:[],maxConcurrentTasks:1,provisioning:{operationId:op.id+':member:'+index,roleKey:'kteam-member'}})).agent));},validate);
+  await this.stage(op,'member:'+index,async()=>{const agents=(await this.upstream.listBots()).agents as any[];const agent=agents.find(a=>a.id===member.botId);return agent?verify(agent):null;},async()=>{if(member.existing)throw new KTeamError('agent_not_found',404);return verify(record((await this.upstream.createBot({id:member.botId,name:member.name,description:member.setup?.description??'KTeam 团队成员',...(member.setup?{instructions:member.setup.instructions,kteamProfile:initialPresetProfile}:{}),runtimeType,runtimeSource:member.external?'kteam-external-agent':nativeId?'kteam-native-agent':'desktop-agent-runtime',...(nativeId?{kteamNativeDriver:nativeId}:{}),capabilities:[],maxConcurrentTasks:1,provisioning:{operationId:op.id+':member:'+index,roleKey:'kteam-member'}})).agent));},validate);
   await validate();this.check(op);if(!member.existing&&!member.unbound){const prior=this.store.binding(member.botId);if(prior&&(prior.modelId!==member.modelId||prior.fingerprint!==member.fingerprint))throw new KTeamError('model_binding_changed',409);if(!prior)this.store.bind({botId:member.botId,modelId:member.modelId,fingerprint:member.fingerprint,model:member.model,revision:1,kind:member.modelId.startsWith('local-agent:')?'local-native':'xiaok-hosted'});}
  }
  private verifyRoom(result:any,roomId:string,title:string,goal:string,members:Member[]){

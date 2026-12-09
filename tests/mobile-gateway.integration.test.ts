@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { TeamStore } from "../src/service/team-store.js";
 import { MobileDevices, mobilePairFingerprint } from "../src/mobile/devices.js";
 import { MobileGateway } from "../src/mobile/gateway.js";
@@ -170,6 +171,9 @@ test("original host mobile facade reads real rooms and receipts without main cre
       secret: invite.payload.secret,
       publicKey: invite.payload.publicKey,
     });
+    for (const method of ["statusBoard.view", "statusBoard.refresh"]) {
+      await assert.rejects(pair.call(method), /mobile_pair_required/);
+    }
     await pair.call("pair", { name: "隔离验收手机" });
     await hostRequest(root, "kteam-main", "/v1/mobile/settings", {
       action: "approve",
@@ -189,6 +193,53 @@ test("original host mobile facade reads real rooms and receipts without main cre
       },
       pair.key,
     );
+    for (const value of [undefined, {}]) {
+      await assert.rejects(
+        hostRequest(root, "kteam-companion", "/v1/status-board", value),
+        /status_board_forbidden/,
+      );
+    }
+    for (const method of ["statusBoard.view", "statusBoard.refresh"]) {
+      await assert.rejects(phone.call(method, { requestSource: "user" }), /unknown_field/);
+    }
+    assert.deepEqual(await phone.call("statusBoard.view"), { ok: true, neverRan: true });
+    assert.deepEqual(await phone.call("statusBoard.view"), { ok: true, neverRan: true });
+    const boardDb = new DatabaseSync(join(root, "team-extensions.sqlite"));
+    try {
+      boardDb.exec(`
+        CREATE TABLE board_test_writes (ran_at TEXT);
+        CREATE TRIGGER board_test_record_write AFTER INSERT ON product_state
+          WHEN NEW.key = 'status-board:v1'
+          BEGIN INSERT INTO board_test_writes VALUES (json_extract(NEW.value_json, '$.ranAt')); END;
+        CREATE TRIGGER board_test_record_update AFTER UPDATE ON product_state
+          WHEN NEW.key = 'status-board:v1'
+          BEGIN INSERT INTO board_test_writes VALUES (json_extract(NEW.value_json, '$.ranAt')); END;
+      `);
+      const [first, duplicate] = await Promise.all([
+        phone.call("statusBoard.refresh"),
+        phone.call("statusBoard.refresh"),
+      ]);
+      assert.equal(first.run.ok, true);
+      assert.deepEqual(duplicate, first);
+      assert.equal(boardDb.prepare("SELECT count(*) AS count FROM board_test_writes").get()?.count, 1);
+      assert.deepEqual(await phone.call("statusBoard.view"), first);
+      assert.deepEqual(await hostRequest(root, "kteam-main", "/v1/status-board"), first);
+
+      boardDb.exec(`
+        CREATE TRIGGER board_test_fail BEFORE UPDATE ON product_state
+          WHEN NEW.key = 'status-board:v1'
+          BEGIN SELECT RAISE(ABORT, 'fixture board storage failure'); END;
+      `);
+      await assert.rejects(phone.call("statusBoard.refresh"), /status_board_refresh_failed/);
+      assert.deepEqual(await phone.call("statusBoard.view"), first);
+      boardDb.exec("DROP TRIGGER board_test_fail");
+      const recovered = await phone.call("statusBoard.refresh");
+      assert.equal(recovered.run.ok, true);
+      assert.deepEqual(await phone.call("statusBoard.view"), recovered);
+      assert.equal(boardDb.prepare("SELECT count(*) AS count FROM board_test_writes").get()?.count, 2);
+    } finally {
+      boardDb.close();
+    }
     const rooms = await phone.call("rooms.list");
     assert.ok(rooms.rooms.some((r: any) => r.roomId === member.roomId));
     const approvalId = "tool-approval:" + randomUUID();

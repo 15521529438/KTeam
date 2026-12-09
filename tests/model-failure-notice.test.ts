@@ -42,3 +42,18 @@ test('one group member failure stays visible beside another member reply and cle
 test('invalid planning has a visible plain-language routing explanation',()=>{const notice=currentModelFailure('group',[{...failed,failure:{...failed.failure,code:'group_plan_invalid'}}]);assert.equal(notice?.failure.code,'group_plan_invalid');assert.match(modelFailureMessage('group_plan_invalid','routing').reason,/分工方案未通过校验/);});
 
 test('invalid provider control output explains that no new tool ran and preserves completed results',()=>{const notice=modelFailureMessage('model_response_protocol_invalid','model');assert.match(notice.reason,/未执行的工具请求/);assert.match(notice.guidance,/工具结果已保留/);});
+
+test('a delivered research closure clears the active evidence blocker while an unrelated failure remains visible',()=>{
+ const missing={...failed,id:'missing',trigger:'group-response',activeBotId:'pm',failure:{code:'group_research_evidence_missing',phase:'model',botId:'pm'}};
+ const closure={...failed,id:'closure',trigger:'group-response',state:'delivered',researchClosure:true,failure:undefined,activeBotId:'cto'};
+ assert.equal(currentModelFailure('group',[{...closure,state:'running'},missing])?.job.id,'missing');
+ assert.equal(currentModelFailure('group',[closure,missing]),undefined);
+ assert.equal(currentModelFailure('group',[closure,{...failed,activeBotId:'qa',failure:{...failed.failure,botId:'qa'}},missing])?.job.id,'routing');
+});
+
+test('a routing timeout shows that the message arrived and execution was never dispatched',()=>{
+ const timeout={...failed,failure:{...failed.failure,code:'execution_timeout'}};
+ assert.equal(currentModelFailure('group',[timeout])?.job.id,timeout.id);
+ assert.equal(modelFailureMessage('execution_timeout','routing').title,'成员分派超时');
+ assert.match(modelFailureMessage('execution_timeout','routing').reason,/消息已送达.*暂未派发/);
+});

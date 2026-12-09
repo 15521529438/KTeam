@@ -7,7 +7,10 @@ export function conversationWork<T extends Work>(roomId:string,jobs:T[],attentio
  const byJob = new Map(attention.flatMap(item => [item.jobId,item.workJobId,item.rootJobId]
   .filter((id):id is string=>!!id).map(id=>[id,item] as const)));
  return jobs.filter(job=>job.roomId===roomId&&activeStates.has(job.state))
-  .map(job=>({job,attention:byJob.get(job.id),progress:[...(job.toolTrace??[])].reverse().find(event=>event.name&&event.state!=='failed')?.name}))
+  .map(job=>{
+   const progress=[...(job.toolTrace??[])].reverse().find(event=>event.name&&event.state!=='failed')?.name;
+   return {job,attention:byJob.get(job.id),progress:progress==='model_request_started'?'正在等待模型响应':progress};
+  })
   .sort((a,b)=>Number(!!b.attention)-Number(!!a.attention));
 }
 

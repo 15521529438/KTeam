@@ -15,9 +15,11 @@ test('desktop exposes semantic operations only, binds user sender and refuses ge
 
 
 test('artifact preview and inbox use receipt-scoped semantic APIs, and external open retains its explicit target',async()=>{
- const calls:any[]=[],opens:any[]=[];const api=createDesktopAPI(async(...args)=>{calls.push(args);return {ok:true};},{nativeActions:{openGeneratedFile:async input=>{opens.push(input);return {ok:true};}}});
+ const calls:any[]=[],opens:any[]=[],folders:any[]=[];const api=createDesktopAPI(async(...args)=>{calls.push(args);return {ok:true};},{nativeActions:{openGeneratedFile:async input=>{opens.push(input);return {ok:true};},openArtifactFolder:async input=>{folders.push(input);return {ok:true};}}});
  await dispatchDesktop(api,'previewGeneratedFile',[{roomId:'room/one',toolCallId:'tool?one'}]);assert.equal(calls[0][0],'/v1/teams/room%2Fone/generated-file-preview?toolCallId=tool%3Fone');
  await dispatchDesktop(api,'openGeneratedFile',[{roomId:'room/one',toolCallId:'tool?one',target:'browser'}]);assert.deepEqual(opens,[{roomId:'room/one',toolCallId:'tool?one',target:'browser'}]);
+ const attachment={roomId:'room/one',messageId:'message-one',fileId:'a'.repeat(64)};
+ await dispatchDesktop(api,'openArtifactFolder',[attachment]);assert.deepEqual(folders,[attachment]);
  await dispatchDesktop(api,'changeInbox',[{action:'read',items:[]}]);assert.equal(calls[1][0],'/v1/inbox/change');
  await dispatchDesktop(api,'attachmentContent',[{roomId:'room/one',id:'draft?one'}]);assert.equal(calls[2][0],'/v1/composer-attachments/content?roomId=room%2Fone&id=draft%3Fone');
  await assert.rejects(dispatchDesktop(api,'readFile',['/etc/passwd']),/desktop_method_forbidden/);

@@ -1,6 +1,5 @@
 import {MacPersonalSettings} from './mac-personal-settings';
 import {SettingsTabs} from './settings-shared';
-import {PluginSettings} from './plugin-settings';
 import {buildDetails} from './build-info';
 import {SharedGroupsSettings} from './shared-groups';
 import {MobileSettings} from './mobile-settings';
@@ -8,14 +7,14 @@ import {TelegramConnectorSettings} from './telegram-connector';
 import {GitHubConnectorSettings} from './github-connector';
 import {ObsidianConnectorSettings} from './obsidian-connector';
 import {MailConnectorSettings} from './mail-connectors';
-import {ToolsSettings} from './tool-manager';
-import {MCPSettings} from './mcp-settings';
+import {ToolsSettings,type ToolsTab} from './tool-manager';
+import {AuthorizationSettings} from './authorization-settings';
 import {VoiceSettings} from './voice-settings';
 import {EnterpriseConnectorSettings} from './enterprise-connectors';
 import {NotificationSettings} from './notification-settings';
 import {settingsAutosave} from './autosave-api';
 import React,{useEffect,useRef,useState} from 'react';
-import {ArrowLeft,ArrowRight,Check,ChevronDown,Cpu,FolderOpen,Info,LoaderCircle,Palette,Puzzle,RefreshCw,Search,Server,Settings,Shield,SlidersHorizontal,Smartphone,Sparkles,Users} from 'lucide-react';
+import {ArrowLeft,ArrowRight,Check,ChevronDown,Cpu,FolderOpen,Info,LoaderCircle,Palette,RefreshCw,Search,Server,Settings,Shield,SlidersHorizontal,Smartphone,Users} from 'lucide-react';
 import {api,explain,type Bot} from './api';
 import type {AppPreferences} from '../../../src/service/app-preferences';
 import {ensureBuiltinAgent,ensureLocalAgent} from './local-agents';
@@ -34,11 +33,12 @@ function useResource<T=any>(method:'spaceSettings'|'appPreferences'|'status'|'mo
 function Loading(){return <p className="settings-loading" role="status"><LoaderCircle size={17} className="spinner"/>正在读取…</p>;}
 function Failure({error,retry}:{error:string;retry:()=>void}){return <div className="settings-error" role="alert"><p>{error}</p><button className="secondary" onClick={retry}><RefreshCw size={14}/>重新读取</button></div>;}
 function Section({title,description,children}:{title:string;description?:string;children:React.ReactNode}){return <section className="settings-block"><h2>{title}</h2>{description&&<p className="settings-description">{description}</p>}{children}</section>;}
-const sections=[['general','通用设置',SlidersHorizontal],['mobile','手机连接',Smartphone],['shared-groups','跨机器共享群',Users],['models','模型设置',Cpu],['decision','决策与主动性',Settings],['connectors','连接器',Users],['skills','技能管理',Sparkles],['plugins','插件',Puzzle],['tools','工具管理',Search],['mcp','MCP 服务器',Shield],['memory','记忆',Info],['voice','语音',SlidersHorizontal],['appearance','外观设置',Palette],['permissions','授权管理',Shield],['data','数据与关于',Info]] as const;
+const sections=[['general','通用设置',SlidersHorizontal],['permissions','授权管理',Shield],['mobile','手机连接',Smartphone],['shared-groups','跨机器共享群',Users],['models','模型设置',Cpu],['decision','决策与主动性',Settings],['connectors','连接器',Users],['tools','工具管理',Search],['memory','记忆',Info],['voice','语音',SlidersHorizontal],['appearance','外观设置',Palette],['data','数据与关于',Info]] as const;
 type Page=typeof sections[number][0];
 
 export function SettingsWorkspace({initialPage='general',initialConnector,preferences,onPreferences,onModelsSaved,onClose,onCreate,onBot,bots}:{initialPage?:Page;initialConnector?:'enterprise'|'mail';onModelsSaved?:()=>Promise<void>;preferences?:AppPreferences;onPreferences:(value:AppPreferences)=>void;onClose:()=>void;onCreate:()=>void;onBot:(bot:Bot)=>void;bots:Bot[]}){
  const [page,setPage]=useState<Page>(initialPage);
+ const [toolsTab,setToolsTab]=useState<ToolsTab>('web');
  useEffect(()=>setPage(initialPage),[initialPage]);
  useEffect(()=>{const key=(e:KeyboardEvent)=>{if(e.key==='Escape'&&!e.isComposing&&e.keyCode!==229&&!e.defaultPrevented){if(document.activeElement instanceof HTMLElement)document.activeElement.blur();onClose();}};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);},[onClose]);
  return <div className="settings-workspace"><aside className="settings-nav"><button className="settings-back" onClick={onClose}><ArrowLeft size={17}/>返回会话</button><h1>设置</h1><nav aria-label="设置分类">{sections.map(([id,label,Icon])=><button key={id} aria-current={page===id?'page':undefined} onClick={()=>setPage(id)}><Icon size={18}/><span>{label}</span></button>)}</nav><p>KTeam<span>你的本地 AI 工作空间</span></p></aside><div className="settings-content" key={page} tabIndex={-1}>
@@ -48,12 +48,10 @@ export function SettingsWorkspace({initialPage='general',initialConnector,prefer
  {page==='models'&&<ModelsPanel onSaved={onModelsSaved} onFinished={onClose}/>}
  {page==='decision'&&<DecisionPanel/>}
  {page==='connectors'&&<ConnectorSettings initialConnector={initialConnector} bots={bots} onBot={onBot} onCreate={onCreate}/>}
- {page==='skills'&&<ResourcesPanel kind="skills" preferences={preferences} onSaved={onPreferences}/>}
- {page==='plugins'&&<PluginSettings/>}
- {page==='tools'&&<ToolsSettings/>}
- {page==='mcp'&&<MCPSettings/>}{page==='memory'&&<MemorySettings/>}{page==='voice'&&<VoiceSettings/>}
+ {page==='tools'&&<ToolsSettings tab={toolsTab} onTabChange={setToolsTab} skills={<SkillSettings preferences={preferences} onSaved={onPreferences}/>}/>}
+ {page==='memory'&&<MemorySettings/>}{page==='voice'&&<VoiceSettings/>}
  {page==='appearance'&&<PreferencesPanel kind="appearance" preferences={preferences} onSaved={onPreferences}/>}
- {page==='permissions'&&<PermissionsPanel bots={bots}/>}
+ {page==='permissions'&&<AuthorizationSettings bots={bots} onComputerSettings={()=>{setToolsTab('computer');setPage('tools');}}/>}
  {page==='data'&&<DataPanel/>}
  </div></div>;
 }
@@ -129,15 +127,15 @@ function DecisionPanel(){
  return <><Section title="决策模型" description="按需启用辅助判断。无需部署 K-IM；关闭时仍使用现有模型完成分工和选人。"><DecisionModelSettings/></Section><Section title="小K主动跟进" description="关注团队进展，有重要交付、阻塞或待决策事项时在小K会话提醒。相同进展不重复提醒，每日最多 4 条。">{state.loading?<Loading/>:state.error?<Failure error={state.error} retry={state.reload}/>:<label className="settings-field"><span>关注团队工作<small>关闭后停止新提醒；不会中断已经授权的工作。</small></span><button role="switch" aria-label="小K主动跟进" aria-checked={state.data?.enabled!==false} disabled={busy} className={'settings-switch '+(state.data?.enabled!==false?'on':'')} onClick={()=>{setBusy(true);setError('');void api.setAssistantProactivity({enabled:state.data?.enabled===false}).then(state.setData).catch(e=>setError(explain(e))).finally(()=>setBusy(false));}}><span/></button></label>}{error&&<p className="settings-error" role="alert">{error}</p>}</Section></>;
 }
 
-function ResourcesPanel({kind,preferences,onSaved}:{kind:'skills';preferences?:AppPreferences;onSaved?:(value:AppPreferences)=>void}){
+function SkillSettings({preferences,onSaved}:{preferences?:AppPreferences;onSaved?:(value:AppPreferences)=>void}){
  const resource=useResource('appResources'),prefs=useResource('appPreferences'),[query,setQuery]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
  const current=(prefs.data?.preferences??preferences) as AppPreferences|undefined;
  async function toggle(name:string){if(!current)return;setBusy(true);setError('');try{const disabledSkills=current.disabledSkills.includes(name)?current.disabledSkills.filter(n=>n!==name):[...current.disabledSkills,name];const result=await api.saveAppPreferences({expectedRevision:current.revision,disabledSkills});prefs.setData(result);onSaved?.(result.preferences);}catch(e){setError(explain(e));}finally{setBusy(false);}}
  if(resource.loading)return <Loading/>;if(resource.error)return <Failure error={resource.error} retry={resource.reload}/>;
- const items=(kind==='skills'?resource.data?.skills:resource.data?.tools)??[];
- return <><Section title={kind==='skills'?'技能管理':'工具与权限'} description={kind==='skills'?'使用 KTeam 内置技能机制，读取 KTeam 全局技能与内置技能。启停只影响 KTeam 内置 Agent，不修改外部 Agent。':'来自 KTeam 内置运行时的实际工具。文件、命令等操作仍遵守原权限规则，需批准时在会话里确认。'}>
- {error&&<Failure error={error} retry={prefs.reload}/>}<div className="settings-toolbar"><label className="settings-search"><Search size={15}/><input aria-label={kind==='skills'?'搜索技能':'搜索工具'} placeholder={kind==='skills'?'搜索技能…':'搜索工具…'} value={query} onChange={e=>setQuery(e.target.value)}/></label><button className="icon-button" aria-label="刷新资源列表" onClick={resource.reload}><RefreshCw size={16}/></button></div>
- <div className="settings-list">{items.filter((v:any)=>(v.name+' '+v.description).toLowerCase().includes(query.toLowerCase())).map((v:any)=><div className="settings-resource" key={v.name}><div><strong>{v.name}</strong><p>{v.description?.slice(0,230)}</p>{kind==='skills'&&<small>{v.source==='project'?'项目技能':v.source==='global'?'全局技能':'内置技能'}</small>}</div>{kind==='skills'&&<button role="switch" aria-label={'启用技能 '+v.name} aria-checked={!current?.disabledSkills.includes(v.name)} disabled={busy||!current||!!prefs.error} className={'settings-switch '+(!current?.disabledSkills.includes(v.name)?'on':'')} onClick={()=>void toggle(v.name)}><span/></button>}</div>)}</div>{!items.length&&<p className="settings-description">暂未发现{kind==='skills'?'技能':'工具'}，请刷新后重试。</p>}{kind==='skills'&&prefs.error&&<Failure error={prefs.error} retry={prefs.reload}/>}</Section>
+ const items=resource.data?.skills??[];
+ return <><Section title="技能管理" description="管理内置 Agent 可使用的技能。">
+ {error&&<Failure error={error} retry={prefs.reload}/>}<div className="settings-toolbar"><label className="settings-search"><Search size={15}/><input aria-label="搜索技能" placeholder="搜索技能…" value={query} onChange={e=>setQuery(e.target.value)}/></label><button className="icon-button" aria-label="刷新资源列表" onClick={resource.reload}><RefreshCw size={16}/></button></div>
+ <div className="settings-list">{items.filter((v:any)=>(v.name+' '+v.description).toLowerCase().includes(query.toLowerCase())).map((v:any)=><div className="settings-resource" key={v.name}><div><strong>{v.name}</strong><p>{v.description?.slice(0,230)}</p><small>{v.source==='project'?'项目技能':v.source==='global'?'全局技能':'内置技能'}</small></div><button role="switch" aria-label={'启用技能 '+v.name} aria-checked={!current?.disabledSkills.includes(v.name)} disabled={busy||!current||!!prefs.error} className={'settings-switch '+(!current?.disabledSkills.includes(v.name)?'on':'')} onClick={()=>void toggle(v.name)}><span/></button></div>)}</div>{!items.length&&<p className="settings-description">暂未发现技能，请刷新后重试。</p>}{prefs.error&&<Failure error={prefs.error} retry={prefs.reload}/>}</Section>
  </>;
 }
 
@@ -150,10 +148,4 @@ function AgentsPanel({bots,onBot,onCreate}:{bots:Bot[];onBot:(bot:Bot)=>void;onC
  const controller=useRef<AbortController|undefined>(undefined);useEffect(()=>()=>controller.current?.abort(),[]);
  async function probe(driver:string){controller.current?.abort();const active=new AbortController();controller.current=active;setBusy(driver);setError('');setMessage('');try{if(driver==='builtin'){const models=await api.models();await ensureBuiltinAgent(models.defaultModelId,active.signal);}else await ensureLocalAgent(driver,active.signal);if(!active.signal.aborted){setMessage('真实调用已通过');resource.reload();}}catch(e){if(!active.signal.aborted)setError(explain(e));}finally{if(!active.signal.aborted)setBusy('');}}
  return <><Section title="CLI 与本机 Agent" description="复用已安装 Agent 的模型、登录与工具。检测会执行一次最小调用，现有 Bot 不会自动换绑。">{error&&<p className="settings-error" role="alert">{error}</p>}{message&&<p className="settings-success" role="status"><Check size={15}/>{message}</p>}<div className="settings-row"><div><strong>KTeam · 内置</strong><p className="settings-description">随 KTeam 提供，使用模型设置中的默认模型。</p></div><button className="secondary" disabled={!!busy} onClick={()=>void probe('builtin')}>{busy==='builtin'?'检测中…':'检测连接'}</button></div>{resource.loading?<Loading/>:resource.error?<Failure error={resource.error} retry={resource.reload}/>:resource.data?.agents.map((agent:any)=><div className="settings-row" key={agent.id}><div><strong>{agent.id==='xiaok-cli'?'xiaok CLI · 独立安装':agent.label}</strong><p className="settings-description">{agent.reason?explain(agent.reason):agent.state==='ready'?'真实调用已通过':agent.detected?'本机已安装，尚未验证调用':'尚未安装'}</p></div><button className="secondary" disabled={!!busy||!agent.detected} onClick={()=>void probe(agent.id)}>{busy===agent.id?'检测中…':'检测连接'}</button></div>)}<button className="secondary" disabled={!!busy||resource.loading} onClick={resource.reload}><RefreshCw size={14}/>重新发现</button></Section><Section title="成员运行方式" description="每位成员可以使用不同 Agent；在成员设置中修改绑定。"><div className="settings-list">{bots.map(bot=><button key={bot.id} className="settings-member" onClick={()=>onBot(bot)}><span><strong>{bot.name}</strong><small>{bot.binding?.model??bot.connection?.driver??'尚未绑定 Agent'}</small></span><ArrowRight size={16}/></button>)}</div><button className="secondary" onClick={onCreate}>创建新成员<ArrowRight size={15}/></button></Section></>;
-}
-
-function PermissionsPanel({bots}:{bots:Bot[]}){
- const [data,setData]=useState<any>(),[error,setError]=useState(''),[busy,setBusy]=useState('');
- const load=()=>{setError('');void api.toolPermissions().then(setData).catch(e=>setError(explain(e)));};useEffect(load,[]);
- return <Section title="已保存的授权" description="目录授权适用于所列成员在目录及子目录内的常规文件、Git 和本地命令操作；删除等高危操作仍需确认。可随时撤销。">{error&&<Failure error={error} retry={load}/>}<div className="settings-list">{!data?<Loading/>:!data.permissions.length?<p className="settings-description">暂无已保存的授权。</p>:data.permissions.map((grant:any)=><div className="settings-row" key={grant.id}><div><strong>{bots.find(bot=>bot.id===grant.botId)?.name??'已移除的成员'} · {grant.kind==='directory'?(grant.operations==='routine'?'目录常规操作':'目录读写'):grant.kind==='command'?'指定命令':grant.toolName}</strong><p className="settings-description">{grant.directory??grant.cwd}</p>{grant.kind==='command'&&grant.display&&<details><summary>查看命令</summary><pre>{grant.display}</pre></details>}</div><button className="secondary" disabled={!!busy} onClick={()=>{setBusy(grant.id);setError('');void api.revokeToolPermission({id:grant.id}).then(setData).catch(e=>setError(explain(e))).finally(()=>setBusy(''));}}>撤销授权</button></div>)}</div></Section>;
 }

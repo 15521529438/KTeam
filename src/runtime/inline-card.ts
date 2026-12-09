@@ -1,6 +1,7 @@
 import {assertRenderUiInput} from '../../runtime-core/src/a2ui/input-validator.js';
 import {compileRenderUiToA2ui} from '../../runtime-core/src/a2ui/compiler.js';
 import {validateA2uiMessages} from '../../runtime-core/src/a2ui/decoder.js';
+import {inlineCardBlockPattern,INLINE_CARD_BODY_LIMIT} from '../protocol/inline-card.js';
 import type {RenderUISection} from '../../runtime-core/src/a2ui/protocol.js';
 
 export const inlineCardInstructions='需要比较多项数据、展示趋势、指标、日程或分步骤方案时，适合用卡片补充简短回答。只使用本轮已有或已核验的信息。用户要求纯文本、正式文档或指定交付格式时遵照该要求。用一两句说明结论，不重复卡片中的每一项。';
@@ -19,17 +20,16 @@ export function compileInlineCard(input:unknown,taskId:string){
  return {artifactId:compiled.surfaceId,title,content:JSON.stringify(compiled.messages)};
 }
 
-const nativeCardTag=/<kteam-card>[\s\S]*?(?:<\/kteam-card>|$)/g;
-export const hideNativeCard=(text:string)=>text.replace(nativeCardTag,'').trim();
+export const hideNativeCard=(text:string)=>text.replace(inlineCardBlockPattern,'').trim();
 
 export function nativeInlineCard(text:string,taskId:string){
- const blocks=[...text.matchAll(nativeCardTag)];
+ const blocks=[...text.matchAll(inlineCardBlockPattern)];
  const answer=hideNativeCard(text);
  if(!blocks.length)return {text:answer};
- const body=blocks[0]?.[0]??'';
- if(blocks.length===1&&body.endsWith('</kteam-card>')&&body.length<=512*1024){
+ const [block,body,close]=blocks[0]!;
+ if(blocks.length===1&&close&&block.length<=INLINE_CARD_BODY_LIMIT){
   try{
-   const card=compileInlineCard(JSON.parse(body.slice('<kteam-card>'.length,-'</kteam-card>'.length)),taskId);
+   const card=compileInlineCard(JSON.parse(body!),taskId);
    return {text:answer||card.title,card};
   }catch{/* Keep the model's ordinary answer when its optional card is invalid. */}
  }

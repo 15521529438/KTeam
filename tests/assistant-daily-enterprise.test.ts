@@ -96,7 +96,7 @@ test('WeCom group reads use its pinned cursor and message contract without requi
  assert.doesNotMatch(JSON.stringify(scan),/private text/);
 });
 
-test('Feishu uses a separate user-scoped p2p query and ignores group and outbound records',async()=>{
+test('Feishu uses a separate user-scoped p2p query and reports outbound follow-ups with their linked replies',async()=>{
  const calls:string[][]=[];
  const enterprise=new AssistantDailyEnterprise({
   dailyEnterpriseIdentity:async provider=>provider==='feishu'?status(provider):undefined,
@@ -107,8 +107,9 @@ test('Feishu uses a separate user-scoped p2p query and ignores group and outboun
    ]}};
    assert.equal(args[args.indexOf('--chat-id')+1],'oc_direct');
    return {ok:true,data:{messages:[
-    {message_id:'inbound',create_time:String(now-2000),sender:{id:'other'},body:{content:'请确认交付时间'}},
-    {message_id:'outbound',create_time:String(now-1000),sender:{id:'fixture-feishu'},body:{content:'请确认我发的内容'}},
+    {message_id:'inbound',create_time:String(now-3000),sender:{id:'other'},body:{content:'请确认交付时间'}},
+    {message_id:'outbound',create_time:String(now-2000),sender:{id:'fixture-feishu'},body:{content:'请同步构建进展'}},
+    {message_id:'reply',create_time:String(now-1000),sender:{id:'other'},body:{content:'初版已发，仍待联调'},parent_id:'outbound'},
    ]}};
   },
  });
@@ -116,11 +117,15 @@ test('Feishu uses a separate user-scoped p2p query and ignores group and outboun
  const {items}=await enterprise.scan(source,now-60000,now,'Asia/Shanghai',signal);
  assert.deepEqual(calls[0]?.slice(0,8),['im','+chat-list','--as','user','--sort','active_time','--types','p2p']);
  assert.equal(calls.length,2);
- assert.equal(items.length,1);
+ assert.equal(items.length,2);
  assert.equal(items[0]?.urgent,true);
  assert.equal(items[0]?.messageAttention?.kind,'decision');
  const group={...items[0]!,source:{...source,id:'recent-groups-30'},messageAttention:{kind:'schedule' as const,text:'周会改期',group:'验收群',at:now}};
  const notice=dailyMessageNotice([group,...items],'Asia/Shanghai')!;
  assert.ok(notice.indexOf('飞书单聊')<notice.indexOf('验收群'));
- assert.doesNotMatch(notice,/我发的内容/);
+ assert.match(notice,/对方找我 · 需要确认 · 样例联系人/);
+ assert.match(notice,/我催办 · 对方已回复 · 样例联系人/);
+ assert.match(notice,/初版已发，仍待联调/);
+ assert.equal(items[1]?.messageAttention?.kind,'follow-up');
+ assert.equal(items[1]?.observedAt,now-1000);
 });

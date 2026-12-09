@@ -196,6 +196,14 @@ for(const distinctOrigin of [false,true])test(`safe automatic recovery ${distinc
   store.pause(roomId);await recovery.wakeSafe();assert.equal(store.jobs(roomId).length,2);store.resume(roomId);
   store.enqueueFollowup({id:'legitimate-wait',roomId,originId:'different',trigger:'peer'});const wait=store.job('legitimate-wait');wait.state='waiting';store.save(wait);
   await recovery.wakeSafe();assert.equal(store.jobs(roomId).length,3);wait.state='delivered';store.save(wait);
+  save({reason:'handoff_wait_expired'});
+  if(!distinctOrigin){
+   await recovery.wakeSafe();await recovery.wakeSafe();
+   assert.equal(store.jobs(roomId).length,3,'the same timed-out approval must not open a new automatic run');
+   assert.equal(store.operation(approval.id).reason,'handoff_wait_expired');
+   assert.equal(recovery.view(roomId,[])?.canContinue,true,'a person may still continue explicitly');
+   save({reason:'runtime_changed_before_execution'});
+  }
   await recovery.wakeSafe();const next=store.jobs(roomId)[0];assert.equal(next.recoveryOf,latest.id);assert.equal(next.recoveryAutomatic,true);assert.equal(next.originId,String(current.messageId));if(distinctOrigin)assert.notEqual(next.originId,original.originId);assert.equal(store.jobs(roomId).length,4);
   Object.assign(next,{state:'blocked',reason:'harness_session_busy',activeBotId:botId});store.save(next);
   await recovery.wakeSafe();await recovery.wakeSafe();assert.equal(store.jobs(roomId).length,4);

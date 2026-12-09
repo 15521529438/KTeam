@@ -19,6 +19,33 @@ const envelope=(roomId:string,body:string)=>({aimp:'1.0',id:messageId(),room_id:
 const human=(f:any,roomId:string,body:string)=>new CollaborationService(f.upstream).send(envelope(roomId,body));
 const member=(f:Awaited<ReturnType<typeof setup>>,name='PM')=>f.coordinator.createMember({name,modelId:'fixture',requestId:messageId()},user);
 
+test('text-shaped shared context calls cannot publish a group reply or update notes',async()=>{
+ const f=await setup();
+ let automation:TeamAutomation|undefined;
+ try{
+  const b=await member(f);
+  const {room}=await f.coordinator.createGroup({title:'工具请求隔离',memberAgentIds:[b.bot.id],requestId:'tool-text'},user);
+  const roomId=room.roomId,origin=await human(f,roomId,'@PM 汇总共享纪要');
+  const malformed='<update_shared_context> '+JSON.stringify({roomId,text:'unexecuted_fixture',expectedRevision:0});
+  automation=new TeamAutomation(f.upstream,f.store,1,async input=>{
+   await input.onRequest?.();
+   input.onText?.(malformed);
+   return {text:malformed,model:'fixture-model',fingerprint:'frozen',usage:{inputTokens:3,outputTokens:5}};
+  },f.coordinator,undefined,f.conversations);
+  f.store.enqueue('tool-text-reply',roomId,String(origin.messageId));
+  await automation.tick();
+  const job=f.store.job('tool-text-reply');
+  assert.equal(job.state,'blocked');
+  assert.equal(job.failure?.code,'model_response_protocol_invalid');
+  assert.equal(job.partialText,'');
+  assert.equal(job.answerDraft,undefined);
+  assert.equal(job.results?.length??0,0);
+  assert.equal((await f.conversations.data(roomId)).shared.revision,0);
+  const messages=(await f.upstream.messages(roomId,0,100)).messages;
+  assert.equal(messages.filter((message:any)=>message.sender.kind==='agent').length,0);
+ }finally{await automation?.close();await f.close();}
+});
+
 test('shared context has CAS and original receipts, advances decision scope once, and preserves contract, queue, pause and permissions',async()=>{const f=await setup();try{const b=await member(f),group=await f.coordinator.createGroup({title:'产品团队',memberAgentIds:[b.bot.id],requestId:'quiet-group'},user),roomId=group.room.roomId,contract=await f.upstream.aimp(roomId,'session'),settings=f.store.settings(roomId);const input={text:'方向还在讨论，待核对需求',expectedRevision:0,requestId:'notes-one'};assert.equal((await f.conversations.shared(roomId,input)).shared.revision,1);assert.equal((await f.conversations.shared(roomId,input)).reused,true);await assert.rejects(f.conversations.shared(roomId,{...input,text:'changed'}),/conversation_idempotency_conflict/);await assert.rejects(f.conversations.shared(roomId,{...input,requestId:'stale'}),/conversation_revision_conflict/);assert.deepEqual(await f.upstream.aimp(roomId,'session'),contract);assert.deepEqual(f.store.settings(roomId),{...settings,revision:settings!.revision+1});assert.equal(f.store.jobs(roomId).length,0);f.store.pause(roomId);await f.conversations.shared(roomId,{text:'方向变成体验研究',expectedRevision:1,requestId:'notes-two'});assert.equal(f.store.settings(roomId)?.paused,true);assert.equal((await f.upstream.messages(roomId,0,100)).messages.length,0);await assert.rejects(f.conversations.shared(roomId,{...input,allowedActions:['execute']}),/unknown_field/);}finally{await f.close();}});
 
 test('library uses real bytes and owner metadata; removal with a lost receipt revokes old read tools and native paths',async()=>{process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');const f=await setup();try{const b=await member(f),roomId=b.roomId,uploaded=await f.conversations.importFile(roomId,{name:'需求.md',data:Buffer.from('合成资料 library_marker_39').toString('base64')}),file=uploaded.file;const actual=await f.conversations.file(roomId,file.fileId),tools=await f.conversations.libraryTools(roomId,async()=>{});assert.match(String(await tools[0]!.execute({fileId:file.fileId},{})),/library_marker_39/);const native=await f.conversations.nativeMaterials(roomId,async()=>{});assert.match(native[0]!.content,/library_marker_39/);assert.doesNotMatch(JSON.stringify(native),/room-libraries|\/Users\//);const second=await member(f,'Other');await assert.rejects(f.conversations.file(second.roomId,file.fileId),/library_file_not_found/);const send=f.upstream.updateConversation.bind(f.upstream);f.upstream.updateConversation=async(...args:any[])=>{await send(...args);throw new KTeamError('upstream_operation_unknown',503);};await assert.rejects(f.conversations.removeFile(roomId,file.fileId,'remove-receipt-lost'),/upstream_operation_unknown/);assert.equal((await f.conversations.data(roomId)).library.length,0);assert.equal(existsSync(actual.path),false);await assert.rejects(tools[0]!.execute({fileId:file.fileId},{}),/library_file_not_found/);f.upstream.updateConversation=send;const again=await f.conversations.importFile(roomId,{name:'需求.md',data:Buffer.from('合成资料 library_marker_39').toString('base64')});assert.equal(again.file.fileId,file.fileId);}finally{await f.close();}});

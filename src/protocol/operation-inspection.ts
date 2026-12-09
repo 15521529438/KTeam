@@ -7,11 +7,39 @@ const commandBoundary=/^[;|&\r\n]+$/;
 const redirect=/^(?:\d+)?(?:[<>]&(?:\d+|-)|&>>?|>>?|<<-?|<)$/;
 const descriptorRedirect=/^[<>]&(?:\d+|-)$/;
 const outputRedirect=/^(?:\d+)?&?(>>?)$/;
+const literalCatDocument=/^[ \t]*cat[ \t]+>>?[ \t]*(?:"[^"\\$\x60\r\n]+"|'[^'\r\n]+'|[^\s"'\\$\x60<>;|&#()]+)[ \t]*<<[ \t]*(['"])([A-Za-z_]\w*)\1[ \t]*$/;
+
+/** A quoted document sent directly to cat is data. Keep its real redirect and any later commands. */
+function withoutLiteralCatBody(command:string){
+ const lineEnd=command.indexOf('\n');
+ if(lineEnd===-1)return command;
+ const marker=literalCatDocument.exec(command.slice(0,lineEnd));
+ if(!marker)return command;
+ const body=command.slice(lineEnd+1).split('\n');
+ const end=body.indexOf(marker[2]!);
+ return end<0?command:[command.slice(0,lineEnd),...body.slice(end+1)].join('\n');
+}
+
+const quotedPythonDocument=/^[ \t]*(?:cd[ \t]+(?:"[^"\\$\x60\r\n]+"|'[^'\r\n]+'|[^\s"'\\$\x60<>;|&#()]+)[ \t]*&&[ \t]*)?(?:\/usr\/bin\/)?python3?[ \t]+-[ \t]+<<[ \t]*(['"])([A-Za-z_]\w*)\1[ \t]*$/;
+
+/** Approval display only. Interpreter input is code, but its strings are not shell redirects. */
+export function pythonDocumentDisplayFacts(input:Record<string,unknown>,cwd:string):OperationFact[]|undefined{
+ if(typeof input.command!=='string'||!cwd.startsWith('/')||cwd.startsWith('//'))return;
+ const firstBreak=input.command.indexOf('\n');
+ if(firstBreak<0)return;
+ const header=input.command.slice(0,firstBreak),match=quotedPythonDocument.exec(header);
+ if(!match)return;
+ const lines=input.command.slice(firstBreak+1).split('\n'),end=lines.indexOf(match[2]!);
+ if(end<0)return;
+ const shellFacts=inspectOperation('bash',{command:[header,...lines.slice(end+1)].join('\n')},cwd).facts;
+ return [{kind:'unknown',target:'从标准输入执行 Python 脚本',reason:'文件影响需要查看脚本内容'},...shellFacts];
+}
+
 export function inspectOperation(toolName:string,input:Record<string,unknown>,cwd:string){
  const paths=/^(?:[A-Za-z]:[\\/]|\\\\)/.test(cwd)?win32:cwd.startsWith('/')?posix:{resolve};
  const facts:OperationFact[]=[],add=(kind:OperationFact['kind'],target:string,reason:string)=>{if(target&&!facts.some(f=>f.kind===kind&&f.target===target))facts.push({kind,target,reason});};
  if(toolName!=='bash'){if(typeof input.file_path==='string')add(toolName==='write'||toolName==='edit'?'overwrite':'path',paths.resolve(cwd,input.file_path),toolName==='read'?'读取文件':'写入或修改文件');return {facts,destructive:false,mixedInspection:false};}
- const command=String(input.command??''),inspected=paths===win32?command:maskSedPrintScripts(command);
+ const command=String(input.command??''),inspected=paths===win32?command:maskSedPrintScripts(withoutLiteralCatBody(command));
  const tokens=inspected.match(/"(?:\\[\s\S]|[^"\\])*"|'[^']*'|(?:\d+)?(?:[<>]&(?:\d+|-)|&>>?|>>?|<<-?|<)|[^\s;|&<>]+|[;|&\r\n]+/g)??[];
  let directory=cwd;const literal=(v:string)=>v.replace(/^(['"])(.*)\1$/,'$2'),path=(v:string)=>/[`$*?{}]/.test(v)?v:paths.resolve(directory,v);
  for(let i=0;i<tokens.length;i++){
@@ -32,7 +60,7 @@ export function inspectOperation(toolName:string,input:Record<string,unknown>,cw
    if(!found)add('unknown',word,'删除目标未能静态解析，须单独检查');
   }
   if(word==='cp'&&tokens[i+1]){const tail=tokens.slice(i+1),end=tail.findIndex(token=>commandBoundary.test(token)||redirect.test(token));const operands=tail.slice(0,end<0?undefined:end).filter(t=>!t.startsWith('-')).map(literal);if(operands.length>=2){add('copy',path(operands[0]!),'复制来源');add('overwrite',path(operands.at(-1)!),'复制目标，可能覆盖已有文件');}}
-  if(/^(?:kill|pkill|killall|nohup)$/.test(word)||['npm','pnpm','yarn'].includes(word)&&/\b(?:start|dev|serve)\b/.test(command))add('process',tokens.slice(i,i+4).join(' '),'启动或结束进程');
+  if(/^(?:kill|pkill|killall|nohup)$/.test(word)||['npm','pnpm','yarn'].includes(word)&&/\b(?:start|dev|serve)\b/.test(inspected))add('process',tokens.slice(i,i+4).join(' '),'启动或结束进程');
   const output=outputRedirect.exec(tokens[i]!);
   if(output&&tokens[i+1]&&!commandBoundary.test(tokens[i+1]!)){
    const target=literal(tokens[i+1]!);

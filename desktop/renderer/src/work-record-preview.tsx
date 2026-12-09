@@ -3,23 +3,37 @@ import {dispatchEvidenceText} from '../../../src/protocol/work-dispatch-evidence
 import {FileText} from 'lucide-react';
 import {showGeneratedFile} from './artifact-viewer';
 import {Markdown,type MessageFile} from './Markdown';
-import {useEffect,useState,type ComponentProps} from 'react';
-import {activityStateLabels} from '../../../src/protocol/activity-records';
+import {useEffect,useId,useState,type ComponentProps} from 'react';
+import {activityRecords,activityStateLabels,messageRecordEvents,messageRecordEventLabel,messageRecordEventStatus} from '../../../src/protocol/activity-records';
 import {api,explain,type Bot} from './api';
 import {MessageRow} from './components';
 import {RuntimeMessageContent} from './harness-status';
 
 type Identity={roomId:string;jobId?:string;messageId?:string;eventId?:string;part?:'summary'|'draft'|'cards'};
 export function useRecord(identity:Identity,enabled:boolean,revision?:number){
- const [data,setData]=useState<{key:string;value:any}>(),[error,setError]=useState(''),[loading,setLoading]=useState(false),[attempt,setAttempt]=useState(0),key=JSON.stringify(identity);
- useEffect(()=>{if(!enabled)return;let live=true;setLoading(true);setError('');void api.workRecord(identity).then(value=>{if(live)setData({key,value});}).catch(error=>{if(live){if(['team_scope_changed','work_record_not_found','work_event_not_recorded','conversation_not_managed'].includes(error instanceof Error?error.message:String(error)))setData(undefined);setError(explain(error));}}).finally(()=>{if(live)setLoading(false);});return()=>{live=false;};},[key,enabled,revision,attempt]);
- return {data:data?.key===key?data.value:undefined,error,loading,retry:()=>setAttempt(value=>value+1)};
+ const [data,setData]=useState<{key:string;value:any}>(),[failure,setFailure]=useState<{key:string;code:string;message:string}>();
+ const [loading,setLoading]=useState(false),[attempt,setAttempt]=useState(0),key=JSON.stringify(identity);
+ useEffect(()=>{
+  if(!enabled)return;
+  let live=true;setLoading(true);setFailure(undefined);
+  void api.workRecord(identity).then(value=>{if(live)setData({key,value});}).catch(error=>{
+   if(!live)return;
+   const code=error instanceof Error?error.message:String(error);
+   if(['team_scope_changed','work_record_not_found','work_event_not_recorded','conversation_not_managed'].includes(code))setData(undefined);
+   setFailure({key,code,message:explain(error)});
+  }).finally(()=>{if(live)setLoading(false);});
+  return()=>{live=false;};
+ },[key,enabled,revision,attempt]);
+ const currentFailure=failure?.key===key?failure:undefined;
+ return {data:data?.key===key?data.value:undefined,error:currentFailure?.message??'',missing:currentFailure?.code==='work_record_not_found',loading,retry:()=>setAttempt(value=>value+1)};
 }
 function ReadState({read}:{read:ReturnType<typeof useRecord>}){return <>{read.loading&&<p className="muted" role="status">正在读取原记录…</p>}{read.error&&<p className="flow-error" role="alert">{read.error}<button type="button" className="text-button" onClick={read.retry}>重新读取</button></p>}</>;}
 const preview=(value:any)=>typeof value==='string'?value:JSON.stringify(value,null,2);
-export function EventRecord({roomId,jobId,event,revision}:{roomId:string;jobId:string;event:any;revision?:number}){
+export function EventRecord({roomId,jobId,event,revision,jobState}:{roomId:string;jobId:string;event:any;revision?:number;jobState?:string}){
  const [open,setOpen]=useState(false),read=useRecord({roomId,jobId,eventId:event.id},open,revision),detail=read.data?.event;
- return <details className="activity-event" onToggle={event=>setOpen(event.currentTarget.open)}><summary><strong>{event.name??event.type??'事件'}{event.type==='tool_output_saved'?' · 输出已保存':''}</strong><small>{event.type==='tool_output_saved'?'已保存':event.state==='completed'?'已返回':event.state==='running'?'执行中':event.state==='waiting'?'等待结果':'未完成'}</small></summary><ReadState read={read}/>{detail&&<><dl><dt>开始</dt><dd>{detail.startedAt?new Date(detail.startedAt).toLocaleString():'时间未记录'}</dd><dt>结束</dt><dd>{detail.finishedAt?new Date(detail.finishedAt).toLocaleString():'时间未记录'}</dd></dl>{detail.input!==undefined&&<><h4>参数记录</h4><pre>{preview(detail.input)}</pre></>}{detail.result!==undefined&&<><h4>返回记录</h4><pre>{preview(detail.result)}</pre></>}{detail.outputAvailable&&<FullToolOutput key={event.id} roomId={roomId} jobId={jobId} eventId={event.id}/>} {detail.code&&<p className="flow-error">{explain(detail.code)}</p>}{read.data?.previewTruncated&&<p className="muted">此处为已保存记录的有限预览。</p>}</>}</details>;
+ const label=jobState?messageRecordEventLabel(event):event.name??event.type??'事件';
+ const status=jobState?messageRecordEventStatus(event,jobState):event.state==='completed'?'已返回':event.state==='running'?'执行中':event.state==='waiting'?'等待结果':'未完成';
+ return <details className="activity-event" onToggle={event=>setOpen(event.currentTarget.open)}><summary><strong>{label}{!jobState&&event.type==='tool_output_saved'?' · 输出已保存':''}</strong><small>{event.type==='tool_output_saved'?'已保存':status}</small></summary><ReadState read={read}/>{detail&&<><dl><dt>开始</dt><dd>{detail.startedAt?new Date(detail.startedAt).toLocaleString():'时间未记录'}</dd><dt>结束</dt><dd>{detail.finishedAt?new Date(detail.finishedAt).toLocaleString():'时间未记录'}</dd></dl>{detail.input!==undefined&&<><h4>参数记录</h4><pre>{preview(detail.input)}</pre></>}{detail.result!==undefined&&<><h4>返回记录</h4><pre>{preview(detail.result)}</pre></>}{detail.outputAvailable&&<FullToolOutput key={event.id} roomId={roomId} jobId={jobId} eventId={event.id}/>} {detail.code&&<p className="flow-error">{explain(detail.code)}</p>}{read.data?.previewTruncated&&<p className="muted">此处为已保存记录的有限预览。</p>}</>}</details>;
 }
 function FullToolOutput({roomId,jobId,eventId}:{roomId:string;jobId:string;eventId:string}){
  const[open,setOpen]=useState(false);return <section className="full-tool-output"><button type="button" className="text-button" aria-expanded={open} onClick={()=>setOpen(value=>!value)}>{open?'收起完整输出':'读取完整输出'}</button>{open&&<ToolOutputPage roomId={roomId} jobId={jobId} eventId={eventId}/>}</section>;
@@ -60,11 +74,16 @@ export function GroupPlanRecord({plan,bots,roomId,jobId,onReviewed}:{plan:any;bo
   </li>)}</ol>
  </section>;
 }
-export function WorkEvidence({record,botId}:{record:any;botId?:string}){
+export function WorkEvidence({record,botId,compact=false}:{record:any;botId?:string;compact?:boolean}){
  const rows=(record.workEvidence??[]).filter((entry:any)=>!botId||entry.botId===botId);
  if(!rows.length)return null;
  const files=rows.filter((entry:any)=>entry.kind==='file');
  const commands=rows.filter((entry:any)=>entry.kind==='command');
+ const exits=new Map<number|null,number>();
+ for(const command of commands){
+  const code=Number.isInteger(command.exitCode)?command.exitCode:null;
+  exits.set(code,(exits.get(code)??0)+1);
+ }
  return <section className="workspace-section" aria-label="本轮变更与检查">
   <h4>本轮变更与检查</h4>
   {files.length>0&&<ul>{files.map((entry:any)=><li key={entry.id}>{entry.operation==='edit'?'编辑':entry.beforeSha256===null?'新增':entry.beforeSha256?'覆盖':'写入'} · <code>{entry.path}</code>{entry.afterSha256&&<> · <code title={entry.afterSha256}>{entry.afterSha256.slice(0,12)}</code></>}</li>)}</ul>}
@@ -72,12 +91,35 @@ export function WorkEvidence({record,botId}:{record:any;botId?:string}){
   <p className="muted">{record.workEvidenceLimited?'只显示最近 40 条宿主回执。':''}仅涵盖内置运行时已观测的写入与命令退出，终端造成的文件改动及外部 Agent 的改动需另行核对。</p>
  </section>;
 }
+const MESSAGE_RECORD_LIMIT=8;
+
+function MessageRecordEvents({roomId,record,revision}:{roomId:string;record:any;revision?:number}){
+ const [showAll,setShowAll]=useState(false),[showOther,setShowOther]=useState(false);
+ const activity=activityRecords([record],roomId)[0];
+ if(!activity)return null;
+ const {steps,otherEvents}=messageRecordEvents(activity);
+ const clipped=Math.max(0,steps.length-MESSAGE_RECORD_LIMIT);
+ const show=(event:(typeof steps)[number])=><EventRecord key={event.id} roomId={roomId} jobId={record.id} event={event} revision={revision} jobState={activity.state}/>;
+ return <>
+  {clipped>0&&<button type="button" className="text-button" aria-expanded={showAll} onClick={()=>setShowAll(value=>!value)}>
+   {showAll?'收起较早的工具记录':`显示另外 ${clipped} 条工具记录`}
+  </button>}
+  {(showAll?steps:steps.slice(-MESSAGE_RECORD_LIMIT)).map(show)}
+  {otherEvents.length>0&&<details className="message-record-other" onToggle={event=>setShowOther(event.currentTarget.open)}>
+   <summary>技术事件 · {otherEvents.length} 条</summary>
+   {showOther&&otherEvents.map(show)}
+  </details>}
+  {record.toolTraceLimited&&<p className="muted">显示最近保存的 100 条事件。</p>}
+ </>;
+}
+
 export function ConversationMessage({job,onReading,attachedFiles,...row}:ComponentProps<typeof MessageRow>&{job?:any;attachedFiles?:MessageFile[];onReading?:(id:string,open:boolean)=>void}){
  const roomId=row.message.roomId!,messageId=row.message.messageId;
  const groupPlan=row.message.sender.kind==='user'&&job?.groupPlanAvailable;
- const [open,setOpen]=useState(false);
+ const [open,setOpen]=useState(false),panelId=useId();
  const summary=useRecord({roomId,...(groupPlan?{jobId:job.id}:{messageId}),part:'summary'},open,job?.viewRevision);
  const record=summary.data?.job;
+ useEffect(()=>{if(summary.missing&&!groupPlan){setOpen(false);onReading?.(messageId,false);}},[summary.missing,groupPlan,onReading,messageId]);
  const reason=dispatchEvidenceText(job?.dispatchEvidence);
  useEffect(()=>()=>onReading?.(messageId,false),[messageId,onReading]);
  const inlineCard=row.message.inlineCard;
@@ -89,7 +131,31 @@ export function ConversationMessage({job,onReading,attachedFiles,...row}:Compone
  if(row.message.sender.kind==='user'&&reason)return <><MessageRow {...row}/><details className="tool-trace"><summary>触发依据</summary><p className="muted">{reason}</p></details></>;
  const events=record?.toolTrace??job?.toolTrace??[],files=(record?.generatedFiles??job?.generatedFiles??events).filter((event:any)=>event.state==='completed'&&event.file&&event.botId===row.message.sender.logicalAgentId);
  const localFiles=files.filter((event:any)=>!attachedFiles?.some(file=>file.file.name===event.file.name));
- return <><MessageRow {...row} cards={cards} files={attachedFiles?.length?[...attachedFiles,...localFiles]:localFiles}/>{!inlineCard&&cardRead.data?.previewTruncated&&<p className="muted">交互内容超过预览范围，请查看原交付文件。</p>}{!inlineCard&&cardRead.error&&<ReadState read={cardRead}/>}{row.message.sender.kind==='agent'&&(job||row.message.workRef)&&<><div className="generated-files">{localFiles.map((event:any)=><FileEffect key={event.id} roomId={roomId} event={event}/>)}</div><details className="tool-trace" onPointerDown={()=>{if(open)onReading?.(messageId,true);}} onFocusCapture={()=>{if(open)onReading?.(messageId,true);}} onToggle={event=>{setOpen(event.currentTarget.open);onReading?.(messageId,event.currentTarget.open);}}><summary>{job?.workEvidenceAvailable?'本轮变更与工具记录':'运行与工具记录'}</summary><ReadState read={summary}/>{job?.peerReviewVersion&&<p className="muted">{record?.peerReviewStale?'产物已更新，复核仅适用于旧版':'版本化只读复核'} · <code title={job.peerReviewVersion}>{job.peerReviewVersion.slice(0,12)}</code></p>}{record&&<><WorkEvidence record={record} botId={row.message.sender.logicalAgentId}/>{record.toolTrace.map((event:any)=><EventRecord key={event.id} roomId={roomId} jobId={record.id} event={event} revision={summary.data.viewRevision}/>)}{record.toolTraceLimited&&<p className="muted">原工作仅保留最近最多 100 条事件，更早步骤可能未保存。</p>}{record.toolTrace.length===0&&<p className="muted">原工作没有已保存的工具事件。</p>}</>}</details></>}</>;
+ const hasRecords=row.message.sender.kind==='agent'&&!summary.missing&&
+  (row.message.workRecordAvailable===true||!!(job?.toolTrace?.length||job?.peerReviewVersion));
+ const label=job?.workEvidenceAvailable?'本轮变更与工具记录':'运行与工具记录';
+ const recordAction=hasRecords?{label,panelId,expanded:open,toggle:()=>{
+  setOpen(!open);
+  onReading?.(messageId,!open);
+ }}:undefined;
+ return <>
+  <MessageRow {...row} cards={cards} files={attachedFiles?.length?[...attachedFiles,...localFiles]:localFiles} recordAction={recordAction}/>
+  {!inlineCard&&cardRead.data?.previewTruncated&&<p className="muted">交互内容超过预览范围，请查看原交付文件。</p>}
+  {!inlineCard&&cardRead.error&&<ReadState read={cardRead}/>}
+  {row.message.sender.kind==='agent'&&localFiles.length>0&&<div className="generated-files">
+   {localFiles.map((event:any)=><FileEffect key={event.id} roomId={roomId} event={event}/>)}
+  </div>}
+  {hasRecords&&<section id={panelId} className="tool-trace message-work-record" aria-label={label} hidden={!open}>
+   {open&&<>
+    <ReadState read={summary}/>
+    {job?.peerReviewVersion&&<p className="muted">{record?.peerReviewStale?'产物已更新，复核仅适用于旧版':'版本化只读复核'} · <code title={job.peerReviewVersion}>{job.peerReviewVersion.slice(0,12)}</code></p>}
+    {record&&<>
+     <WorkEvidence record={record} botId={row.message.sender.logicalAgentId} compact/>
+     <MessageRecordEvents roomId={roomId} record={record} revision={summary.data.viewRevision}/>
+    </>}
+   </>}
+  </section>}
+ </>;
 }
 export function WorkDraft({roomId,job}:{roomId:string;job:any}){const[open,setOpen]=useState(false),read=useRecord({roomId,jobId:job.id,part:'draft'},open,job.viewRevision);return <details className="draft-result" onToggle={event=>setOpen(event.currentTarget.open)}><summary>未交付草稿</summary><ReadState read={read}/>{read.data&&<><pre>{read.data.job?.answerDraft??'原工作没有已保存的草稿正文。'}</pre>{read.data.previewTruncated&&<small>只显示已保存草稿的有限预览。</small>}</>}</details>;}
 export function SharedHistory({roomId,revision}:{roomId:string;revision:number}){const[open,setOpen]=useState(false),[data,setData]=useState<any[]>(),[error,setError]=useState(''),[attempt,setAttempt]=useState(0);useEffect(()=>{if(!open)return;let live=true;setError('');void api.conversationData(roomId).then(value=>{if(live)setData(value.history??[]);}).catch(error=>{if(live)setError(explain(error));});return()=>{live=false;};},[roomId,revision,open,attempt]);return <details className="workspace-section" onToggle={event=>setOpen(event.currentTarget.open)}><summary>历史版本 · 最近 30 次</summary>{error?<p className="flow-error" role="alert">{error}<button className="text-button" onClick={()=>setAttempt(value=>value+1)}>重新读取</button></p>:!data?<p className="muted">正在读取历史版本…</p>:data.length?data.map(entry=><details className="history-version" key={entry.revision}><summary>v{entry.revision} · {new Date(entry.updatedAt).toLocaleString()}</summary><Markdown text={entry.text||'（空）'}/></details>):<p className="muted">尚无已保存的历史版本。</p>}</details>;}

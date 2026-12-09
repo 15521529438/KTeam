@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto';
 import {sharedRuntime} from '../runtime/native.js';
-import {messageAttention} from './assistant-message-attention.js';
+import {directMessageItems,messageAttention} from './assistant-message-attention.js';
 import {KTeamError} from '../errors.js';
 import {dailySource,type DailyItem,type DailySource} from '../protocol/assistant-daily.js';
 import {dailyEnterpriseLabels,dailyEnterpriseProviders,isDailyDirectChats,recentDirectChatsId,recentGroupsLimit,type DailyEnterpriseProvider} from '../protocol/assistant-daily-types.js';
@@ -159,33 +159,38 @@ export class AssistantDailyEnterprise {
     const messages=entries.flatMap(entry=>{
      const stamp=timestamp(entry.create_time??entry.createTime??entry.send_time??entry.msg_time);
      const sender=string(row(entry.sender).id??entry.senderId??entry.sender_id??entry.userid);
-     if(!Number.isFinite(stamp)||stamp<cut||stamp>now||!sender||sender===user||entry.is_self===true)return [];
+     const own=sender===user||entry.is_self===true;
+     if(!Number.isFinite(stamp)||stamp<cut||stamp>now||!sender||!direct&&own)return [];
      const id=string(entry.message_id??entry.messageId??entry.msg_id)||
       (provider==='wecom'?hash([sender,stamp,entry.msg_type,string(row(entry.text).content)]):'');
      if(!id)return [];
      const mentions=Array.isArray(entry.mentions)?entry.mentions:[];
      const urgent=mentions.some(mention=>string(row(row(mention).id).open_id??row(mention).id)===user);
      const content=provider==='feishu'?row(entry.body).content:entry.text??entry.content;
-     return [{id,stamp,urgent,content,mentionPresent:mentions.length>0}];
+     const senderName=string(row(entry.sender).name??entry.sender_name);
+     return [{id,stamp,urgent,content,own,senderName,replyTo:string(entry.parent_id),mentionPresent:mentions.length>0}];
     }).sort((a,b)=>b.stamp-a.stamp).slice(0,messageLimit);
+    if(direct){
+     const contact=group.name||messages.find(message=>!message.own&&message.senderName)?.senderName||'飞书单聊';
+     return directMessageItems(messages,contact,source,id=>hash([source.account,group.id,id]),text=>core.redactSecrets(text).text);
+    }
     const latest=messages[0];
     if(!latest)return;
     const actionable=messages.flatMap(message=>{
-     const attention=messageAttention({content:message.content,group:group.name||dailyEnterpriseLabels[provider]+(direct?'单聊':'群聊'),
-      stamp:message.stamp,addressed:message.urgent,mentionPresent:message.mentionPresent,direct},text=>core.redactSecrets(text).text);
+     const attention=messageAttention({content:message.content,group:group.name||dailyEnterpriseLabels[provider]+'群聊',
+      stamp:message.stamp,addressed:message.urgent,mentionPresent:message.mentionPresent},text=>core.redactSecrets(text).text);
      return attention?[{attention,id:message.id}]:[];
     })[0];
-    if(direct&&!actionable)return;
-    return {
-     id:hash([source.account,group.id,direct?actionable!.id:latest.id]),source,title:actionable?.attention.group??'一个近期群有消息待查看',
-     detail:actionable?.attention.text??'本次可见 '+messages.length+' 条群消息。',observedAt:direct?actionable!.attention.at:latest.stamp,
-     messageAttention:actionable?.attention,urgent:direct||messages.some(message=>message.urgent),
-    };
+    return [{
+     id:hash([source.account,group.id,latest.id]),source,title:actionable?.attention.group??'一个近期群有消息待查看',
+     detail:actionable?.attention.text??'本次可见 '+messages.length+' 条群消息。',observedAt:latest.stamp,
+     messageAttention:actionable?.attention,urgent:messages.some(message=>message.urgent),
+    }];
    }));
    signal.throwIfAborted();
    for(const result of results)if(result.status==='fulfilled'){
     checked++;
-    if(result.value)items.push(result.value);
+    if(result.value)items.push(...result.value);
    }
    if(!checked)break;
   }

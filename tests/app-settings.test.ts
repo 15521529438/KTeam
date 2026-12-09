@@ -12,7 +12,7 @@ import {startHost} from '../src/service/server.js';
 import {initConfig} from '../src/service/config.js';
 import {hostRequest} from '../src/service/client.js';
 import {createDesktopAPI,dispatchDesktop} from '../desktop/semantic-api.js';
-import {parseCuaPermissions} from '../src/service/cua-driver.js';
+import {parseCuaPermissions,readCuaDriverVersions} from '../src/service/cua-driver.js';
 import {installCuaDriver} from '../src/service/cua-installer.js';
 
 test('computer permissions use only verified driver reports and preserve unknown values',()=>{
@@ -21,6 +21,29 @@ test('computer permissions use only verified driver reports and preserve unknown
  assert.deepEqual(parseCuaPermissions(JSON.stringify({source,accessibility:'true',screen_recording:true})),{accessibility:null,screenRecording:true});
  assert.deepEqual(parseCuaPermissions(JSON.stringify({source:{...source,disclaim_env:true},accessibility:true,screen_recording:true})),{accessibility:null,screenRecording:null});
  assert.deepEqual(parseCuaPermissions('invalid'),{accessibility:null,screenRecording:null});
+});
+
+test('CUA versions come from the local binary and its read-only update check',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'kteam-cua-versions-')),driver=join(root,'cua-driver.js');
+ try{
+  const fixture=(currentVersion:string,latest:string,display:string,available:boolean,error:unknown=null)=>{
+   const report=JSON.stringify({current_version:currentVersion,latest_version:latest,update_available:available,error});
+   writeFileSync(driver,`const args=process.argv.slice(2).join(' ');
+if(args==='--version'){process.stdout.write('cua-driver ${display}\\n');process.exit(0);}
+if(args==='check-update --json --no-cache'||args==='check-update --json'){process.stdout.write(${JSON.stringify(report)}+'\\n');process.exit(0);}
+process.exit(2);
+`);
+  };
+  fixture('0.73.3','0.73.4','0.73.3',true);
+  assert.deepEqual(await readCuaDriverVersions(driver,true),{currentVersion:'0.73.3',updateVersion:'0.73.4',updateChecked:true});
+  fixture('0.73.4','0.73.4','0.73.4',false);
+  assert.deepEqual(await readCuaDriverVersions(driver),{currentVersion:'0.73.4',updateVersion:null,updateChecked:true});
+  fixture('0.73.3','0.73.4','0.73.4',true);
+  assert.deepEqual(await readCuaDriverVersions(driver),{currentVersion:'0.73.4',updateVersion:null,updateChecked:false});
+  fixture('0.73.4','0.73.4','0.73.4',false,'network unavailable');
+  assert.deepEqual(await readCuaDriverVersions(driver),{currentVersion:'0.73.4',updateVersion:null,updateChecked:false});
+  assert.deepEqual(await readCuaDriverVersions(''),{currentVersion:null,updateVersion:null,updateChecked:false});
+ }finally{rmSync(root,{recursive:true,force:true});}
 });
 
 test('the installed computer driver runs its update command without falling back on an update failure',{skip:process.platform!=='darwin'},async()=>{
@@ -73,6 +96,9 @@ test('real host binds settings to KTeam client and semantic API; model failure l
   assert.equal((await api.appPreferences()).preferences.revision,2);
   await assert.rejects(hostRequest(root,'kteam-companion','/v1/app/integrations'),/app_settings_forbidden/);
   await assert.rejects(hostRequest(root,'kteam-companion','/v1/app/integrations/cua',{action:'inspect',expectedRevision:'missing'}),/app_settings_forbidden/);
+  await assert.rejects(hostRequest(root,'kteam-companion','/v1/app/integrations/cua',{action:'versions'}),/app_settings_forbidden/);
+  await assert.rejects(api.controlCua({action:'versions',command:'/forged'}),/unknown_field/);
+  await assert.rejects(api.controlCua({action:'versions',refresh:'true'}),/integration_input_invalid/);
   const priorRuntime=process.env.KTEAM_MODEL_CONFIG_DIR;process.env.KTEAM_MODEL_CONFIG_DIR=join(root,'computer-control');
   try{
    mkdirSync(process.env.KTEAM_MODEL_CONFIG_DIR);

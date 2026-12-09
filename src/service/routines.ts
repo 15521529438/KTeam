@@ -17,7 +17,8 @@ export class Routines {
   if((membership.room as any)?.status!=='active'||!members.some(member=>member.status==='active'&&member.subject?.kind==='user'&&member.subject.userId==='user.local'))throw new KTeamError('routine_scope_denied',403);
   if(!botId)return {settings,membership};
   const bot=((await this.upstream.listBots()).agents as any[]).find(bot=>bot.id===botId&&!bot.archivedAt),binding=this.store.binding(botId);
-  if(!bot||!members.some(member=>member.status==='active'&&member.subject?.logicalAgentId===botId)||binding?.kind!=='xiaok-hosted'||this.store.state('source-changing:'+botId))throw new KTeamError('routine_bot_unavailable',403);
+  if(this.store.state('source-changing:'+botId))throw new KTeamError('source_change_pending',409);
+  if(!bot||!members.some(member=>member.status==='active'&&member.subject?.logicalAgentId===botId)||binding?.kind!=='xiaok-hosted')throw new KTeamError('routine_bot_unavailable',403);
   return {settings,membership,bot,binding,captured:{settingsRevision:settings.revision,roomRevision:(membership.room as any).revision,profileRevision:profile(bot).revision,bindingRevision:binding.revision,bindingModelId:binding.modelId,bindingFingerprint:binding.fingerprint}};
  }
  private projection(row:any){return {id:row.id,roomId:row.roomId,botId:row.botId,name:row.name,prompt:row.prompt,schedule:row.schedule,timeZone:row.timeZone,maxRuns:row.maxRuns,endAt:row.endAt??null,overlap:'skip',enabled:row.enabled,revision:row.revision,nextAt:row.nextAt??null,runCount:row.runCount,reason:row.reason??null,lastError:row.lastError??null,retryAt:row.retryAt??null,deleted:!!row.deletedAt};}
@@ -112,16 +113,21 @@ export class Routines {
  assertJob(job:any,bot?:any){
   if(!routineWork(job))return;
   const row=this.store.operation(job.routine?.id),binding=this.store.binding(row?.botId),settings=this.store.settings(job.roomId);
-  if(!row||!row.enabled&&!job.routine?.trial||row.deletedAt||row.roomId!==job.roomId||row.botId!==job.routine.botId||row.configVersion!==job.routine.configVersion||!settings||settings.paused||settings.quiet||settings.revision!==row.captured.settingsRevision||binding?.revision!==row.captured.bindingRevision||binding?.modelId!==row.captured.bindingModelId||binding?.fingerprint!==row.captured.bindingFingerprint)throw new KTeamError('routine_scope_changed',409);
+  if(!row||!row.enabled&&!job.routine?.trial||row.deletedAt||row.roomId!==job.roomId||row.botId!==job.routine.botId||row.configVersion!==job.routine.configVersion||!settings||settings.paused||settings.quiet||settings.revision!==row.captured.settingsRevision||binding?.kind!=='xiaok-hosted'||binding.revision!==row.captured.bindingRevision||binding.modelId!==row.captured.bindingModelId||binding.fingerprint!==row.captured.bindingFingerprint)throw new KTeamError('routine_scope_changed',409);
+  const execution=job.executionScope?.binding;
+  if(execution&&(execution.revision!==binding.revision||execution.modelId!==binding.modelId||execution.fingerprint!==binding.fingerprint))throw new KTeamError('routine_scope_changed',409);
+  if(this.store.state('source-changing:'+row.botId))throw new KTeamError('source_change_pending',409);
   if(bot&&profile(bot).revision!==row.captured.profileRevision)throw new KTeamError('routine_scope_changed',409);
   if(!job.routine.admittedAt&&(this.now()-job.routine.scheduledAt>300000||!job.routine.trial&&row.endAt&&this.now()>row.endAt))throw new KTeamError('routine_missed',409);
  }
  async guard(job:any){
   if(job.trigger==='recovery'&&job.routine){await this.recoverySource(job);return;}
   if(job.trigger!=='routine')return;
-  this.assertJob(job);const row=this.store.operation(job.routine.id),current=await this.scope(job.roomId,row.botId);
-  if(hash(current.captured)!==hash(row.captured))throw new KTeamError('routine_scope_changed',409);
+  this.assertJob(job);const current=await this.scope(job.roomId,job.routine.botId);
   this.assertJob(job);
+  const row=this.store.operation(job.routine.id);
+  if(this.store.binding(row.botId)?.revision!==current.binding?.revision)throw new KTeamError('source_change_pending',409);
+  if(hash(current.captured)!==hash(row.captured))throw new KTeamError('routine_scope_changed',409);
  }
  async admit(job:any){
   if(job.trigger==='recovery'&&job.routine){await this.guard(job);return;}
@@ -136,12 +142,14 @@ export class Routines {
   for(const [index,snapshot] of rows.entries()){
    const probe=probes[index]!;let current:any;
    if(probe.status==='rejected'){const error=probe.reason;
+    if(error instanceof KTeamError&&error.code==='source_change_pending')continue;
     this.store.transaction(()=>{const row=this.store.operation(snapshot.id);if(row?.revision!==snapshot.revision)return;const denied=error instanceof KTeamError&&[403,404].includes(error.status),failures=(row.readFailures??0)+1;this.store.saveOperation({...row,...(denied?{enabled:false,nextAt:null,reason:'routine_scope_changed'}:{}),lastError:denied?'routine_scope_changed':'routine_source_unavailable',readFailures:failures,retryAt:now+Math.min(300000,5000*2**Math.min(failures-1,6))},row.revision);});continue;
    }
    current=probe.value;
    this.store.transaction(()=>{
     const row=this.store.operation(snapshot.id);if(row?.revision!==snapshot.revision||!row.enabled||row.nextAt!==snapshot.nextAt)return;
-    const matches=hash(current.captured)===hash(row.captured)&&!current.settings.paused&&!current.settings.quiet&&this.store.settings(row.roomId)?.revision===current.settings.revision&&this.store.binding(row.botId)?.revision===current.binding?.revision&&!this.store.state('source-changing:'+row.botId);
+    if(this.store.state('source-changing:'+row.botId)||this.store.settings(row.roomId)?.revision!==current.settings.revision||this.store.binding(row.botId)?.revision!==current.binding?.revision)return;
+    const matches=hash(current.captured)===hash(row.captured)&&!current.settings.paused&&!current.settings.quiet;
     if(!matches){this.store.saveOperation({...row,enabled:false,nextAt:null,reason:'routine_scope_changed'},row.revision);return;}
     const runs=this.runs(row.id);
     const jobs=runs.map(run=>this.runJob(run)).filter(Boolean);

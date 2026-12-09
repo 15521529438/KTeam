@@ -3,6 +3,7 @@ import type { SharedSession } from '../service/shared-devices.js';
 import { KTeamError, record } from '../errors.js';
 import { parseJson } from '../protocol/json.js';
 import { supportsRoomWorkspaceProtocol } from '../core-protocol/room-workspace-protocol.js';
+import { managedServiceFetch, type ServiceTransport } from '../service/windows-service-transport.js';
 
 const sharedVersion = 1;
 const sharedBase = ['shared-session-authority-v1', 'shared-room-scope-v1'];
@@ -12,8 +13,8 @@ const sharedCapabilities = [...sharedBase, sharedReceipts, sharedHistory];
 
 export type SharedRoomAction = 'list' | 'create' | 'members' | 'message' | 'receipt' | 'history';
 
-export interface UpstreamOptions {
-  brokerUrl: string; kswarmUrl: string; brokerToken?: string; kswarmToken?: string; sharedRoomAuthorityKey?: string;
+export interface UpstreamOptions extends ServiceTransport {
+  brokerToken?: string; kswarmToken?: string; sharedRoomAuthorityKey?: string;
 }
 
 export function loopbackUrl(input: string): string {
@@ -28,12 +29,10 @@ export function loopbackUrl(input: string): string {
 
 /** Semantic adapters over the existing owners; never opens their DBs or starts their schedulers. */
 export class Upstreams {
-  private brokerUrl: string;
-  private kswarmUrl: string;
+  private transport:ServiceTransport;
   private rejectionLogs=new Map<string,number>();
   constructor(private options: UpstreamOptions) {
-    this.brokerUrl = loopbackUrl(options.brokerUrl);
-    this.kswarmUrl = loopbackUrl(options.kswarmUrl);
+    this.transport={brokerUrl:loopbackUrl(options.brokerUrl),kswarmUrl:loopbackUrl(options.kswarmUrl),windowsServiceFile:options.windowsServiceFile};
   }
   private async request(component: 'broker' | 'kswarm', route: string, method = 'GET', body?: unknown, readOnly = method === 'GET', sharedHeaders?: Record<string, string>): Promise<Record<string, unknown>> {
     const token = sharedHeaders ? undefined : component === 'broker' ? this.options.brokerToken : this.options.kswarmToken;
@@ -41,14 +40,15 @@ export class Upstreams {
     let response: Response;
     try {
       const signal=AbortSignal.timeout(10_000);
-      const fetchOnce=()=>fetch((component === 'broker' ? this.brokerUrl : this.kswarmUrl) + route, {
+      const fetchOnce=()=>managedServiceFetch(this.transport,component,route,{
         method, redirect: 'error', signal,
         headers: { ...sharedHeaders, ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
           ...(token ? { [component === 'broker' ? 'x-intent-broker-room-token' : 'x-kswarm-mutation-token']: token } : {}) },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       });
       try{response=await fetchOnce();}catch(error){
-        const code=(error as {cause?:{code?:string}})?.cause?.code;
+        const failure=error as {code?:string;cause?:{code?:string}};
+        const code=failure?.cause?.code??failure?.code;
         // Read-only requests may meet a stale keep-alive socket after sleep/restart.
         // Mutation receipts stay unknown; only GET and the pure execution-check
         // observation can retry a stale socket. Redirects remain forbidden.

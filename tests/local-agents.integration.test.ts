@@ -6,7 +6,7 @@ function isFixtureProcessAlive(pid:number){
  if(process.platform==='win32'){try{process.kill(pid,0);return true;}catch(error){if((error as NodeJS.ErrnoException).code==='ESRCH')return false;throw error;}}
  try{const state=execFileSync('/bin/ps',['-p',String(pid),'-o','stat='],{encoding:'utf8'}).trim();return !!state&&!state.startsWith('Z');}catch(error){const value=error as any;if(value.status===1&&!String(value.stdout??'').trim()&&!String(value.stderr??'').trim())return false;throw error;}
 }
-async function setup(launcher?:{path:string;target:string}){const f=await realUpstreams(),store=new TeamStore(f.root),calls:any[]=[];let mode='normal',fingerprint='installed-fixture',version='codex-cli 1.0.0',path=launcher?.path??resolve('tests/fixtures/local-native-fixture.mjs');const local=new LocalAgents(f.root,store,f.upstream,async id=>({id,label:id,path,target:launcher?.target,fingerprint,version,machine:'fixture'}),async(command,args,input)=>{calls.push({command,args,cwd:input.cwd,mode});return runLocal(command,args,{...input,env:{...input.env,KTEAM_FIXTURE_MODE:mode,KTEAM_FIXTURE_DRIVER:args.includes('exec')?'codex':args.includes('--output-format')?'kimi':'xiaok-cli'}});});const c=new TeamCoordinator(f.upstream,store,1,{catalog:async()=>({defaultModelId:'fixture'}),identity:id=>id.startsWith('local-agent:')?local.identity(id):Promise.resolve({model:'fixture',fingerprint:'fixture'}),boundIdentity:b=>b.modelId.startsWith('local-agent:')?local.boundIdentity(b):Promise.resolve({model:'fixture',fingerprint:'fixture'})});return {...f,store,local,c,calls,setMode:(value:string)=>{mode=value;},changeInstallation:()=>{fingerprint='changed-fixture';},upgrade:()=>{fingerprint='upgraded-fixture';version='codex-cli 1.1.0';},changeLauncher:()=>{path=resolve('synthetic-different-launcher');fingerprint='changed-fixture';},async close(){await local.close();store.close();await f.close();}};}
+async function setup(launcher?:{path:string;target:string},afterProbe?:(fingerprint:string)=>string){const f=await realUpstreams(),store=new TeamStore(f.root),calls:any[]=[];let mode='normal',fingerprint='installed-fixture',version='codex-cli 1.0.0',path=launcher?.path??resolve('tests/fixtures/local-native-fixture.mjs');const local=new LocalAgents(f.root,store,f.upstream,async id=>({id,label:id,path,target:launcher?.target,fingerprint,version,machine:'fixture'}),async(command,args,input)=>{calls.push({command,args,cwd:input.cwd,mode,stdin:input.stdin});const result=await runLocal(command,args,{...input,env:{...input.env,KTEAM_FIXTURE_MODE:mode,KTEAM_FIXTURE_DRIVER:args.includes('exec')?'codex':args.includes('--input-format')?'antigravity':args.includes('--prompt-file')?'grok':args.includes('--print')?'codebuddy':args.includes('--output-format')?'kimi':'xiaok-cli'}});if(args.includes('--no-session-persistence')&&afterProbe)fingerprint=afterProbe(fingerprint);return result;});const c=new TeamCoordinator(f.upstream,store,1,{catalog:async()=>({defaultModelId:'fixture'}),identity:id=>id.startsWith('local-agent:')?local.identity(id):Promise.resolve({model:'fixture',fingerprint:'fixture'}),boundIdentity:b=>b.modelId.startsWith('local-agent:')?local.boundIdentity(b):Promise.resolve({model:'fixture',fingerprint:'fixture'})});return {...f,store,local,c,calls,setMode:(value:string)=>{mode=value;},changeInstallation:()=>{fingerprint='changed-fixture';},upgrade:()=>{fingerprint='upgraded-fixture';version='codex-cli 1.1.0';},changeLauncher:()=>{path=resolve('synthetic-different-launcher');fingerprint='changed-fixture';},async close(){await local.close();store.close();await f.close();}};}
 async function ready(f:Awaited<ReturnType<typeof setup>>,driver='codex'){await f.local.startProbe({driver});for(let n=0;n<(process.platform==='win32'?2000:200);n++){const value=f.local.probeView(driver as any);if(value.state!=='running'){assert.equal(value.state,'ready',JSON.stringify(value));return value;}await new Promise(r=>setTimeout(r,5));}throw Error('probe did not finish');}
 async function say(f:any,roomId:string,text='请处理当前合成材料'){return new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+randomBytes(16).toString('hex'),room_id:roomId,thread_id:'thread-'+roomId,from:LOCAL_HUMAN,to:[],mentions:[],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:text});}
 test('a Codex upgrade probes once and delivers queued work without switching the Bot binding or resuming the old CLI session',async()=>{
@@ -38,7 +38,7 @@ test('a Codex upgrade probes once and delivers queued work without switching the
   assert.equal(f.store.stateEntries('native-session:')[0]?.value.installationFingerprint,'upgraded-fixture');
  }finally{await automation?.close();await f.close();}
 });
-for(const driver of ['codex','kimi','zcode','xiaok-cli'])test(`${driver} refreshes a changed installation at the same launcher with the version unchanged`,async()=>{
+for(const driver of ['codex','kimi','zcode','xiaok-cli','antigravity','grok'])test(`${driver} refreshes a changed installation at the same launcher with the version unchanged`,async()=>{
  const f=await setup();
  try{
   await ready(f,driver);
@@ -56,6 +56,141 @@ for(const driver of ['codex','kimi','zcode','xiaok-cli'])test(`${driver} refresh
   assert.equal(f.local.probeView(driver as any).version,'codex-cli 1.0.0');
   assert.deepEqual(f.store.binding(bot.bot.id),binding);
   assert.equal(f.calls.length,4);
+ }finally{await f.close();}
+});
+test('Antigravity runs in the owned CLI process and resumes only the recorded Bot conversation',async()=>{
+ const f=await setup();let automation:TeamAutomation|undefined;
+ try{
+  const detected=(await f.local.catalog()).agents.find(agent=>agent.id==='antigravity');
+  assert.equal(detected?.state,'unchecked');
+  await ready(f,'antigravity');
+  const bot=await f.local.create({name:'本机兼容测试',driver:'antigravity',requestId:'native-antigravity'},f.c);
+  automation=new TeamAutomation(f.upstream,f.store,1,async()=>{throw Error('SDK substitution forbidden');},f.c,f.local);
+  for(let index=0;index<2;index++){
+   const origin=await say(f,bot.roomId,'收到这条合成消息 '+index);
+   const id='native-antigravity-'+index;
+   f.store.enqueue(id,bot.roomId,String(origin.messageId));
+   await automation.tick();
+   const work=f.store.job(id);
+   assert.equal(work.state,'delivered',JSON.stringify(work.failure));
+   assert.equal(work.results[0].fingerprint,'installed-fixture');
+  }
+  const [probe,first,second]=f.calls;
+  assert.deepEqual(probe.args.slice(-2),['--mode','plan']);
+  assert.ok(first.args.includes('--sandbox')&&!first.args.includes('--continue'));
+  assert.ok(!first.args.includes('--conversation'));
+  assert.deepEqual(second.args.slice(-2),['--conversation','2cc2f40f-9988-44b0-a20c-a32389045671']);
+  assert.match(JSON.parse(second.stdin).message.content,/收到这条合成消息 1/);
+  assert.ok(second.args.every((argument:string)=>!argument.includes('合成消息')));
+  assert.equal(first.cwd,join(f.root+'-space','bots',bot.bot.id));
+  const messages=(await f.upstream.messages(bot.roomId,0,100)).messages;
+  assert.equal(messages.filter((message:any)=>message.text==='SYNTHETIC_NATIVE_REPLY').length,2);
+  assert.equal(f.broker.listParticipants({projectName:'kteam'})[0]?.kind,'antigravity');
+  f.setMode('wrong-native-session');
+  const next=await say(f,bot.roomId,'检查会话不匹配时的行为');
+  f.store.enqueue('antigravity-wrong-session',bot.roomId,String(next.messageId));
+  await automation.tick();
+  assert.equal(f.store.job('antigravity-wrong-session').state,'unknown');
+  await automation.tick();
+  assert.equal(f.calls.length,4);
+  const replies=(await f.upstream.messages(bot.roomId,0,100)).messages;
+  assert.equal(replies.filter((message:any)=>message.text==='SYNTHETIC_NATIVE_REPLY').length,2);
+ }finally{await automation?.close();await f.close();}
+});
+test('CodeBuddy requires a successful login probe and returns replies only from the selected Bot session',async()=>{
+ const f=await setup();
+ let automation:TeamAutomation|undefined;
+ try{
+  f.setMode('login-required');
+  await f.local.startProbe({driver:'codebuddy'});
+  for(let n=0;n<2000&&f.local.probeView('codebuddy').state==='running';n++)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(f.local.probeView('codebuddy').reason,'native_login_required');
+  const create=()=>f.local.create({name:'CLI 验证成员',driver:'codebuddy',requestId:'native-codebuddy'},f.c);
+  await assert.rejects(create(),/native_login_required/);
+  assert.equal((await f.upstream.listTeams()).rooms.length,0);
+  f.setMode('normal');
+  await ready(f,'codebuddy');
+  const bot=await create();
+  assert.equal((await create()).bot.id,bot.bot.id);
+  automation=new TeamAutomation(f.upstream,f.store,1,async()=>{throw Error('SDK substitution forbidden');},f.c,f.local);
+  for(const [index,mode] of ['normal','normal','wrong-native-session'].entries()){
+   f.setMode(mode);
+   const origin=await say(f,bot.roomId,'合成测试消息 '+index);
+   const id='native-codebuddy-turn-'+index;
+   f.store.enqueue(id,bot.roomId,String(origin.messageId));
+   await automation.tick();
+   assert.equal(f.store.job(id).state,index===2?'unknown':'delivered',JSON.stringify(f.store.job(id).failure));
+  }
+  const [,probe,first,second]=f.calls;
+  assert.ok(probe.args.includes('--no-session-persistence')&&probe.args.includes('--strict-mcp-config'));
+  assert.equal(probe.args[probe.args.indexOf('--setting-sources')+1],'user');
+  assert.equal(probe.args[probe.args.indexOf('--tools')+1],'');
+  assert.ok(first.args.includes('dontAsk')&&!first.args.includes('--resume'));
+  assert.deepEqual(second.args.slice(-2),['--resume','bc58d476-ef9a-4d49-bedd-5130251c004d']);
+  assert.match(second.stdin,/合成测试消息 1/);
+  assert.ok(second.args.every((arg:string)=>!arg.includes('合成测试消息')));
+  const messages=(await f.upstream.messages(bot.roomId,0,100)).messages;
+  assert.equal(messages.filter((message:any)=>message.sender.logicalAgentId===bot.bot.id&&message.text==='SYNTHETIC_NATIVE_REPLY').length,2);
+  await automation.tick();
+  assert.equal(f.calls.length,5);
+ }finally{await automation?.close();await f.close();}
+});
+test('CodeBuddy retries only the probe when settings change during same-entry verification',async()=>{
+ let changes=0;
+ const f=await setup(undefined,fingerprint=>{
+  if(changes===0)return fingerprint;
+  changes--;
+  return fingerprint+'-updated';
+ });
+ try{
+  await ready(f,'codebuddy');
+  const bot=await f.local.create({name:'配置刷新测试',driver:'codebuddy',requestId:'codebuddy-probe-refresh'},f.c);
+  const binding=f.store.binding(bot.bot.id)!;
+  const turn=()=>f.local.turn({binding,botId:bot.bot.id,roomId:bot.roomId,profileRevision:1,
+   system:'fixture',prompt:'fixture',signal:new AbortController().signal,onRequest:()=>{},assertCurrent:()=>{}});
+  f.changeInstallation();
+  changes=2;
+  await assert.rejects(turn(),/native_installation_refresh_required/);
+  assert.equal(f.calls.length,3);
+  changes=1;
+  const result=await turn();
+  assert.equal(result.text,'SYNTHETIC_NATIVE_REPLY');
+  assert.equal(result.fingerprint,'changed-fixture-updated-updated-updated');
+  assert.deepEqual(f.calls.map(call=>call.args.includes('--no-session-persistence')),[true,true,true,true,true,false]);
+  assert.deepEqual(f.store.binding(bot.bot.id),binding);
+ }finally{await f.close();}
+});
+test('Grok Build rejects a probe that used tools and resumes only the Bot session with private prompt files',async()=>{
+ const f=await setup();
+ try{
+  f.setMode('grok-used-tool');
+  await f.local.startProbe({driver:'grok'});
+  for(let n=0;f.local.probeView('grok').state==='running'&&n<(process.platform==='win32'?2000:200);n++)
+   await new Promise(r=>setTimeout(r,5));
+  assert.equal(f.local.probeView('grok').reason,'native_probe_response_invalid');
+  f.setMode('normal');
+  await ready(f,'grok');
+  const bot=await f.local.create({name:'本机兼容测试',driver:'grok',requestId:'native-grok'},f.c);
+  const binding=f.store.binding(bot.bot.id)!;
+  const turn=(readonly=false)=>f.local.turn({binding,botId:bot.bot.id,roomId:bot.roomId,profileRevision:1,readonly,
+   system:'fixture',prompt:'private synthetic text',signal:new AbortController().signal,onRequest:()=>{},assertCurrent:()=>{}});
+  const sessionId='ea799753-e341-4372-8a92-484355085caa';
+  assert.equal((await turn()).sessionId,sessionId);
+  const result=await turn();
+  assert.equal(result.text,'SYNTHETIC_NATIVE_REPLY');
+  assert.deepEqual(result.usage,{inputTokens:10,outputTokens:2});
+  const [,probe,first,second]=f.calls;
+  assert.ok(probe.args.includes('read-only')&&probe.args.includes('plan'));
+  assert.ok(first.args.includes('workspace')&&first.args.includes('dontAsk')&&!first.args.includes('--resume'));
+  assert.deepEqual(second.args.slice(-2),['--resume',sessionId]);
+  assert.ok(second.args.every((arg:string)=>!arg.includes('private synthetic text')));
+  assert.equal(existsSync(second.args[second.args.indexOf('--prompt-file')+1]),false);
+  await turn(true);
+  assert.ok(f.calls[4].args.includes('read-only')&&!f.calls[4].args.includes('--resume'));
+  f.setMode('wrong-native-session');
+  await assert.rejects(turn(),error=>error instanceof KTeamError&&error.code==='native_result_unknown'&&
+   (error.details as any)?.cause==='native_session_invalid');
+  assert.equal(existsSync(f.calls[5].args[f.calls[5].args.indexOf('--prompt-file')+1]),false);
  }finally{await f.close();}
 });
 test('a different launcher cannot inherit a local Agent binding',async()=>{

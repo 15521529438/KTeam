@@ -1,6 +1,7 @@
 import {fields,record,text} from '../errors.js';
 
 export const artifactDownloadRoute='/v1/artifacts/download';
+export const artifactLocationRoute='/v1/artifacts/location';
 export const maxArtifactDownloadBytes=64*1024*1024;
 
 export type ArtifactDownloadIdentity=

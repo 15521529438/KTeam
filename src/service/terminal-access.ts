@@ -3,10 +3,11 @@ import {isLiteralEcho,maskSedPrintScripts,sedPrintOperands} from '../protocol/te
 import {localGitWorkflow} from './git-local-workflow.js';
 import {homedir} from 'node:os';
 import {createHash} from 'node:crypto';
-import {readFileSync,realpathSync,statSync} from 'node:fs';
-import {resolve,dirname,join} from 'node:path';
+import {lstatSync,readFileSync,realpathSync,statSync} from 'node:fs';
+import {basename,resolve,dirname,join} from 'node:path';
 import {terminalCommands,terminalRequiresConfirmation} from './terminal-permissions.js';
-import {windowsWorkingPaths} from './windows-shell.js';
+import {windowsShellSegments,windowsWorkingPaths} from './windows-shell.js';
+import {scanShell} from './shell-words.js';
 const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const reservedVariable=/^(?:PATH|HOME|SHELL|ENV|BASH_ENV|BASHOPTS|SHELLOPTS|CDPATH|IFS|NODE_OPTIONS|NODE_PATH|PYTHONPATH|PYTHONHOME|LD_.*|DYLD_.*|GIT_.*|BASH_FUNC_.*|NPM_CONFIG_.*)$/i;
 const environment=/^(?:CI|NODE_ENV|NO_COLOR|FORCE_COLOR|KTEAM_UPSTREAM_ROOT)=/;
@@ -16,6 +17,62 @@ function words(segment:string){
  const result:string[]=[];let word='',quote='',started=false;
  for(let i=0;i<segment.length;i++){const c=segment[i]!;if(!quote&&!started){const fd=/^[12]>&[12](?=\s|$)/.exec(segment.slice(i));if(fd){i+=fd[0].length-1;continue;}}if(quote){if(c===quote)quote='';else if(c==='\\')return;else word+=c;started=true;}else if(c==='"'||c==="'"){quote=c;started=true;}else if(/\s/.test(c)){if(started){result.push(word);word='';started=false;}}else if(c==='>'||c==='<'){if(started){result.push(word);word='';started=false;}const op=segment[i+1]===c?c+c:c;if(op.length===2)i++;result.push(op);}else if(/[\\`$*?{}\[\]()]/.test(c))return;else{word+=c;started=true;}}
  if(quote)return;if(started)result.push(word);return result;
+}
+/** Only a standalone, literal unlink operation can become a file grant. */
+export function literalSingleFileRemoval(command:string){
+ if(!command||command.length>4096||/[\x00\r\n;&|<>`$\\*?\[\]{}()#]/.test(command))return;
+ const args=words(command);
+ if(!args)return;
+ const program=args.shift();
+ if(!program||!['rm','/bin/rm','unlink','/usr/bin/unlink'].includes(program))return;
+ const isRm=program==='rm'||program==='/bin/rm';
+ const force=isRm&&args[0]==='-f';
+ if(force)args.shift();
+ const endOptions=isRm&&args[0]==='--';
+ if(endOptions)args.shift();
+ const file=args[0];
+ if(args.length===1&&file&&(!file.startsWith('-')||endOptions))return {file,force};
+}
+
+/** A cleanup card names an exact set, with no shell-expanded operands. */
+export function literalRemovalBatch(command:string,cwd:string,minimumTargets=2){
+ if(process.platform==='win32')return;
+ try{
+  const tokens=scanShell(command);
+  if(!tokens.every(token=>token.kind==='word'&&!token.unquotedGlob&&!token.refs.length&&!token.subs.length&&!token.statusRef))return;
+  const [program,...args]=tokens.map(token=>token.value);
+  if(program!=='rm'&&program!=='/bin/rm')return;
+  let recursive=false,force=false;
+  while(/^-[fRr]+$/.test(args[0]??'')){
+   const option=args.shift()!;
+   if(/[Rr]/.test(option))recursive=true;
+   if(option.includes('f'))force=true;
+  }
+  const endOptions=args[0]==='--';
+  if(endOptions)args.shift();
+  if(args.length<minimumTargets||args.length>120||args.some(arg=>!arg||!endOptions&&arg.startsWith('-')||arg.startsWith('~')||
+    /[\x00-\x1f\x7f*?[\]{}]/.test(arg)||arg.split('/').includes('..')))return;
+  const paths=args.map(arg=>resolve(cwd,arg));
+  if(new Set(paths).size!==paths.length||paths.some(path=>path==='/'||path===homedir()||cwd===path||cwd.startsWith(path+'/')||
+   paths.some(other=>other.startsWith(path+'/'))))return;
+  return {paths,recursive,force};
+ }catch{return;}
+}
+
+export function removalBatchVersions(paths:string[],sameDevice=false){
+ try{
+  return paths.map(path=>{
+   const folder=dirname(path),parent=statSync(folder,{bigint:true});
+   if(realpathSync(folder)!==folder||!parent.isDirectory())throw Error('removal_batch_parent_changed');
+   let version='missing';
+   try{
+    const entry=lstatSync(path,{bigint:true});
+    if(!entry.isDirectory()&&!entry.isFile()||sameDevice&&entry.dev!==parent.dev)throw Error('removal_batch_unsupported_path');
+    version=[entry.dev,entry.ino,entry.ctimeNs,entry.mtimeNs].join(':');
+   }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+   return [path,parent.dev.toString(),parent.ino.toString(),version];
+  });
+ }catch{return;}
 }
 const readGit=new Set(['status','diff','log','show','rev-parse','ls-files','ls-tree','describe','check-ignore','check-attr','version','--version','add','commit','branch']);
 /** Directory references that must ALL be covered, including git -C and explicit path arguments. */
@@ -68,6 +125,85 @@ export function terminalPaths(core:any,command:string,cwd:string):string[]|undef
  }
  return paths.size?[...paths]:[directory];
 }
+function plainFile(path:string,optional=false){
+ try{return lstatSync(path).isFile();}
+ catch(error){return optional&&(error as NodeJS.ErrnoException).code==='ENOENT';}
+}
+
+/** Exact paths for simple local workspace commands. Scripts and dynamic operands need separate authority. */
+export function managedWorkspaceTerminalPaths(core:any,command:string,cwd:string,options={allowRemoval:true}):string[]|undefined{
+ if(command.length>16384||/[$`~]/.test(command)||core.classifyBashCommand(command).level!=='safe')return;
+ const windows=process.platform==='win32';
+ const segments=windows?windowsShellSegments(command):terminalCommands(core,command)?.map(words);
+ if(!segments?.length||segments.length>32)return;
+ const paths=[cwd];
+ const resolveOperand=(arg:string)=>{
+  if(!arg||/[?*<>|\u0000-\u001f]/.test(arg)||/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(arg))return;
+  if(windows){
+   const local=arg.replace(/^[a-z]:(?=[\\/])/i,'');
+   if(local.includes(':')||/(?:^|[\\/])(?:nul|con|prn|aux|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|[\\/]|$)/i.test(local)||
+    local.split(/[\\/]/).some(part=>part!=='.'&&/[. ]$/.test(part)))return;
+  }
+  return resolve(cwd,arg);
+ };
+ for(const words of segments){
+  if(!words?.length)return;
+  const [head,...args]=words;
+  const program=windows?head!.toLowerCase():head;
+  if(program==='mkdir'||(windows?program==='md':program==='touch')){
+   if(!windows&&program==='mkdir'&&args[0]==='-p')args.shift();
+   if(!windows&&args[0]==='--')args.shift();
+   if(!args.length||args.some(arg=>arg.startsWith('-')||windows&&arg.startsWith('/')))return;
+   const targets=args.map(resolveOperand);
+   if(targets.some(path=>!path))return;
+   paths.push(...targets as string[]);continue;
+  }
+  if(windows?program==='del'||program==='erase':program==='rm'){
+   if(!options.allowRemoval)return;
+   if(windows&&segments.length!==1)return;
+   if(!windows&&args[0]==='-f')args.shift();
+   if(!windows&&args[0]==='--')args.shift();
+   if(!args.length||args.some(arg=>arg.startsWith('-')||windows&&arg.startsWith('/')))return;
+   const targets=args.map(resolveOperand);
+   if(targets.some(path=>!path||!plainFile(path,!windows)))return;
+   paths.push(...targets as string[]);continue;
+  }
+  if(windows?program==='copy'||program==='move':program==='cp'||program==='mv'){
+   if(!windows&&args[0]==='--')args.shift();
+   if(args.length!==2||args.some(arg=>arg.startsWith('-')||windows&&arg.startsWith('/'))||
+    program==='copy'&&args.some(arg=>arg.includes('+')))return;
+   const [from,to]=args.map(resolveOperand);
+   if(!from||!to||from===cwd)return;
+   let target=to;
+   try{
+    if(lstatSync(to).isDirectory()){
+     if(segments.length!==1)return;
+     target=join(to,basename(from));
+    }
+   }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')return;}
+   if(!plainFile(target,true))return;
+   const moving=program==='mv'||program==='move';
+   if(!plainFile(from)){
+    if(!moving||segments.length!==1||plainFile(target))return;
+    try{if(!lstatSync(from).isDirectory())return;}catch{return;}
+   }
+   paths.push(from,to,target);continue;
+  }
+  if(program!=='echo'&&(windows||program!=='printf'&&program!=='cat'))return;
+  const redirect=args.findIndex(arg=>arg==='>'||arg==='>>');
+  if(redirect<1||redirect!==args.length-2||args.some((arg,index)=>index!==redirect&&['<','>','>>','<<'].includes(arg)))return;
+  const target=resolveOperand(args.at(-1)!);
+  if(!target)return;
+  if(program==='cat'){
+   const source=resolveOperand(args[0]!);
+   if(redirect!==1||args[0]!.startsWith('-')||!source||!plainFile(source))return;
+   paths.push(source);
+  }
+  paths.push(target);
+ }
+ return paths;
+}
+
 type SourceFile={path:string;requestedPath:string;sha256:string};
 export interface CommandAccess {commandHash:string;directory:string;anchor:{dev:number;ino:number};scripts:SourceFile[];directories:{path:string;requestedPath:string;dev:number;ino:number}[];gitFiles:SourceFile[]}
 /** Full-command approval, never a wildcard grant for an unparseable shell program. */

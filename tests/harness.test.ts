@@ -27,7 +27,7 @@ test('recovered work runs the local clock and directory query without approval',
  }finally{registry?.dispose();f.close();}
 });
 test('recovered work probes HTTP without exposing the body or loading curl preferences',{skip:process.platform==='win32'||!existsSync('/usr/bin/curl')},async()=>{
- const f=await fixture(),previousHome=process.env.HOME,previousPath=process.env.PATH;
+ const f=await fixture(),previousHome=process.env.HOME,previousProfile=process.env.USERPROFILE,previousPath=process.env.PATH;
  let registry:any,prompts=0;
  const received:{method?:string;url?:string;marker?:string|string[]}[]=[];
  const server=createServer((request,response)=>{
@@ -38,7 +38,7 @@ test('recovered work probes HTTP without exposing the body or loading curl prefe
   const home=join(f.root,'probe-home'),bin=join(home,'bin');mkdirSync(bin,{recursive:true});
   writeFileSync(join(home,'.curlrc'),'header = "X-Fixture-Curlrc: inherited"\n');
   writeFileSync(join(bin,'curl'),'#!/bin/sh\necho shadow-curl\n',{mode:0o700});
-  process.env.HOME=home;process.env.PATH=bin+':'+previousPath;
+  process.env.HOME=home;process.env.USERPROFILE=home;process.env.PATH=bin+':'+previousPath;
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   const address=server.address();assert.ok(address&&typeof address==='object');
   const url=`http://localhost:${address.port}/status?formId=fixture`;
@@ -63,6 +63,7 @@ test('recovered work probes HTTP without exposing the body or loading curl prefe
   assert.equal(await denied.registryOptions.permissionManager.check('bash',{command}),'deny');
  }finally{
   if(previousHome===undefined)delete process.env.HOME;else process.env.HOME=previousHome;
+  if(previousProfile===undefined)delete process.env.USERPROFILE;else process.env.USERPROFILE=previousProfile;
   if(previousPath===undefined)delete process.env.PATH;else process.env.PATH=previousPath;
   registry?.dispose();server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));f.close();
  }
@@ -81,8 +82,8 @@ test('CUA inventory queries skip approval while computer input, capture and expl
   configure(true);
   for(const recoveryReview of [false,true]){
    const policy=await permissions(recoveryReview);
-   for(const query of [list,{...list,pid:1,on_screen_only:true},{action:'list_apps'}])assert.equal(await policy.check(name,query),'allow');
-   for(const input of [{...list,capture_after:true},{...list,pid:1.5},{action:'capture'},{action:'screenshot'},{action:'click'},{action:'type',text:'text'}])assert.equal(await policy.check(name,input),'prompt');
+   for(const query of [list,{...list,pid:1,on_screen_only:true},{...list,app:'ego lite'},{action:'list_apps'}])assert.equal(await policy.check(name,query),'allow');
+   for(const input of [{...list,capture_after:true},{...list,pid:1.5},{...list,app:['ego lite']},{action:'capture'},{action:'screenshot'},{action:'click'},{action:'type',text:'text'}])assert.equal(await policy.check(name,input),'prompt');
   }
   writeFileSync(join(f.config,'settings.json'),JSON.stringify({permissions:{allow:[name+':*']}}));
   assert.equal(await (await permissions(false)).check(name,{action:'screenshot'}),'prompt');

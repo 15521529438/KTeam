@@ -1,10 +1,41 @@
-import {test} from 'node:test';import assert from 'node:assert/strict';import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync,existsSync,realpathSync,symlinkSync} from 'node:fs';import {tmpdir} from 'node:os';import {join,resolve} from 'node:path';import {execFileSync} from 'node:child_process';import {createHash} from 'node:crypto';
+import {test} from 'node:test';import assert from 'node:assert/strict';import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync,existsSync,realpathSync,symlinkSync,utimesSync} from 'node:fs';import {tmpdir} from 'node:os';import {join,resolve} from 'node:path';import {execFileSync} from 'node:child_process';import {createHash} from 'node:crypto';
 import {directoryAccess} from '../src/service/directory-access.js';
 import {sharedRuntime,modelIdentity,runtimeArtifactRevision} from '../src/runtime/native.js';import {createHarness} from '../src/runtime/harness.js';import {TeamStore} from '../src/service/team-store.js';import {ToolApprovals} from '../src/service/tool-approvals.js';import {runtimeIntegrationRevision} from '../src/service/integration-settings.js';
 import {realUpstreams} from './helpers/real-upstreams.js';import {TeamCoordinator} from '../src/service/coordination.js';import {WorkHandoffs} from '../src/service/work-handoffs.js';import {PrivateConversations} from '../src/service/private-conversations.js';import {CollaborationService,LOCAL_HUMAN} from '../src/service/collaboration.js';
 const pause=()=>new Promise(resolve=>setTimeout(resolve,10));
 const refInspection=(repo:string,ref:string)=>`cd "${repo}" && echo "=== refs ==="; git for-each-ref --format='%(refname) %(committerdate:iso8601)' | head -20; echo "=== remote config ==="; git remote -v; git config --get-all remote.origin.fetch; echo "=== branches containing ${ref} ==="; git branch -a --contains ${ref} 2>/dev/null | head; echo "=== log of ${ref} ==="; git log -3 --format='%h %ci %d %s' ${ref}`;
 async function fixture(){process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');const root=mkdtempSync(join(tmpdir(),'kteam-git-reads-')),config=join(root,'config'),repo=join(root,'repo');mkdirSync(config);mkdirSync(repo);const previous=process.env.KTEAM_MODEL_CONFIG_DIR;process.env.KTEAM_MODEL_CONFIG_DIR=config;const core=await sharedRuntime(),store=new TeamStore(root),approvals=new ToolApprovals(store);return{root,config,repo,core,store,approvals,close(){approvals.close();store.close();if(previous===undefined)delete process.env.KTEAM_MODEL_CONFIG_DIR;else process.env.KTEAM_MODEL_CONFIG_DIR=previous;rmSync(root,{recursive:true,force:true});}};}
+test('dated find executes without approval and searches ordinary home files without following links',{skip:process.platform==='win32'},async()=>{
+ const f=await fixture(),home=join(realpathSync(f.root),'fixture home'),oldHome=process.env.HOME,oldProfile=process.env.USERPROFILE;
+ let registry:any;
+ try{
+  process.env.HOME=home;process.env.USERPROFILE=home;
+  mkdirSync(home);
+  for(const directory of ['notes','Library','.hidden'])mkdirSync(join(home,directory));
+  for(const file of ['notes/recent.md','notes/old.md','Library/private.md','.hidden/private.md']){
+   const path=join(home,file);
+   writeFileSync(path,'fixture');
+   const modified=new Date(file.includes('old')?'2026-11-29T12:00:00Z':'2026-12-02T12:00:00Z');
+   utimesSync(path,modified,modified);
+  }
+  writeFileSync(join(f.repo,'external.md'),'outside home');
+  symlinkSync(f.repo,join(home,'linked'));
+  let prompts=0;
+  const harness=await createHarness({workspace:f.repo,recoveryReview:true,signal:AbortSignal.timeout(15000),assertCurrent:async()=>{},onPrompt:async()=>{prompts++;return false;}});
+  registry=new f.core.ToolRegistry(harness.registryOptions,harness.tools);
+  const command=`find "${home}" -maxdepth 4 -type f -name "*.md" -newermt "2026-12-01" 2>/dev/null | grep -v "/Library/" | head -40`;
+  const input={command,workdir:f.repo};
+  assert.equal(await harness.registryOptions.permissionManager.check('bash',input),'allow');
+  assert.equal(await registry.executeTool('bash',input),join(home,'notes','recent.md'));
+  assert.equal(await registry.executeTool('bash',{...input,command:command.split(' | ')[0]}),join(home,'notes','recent.md'));
+  assert.equal(prompts,0);
+  for(const root of [join(home,'linked'),join(home,'Library'),realpathSync(f.root)])
+   assert.equal(await harness.registryOptions.permissionManager.check('bash',{...input,command:command.replace(home,root)}),'deny');
+  for(const changed of [command.replace(' | head -40',' | head -40 /etc/hosts'),command.replace(' | grep -v "/Library/"',' | grep -v "/Library/" /etc/hosts'),command.replace(' 2>/dev/null',' > output'),command.replace(' 2>/dev/null',' -delete 2>/dev/null')]){
+   assert.notEqual(await harness.registryOptions.permissionManager.check('bash',{...input,command:changed}),'allow');
+  }
+ }finally{registry?.dispose();if(oldHome===undefined)delete process.env.HOME;else process.env.HOME=oldHome;if(oldProfile===undefined)delete process.env.USERPROFILE;else process.env.USERPROFILE=oldProfile;f.close();}
+});
 test('both screenshot checks execute through the original registry against real Git history without prompts',{skip:process.platform==='win32'},async()=>{
  const f=await fixture();let registry:any;try{const git=(...args:string[])=>execFileSync('git',args,{cwd:f.repo,encoding:'utf8',env:{...process.env,GIT_AUTHOR_NAME:'Fixture',GIT_AUTHOR_EMAIL:'fixture@example.test',GIT_COMMITTER_NAME:'Fixture',GIT_COMMITTER_EMAIL:'fixture@example.test'}}).trim();git('init','-q');mkdirSync(join(f.repo,'desktop/renderer/src'),{recursive:true});mkdirSync(join(f.repo,'scripts'));const file=join(f.repo,'desktop/renderer/src/main.tsx');writeFileSync(file,'<ComposerAttachmentList fixture="first"/>');git('add','.');git('commit','-qm','first');const first=git('rev-parse','HEAD');writeFileSync(file,'<ComposerAttachmentList fixture="second"/>');git('add','.');git('commit','-qm','second');const second=git('rev-parse','HEAD');writeFileSync(join(f.repo,'scripts/verify-sources.mjs'),Array.from({length:35},(_,i)=>'// source '+i).join('\n'));
   let prompts=0;const h=await createHarness({workspace:f.repo,recoveryReview:true,signal:AbortSignal.timeout(15000),assertCurrent:async()=>{},onPrompt:async()=>{prompts++;return false;}});registry=new f.core.ToolRegistry(h.registryOptions,h.tools);
@@ -43,6 +74,43 @@ test('a previously parked read approval is reconciled by current policy without 
   await assert.rejects(f.approvals.prepareDurable(scope,'bash',{command,workdir:f.repo},currentFacts,'allow','command',async()=>{},guard),/tool_approval_result_unknown/);
   f.approvals.finishDurable(job.id,facts.batchId,0,true);
   assert.equal(f.approvals.recent(member.roomId,20,true).find(item=>item.id===pending.id)?.execution,'completed');
+  const probeOutput='/tmp/kteam-parked-probe-'+process.pid+'.json';
+  const probe={command:`curl -s --max-time 8 http://127.0.0.1:1/v1/models | head -c 200; curl -s --max-time 20 -o ${probeOutput} http://127.0.0.1:1/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"git-read-fixture","messages":[{"role":"user","content":"hi"}],"max_tokens":8}'; head -c 200 ${probeOutput}`,workdir:f.repo};
+  const probeFacts={...facts,batchId:'prior-model-probe-batch'};
+  await assert.rejects(f.approvals.prepareDurable(scope,'bash',probe,probeFacts,'prompt','command',row=>handoffs.waitForApproval({roomId:member.roomId,botId:member.bot.id,jobId:job.id,originId:job.originId,admission:{},signal:new AbortController().signal,assertCurrent:guard},job,row),guard));
+  job.state='waiting';f.store.save(job);
+  const parked=f.approvals.list()[0]!;
+  f.approvals.setPolicyScope(async()=>({discussionOnly:true}));
+  await f.approvals.reconcilePendingPolicy(true);
+  assert.equal(f.store.operation(parked.id).status,'pending');
+  f.approvals.setPolicyScope(async()=>({}));
+  await f.approvals.reconcileRuntimeVersion();
+  const reviewed=f.store.operation(parked.id);
+  assert.equal(reviewed.status,'allowed');assert.equal(reviewed.decision,'policy_allow');
+  assert.equal(f.approvals.permissions.list().length,0);
+  assert.equal(existsSync(probeOutput),false,'policy review never executes the probe');
+  const probeHandoff=f.store.operation(job.currentHandoffId);
+  f.store.saveOperation({...probeHandoff,status:'returned'},probeHandoff.revision);job.state='running';f.store.save(job);
+  const resumedFacts={...currentFacts,batchId:probeFacts.batchId};
+  await assert.rejects(f.approvals.prepareDurable(scope,'bash',probe,resumedFacts,'prompt','command',async()=>{},guard),/tool_approval_changed/);
+  assert.equal(await f.approvals.prepareDurable(scope,'bash',probe,resumedFacts,'allow','command',async()=>{},guard),true);
+  f.approvals.finishDurable(job.id,probeFacts.batchId,0,true);
+
+  const opaque={command:'for repo in example/project; do curl -s "https://api.github.com/repos/$repo"; done',workdir:f.repo};
+  const opaqueFacts={...facts,batchId:'prior-opaque-public-github'};
+  await assert.rejects(f.approvals.prepareDurable(scope,'bash',opaque,opaqueFacts,'prompt','command',
+   row=>handoffs.waitForApproval({roomId:member.roomId,botId:member.bot.id,jobId:job.id,originId:job.originId,admission:{},signal:new AbortController().signal,assertCurrent:guard},job,row),guard));
+  job.state='waiting';f.store.save(job);
+  const deferred=f.approvals.list()[0]!;
+  await f.approvals.reconcileRuntimeVersion();
+  assert.equal(f.store.operation(deferred.id).decision,'policy_replan');
+  assert.equal(f.store.operation(deferred.id).status,'denied');
+  assert.equal(f.approvals.list().length,0);
+  assert.equal(f.approvals.permissions.list().length,0);
+  const deferredWait=f.store.operation(job.currentHandoffId);
+  f.store.saveOperation({...deferredWait,status:'returned'},deferredWait.revision);job.state='running';f.store.save(job);
+  assert.equal(await f.approvals.prepareDurable(scope,'bash',opaque,{...currentFacts,batchId:opaqueFacts.batchId},'deny','command',async()=>{},guard),false);
+
   const directory=join(f.repo,'human-reviewed-directory'),routine={command:`cd ${f.repo} && git checkout -b release/1.1.6 origin/release/1.1.6 2>&1 | tail -1 && git merge origin/main --no-edit 2>&1 | tail -6; echo ===; git status -s | head`,workdir:f.repo};
   await assert.rejects(f.approvals.prepareDurable(scope,'bash',routine,{...facts,runtimeRevision:await runtimeArtifactRevision(),batchId:'prior-routine-batch'},'prompt','command',row=>handoffs.waitForApproval({roomId:member.roomId,botId:member.bot.id,jobId:job.id,originId:job.originId,admission:{},signal:new AbortController().signal,assertCurrent:guard},job,row),guard));job.state='waiting';f.store.save(job);
   const oldChoice=f.approvals.list()[0]!,legacy=f.store.operation(oldChoice.id);f.store.saveOperation({...legacy,canAlways:false},legacy.revision);await f.approvals.reconcilePendingPolicy();const refreshed=f.store.operation(oldChoice.id);assert.equal(refreshed.status,'pending');assert.equal(refreshed.canAlways,true);assert.deepEqual(refreshed.directories,[realpathSync(f.repo)]);assert.equal(f.approvals.permissions.list().length,0);assert.equal(existsSync(directory),false);

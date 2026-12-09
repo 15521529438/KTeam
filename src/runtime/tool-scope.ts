@@ -36,6 +36,7 @@ export function toolScopePolicy(core:any,scope:BotToolScope,privateRoot?:string)
   if(name.startsWith('mcp__')){const split=name.indexOf('__',5);return split>5&&mcpAllowed(name.slice(5,split));}
   if(name==='render_ui')return !args.output_path||opaqueAllowed;
   if(['install_skill','uninstall_skill','lsp'].includes(name))return opaqueAllowed;
+  if(name==='search_agent_templates')return opaqueAllowed;
   if(['subagent','spawn_agent'].includes(name)&&!opaqueAllowed&&(args.agent||args.isolation==='worktree'))return false;
   return localTools.has(name);
  };

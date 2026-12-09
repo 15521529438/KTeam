@@ -45,10 +45,10 @@ for(const withLegacyKey of [true,false])test(`a 0.2 shared-service install ${wit
   assert.equal(config.managedServiceConfig,join(root,'services','config.json'));
   assert.ok((options.brokerToken??'').length>=32&&(options.kswarmToken??'').length>=32,'broker and kswarm credentials exist, so requests no longer fail with *_credential_required');
   assert.notEqual(options.brokerToken,token('b'));assert.notEqual(options.kswarmToken,token('k'));
-  assert.notEqual(config.brokerUrl,'http://127.0.0.1:4318');assert.notEqual(config.kswarmUrl,'http://127.0.0.1:4400');
+  if(process.platform!=='win32'){assert.notEqual(config.brokerUrl,'http://127.0.0.1:4318');assert.notEqual(config.kswarmUrl,'http://127.0.0.1:4400');}
   const plan=readServicePlan(config.managedServiceConfig!);
   for(const cwd of [plan.broker.cwd,plan.kswarm.cwd])assert.ok(cwd.startsWith(join(root,'services')+sep),cwd);
-  assert.deepEqual(readServiceEndpoints(root),{broker:Number(new URL(config.brokerUrl).port),kswarm:Number(new URL(config.kswarmUrl).port)});
+  assert.deepEqual(readServiceEndpoints(root),process.platform==='win32'?undefined:{broker:Number(new URL(config.brokerUrl).port),kswarm:Number(new URL(config.kswarmUrl).port)});
   assert.equal(existsSync(join(root,'services','shared-connection.json')),false);
   // The old files are kept byte-for-byte in backups/, private.
   const archives=readdirSync(join(root,'backups')).filter(name=>name.startsWith('legacy-0.2-shared-'));assert.equal(archives.length,1);

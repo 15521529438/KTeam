@@ -1,5 +1,5 @@
 import {useEffect,useMemo,useRef,useState} from 'react';
-import {X,ExternalLink,Monitor,Maximize2,Minimize2,Download} from 'lucide-react';
+import {X,ExternalLink,Monitor,Maximize2,Minimize2,Download,FolderOpen} from 'lucide-react';
 import {api,explain} from './api';
 import {Markdown} from './Markdown';
 import {ArtifactReviewPanel} from './artifact-review';
@@ -46,19 +46,20 @@ export function ArtifactViewer({roomId}:{roomId?:string}){
  if(!identity)return null;
  const close=()=>{setIdentity(undefined);setExpanded(false);if(trigger.current?.isConnected)trigger.current.focus();};
  const generated='toolCallId' in identity?identity:undefined;
+ const source='toolCallId' in identity?{roomId:identity.roomId,toolCallId:identity.toolCallId}:
+  {roomId:identity.roomId,messageId:identity.messageId,fileId:identity.fileId};
  const download=async()=>{
   setSave({source:identity,pending:true});
-  const {roomId}=identity;
-  const source='toolCallId' in identity?{roomId,toolCallId:identity.toolCallId}:{roomId,messageId:identity.messageId,fileId:identity.fileId};
   try{
    const result=await api.downloadArtifact(source);
    setSave(result.cancelled?undefined:{source:identity});
   }catch(e){setSave({source:identity,error:explain(e)});}
  };
- const external=async(target:'browser'|'system')=>{
+ const external=async(target:'browser'|'system'|'folder')=>{
   setBusy(true);setError('');
   try{
-   if('toolCallId' in identity)await api.openGeneratedFile({roomId:identity.roomId,toolCallId:identity.toolCallId,target});
+   if(target==='folder')await api.openArtifactFolder(source);
+   else if('toolCallId' in identity)await api.openGeneratedFile({roomId:identity.roomId,toolCallId:identity.toolCallId,target});
    else await api.openLibrary({roomId:identity.roomId,fileId:identity.fileId});
   }catch(e){setError(explain(e));}finally{setBusy(false);}
  };
@@ -71,11 +72,12 @@ export function ArtifactViewer({roomId}:{roomId?:string}){
     {generated&&data&&['markdown','text'].includes(data.kind)&&<button className="secondary" aria-pressed={review} onClick={()=>setReview(value=>!value)}>{review?'返回预览':'审阅产物'}</button>}
     {generated&&<button className="icon-button" aria-label="浏览器打开" title="浏览器打开" disabled={busy||!data} onClick={()=>void external('browser')}><ExternalLink size={16}/></button>}
     <button className="icon-button" aria-label="系统默认打开" title="系统默认打开" disabled={busy||!data} onClick={()=>void external('system')}><Monitor size={16}/></button>
+    <button className="icon-button" aria-label="打开所在文件夹" title="打开所在文件夹" disabled={busy||!data} onClick={()=>void external('folder')}><FolderOpen size={16} aria-hidden="true"/></button>
     <button className="icon-button" aria-label={expanded?'缩小预览':'展开预览'} onClick={()=>setExpanded(value=>!value)}>{expanded?<Minimize2 size={17}/>:<Maximize2 size={17}/>}</button>
     <button ref={closeButton} className="icon-button" aria-label="关闭产物预览" onClick={close}><X size={19}/></button>
    </div>
   </header>
-  {error&&!review&&<p role="alert" className="flow-error">{error}<button className="text-button" onClick={()=>{setError('');setAttempt(value=>value+1);}}>重新读取</button></p>}
+  {error&&(!review||data)&&<p role="alert" className="flow-error">{error}{!data&&<button className="text-button" onClick={()=>{setError('');setAttempt(value=>value+1);}}>重新读取</button>}</p>}
   {save?.source===identity&&save.error&&<p role="alert" className="flow-error">{save.error}</p>}
   <div className="artifact-viewer-content">
    {review&&generated?<ArtifactReviewPanel key={generated.roomId+':'+generated.toolCallId} roomId={generated.roomId} toolCallId={generated.toolCallId}/>:<>

@@ -13,6 +13,7 @@ import {WorkRecovery} from '../src/service/work-recovery.js';
 import {TeamRoles} from '../src/service/team-roles.js';
 import {ConversationUpdates} from '../src/service/conversation-updates.js';
 import {conversationPage,MESSAGE_PAGE_BYTES,projectMessage} from '../src/service/conversation-pages.js';
+import {dailyBriefPublisher} from '../src/service/assistant-daily-delivery.js';
 import {intentHash} from '../src/protocol/aimp.js';
 import {KTeamError} from '../src/errors.js';
 import {initConfig} from '../src/service/config.js';
@@ -44,8 +45,8 @@ test('large Chinese owner messages reduce GET page sizes and remain byte bounded
   const body='\u5408\u6210\u8d44\u6599'.repeat(7000);for(let index=0;index<35;index++)await f.send(index+':'+body);
   const limits:number[]=[],read=f.upstream.messages.bind(f.upstream);f.upstream.messages=async(...args:any[])=>{limits.push(args[2]);return read(...args);};
   const tail=await conversationPage(f.upstream,f.roomId,{tail:true,limit:50});assert.ok(limits.some(limit=>limit<50));assert.ok(tail.hasMoreBefore);assert.ok(tail.bytes<=MESSAGE_PAGE_BYTES);assert.ok(tail.messages.every((message:any)=>!message.envelope&&!message.sourceRef?.envelope));
-  const forward:string[]=[];let after=0;for(let page=0;page<40;page++){const next=await conversationPage(f.upstream,f.roomId,{after,limit:50});assert.ok(next.bytes<=MESSAGE_PAGE_BYTES);for(const message of next.messages){assert.ok(message.roomSequence>after);forward.push(message.messageId);}if(!next.hasMoreAfter)break;assert.ok(next.toSequence>after);after=next.toSequence;}
-  const backward:string[]=[];let before:undefined|number;for(let page=0;page<40;page++){const next=await conversationPage(f.upstream,f.roomId,{before,tail:true,limit:50});backward.push(...next.messages.map((message:any)=>message.messageId));if(!next.hasMoreBefore)break;before=next.fromSequence;}
+  const forward:string[]=[];let after=0;for(let page=0;page<40;page++){const next=await conversationPage(f.upstream,f.roomId,{after,limit:50});assert.ok(next.bytes<=MESSAGE_PAGE_BYTES);for(const message of next.messages){assert.ok(message.roomSequence>after);forward.push(message.messageId);}if(!next.hasMoreAfter)break;assert.ok(next.toSequence!==null&&next.toSequence>after);after=next.toSequence;}
+  const backward:string[]=[];let before:undefined|number;for(let page=0;page<40;page++){const next=await conversationPage(f.upstream,f.roomId,{before,tail:true,limit:50});backward.push(...next.messages.map((message:any)=>message.messageId));if(!next.hasMoreBefore)break;assert.ok(next.fromSequence!==null);before=next.fromSequence;}
   assert.equal(forward.length,35);assert.equal(new Set(forward).size,35);assert.deepEqual(new Set(forward),new Set(backward));assert.equal((await read(f.roomId,0,1)).totalMessages,35);assert.equal(f.calls,0);
  }finally{await f.close();}
 });
@@ -140,5 +141,59 @@ test('stopping an individual waiting job leaves its conversation and other jobs 
   await f.automation.stopWork(f.roomId,job.id);
   assert.equal(f.store.job(job.id).state,'stopped');
   assert.equal(f.store.job('unrelated').state,'queued');assert.equal(f.store.settings(f.roomId)?.paused,false);
+ }finally{await f.close();}
+});
+
+test('the conversation tail finds chat behind a full page of real internal task receipts',async()=>{
+ const f=await fixture();try{
+  const original=(await f.send('Synthetic history remains visible')).message;
+  const eventId=()=> 'msg_'+crypto.randomUUID().replaceAll('-','');
+  for(let index=0;index<51;index++){
+   const {task}:any=await f.upstream.aimp(f.roomId,'event',{
+    id:eventId(),roomId:f.roomId,threadId:'thread-'+f.roomId,act:'request',body:'Synthetic task',
+    payload:{kind:'task.request@1',must_understand:true,description:'Fixture',deadline:new Date(Date.now()+3600000).toISOString(),expires:new Date(Date.now()+300000).toISOString(),budget:'none',acceptance:{predicates:['artifact_hash']},assignee:'agent://kteam.local/'+f.member.bot.id,reviewer:LOCAL_HUMAN},
+   });
+   await f.upstream.aimp(f.roomId,'event',{id:eventId(),roomId:f.roomId,threadId:task.threadId,taskRef:task.taskRef,act:'stop',body:'Synthetic stop',targetEvent:{id:task.headId,hash:task.headHash},payload:{kind:'task.stop@1',must_understand:true,reason:'Fixture stop'}});
+  }
+  const raw=await f.upstream.messages(f.roomId,0,50,undefined,true);
+  assert.equal(raw.messages.length,50);
+  assert.ok(raw.messages.every((message:any)=>message.sourceRef?.kind==='aimp_event'));
+  const first=await f.updates.read({roomId:f.roomId});
+  assert.deepEqual(first.messages.messages.map(message=>message.messageId),[original.messageId]);
+  assert.equal(first.messages.fromSequence,original.roomSequence);
+  assert.equal(first.messages.toSequence,raw.messages.at(-1).roomSequence);
+  assert.equal(first.messages.hasMoreAfter,false);
+  const next=await f.send('Synthetic live update');
+  const updates=await f.updates.read({roomId:f.roomId,cursor:first.cursor});
+  assert.deepEqual(updates.messages.messages.map(message=>message.messageId),[next.message.messageId]);
+  const reopened=await f.updates.read({roomId:f.roomId,tail:true});
+  assert.deepEqual(reopened.messages.messages.map(message=>message.messageId),[original.messageId,next.message.messageId]);
+  assert.equal(reopened.messages.hasMoreAfter,false);
+ }finally{await f.close();}
+});
+
+
+test('agent replies advertise local work records only for their own stored results',async()=>{
+ const f=await fixture();try{
+  const botId=f.member.bot.id,roomId=f.roomId;
+  const publish=dailyBriefPublisher(f.upstream,f.store,f.coordinator,()=>({roomId,botId}),1);
+  const input={roomId,kind:'meeting-reminder' as const,deadline:Date.now()+120000,guard:async()=>{}};
+  const reminder=await publish({...input,id:'fixture-reminder-without-local-job',body:'Synthetic meeting reminder'});
+  const result=await publish({...input,id:'fixture-with-local-job',body:'Synthetic worked reply'});
+  const other=await f.coordinator.createMember({name:'Other fixture',modelId:'fixture',requestId:'record-projection-other'},{requestSource:'user'});
+  for(const [id,source,messageId] of [['wrong-room',other.roomId,reminder],['matching-job',roomId,result]] as const){
+   f.store.enqueue(id,source,id+'-origin');
+   const job=f.store.job(id);job.state='delivered';job.results=[{botId,messageId}];
+   job.toolTrace=[{id:'read',name:'read',state:'completed',result:'Synthetic tool result'}];f.store.save(job);
+  }
+  for(const page of [(await f.updates.read({roomId,tail:true})).messages,await f.updates.history({roomId,tail:true})]){
+   const reminderRow=page.messages.find(message=>message.messageId===reminder);
+   assert.ok(reminderRow?.workRef);
+   assert.equal(reminderRow.workRecordAvailable,undefined);
+   assert.equal(page.messages.find(message=>message.messageId===result)?.workRecordAvailable,true);
+  }
+  await assert.rejects(f.updates.detail({roomId,messageId:reminder,part:'summary'}),/work_record_not_found/);
+  const record=await f.updates.detail({roomId,messageId:result,part:'summary'});
+  assert.equal(record.jobId,'matching-job');
  }finally{await f.close();}
 });

@@ -13,6 +13,12 @@ export interface CuaStatus {
  screenRecording:boolean|null;
 }
 
+export interface CuaDriverVersions {
+ currentVersion:string|null;
+ updateVersion:string|null;
+ updateChecked:boolean;
+}
+
 const exec=promisify(execFile);
 const unknownPermissions={accessibility:null,screenRecording:null};
 const pathDirectories=()=>(process.env.PATH??'').split(delimiter).filter(Boolean);
@@ -27,6 +33,31 @@ function driverIn(directories:string[]){
 
 export function findCuaDriver(){
  return process.platform==='darwin'?driverIn([join(homedir(),'.local/bin'),'/usr/local/bin','/opt/homebrew/bin',...pathDirectories()]):'';
+}
+
+const driverVersionPattern=/^v?(\d+\.\d+\.\d+(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?)$/i;
+const parseDriverVersion=(value:unknown)=>typeof value==='string'&&value.length<=80?driverVersionPattern.exec(value)?.[1]??null:null;
+
+export async function readCuaDriverVersions(driver:string,refresh=false):Promise<CuaDriverVersions>{
+ const unavailable={currentVersion:null,updateVersion:null,updateChecked:false};
+ if(!driver)return unavailable;
+ const checkArgs=['check-update','--json'];
+ if(refresh)checkArgs.push('--no-cache');
+ const run=(args:string[],timeout:number)=>{
+  const js=/\.(?:[cm]?js)$/i.test(driver);
+  return exec(js?process.execPath:driver,js?[driver,...args]:args,{timeout,maxBuffer:64*1024}).then(result=>result.stdout.trim()).catch(()=>null);
+ };
+ const [versionOutput,updateOutput]=await Promise.all([run(['--version'],2000),run(checkArgs,8000)]);
+ const currentVersion=parseDriverVersion(versionOutput?.replace(/^cua-driver(?:-rs)?[ \t]+/i,''));
+ const current={...unavailable,currentVersion};
+ if(!currentVersion||!updateOutput)return current;
+ try{
+  const report=JSON.parse(updateOutput);
+  const latest=parseDriverVersion(report?.latest_version);
+  if(report?.error!=null||parseDriverVersion(report?.current_version)!==currentVersion||!latest||typeof report.update_available!=='boolean')return current;
+  if(report.update_available&&latest===currentVersion)return current;
+  return {currentVersion,updateVersion:report.update_available?latest:null,updateChecked:true};
+ }catch{return current;}
 }
 
 export function parseCuaPermissions(output:string){

@@ -1,7 +1,14 @@
-export const HARNESS_PERMISSION_POLICY_VERSION='tool-actions-11';
+import {localTerminalObservation} from './local-terminal-observation.js';
+import {diagnosticShell,terminalDevicePairing,terminalEnterpriseApproval} from './terminal-diagnostics.js';
+export const HARNESS_PERMISSION_POLICY_VERSION='tool-actions-21';
 import {readOnlyShell,routineShell} from './read-only-shell.js';
 import {readOnlyWindowsShell} from './windows-shell.js';
 import {gitCommandRisk} from './git-command-risk.js';
+const genericInterpreterWarnings=new Set(['interpreter eval may execute system commands','pipe to interpreter','eval executes dynamically constructed commands','pipe to shell interpreter']);
+export function inspectableTerminalRisk(core:any,command:string){
+ const risk=core.classifyBashCommand(command);
+ return risk.level==='safe'||risk.level==='warn'&&genericInterpreterWarnings.has(risk.reason);
+}
 /** Conservative command inspection for reusable directory grants, never an execution replay rule. */
 export function terminalCommands(core:any,command:string):string[]|undefined{
  if(!command||/[\n\r`$]/.test(command))return;
@@ -15,12 +22,13 @@ export function terminalRequiresConfirmation(core:any,command:string){
 }
 export function terminalConfirmation(core:any,command:string):TerminalConfirmation|undefined{
  const classification=core.classifyBashCommand(command);
- const genericWarnings=new Set(['interpreter eval may execute system commands','pipe to interpreter','eval executes dynamically constructed commands','pipe to shell interpreter']);
  // Generic interpreter capability warnings are not evidence of a dangerous action.
  // Actual destructive operations below and core hard denies still require confirmation.
  if(!command.trim()||command.length>65536||command.includes('\0'))return {reason:'命令内容无法安全核对'};
  const parsed=core.parseCommandSegments(command),segments:string[]=parsed.segments;
- if(classification.level!=='safe'&&!(classification.level==='warn'&&genericWarnings.has(classification.reason))){
+ if(terminalEnterpriseApproval(command)&&!diagnosticShell(command))return {reason:'推进云之家审批流程',segment:parsed.valid?segments.find(value=>/\bapproval\s+flow\s+approve\b/.test(value)):undefined};
+ if(terminalDevicePairing(command))return {reason:'更改指定设备的无线配对',segment:parsed.valid?segments.find(value=>/\bwifi\s+(?:on|off)\b/.test(value)):undefined};
+ if(classification.level!=='safe'&&!(classification.level==='warn'&&genericInterpreterWarnings.has(classification.reason))){
   const segment=parsed.valid?segments.find(value=>core.classifyBashCommand(value).reason===classification.reason):undefined;
   return {reason:'终端策略要求单独核对这项操作',segment};
  }
@@ -31,6 +39,7 @@ export function terminalConfirmation(core:any,command:string):TerminalConfirmati
  if(restrictedGit)return {reason:'这段 Git 操作需要单独确认',segment:parsed.valid?restrictedGit.segment:undefined};
  const opaqueGit=git.filter(value=>value.risk===undefined).map(value=>value.segment);
  const checks=[
+  {pattern:/\biphone-control\s+(?:wifi\s+(?:on|off)|select|setup)(?:\s|$)/,reason:'更改设备配对、连接目标或控制设置',source:inspected},
   {pattern:/(?:^|[\s/;&|=])(?:rm|rmdir|rd|unlink|shred|truncate|del|erase|Remove-Item|sudo|chmod|chown)(?:\s|$)/i,reason:'删除文件、修改权限或请求系统提权',source:inspected},
   {pattern:/\bgit\b[^;|&\n]*\b(?:push|reset|clean|restore|rebase|filter-branch)\b/,reason:'推送或改写 Git 历史',source:opaqueGit},
   {pattern:/\bgit\b[^;|&\n]*(?:\s(?:-c|--config-env|--exec-path)(?:[=\s]|$)|\b(?:config|remote|gc)\b)/,reason:'修改 Git 配置或维护仓库',source:opaqueGit},
@@ -70,8 +79,14 @@ export function lowRiskTerminalQuery(core:any,command:string){
 
 /** Individual read commands also pass through original deny rules, including inside branches. */
 export function readOnlyTerminalCommands(core:any,command:string):string[]|undefined{
- if(core.classifyBashCommand(command).level!=='safe')return;
- if(process.platform==='win32')return readOnlyWindowsShell(command,word=>!core.isSensitiveToolInvocation('read',{file_path:word}))?[command]:undefined;
+ const safe=core.classifyBashCommand(command).level==='safe';
+ if(process.platform==='win32')return safe&&readOnlyWindowsShell(command,word=>!core.isSensitiveToolInvocation('read',{file_path:word}))?[command]:undefined;
+ if(!inspectableTerminalRisk(core,command))return;
+ const diagnostic=diagnosticShell(command);
+ if(diagnostic&&!diagnostic.download&&!diagnostic.modelProbeBase)return core.parseCommandSegments(command).segments;
+ const observation=localTerminalObservation(command);
+ if(observation&&!terminalRequiresConfirmation(core,command))return observation.segments;
+ if(!safe)return;
  const commands:string[]=[];if(!readOnlyShell(command,word=>!core.isSensitiveToolInvocation('read',{file_path:word}),value=>commands.push(value)))return;return commands;
 }
 

@@ -38,6 +38,7 @@ const API_OVERVIEW_PATH = join(__dirname, '../../../data/yzj-api-overview.md');
 export interface AssemblerOptions {
   channel?: 'chat' | 'yzj';
   cliDelegation?: CliDelegationOptions;
+  attachmentFirst?: boolean;
   enterpriseId: string | null;
   devApp: DevAppIdentity | null;
   cwd: string;
@@ -127,14 +128,16 @@ export async function assembleSystemPrompt(opts: AssemblerInput): Promise<Assemb
     getIntroSection(),
     getSystemSection(),
     getDoingTasksSection(),
-    getIntentDelegationSection(),
+    opts.attachmentFirst
+      ? 'Use the sources and skills the user specified. Create new deliverables at paths distinct from the input files. Honor existing work and handoff contracts.'
+      : getIntentDelegationSection(),
     getActionsSection(),
     getUsingToolsSection(),
     getToneAndStyleSection(),
     getOutputEfficiencySection(),
-    getDecompositionSection(),
+    ...(opts.attachmentFirst ? [] : [getDecompositionSection()]),
     getVerificationSection(),
-    getParallelExecutionSection(),
+    ...(opts.attachmentFirst ? [] : [getParallelExecutionSection()]),
   ];
   const staticText = staticSections.join('\n\n');
   const segments: PromptSegment[] = [{

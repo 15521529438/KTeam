@@ -11,12 +11,17 @@ import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {KTeamError, fields, record, text} from '../errors.js';
 import {executionFailure} from '../protocol/execution-failure.js';
-import {dependentWork as dependent,latestWorkRoot as latestWork} from '../protocol/work-recovery-view.js';
+import {routingAcknowledgementDelivered} from './group-conversation.js';
+import {dependentWork as dependent,latestWorkRoot} from '../protocol/work-recovery-view.js';
 import type {Upstreams} from '../adapters/upstream.js';
 import type {TeamCoordinator} from './coordination.js';
 import type {TeamStore} from './team-store.js';
 
 const interrupted = (job: any) => job && !job.codexDispatch && !job.groupResponse&&!job.groupInput&& ['stopped','unknown','blocked'].includes(job.state) && !['peer','followup','assistant-notice','regenerate'].includes(job.trigger);
+function latestWork(jobs:any[]){
+ const latest=latestWorkRoot(jobs);
+ return routingAcknowledgementDelivered(latest,jobs)?undefined:latest;
+}
 const active = (job: any) => !dependent(job)&&['queued','held','routing','running','stopping'].includes(job.state);
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -144,11 +149,16 @@ export class WorkRecovery {
      const {identity,directory}=harnessLocation(scope,cwd);release=acquireHarnessStorage(directory);
      const core=await sharedRuntime(),snapshot=await new core.FileSessionStore(join(directory,'sessions')).load('kteam_'+identity);
      const session=new core.AgentSessionState();if(!snapshot)continue;session.restoreSnapshot(snapshot);
-     const batch=session.getToolBatch();if(!staleToolBatchApproval(this.store,batch,scope))continue;
-     // An ended approval wait can block the next independent request in the
-     // same session. Retire only that checkpoint; the new work keeps its own
-     // origin, admission and approvals. Other recovery reasons stay origin-bound.
-     if(job.reason!=='harness_session_busy'&&this.store.job(batch.ownerId)?.originId!==job.originId)continue;
+     const batch=session.getToolBatch(),pending=staleToolBatchApproval(this.store,batch,scope);
+     if(!pending)continue;
+     const sameOrigin=this.store.job(batch.ownerId)?.originId===job.originId;
+     // An expired approval is still a human decision point. Restarting the
+     // same request here can immediately recreate the confirmation card.
+     if(sameOrigin&&pending.status==='cancelled'&&
+        ['handoff_wait_expired','tool_approval_expired'].includes(pending.reason))continue;
+     // An ended approval can still block a later independent request in the
+     // session. Its own origin, admission and permissions remain in force.
+     if(job.reason!=='harness_session_busy'&&!sameOrigin)continue;
      const autoId='auto-stale-batch:'+batch.ownerId+':'+batch.id;if(this.store.operation(autoId))continue;
      // Release before queue dispatch; opening the runtime revalidates all evidence.
      release();release=undefined;
@@ -208,7 +218,7 @@ export class WorkRecovery {
   const candidates=replies.filter(job=>{
    const failure=executionFailure(job),reply=job.groupResponse;
    const age=Date.now()-Date.parse(job.finishedAt??'');
-   return job.state==='blocked'&&!job.groupReplyFormatRetry&&!job.stopResultUnknown
+   return job.state==='blocked'&&!reply?.researchClosure&&!job.groupReplyFormatRetry&&!job.stopResultUnknown
     &&failure?.code==='model_response_protocol_invalid'&&failure.phase==='model'&&failure.evidence==='captured'
     &&age>=5000&&age<=86400000&&reply.mode!=='research'&&!reply.planningBlocked&&job.activeBotId===reply.botId
     &&source.groupPlan?.members.includes(reply.botId)&&!job.results?.length&&!job.toolTrace?.length
@@ -309,12 +319,15 @@ export class WorkRecovery {
   for(const roomId of new Set(readJobs().map(job=>job.roomId))){
    const jobs=readJobs(roomId),job=latestWork(jobs);
    if(!job||job.state!=='blocked'||!['harness_runtime_close_failed','harness_session_persist_failed','handoff_budget_exhausted'].includes(job.reason)||this.store.settings(roomId)?.paused||jobs.some(job=>active(job)||job.state==='waiting')||this.store.operation('work-recovery:'+job.id)||memoryReviewRooms(this.store.root).includes(roomId))continue;
+   const attempt='auto-checkpoint:'+digest(JSON.stringify([roomId,job.originId,job.reason]));
+   // A recovery has a new job ID, while the original turn and failure remain the same.
+   if(this.store.operation(attempt)||jobs.some(candidate=>candidate.originId===job.originId&&candidate.reason===job.reason&&this.store.operation('auto-checkpoint:'+candidate.id)))continue;
    if(job.reason==='harness_runtime_close_failed'&&!this.store.state('harness-fence:'+job.activeBotId))continue;
    try{
     if(!await this.reconcileCheckpointFence(roomId,job.activeBotId))continue;
     const tasks=(await this.upstream.aimp(roomId,'tasks')).tasks as any[];
     if(!this.view(roomId,tasks)?.canContinue)continue;
-    await this.continue(roomId,{jobId:job.id,requestId:'auto-checkpoint:'+job.id},'auto-checkpoint:'+job.id);
+    await this.continue(roomId,{jobId:job.id,requestId:attempt},attempt);
    }catch{/* Retry observations on the next tick; no old model/tool action is replayed here. */}
   }
  }
@@ -366,6 +379,7 @@ export class WorkRecovery {
   }
   if (!prior || prior.roomId !== roomId || !interrupted(prior)) throw new KTeamError('recovery_unavailable', 409);
   if(prior.artifactPeerReview)throw new KTeamError('artifact_peer_restart_required',409);
+  const stagedFence=prior.stagedDelivery?this.store.operation('staged-interrupt:'+jobId):undefined;
   const operationId = 'work-recovery:' + jobId, existing = this.store.operation(operationId);
   if (existing) return {ok: true, jobId: existing.jobId, reused: true};
   if (latestWork(this.store.jobs(roomId))?.id !== jobId) throw new KTeamError('recovery_superseded', 409);
@@ -391,13 +405,14 @@ export class WorkRecovery {
    if(autoId&&(this.store.operation(autoId)||this.store.jobs(roomId).some(job=>job.state==='waiting')))throw new KTeamError('recovery_in_progress',409);
    const old = this.store.operation(operationId);
    if (old) return {ok: true, jobId: old.jobId, reused: true};
+   if(prior.stagedDelivery&&this.store.operation('staged-interrupt:'+jobId)?.revision!==stagedFence?.revision)throw new KTeamError('recovery_in_progress',409);
    if (latestWork(this.store.jobs(roomId))?.id !== jobId || this.store.jobs(roomId).some(active)) throw new KTeamError('recovery_in_progress', 409);
    if (this.store.workPaused() || this.store.settings(roomId)?.paused) throw new KTeamError('team_paused', 409);
    if(routine)new Routines(this.upstream,this.store).assertJob({...prior,trigger:'recovery',routine});
    const nextId = 'job-recovery-' + digest(jobId).slice(0, 32);
    if(autoId)this.store.saveOperation({id:autoId,sourceJobId:jobId,status:'queued'},0);
    this.store.saveOperation({id: operationId, jobId: nextId, sourceJobId: jobId, requestId, status: 'queued'}, 0);
-   this.store.enqueueFollowup({id: nextId, roomId, originId: prior.originId, trigger: 'recovery', ...(prior.groupPlanPending||prior.routingRepair?.fallback==='discussion'?{groupPlanPending:true}:{}), ...(prior.groupPlan&&prior.routingRepair?.fallback!=='discussion'?{groupPlan:structuredClone(prior.groupPlan)}:{}), ...(prior.groupResponse?{groupResponse:structuredClone(prior.groupResponse)}:{}), ...(routine?{routine}:{}), recoveryOf: jobId, recoveryAutomatic:!!autoId, recoveryBotIds: botIds,
+   this.store.enqueueFollowup({id: nextId, roomId, originId: prior.originId, trigger: 'recovery', ...(prior.stagedDelivery?{stagedPriorJobId:prior.id,stagedDelivery:true}:{}), ...(prior.groupPlanPending||prior.routingRepair?.fallback==='discussion'?{groupPlanPending:true}:{}), ...(prior.groupPlan&&prior.routingRepair?.fallback!=='discussion'?{groupPlan:structuredClone(prior.groupPlan)}:{}), ...(prior.groupResponse?{groupResponse:structuredClone(prior.groupResponse)}:{}), ...(routine?{routine}:{}), recoveryOf: jobId, recoveryAutomatic:!!autoId, recoveryBotIds: botIds,
     recoveryContext: {sourceJobId: jobId,unexecutedReply, reviewGroupStages:prior.groupPlan?.mode==='work'&&!!(prior.recoveryContext?.reviewGroupStages||prior.task||prior.currentHandoffId||prior.groupPlan.stageOperations?.some(Boolean)||this.store.operationsWithPrefix('work-handoff:').some(op=>op.jobId===prior.id))},
     recoveryBindings: Object.fromEntries(botIds.map(id => [id, this.store.binding(id)]))});
    for(const queued of this.store.jobs(roomId).filter(job=>dependent(job)&&job.afterJobId===prior.id)){queued.afterJobId=nextId;this.store.save(queued);}

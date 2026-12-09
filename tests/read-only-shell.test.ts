@@ -1,6 +1,11 @@
 import {bindProbeAddress,requestedProbeUrls} from '../src/service/network-probe-shell.js';
 import {test} from 'node:test';import assert from 'node:assert/strict';
-import {fixedReadOnlyShellExecutors,readOnlyShell,routineShell} from '../src/service/read-only-shell.js';
+import {createHash} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
+import {existsSync,mkdtempSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fixedReadOnlyShellExecutors,readOnlyDirectoryListingsAllowed,readOnlyShell,routineShell} from '../src/service/read-only-shell.js';
 test('clock display is read-only in local queries while date operands and other options require review',()=>{
  for(const command of [
   'date','date -u','date "+%Y-%m-%d %A %H:%M %Z"','date -u +%FT%TZ',
@@ -11,6 +16,28 @@ test('clock display is read-only in local queries while date operands and other 
   'date -f dates.txt','date -r dates.txt','date "+%Y" 12020956',
   'F=+%Y; date "$F"','date "+$(echo %Y)"','date +%Y > out','date +%Y; rm out',
  ])assert.equal(readOnlyShell(command),false,command);
+});
+test('listing and hashing a workspace file runs through the trusted local executables without expanding operands',
+ {skip:process.platform==='win32'||!existsSync('/usr/bin/shasum')},()=>{
+ const root=mkdtempSync(join(realpathSync(tmpdir()),'kteam-checksum-'));
+ try{
+  const file='10-stage3-module4-verification.md',contents='fixture contents';
+  writeFileSync(join(root,file),contents);
+  const command='ls -l '+file+'; shasum -a 256 '+file;
+  assert.equal(readOnlyShell(command),true);
+  assert.equal(readOnlyDirectoryListingsAllowed(command,root),true);
+  const dispatched=fixedReadOnlyShellExecutors(command);
+  assert.equal(dispatched,'/bin/ls -l '+file+'; /usr/bin/env -i /usr/bin/shasum -a 256 '+file);
+  const output=execFileSync('/bin/sh',['-c',dispatched],{cwd:root,encoding:'utf8'});
+  assert.ok(output.includes(createHash('sha256').update(contents).digest('hex')+'  '+file));
+  symlinkSync('/etc/hosts',join(root,'linked'));
+  assert.equal(readOnlyDirectoryListingsAllowed('shasum -a 256 linked',root),false);
+  assert.equal(readOnlyDirectoryListingsAllowed('shasum -a 256 ../outside',root),false);
+  assert.equal(readOnlyDirectoryListingsAllowed('shasum -a 256 .',root),false);
+  for(const request of ['shasum -a 256 *','shasum -a 256 -','shasum -a 256 -c '+file,'shasum -c '+file,
+   'X='+file+'; shasum -a 256 "$X"','shasum -a 256 '+file+' > out','ls -l '+file+'; shasum -a 256 '+file+'; rm '+file])
+   assert.equal(readOnlyShell(request),false,request);
+ }finally{rmSync(root,{recursive:true,force:true});}
 });
 test('literal status and DNS probes receive only their bounded read permissions',{skip:process.platform==='win32'},()=>{
  const curl=String.raw`curl -sS -o /dev/null -w "http_code=%{http_code} time=%{time_total}s\n" -m 12 "https://fixture.invalid/check?formId=status" 2>&1`;

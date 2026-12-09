@@ -70,7 +70,18 @@ export interface DailyPresetSelection {
  expectedDraftId:string|null;
 }
 
-export type DailyMessageAttention = {kind:'schedule'|'invitation'|'deadline'|'decision'|'reply';group:string;text:string;at:number};
+export type DailyMessageAttention = {
+ kind:'schedule'|'invitation'|'deadline'|'decision'|'reply'|'follow-up';
+ group:string;
+ text:string;
+ at:number;
+ response?:{at:number;text?:string;inferred?:true};
+};
+
+export function dailyFollowUpStatus(attention:DailyMessageAttention) {
+ if(attention.response?.inferred)return '有后续进展待核对';
+ return attention.response?'对方已回复':'暂未看到关联回复';
+}
 
 export interface DailyItem {
  id:string;
@@ -92,6 +103,19 @@ export interface DailyCoverage {
  state:'ok'|'partial'|'unavailable';
  checkedAt:number;
  from:number;
+}
+
+export const yzjCalendarCoverageGap='工作助手或其他日历的安排可能遗漏';
+
+export function dailyCoverageState(row:DailyCoverage):DailyCoverage['state']{
+ return row.source.kind==='yzj-calendar'&&row.state==='ok'?'partial':row.state;
+}
+
+export function dailyCoverageDescription(row:DailyCoverage):string{
+ const state=dailyCoverageState(row);
+ if(state==='ok')return '已核对';
+ if(state==='unavailable')return '暂不可用';
+ return row.source.kind==='yzj-calendar'?'覆盖不完整 · '+yzjCalendarCoverageGap:'覆盖不完整';
 }
 
 export type DailyBriefDelivery = 'pending'|'attempted'|'sent'|'unconfirmed'|'expired';

@@ -62,24 +62,29 @@ test('discovery file round-trips privately between KTeam and its runtime, and re
  }
 }));
 
-test('standalone desktop init records its own free ports, and the CLI reads them unless KTEAM_*_URL overrides',{timeout:process.platform==='win32'?90000:20000},()=>isolated(async dir=>{
+test('standalone TCP discovery publishes only real ports, and explicit CLI overrides still work',{timeout:process.platform==='win32'?90000:20000},()=>isolated(async dir=>{
  const data=join(dir,'kteam');await initStandalone(data);
- const config=loadConfig(data),ports=readServiceEndpoints(data)!;
- assert.equal(config.brokerUrl,'http://127.0.0.1:'+ports.broker);assert.equal(config.kswarmUrl,'http://127.0.0.1:'+ports.kswarm);
- for(const port of [ports.broker,ports.kswarm])assert.ok(![4318,4400].includes(port),String(port));
- // A later launch keeps publishing the same recorded ports.
- rmSync(serviceEndpointsFile(data));await initStandalone(data);assert.deepEqual(readServiceEndpoints(data),ports);
- assert.deepEqual(discoveredServiceUrls(data,{}),{brokerUrl:config.brokerUrl,kswarmUrl:config.kswarmUrl});
- assert.deepEqual(discoveredServiceUrls(data,{KTEAM_BROKER_URL:'http://127.0.0.1:43001'}),{brokerUrl:'http://127.0.0.1:43001',kswarmUrl:config.kswarmUrl});
+ const config=loadConfig(data),ports=readServiceEndpoints(data);
+ if(process.platform==='win32')assert.equal(ports,undefined);
+ else {
+  assert.ok(ports);
+  assert.equal(config.brokerUrl,'http://127.0.0.1:'+ports.broker);assert.equal(config.kswarmUrl,'http://127.0.0.1:'+ports.kswarm);
+  for(const port of [ports.broker,ports.kswarm])assert.ok(![4318,4400].includes(port),String(port));
+  rmSync(serviceEndpointsFile(data));await initStandalone(data);assert.deepEqual(readServiceEndpoints(data),ports);
+  assert.deepEqual(discoveredServiceUrls(data,{}),{brokerUrl:config.brokerUrl,kswarmUrl:config.kswarmUrl});
+  assert.deepEqual(discoveredServiceUrls(data,{KTEAM_BROKER_URL:'http://127.0.0.1:43001'}),{brokerUrl:'http://127.0.0.1:43001',kswarmUrl:config.kswarmUrl});
+ }
  const cli=join(root,'dist/src/cli.js'),env=(extra:Record<string,string>)=>{const e:NodeJS.ProcessEnv={...process.env,...extra};for(const k of ['KTEAM_BROKER_URL','KTEAM_KSWARM_URL','KTEAM_BROKER_TOKEN_FILE','KTEAM_KSWARM_TOKEN_FILE','KTEAM_DESKTOP_DISCOVERY_FILE'])if(!(k in extra))delete e[k];return e;};
  // CLI with no discovery file and no override refuses instead of guessing a shared port.
  const empty=join(dir,'cli-empty');
  await assert.rejects(run(process.execPath,[cli,'init'],{env:env({KTEAM_DATA_DIR:empty})}),(error:any)=>error.stderr.includes('service_endpoints_missing'));
  assert.equal(existsSync(join(empty,'config.json')),false);
  // CLI reads the discovery file written by the desktop.
- const reader=join(dir,'cli-reader');
- await run(process.execPath,[cli,'init'],{env:env({KTEAM_DATA_DIR:reader,KTEAM_DESKTOP_DISCOVERY_FILE:serviceEndpointsFile(data)})});
- const read=loadConfig(reader);assert.equal(read.brokerUrl,config.brokerUrl);assert.equal(read.kswarmUrl,config.kswarmUrl);
+ if(ports){
+  const reader=join(dir,'cli-reader');
+  await run(process.execPath,[cli,'init'],{env:env({KTEAM_DATA_DIR:reader,KTEAM_DESKTOP_DISCOVERY_FILE:serviceEndpointsFile(data)})});
+  const read=loadConfig(reader);assert.equal(read.brokerUrl,config.brokerUrl);assert.equal(read.kswarmUrl,config.kswarmUrl);
+ }
  // Explicit URLs still override.
  const explicit=join(dir,'cli-explicit');
  await run(process.execPath,[cli,'init'],{env:env({KTEAM_DATA_DIR:explicit,KTEAM_BROKER_URL:'http://127.0.0.1:43001',KTEAM_KSWARM_URL:'http://127.0.0.1:43002'})});

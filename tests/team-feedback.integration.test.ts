@@ -32,9 +32,26 @@ test('approval facts expose actual paths and distinguish mixed inspection from a
  assert.deepEqual(awk.facts.map(f=>f.target),['/work/tree','/tmp/report.tap']);
  const relative=inspectOperation('write',{file_path:String.raw`..\report.txt`},String.raw`C:\new\project`);assert.equal(relative.facts[0]?.target,String.raw`C:\new\report.txt`);
 });
+test('approval facts preserve the actual write and exclude markup in an inert document',()=>{
+ const cwd='/project/bots/analyst';
+ const header="cat > /other/reports/daily.md <<'MARKDOWN'";
+ const body=['# Findings','Settings > Updates','rm -rf /only-an-example','MARKDOWN'];
+ const command=[header,...body,'wc -l /other/reports/daily.md','printf done > follow-up.txt'].join('\n');
+ const info=inspectOperation('bash',{command},cwd);
+ assert.deepEqual(info.facts.filter(f=>f.kind==='overwrite').map(f=>f.target),['/other/reports/daily.md',cwd+'/follow-up.txt']);
+ assert.equal(info.destructive,false);
+ const withDeletion=inspectOperation('bash',{command:header+'\n'+body.join('\n')+'\nrm -f /other/actual.txt'},cwd);
+ assert.deepEqual(withDeletion.facts.filter(f=>f.kind==='delete').map(f=>f.target),['/other/actual.txt']);
+ for(const unsafeHeader of ["bash > /other/reports/daily.md <<'MARKDOWN'",'cat > /other/reports/daily.md <<MARKDOWN']){
+  const unsafe=inspectOperation('bash',{command:[unsafeHeader,...body].join('\n')},cwd);
+  assert.equal(unsafe.destructive,true);
+ }
+});
+
 test('raw provider control markup is rejected even after normal prose or with malformed calls',()=>{
- for(const value of ['done\n<｜｜DSML｜｜ invoke name="update_shared_context">','<||DSML|| calls>','<tool_call>bad'])assert.equal(unexecutedModelToolOutput(value),true);
+ for(const value of ['done\n<｜｜DSML｜｜ invoke name="update_shared_context">','<||DSML|| calls>','<tool_call>bad','<update_shared_context> {"roomId":"fixture","text":"待核对"}','说明\n<contact_bot>\n{"botId":"test"}','<bash>{'])assert.equal(unexecutedModelToolOutput(value),true);
  assert.equal(unexecutedModelToolOutput('请更新共享纪要。'),false);
+ assert.equal(unexecutedModelToolOutput('工具名是 <update_shared_context>。'),false);
 });
 test('consistent database snapshot during WAL writes is private, validated and never overwrites or switches writer',async()=>{
  const root=mkdtempSync(join(tmpdir(),'kteam-snapshot-')),source=join(root,'source.sqlite'),destination=join(root,'snapshot.sqlite'),db=new DatabaseSync(source);let timer:ReturnType<typeof setInterval>|undefined;

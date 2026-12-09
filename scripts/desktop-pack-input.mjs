@@ -16,6 +16,7 @@ export const NON_PAYLOAD_LINKS=['design-qa.md','docs'];
 export const PACK_ROOT_FILES=['package.json','package-lock.json','electron-builder.yml','LICENSE','NOTICE'];
 export const FRESH_IDENTITY=['build/build-info.json','build/package-identity/build-info.json'];
 const DESKTOP_ENTRIES=new Set(['assets','yzj-cli','bin','skills','app-update.yml']);
+const MAC_PACK_INPUTS=new Set(['scripts/pack-mac-personal.mjs','desktop/mac-personal/bridge.swift']);
 const cloneFlag=constants.COPYFILE_FICLONE??0;
 
 export function commandStatus(result){
@@ -33,7 +34,7 @@ function omitted(rel){
 function included(rel){
   const base=rel.split('/').at(-1)??'';
   if(!rel||base==='.git'||base==='.env'||base.startsWith('.env.')||omitted(rel))return false;
-  if(PACK_ROOT_FILES.includes(rel))return true;
+  if(PACK_ROOT_FILES.includes(rel)||MAC_PACK_INPUTS.has(rel))return true;
   if(rel==='vendor/splash/THIRD-PARTY-NOTICES.txt')return true;
   if(rel==='build'||rel.startsWith('build/'))return true;
   if(rel==='node_modules'||rel.startsWith('node_modules/'))return true;
@@ -171,7 +172,7 @@ function mirror(src,dest,source,stageRoot,hidden,rel){
   }
 }
 function includedPrefix(rel){
-  if(rel==='vendor'||rel==='vendor/splash'||rel==='desktop'||rel==='build'||rel==='node_modules')return true;
+  if(rel==='vendor'||rel==='vendor/splash'||rel==='desktop'||rel==='build'||rel==='node_modules'||rel==='scripts'||rel==='desktop/mac-personal')return true;
   if(rel.startsWith('desktop/'))return DESKTOP_ENTRIES.has(rel.slice('desktop/'.length).split('/')[0]);
   if(rel.startsWith('build/')||rel.startsWith('node_modules/')||rel.startsWith('vendor/'))return true;
   return false;

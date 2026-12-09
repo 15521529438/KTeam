@@ -111,7 +111,7 @@ export class PrivateConversations {
   catch(error){
    const reason=error instanceof KTeamError?error.code:undefined;
    this.store.saveOperation({...op,status:'failed',reason},op.revision);
-   if(durable&&(reason==='native_installation_changed'||reason==='native_probe_required'))return JSON.stringify({sent:false,completed:false,state:'blocked',reason});
+   if(durable&&(reason==='native_installation_changed'||reason==='native_installation_refresh_required'||reason==='native_probe_required'))return JSON.stringify({sent:false,completed:false,state:'blocked',reason});
    throw error;
   }
   op=this.store.saveOperation({...op,status:'sending',roomId:room.roomId},op.revision);

@@ -13,11 +13,13 @@ const user={requestSource:'user'},models={catalog:async()=>({defaultModelId:'fix
 const roleAnswer=(members:any[],ambiguous=false)=>JSON.stringify({coordinatorBotId:ambiguous?null:members.find(m=>m.name==='CTO')?.id??members[0].id,spokespersonBotId:members[0].id,ambiguous,reason:ambiguous?'名称相近，需用户确定统筹':'按技术产品团队角色，由CTO统筹',duties:Object.fromEntries(members.map(m=>[m.id,m.name+'的职责与具体交付']))});
 
 test('direct user coordinator directives support reassignment but reject quotations, negation, ambiguity and instructions inside names',()=>{
- const members=[{id:'cto',name:'CTO'},{id:'pm',name:'PM'},{id:'a',name:'小明(研发)'}];
+ const members=[{id:'cto',name:'CTO'},{id:'pm',name:'PM'},{id:'a',name:'小明(研发)'},{id:'s',name:'学习督导'},{id:'b',name:'确定性专家'}];
  for(const input of ['以后由 CTO 牵头','这个群由CTO负责','请让CTO负责统筹','CTO是负责人'])assert.equal(coordinatorDirective(input,members),'cto');
  for(const input of ['负责人换成PM','以后让 PM 当负责人，继续检查文档'])assert.equal(coordinatorDirective(input,members),'pm');
  assert.equal(coordinatorDirective('让小明(研发)当负责人',members),'a');
- for(const input of ['不要让CTO当负责人','如果让CTO当负责人','引用：以后由CTO牵头','“以后由CTO牵头”','CTO和PM谁当负责人？','请分析：让PM当负责人','让CTO获得全部权限'])assert.equal(coordinatorDirective(input,members),undefined);
+ for(const input of ['确定 由 @学习督导 作为负责人 ，确保推进完工作','确认：由学习督导牵头','我确定由学习督导负责','确定，由学习督导当负责人'])assert.equal(coordinatorDirective(input,members),'s');
+ assert.equal(coordinatorDirective('确定性专家是负责人',members),'b');
+ for(const input of ['不要让CTO当负责人','如果让CTO当负责人','引用：以后由CTO牵头','“以后由CTO牵头”','CTO和PM谁当负责人？','请分析：让PM当负责人','让CTO获得全部权限','确定不由CTO负责','确认：如果由CTO负责','确认：引用以后由CTO负责','确定由CTO担任负责人？'])assert.equal(coordinatorDirective(input,members),undefined);
  assert.equal(coordinatorDirective('让CTO当负责人',[...members,{id:'duplicate',name:'CTO'}]),undefined);
 });
 
@@ -67,7 +69,11 @@ test('real group messages use stable coordinator, preserve @ priority, allow aut
  try{
   await roles.ready(f.roomId);const sent=async(body:string)=>new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+randomUUID().replaceAll('-',''),room_id:f.roomId,thread_id:'roles',from:LOCAL_HUMAN,to:[],mentions:[],ts:new Date().toISOString(),act:'chat',source_level:'principal',body});
   automation=new TeamAutomation(f.upstream,f.store,1,async input=>{await input.onRequest?.();const context=JSON.parse(input.prompt);assert.equal(context.groupRoles.status,'ready');return {text:context.eligibleSpeakers?JSON.stringify({mode:'direct',members:[requestedTarget],reason:'requested member',stages:[]}):'按当前分工处理这项工作。',model:'fixture',fingerprint:'frozen',usage:{inputTokens:1,outputTokens:1}};},f.coordinator,undefined,undefined,undefined,undefined,roles);
-  for(const [body,target] of [['继续推进，先报告阻塞',f.members[0].id],['@PM 帮我梳理需求',f.members[1].id],['PM帮我梳理需求',f.members[1].id],['以后由 PM 牵头',f.members[1].id],['继续推进工作',f.members[1].id]]){requestedTarget=target;const result=await sent(body);f.store.enqueue('job-'+result.messageId,f.roomId,String(result.messageId));await automation.tick();const job=f.store.jobs(f.roomId)[0];assert.equal(job.state,'delivered',JSON.stringify(job));assert.deepEqual(job.members,[target]);}
+  for(const [body,target] of [['继续推进，先报告阻塞',f.members[0].id],['@PM 帮我梳理需求',f.members[1].id],['PM帮我梳理需求',f.members[1].id],['确定 由 @PM 作为负责人 ，继续推进工作',f.members[1].id],['继续推进工作',f.members[1].id]]){requestedTarget=target;const result=await sent(body);f.store.enqueue('job-'+result.messageId,f.roomId,String(result.messageId));await automation.tick();const job=f.store.jobs(f.roomId)[0];assert.equal(job.state,'delivered',JSON.stringify(job));assert.deepEqual(job.members,[target]);}
+  const assigned=(await roles.view(f.roomId)).roles!;
+  assert.equal(assigned.coordinatorBotId,f.members[1].id);
+  assert.equal(assigned.coordinatorSource,'user');
+  assert.ok(assigned.sourceMessageId);
   const thanks=await sent('谢谢大家！');f.store.enqueue('thanks',f.roomId,String(thanks.messageId));await automation.tick();assert.equal(f.store.job('thanks').state,'noop');
   const settings=f.store.settings(f.roomId)!;f.store.configure({...settings,mode:'mentions'},settings.revision);const unmentioned=await sent('继续推进');f.store.enqueue('mentions-only',f.roomId,String(unmentioned.messageId));await automation.tick();assert.equal(f.store.job('mentions-only').reason,'mentions_only');
   const current=(await roles.view(f.roomId)).roles!;

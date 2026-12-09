@@ -17,7 +17,8 @@ const escape=(name:string)=>name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
 
 /** Only direct, unquoted user directives change the channel's coordinator. */
 export function coordinatorDirective(message:string,members:{id:string;name:string}[]) {
- const clause=message.trim().split(/[，,。！!；;\n]/)[0]!.trim();
+ const directive=message.trim().replace(/^(?:我\s*)?(?:确认|确定)(?:\s*[:：,，]\s*|\s+|(?=由|让|指定|任命|把|(?:主)?负责人))/,'');
+ const clause=directive.split(/[，,。！!；;\n]/)[0]!.trim();
  const prefix='(?:(?:请|就|那|好|以后|今后|接下来|现在|后续|这个群|本群|群里|团队|的)\\s*)*';
  const matches=members.filter(member=>{
   const name='@?'+escape(member.name),tail='(?:来|担任|作为|当|做)?(?:主负责人|负责人|协调人|牵头人|组长|负责统筹|统筹|牵头|负责)(?:吧|了|就好|就行)?';

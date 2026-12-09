@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeA2uiMessages, validateA2uiMessages } from '../runtime-core/src/a2ui/decoder.js';
+import {messagePreviewText} from '../src/protocol/message-attachments.js';
+import {projectMessage} from '../src/service/collaboration.js';
 import { compileInlineCard,hideNativeCard,nativeInlineCard } from '../src/runtime/inline-card.js';
 import { validateLegacyA2uiMessages } from '../runtime-core/src/a2ui/validator.js';
 
@@ -97,6 +99,14 @@ test('conversation cards group adjacent metrics, keep section order, and stay de
   const answer='One item needs review.';
   const wire='<kteam-card>'+JSON.stringify(content)+'</kteam-card>';
   assert.deepEqual(nativeInlineCard(answer+wire,'job-test'),{text:answer,card});
+  const mixedCase=wire.replace('<kteam-card>','<Kteam-card>').replace('</kteam-card>','</KTEAM-CARD>');
+  assert.deepEqual(nativeInlineCard(answer+mixedCase,'job-test'),{text:answer,card});
+  assert.equal(hideNativeCard(answer+'<KTEAM-CARD>{"sections":[\n'),answer);
+  const historical={sender:{kind:'agent'},text:answer+'\n'+mixedCase+'\nFurther context.'};
+  assert.equal(projectMessage(historical).text,'One item needs review.\n\nFurther context.');
+  assert.equal(messagePreviewText(historical),'One item needs review.\n\nFurther context.');
+  assert.equal(messagePreviewText({...historical,sender:{kind:'user'}}),historical.text);
+  assert.equal(projectMessage({...historical,sender:{kind:'user'}}).text,historical.text);
   assert.equal(nativeInlineCard(wire,'job-test').text,content.title);
   assert.equal(hideNativeCard(answer+'<kteam-card>{"sections":[\n'),answer);
   assert.deepEqual(nativeInlineCard(answer+'<kteam-card>invalid</kteam-card>','job-test'),{text:answer});

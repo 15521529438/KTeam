@@ -4,13 +4,157 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {AssistantDaily} from '../src/service/assistant-daily.js';
+import {invitationContext} from '../src/service/assistant-calendar-context.js';
 import {yzjRecentGroupsId} from '../src/protocol/assistant-daily-types.js';
 import {dailyTimes,defaultDaily,type DailyItem,type DailySource} from '../src/protocol/assistant-daily.js';
 import {TeamStore} from '../src/service/team-store.js';
+import type {BriefDelivery} from '../src/service/assistant-daily-delivery.js';
 
 const mail:DailySource={kind:'mail',id:'synthetic-mail',label:'fixture@example.test',account:'synthetic-mail',revision:'1'};
 const at='2026-11-23T07:10:00Z';
-test('confirmed Yunzhijia sign-out sends one private reconnect reminder until login recovers',async()=>{
+test('an abbreviated invitation excludes only an unambiguous calendar match',()=>{
+ const source:DailySource={kind:'yzj-calendar',id:'calendar',label:'样例日历',account:'fixture',revision:'1'};
+ const start=Date.parse('2026-12-01T06:30:00Z'),end=Date.parse('2026-12-01T08:00:00Z');
+ const title='技术与产品评审委员会例会';
+ const attention={kind:'invitation' as const,group:title,text:'12月1日 14:30–16:00，邀请你参加。',at:start-86400000};
+ const item={source,id:'meeting',title:'华星'+title,detail:'',observedAt:start-1000,urgent:false,deadline:start,calendarEnd:end,calendarBusy:true};
+ const check=(items:DailyItem[])=>invitationContext(attention,'2026-12-01',items,false,'Asia/Shanghai').observation;
+ assert.match(check([item]),/这场会议已在日程中/);
+ const other={...item,id:'other',title:'项目审计会议'};
+ const conflict=check([item,other]);
+ assert.match(conflict,/与「项目审计会议」时间冲突/);
+ assert.doesNotMatch(conflict,/华星/);
+ assert.match(check([item,{...other,title:'云峰'+title}]),/华星.*云峰.*时间冲突/);
+ assert.match(check([{...item,calendarEnd:end+60000}]),/时间冲突/);
+});
+
+test('calendar reminders recover before a meeting, honor source consent and suppress ambiguous replays',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'kteam-meeting-reminder-'));
+ const store=new TeamStore(root),roomId='assistant-room';
+ const source:DailySource={kind:'yzj-calendar',id:'calendar',label:'样例日历',account:'fixture',revision:'1'};
+ const start=Date.parse('2026-11-30T14:00:00Z'),minute=60000;
+ let now=start-16*minute,available=true,allowed=true;
+ const notices:{body:string;deadline:number}[]=[];
+ store.configure({roomId,kind:'assistant',goal:'',mode:'auto',paused:false,quiet:false,maxRuns:5,dailyCalls:5,revision:0},0);
+ store.setState('assistant-daily-plan',{revision:1,changedAt:now,skips:[],config:{...defaultDaily('UTC'),sources:[source],middayUrgentOnly:true}});
+ const create=()=>new AssistantDaily(store,{
+  catalog:async()=>({sources:[source],yzjAvailable:true}),current:async()=>allowed,
+  original:async()=>({url:undefined}),newsSource:async()=>assert.fail('not a news plan'),
+  scan:async()=>{
+   if(!available)throw Error('calendar unavailable');
+   const meeting={source,id:'meeting',title:'样例产品周会',detail:'私有备注',observedAt:now,urgent:false,
+    deadline:start,calendarEnd:start+30*minute,calendarBusy:true};
+   return {partial:false,items:[meeting,{...meeting,id:'duplicate'},
+    {...meeting,id:'free',title:'空闲日程',calendarBusy:false},
+    {...meeting,id:'past',title:'已开始会议',deadline:start-20*minute}]};
+  },
+ },()=>roomId,()=>now,async()=>{},async notice=>{
+  await notice.guard();
+  assert.equal(notice.kind,'meeting-reminder');
+  notices.push({body:notice.body,deadline:notice.deadline});
+  throw Error('delivery receipt lost');
+ });
+ let daily=create();
+ try{
+  await daily.refresh();
+  now=start-14*minute;
+  allowed=false;
+  await daily.refresh();
+  allowed=true;
+  available=false;
+  await daily.refresh();
+  assert.equal(notices.length,0);
+  available=true;
+  now=start-9*minute;
+  await daily.refresh();
+  assert.equal(notices.length,1);
+  assert.equal(notices[0]!.deadline,start);
+  assert.match(notices[0]!.body,/会议即将开始.*14:00.*14:30.*样例产品周会/s);
+  assert.doesNotMatch(notices[0]!.body,/私有备注|空闲日程|已开始会议/);
+  await daily.close();
+  daily=create();
+  await daily.refresh();
+  assert.equal(notices.length,1);
+ }finally{await daily.close();store.close();rmSync(root,{recursive:true,force:true});}
+});
+
+test('a confirmed watch reviews the requested day, excludes a conflicting cancellation, and records a current choice once',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'kteam-due-watch-'));
+ let store=new TeamStore(root),now=Date.parse('2026-11-26T13:45:00Z'),available=true,shift=0,loseReceipt=false;
+ const room='assistant-room',day='2026-11-27';
+ const calendar:DailySource={kind:'yzj-calendar',id:'calendar',label:'验收日历',account:'fixture',revision:'1'};
+ const messages:DailySource={...calendar,kind:'yzj-message',id:yzjRecentGroupsId,label:'验收群'};
+ const first='演示周例会',second='演示路线图评审';
+ const noticeAt=Date.parse('2026-11-26T10:21:00Z');
+ const cancellation:DailyItem={id:'cancellation',source:messages,title:'日程变更',detail:'原通知',urgent:false,observedAt:noticeAt,
+  messageAttention:{kind:'schedule',group:'演示群',at:noticeAt,text:'原定明天上午11点的演示周例会因时间冲突取消一期，下周五继续。'}};
+ const sends:{kind?:string;body:string}[]=[];
+ const scanDays:string[]=[];
+ store.configure({roomId:room,kind:'assistant',goal:'',mode:'auto',paused:false,quiet:false,maxRuns:5,dailyCalls:5,revision:0},0);
+ store.setState('assistant-daily-plan',{revision:1,changedAt:now,skips:[],config:{...defaultDaily('Asia/Shanghai'),schedule:{morning:null,midday:null,evening:null},sources:[calendar,messages]}});
+ const event=(title:string,id:string,at:number):DailyItem=>({id,source:calendar,title,detail:'时段',observedAt:now,urgent:false,deadline:at,calendarEnd:at+3600000});
+ const create=()=>new AssistantDaily(store,{
+  catalog:async()=>({sources:[calendar,messages],yzjAvailable:true}),current:async source=>source.kind!=='yzj-calendar'||available,
+  scan:async(source,_from,_now,_zone,_signal,_previous,calendarDay)=>{
+   if(source.kind==='yzj-message')return {items:[cancellation],partial:false};
+   if(!calendarDay)return {items:[],partial:false};
+   scanDays.push(calendarDay);
+   return {items:[event(first,'first',Date.parse(day+'T03:00:00Z')),event(second,'second',Date.parse(day+'T06:00:00Z')+shift)],partial:false};
+  },original:async()=>({url:undefined}),newsSource:async()=>assert.fail('no news'),
+ },()=>room,()=>now,async()=>{},async value=>{
+  await value.guard();sends.push({kind:value.kind,body:value.body});
+  if(loseReceipt)throw Error('transport reply lost');
+  return 'watch-message';
+ });
+ let daily=create();
+ try{
+  const tool=daily.tools(room,'request',async()=>{}).find(tool=>tool.definition.name==='propose_assistant_watch')!;
+  const proposed=JSON.parse(await tool.execute({title:'明天的会议',condition:'核对是否仍在日历',delayMinutes:15,calendar:{day,titles:[first,second]}}));
+  assert.equal(proposed.awaitingConfirmation,true);
+  await daily.refresh();
+  assert.equal((await daily.watches.view()).items.length,0);
+  assert.equal(sends.length,0);
+  await daily.watches.change({action:'confirm-draft',id:proposed.id});
+  await daily.watches.change({action:'confirm-draft',id:proposed.id});
+  const saved=(await daily.watches.view()).items;
+  assert.equal(saved.length,1);
+  const olderClientEdit=await daily.watches.change({action:'edit',id:proposed.id,expectedRevision:saved[0]!.revision,draft:{
+   title:'明天的会议',condition:'核对是否仍在日历',kind:'waiting',checkAt:saved[0]!.checkAt,stopAt:saved[0]!.stopAt,
+  }});
+  assert.deepEqual(olderClientEdit.items[0]?.details?.calendar,{day,titles:[first,second]});
+  now+=15*60000;
+  await daily.refresh();
+  assert.deepEqual(scanDays,[day]);
+  assert.equal(sends[0]?.kind,'watch-notice');
+  assert.match(sends[0]!.body,/演示周例会.*群通知提到取消/);
+  assert.match(sends[0]!.body,/路线图评审.*14:00/);
+  await daily.close();store.close();store=new TeamStore(root);daily=create();
+  await daily.refresh();
+  assert.equal(sends.length,1);
+  const prompt=daily.planView().watchPrompts[0]!;
+  assert.deepEqual(prompt.verifiedTitles,[second]);
+  const choice={action:'decide',id:prompt.id,expectedRevision:prompt.revision,choice:'online'};
+  shift=60000;
+  await assert.rejects(daily.watches.change(choice),/watch_changed/);
+  shift=0;available=false;
+  await assert.rejects(daily.watches.change(choice),/watch_changed/);
+  available=true;
+  const done=await daily.watches.change(choice);
+  assert.deepEqual(done.items[0]?.decision,{choice:'online',at:now,titles:[second]});
+  assert.deepEqual(await daily.watches.change(choice),done);
+  assert.equal(daily.planView().watchPrompts.length,0);
+  await assert.rejects(daily.watches.change({...choice,choice:'decline'}),/watch_changed/);
+  const nextId='0815bf46-846c-48a4-abb4-67cea1eb0837';
+  await daily.watches.change({action:'create',id:nextId,draft:{title:'再核对下午会议',condition:'核对是否仍在日历',kind:'waiting',checkAt:now,stopAt:now+3600000,calendar:{day,titles:[second]}}});
+  loseReceipt=true;
+  await daily.refresh();
+  assert.equal(sends.length,2);
+  await daily.close();store.close();store=new TeamStore(root);daily=create();
+  await daily.refresh();
+  assert.equal(sends.length,2);
+  assert.equal(daily.planView().watchPrompts.find(prompt=>prompt.id===nextId)?.verifiedTitles,undefined);
+ }finally{await daily.close();store.close();rmSync(root,{recursive:true,force:true});}
+});test('confirmed Yunzhijia sign-out sends one private reconnect reminder until login recovers',async()=>{
  const root=mkdtempSync(join(tmpdir(),'kteam-daily-login-notice-'));
  const store=new TeamStore(root),roomId='assistant-room';
  const calendar:DailySource={kind:'yzj-calendar',id:'calendar',label:'云之家日程',account:'fixture',revision:'1'};
@@ -367,12 +511,14 @@ test('an actionable schedule notice checks the consented calendar before posting
    if(source.kind==='yzj-message')return {partial:true,items:[{...base,messageAttention:{kind:'schedule',group:'样例组',text:'明天的样例例会取消',at:now-1000}}]};
    if(date===undefined)return {partial:false,items:[]};
    assert.equal(date,'2026-11-24');
-   return {partial:false,items:[{...base,detail:'11/24 09:00–10:00'}]};
+   return {partial:true,items:[{...base,detail:'11/24 09:00–10:00'}]};
   },
  },()=>roomId,()=>now,async()=>{},async input=>{
   await input.guard();
   deliveries++;
   assert.match(input.body,/已核对 2026-11-24 的日历，当前仍列有「样例例会 · 11\/24 09:00–10:00」/);
+  assert.match(input.body,/工作助手或其他日历的安排可能遗漏/);
+  assert.match(input.card?.content??'',/工作助手或其他日历的安排可能遗漏/);
   assert.doesNotMatch(input.body,/我可以/);
   return 'calendar-notice';
  });
@@ -418,14 +564,28 @@ test('the scheduled brief sends actionable message details once without a second
  }finally{await daily.close();store.close();rmSync(root,{recursive:true,force:true});}
 });
 
-test('meeting invitations query the stated date and present conflict-safe response drafts',async()=>{
+const invitationDates=[
+ {name:'deduplicates the same date and time',now:'2026-11-24T04:00:00Z',date:'2026-12-01',dateLabel:'12月1日',yearAndWeekday:'2026年 · 星期二',
+  text:'12 月 1 日（周二）下午2:30 - 4:00 例会预通知，邀请你参加。会议时间 2026年12月1日14:30–16:00。'},
+ {name:'infers the nearby future year',now:'2026-12-29T04:00:00Z',date:'2027-01-05',dateLabel:'1月5日',yearAndWeekday:'2027年 · 星期二',
+  text:'1 月 5 日（周二）14:30–16:00 例会预通知，邀请你参加。'},
+ {name:'honors an explicit year',now:'2026-12-29T04:00:00Z',date:'2027-01-05',dateLabel:'1月5日',yearAndWeekday:'2027年 · 星期二',
+  text:'2027 年 1 月 5 日（周二）14:30–16:00 例会预通知，邀请你参加。'},
+ {name:'asks when the weekday does not match',now:'2026-12-29T04:00:00Z',
+  text:'1 月 5 日（周一）14:30–16:00 例会预通知，邀请你参加。'},
+ {name:'asks when the closest year has passed',now:'2027-01-02T04:00:00Z',
+  text:'12 月 29 日（周二）14:30–16:00 例会预通知，邀请你参加。'},
+ {name:'asks when explicit years conflict',now:'2026-12-29T04:00:00Z',
+  text:'2027 年 1 月 5 日或 2028 年 1 月 5 日 14:30–16:00 例会预通知，邀请你参加。'},
+];
+for(const scenario of invitationDates)test('meeting invitation '+scenario.name,async()=>{
  const root=mkdtempSync(join(tmpdir(),'kteam-meeting-invitation-'));
  const store=new TeamStore(root);
- const roomId='assistant-room',now=Date.parse('2026-11-24T04:00:00Z');
+ const roomId='assistant-room',now=Date.parse(scenario.now);
  const message:DailySource={kind:'yzj-message',id:yzjRecentGroupsId,label:'最近的群',account:'fixture',revision:'1'};
  const calendar:DailySource={kind:'yzj-calendar',id:'calendar',label:'日历',account:'fixture',revision:'1'};
- let dateChecked:string|undefined;
- const sent:string[]=[];
+ const datesChecked:string[]=[];
+ const sent:BriefDelivery[]=[];
  store.configure({roomId,kind:'assistant',goal:'',mode:'auto',paused:false,quiet:false,maxRuns:5,dailyCalls:5,revision:0},0);
  store.setState('assistant-daily-plan',{revision:1,changedAt:now-60000,skips:[],config:{...defaultDaily('Asia/Shanghai'),sources:[message,calendar]}});
  const daily=new AssistantDaily(store,{
@@ -434,25 +594,38 @@ test('meeting invitations query the stated date and present conflict-safe respon
   scan:async(source,_from,_now,_zone,_signal,_recent,date)=>{
    const base={source,id:'fixture',title:'已有架构评审',detail:'',observedAt:now-1000,urgent:false};
    if(source.kind==='yzj-message')return {partial:true,items:[{...base,urgent:true,messageAttention:{
-    kind:'invitation',group:'样例例会',text:'12 月 1 日（周二）下午2:30 - 4:00 例会预通知，邀请你参加。会议时间 2026年12月1日14:30–16:00。',at:now-1000,
+    kind:'invitation',group:'样例例会',text:scenario.text,at:now-1000,
    }}]};
    if(!date)return {partial:false,items:[]};
-   dateChecked=date;
-   return {partial:false,items:[{...base,deadline:Date.parse('2026-12-01T06:00:00Z'),calendarEnd:Date.parse('2026-12-01T08:00:00Z'),calendarBusy:true}]};
+   datesChecked.push(date);
+   if(date!==scenario.date)return {partial:false,items:[]};
+   return {partial:false,items:[{...base,deadline:Date.parse(date+'T06:00:00Z'),calendarEnd:Date.parse(date+'T08:00:00Z'),calendarBusy:true}]};
   },
  },()=>roomId,()=>now,async()=>{},async input=>{
   await input.guard();
-  assert.equal(input.card?.kind,'meeting-invitation');
-  assert.match(input.card?.calendarCheckDraft??'',/12-01 14:30–16:00/);
-  sent.push(input.body);
+  sent.push(input);
   return 'fixture-brief';
  });
  try{
   await daily.refresh();
-  assert.equal(dateChecked,'2026-12-01');
+  assert.deepEqual(datesChecked,scenario.date?[scenario.date]:[]);
   assert.equal(sent.length,1);
-  assert.match(sent[0]!,/参会待确认.*已核对 2026-12-01 日历，与「已有架构评审」时间冲突/s);
-  assert.match(sent[0]!,/时间有冲突，协调后再确认/);
-  assert.doesNotMatch(sent[0]!,/确认参加/);
+  const {body,card}=sent[0]!;
+  assert.equal(card?.kind,'meeting-invitation');
+  if(scenario.date){
+   assert.ok(body.includes('已核对 '+scenario.date+' 日历，与「已有架构评审」时间冲突'));
+   assert.match(body,/时间有冲突，协调后再确认/);
+   assert.ok(scenario.dateLabel&&card.content.includes(scenario.dateLabel));
+   assert.ok(scenario.yearAndWeekday&&card.content.includes(scenario.yearAndWeekday));
+   assert.ok(card.calendarCheckDraft?.includes(scenario.date+' 14:30–16:00'));
+   assert.equal(card.confirmMeetingDate,undefined);
+  }else{
+   assert.match(body,/请确认会议日期（含年份）/);
+   assert.equal(card.confirmMeetingDate,true);
+   assert.match(card.content,/日期待确认/);
+   assert.match(card.calendarCheckDraft??'',/先向我确认.*含年份/);
+   assert.doesNotMatch(card.calendarCheckDraft??'',/\d{4}-\d{2}-\d{2}/);
+  }
+  assert.doesNotMatch(body,/确认参加/);
  }finally{await daily.close();store.close();rmSync(root,{recursive:true,force:true});}
 });

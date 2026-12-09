@@ -6,6 +6,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { KTeamError, fields, record } from '../errors.js';
 import { parseJson } from '../protocol/json.js';
 import { loopbackUrl, type UpstreamOptions } from '../adapters/upstream.js';
+import { windowsServiceFile } from './windows-service-transport.js';
 import { recordLegacySharedServicesDropped } from './legacy-notice.js';
 
 export const CLIENTS = ['kteam-main','kteam-companion'] as const;
@@ -86,7 +87,8 @@ export function loadConfig(root: string): Config {
 }
 export function upstreamOptions(config: Config): UpstreamOptions {
   return { ...config, brokerToken: config.brokerTokenFile ? privateRead(resolve(config.brokerTokenFile)) : undefined,
-    kswarmToken: config.kswarmTokenFile ? privateRead(resolve(config.kswarmTokenFile)) : undefined };
+    kswarmToken: config.kswarmTokenFile ? privateRead(resolve(config.kswarmTokenFile)) : undefined,
+    ...(process.platform==='win32'&&config.managedServiceConfig?{windowsServiceFile:windowsServiceFile(config.managedServiceConfig)}:{}) };
 }
 export function clientToken(root: string, client: ClientId): string {
   warmWindowsRoot(root);

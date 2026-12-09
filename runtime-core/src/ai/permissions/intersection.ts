@@ -8,6 +8,9 @@ export class IntersectedPermissionManager extends PermissionManager {
     const local = super.onRevisionChanged(report), parent = this.parent.onRevisionChanged(report);
     return () => { local(); parent(); };
   }
+  override denialMessage(name: string, input: Record<string, unknown>): string | undefined {
+    return this.parent.denialMessage(name,input);
+  }
   override async check(name: string, input: Record<string, unknown>): Promise<PermissionDecision> {
     const parent = await this.parent.check(name, input);
     const local = await super.check(name, input);
