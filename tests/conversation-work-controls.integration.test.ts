@@ -28,13 +28,13 @@ test('the header renders a current timeout only until the conversation work resu
  const {createElement}=await import('react');
  const {mkdtempSync,writeFileSync,rmSync}=await import('node:fs');
  const {pathToFileURL}=await import('node:url');
- const output=await build({stdin:{contents:"export {stagedControlLabel} from './desktop/renderer/src/work-control-symbol';export {ConversationWorkControls} from './desktop/renderer/src/conversation-work-controls';export {WorkRecoveryNotice} from './desktop/renderer/src/work-recovery';",resolveDir:process.cwd(),loader:'tsx'},bundle:true,platform:'node',format:'esm',write:false,packages:'external'});
- const directory=mkdtempSync(join(process.cwd(),'node_modules/.kteam-work-header-')),file=join(directory,'render.mjs');
- const previous=(globalThis as any).window;
- (globalThis as any).window={kteam:{}};
- try{
-  writeFileSync(file,output.outputFiles[0]!.text);
-  const {ConversationWorkControls,WorkRecoveryNotice,stagedControlLabel}=await import(pathToFileURL(file).href);
+  const output=await build({stdin:{contents:"export {stagedControlLabel} from './desktop/renderer/src/work-control-symbol';export {ConversationWorkControls,ConversationRunProgress} from './desktop/renderer/src/conversation-work-controls';export {WorkRecoveryNotice} from './desktop/renderer/src/work-recovery';",resolveDir:process.cwd(),loader:'tsx'},bundle:true,platform:'node',format:'esm',write:false,packages:'external'});
+  const directory=mkdtempSync(join(process.cwd(),'node_modules/.kteam-work-header-')),file=join(directory,'render.mjs');
+  const previous=(globalThis as any).window;
+  (globalThis as any).window={kteam:{}};
+  try{
+   writeFileSync(file,output.outputFiles[0]!.text);
+   const {ConversationWorkControls,ConversationRunProgress,WorkRecoveryNotice,stagedControlLabel}=await import(pathToFileURL(file).href);
   const roomId='product',stop={id:'original',roomId,state:'blocked',stopNotice:{confirmed:true,cause:'timeout',lastProgressAt:'2026-12-03T00:59:43Z'}};
   const reply={id:'discussion-reply',roomId,state:'delivered',trigger:'group-response'};
   const recovery={jobId:stop.id};
@@ -71,6 +71,24 @@ test('the header renders a current timeout only until the conversation work resu
   assert.match(header(uncertain),/停止结果待核对/);
   assert.doesNotMatch(header(uncertain),/继续这项工作/);
   assert.match(notice(uncertain),/工作中断了/);
+  const runningJob={id:'running-job',roomId,state:'running',activeBotId:'bot-1',toolTrace:[],partialText:'部分回复'};
+  const progress=(props:any={})=>renderToStaticMarkup(createElement(ConversationRunProgress,{
+   job:runningJob,bots:[{id:'bot-1',name:'成员甲'}],roomKind:'direct',privateWaitCount:0,disabled:false,onStop(){},...props,
+  }));
+  const active=progress();
+  assert.match(active,/class="run-progress"/);
+  assert.match(active,/成员甲 正在回复…/);
+  assert.match(active,/aria-label="中断当前执行"[^>]*>中断<\/button>/);
+  assert.match(active,/部分回复/);
+  assert.match(progress({disabled:true}),/aria-label="中断当前执行"[^>]*disabled=""/);
+  const stopping=progress({job:{...runningJob,state:'stopping'}});
+  assert.match(stopping,/正在停止…/);
+  assert.doesNotMatch(stopping,/中断当前执行/);
+  const routing=progress({job:{...runningJob,state:'routing'},roomKind:'group',routingJobId:'running-job',routingLabel:'负责人 正在分派成员'});
+  assert.match(routing,/负责人 正在分派成员/);
+  assert.match(routing,/aria-label="中断当前执行"/);
+  assert.match(progress({privateWaitCount:1}),/等待你在私聊中确认…/);
+  assert.match(progress({job:{...runningJob,activeBotId:undefined},roomKind:'assistant'}),/小K 正在回复…/);
 
  }finally{
   rmSync(directory,{recursive:true,force:true});
