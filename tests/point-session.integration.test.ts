@@ -122,6 +122,52 @@ test('随处问重开、追问和框选复用原助理会话，显式选择同�
   assert.equal((await answer(5)).text,'合成回复 6');
   assert.match(JSON.stringify(requests[5].messages),/注明资料来源/);
   assert.equal((await api.work(assistant.roomId)).jobs.length,4);
+
+  // The native picker and the main composer share the assistant Room. Fail on the
+  // second image, then verify that only the main composer's drafts survived.
+  session=await reopen();
+  const roomId=assistant.roomId;
+  const drafts=['a','b','c'].map(letter=>'upload_'+letter.repeat(32));
+  for(const id of drafts)await api.stageAttachment({roomId,id,name:id+'.txt',data:Buffer.from('主窗口草稿').toString('base64')});
+  const blue=await sharp({create:{width:80,height:100,channels:3,background:'blue'}}).png().toBuffer();
+  const compare={type:'ask',id:'compare',bot:assistant.botId,question:'对比这些材料',references:[
+   {app:'文档',quote:'第一段'},
+   {capture:'region',image:image.toString('base64')},
+   {app:'表格',quote:'第二段'},
+   {capture:'region',image:blue.toString('base64')},
+  ]};
+  await session.receive({...compare,id:'full'});
+  assert.equal(events.at(-1).type,'error');
+  assert.match(events.at(-1).text,/上限/);
+  assert.equal(requests.length,6);
+  const pending=async()=>(await api.composerAttachments(roomId)).uploads.map((item:any)=>item.id).sort();
+  assert.deepEqual(await pending(),drafts);
+  await api.cancelAttachment({roomId,id:drafts.pop()});
+  const duplicate='upload_'+'d'.repeat(32);
+  await api.stageAttachment({roomId,id:duplicate,name:'选取区域-2.png',data:blue.toString('base64')});
+  await session.receive({...compare,id:'duplicate'});
+  assert.match(events.at(-1).text,/草稿中已有/);
+  assert.deepEqual(await pending(),[...drafts,duplicate]);
+  await api.cancelAttachment({roomId,id:duplicate});
+  await Promise.all([session.receive(compare),session.receive(compare)]);
+  assert.equal((await answer(6)).text,'合成回复 7');
+  assert.deepEqual(await pending(),drafts);
+  assert.equal((await api.work(roomId)).jobs.length,5);
+  const parts=requests[6].messages.at(-1).content;
+  const text=parts.find((part:any)=>part.type==='text').text;
+  assert.match(text,/第一段.*选取区域-1\.png.*第二段.*选取区域-2\.png/s);
+  const images=parts.filter((part:any)=>part.type==='image_url');
+  assert.equal(images.length,2);
+  const colors=await Promise.all(images.map(async(part:any)=>{
+   const {dominant}=await sharp(Buffer.from(part.image_url.url.split(',')[1],'base64')).stats();
+   return dominant.g>dominant.b?'green':'blue';
+  }));
+  assert.deepEqual(colors,['green','blue']);
+  await session.receive(compare);
+  assert.equal(events.at(-1).type,'error');
+  assert.equal((await api.work(roomId)).jobs.length,5);
+  assert.equal(requests.filter(request=>request.messages.at(-1).content?.[0]?.type==='text'&&
+   request.messages.at(-1).content[0].text.includes('对比这些材料')).length,1);
   assert.equal((await api.work(vision.roomId)).jobs.length,1);
   assert.equal((await api.work(other.roomId)).jobs.length,0);
   assert.equal((await api.work(extra.roomId)).jobs.length,0);

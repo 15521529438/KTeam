@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-func emit(_ event:[String:String]) {
+func emit(_ event:[String:Any]) {
     guard var data = try? JSONSerialization.data(withJSONObject:event,options:.withoutEscapingSlashes) else { return }
     data.append(10)
     FileHandle.standardOutput.write(data)
@@ -12,59 +12,32 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var anchor: PanelAnchor?
     private weak var host: NSHostingView<Chat>?
     private var dragged = false
-    private var quoteArea: CGRect?
     private var closing = false
     private let model = Conversation()
     private var panel: KeyPanel?
-    private var returnCard: KeyPanel?
+    private var overlays: [KeyPanel] = []
+    private let order = PointPickOrder()
     private var monitor: Any?
-    private var highlight: NSPanel?
-    private var outside: Any?
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
-    private func clearHighlight(animated: Bool = false) {
-        if let marker = highlight {
-            if animated && !reduceMotion {
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.11
-                    marker.animator().alphaValue = 0
-                } completionHandler: { marker.orderOut(nil) }
-            } else { marker.orderOut(nil) }
+    private func stopPicking() {
+        order.cancel()
+        for overlay in overlays {
+            (overlay.contentView as? Picker)?.stop()
+            overlay.delegate = nil
+            overlay.orderOut(nil)
         }
-        highlight = nil
-        quoteArea = nil
-        if let outside { NSEvent.removeMonitor(outside); self.outside = nil }
-    }
-
-    private func highlightQuote(_ area: CGRect, on screen: NSScreen, below: Bool, avoiding card: CGRect) {
-        let marker = NSPanel(contentRect:screen.frame,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
-        marker.animationBehavior = .none
-        marker.isOpaque = false
-        marker.backgroundColor = .clear
-        marker.ignoresMouseEvents = true
-        marker.hasShadow = false
-        marker.level = .floating
-        marker.collectionBehavior = [.fullScreenAuxiliary,.stationary]
-        let mark = PointMark(frame: CGRect(origin:.zero,size:screen.frame.size))
-        marker.contentView = mark
-        marker.setFrame(screen.frame, display:false)
-        mark.show(marker.convertFromScreen(area), selection:model.context, animated:false, labelBelow:below, avoiding:marker.convertFromScreen(card))
-        quoteArea = area
-        highlight = marker
-        marker.orderFrontRegardless()
-        // Keep the source visible while typing, never pin it over another document.
-        outside = NSEvent.addGlobalMonitorForEvents(matching:[.scrollWheel,.leftMouseDown,.rightMouseDown]) { [weak self] _ in
-            self?.clearHighlight()
-            self?.model.sourceDetached = true
-        }
+        overlays.removeAll()
+        panel?.level = .floating
+        NSCursor.arrow.set()
     }
 
     private func dismiss() {
         guard !closing else { return }
         closing = true
         motion.stop()
-        clearHighlight(animated:true)
-        guard !reduceMotion, let panel, host != nil else {
+        stopPicking()
+        guard !reduceMotion, let panel, panel.isVisible else {
             NSApp.terminate(nil); return
         }
         panel.ignoresMouseEvents = true
@@ -73,6 +46,7 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel.animator().alphaValue = 0
         } completionHandler: { NSApp.terminate(nil) }
     }
+
     func applicationDidFinishLaunching(_ notification:Notification) {
         monitor = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { [weak self] event in
             if self?.closing == true { return nil }
@@ -81,7 +55,9 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             return event
         }
-        model.clearHighlight = { [weak self] in self?.clearHighlight(animated:true) }
+        order.pendingChanged = { [weak self] in self?.model.pickingPending = $0 }
+        model.didSubmit = { [weak self] in self?.stopPicking() }
+        model.referencesChanged = { [weak self] in self?.refreshMarks() }
         model.dismiss = { [weak self] in self?.dismiss() }
         model.reselect = { [weak self] in self?.select() }
         select()
@@ -94,56 +70,112 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.async { NSApp.terminate(nil) }
         }
     }
-    private func cancelSelection() {
-        guard let card = returnCard else { dismiss(); return }
-        returnCard = nil
-        let overlay = panel
-        panel = card
-        overlay?.orderOut(nil)
-        NSCursor.arrow.set()
-        model.sourceDetached = model.context.hasContent
-        card.makeKeyAndOrderFront(nil)
-        if let editor = model.editor { card.makeFirstResponder(editor) }
+
+    private func focus(_ card:KeyPanel) {
+        if !card.isKeyWindow { card.makeKeyAndOrderFront(nil) }
+        if let editor = model.editor, editor.window === card, card.firstResponder !== editor {
+            card.makeFirstResponder(editor)
+        }
     }
 
-    func windowDidResignKey(_ notification: Notification) {
-        guard let overlay = notification.object as? KeyPanel, overlay.contentView is Picker else { return }
-        DispatchQueue.main.async { [weak self, weak overlay] in
-            if let overlay, self?.panel === overlay, overlay.isVisible, !overlay.isKeyWindow {
-                self?.cancelSelection()
-            }
+    private func cancelSelection() {
+        // Esc from an explicit reselect restores the draft and the old references.
+        guard let panel, !panel.isVisible, !overlays.isEmpty else { dismiss(); return }
+        stopPicking()
+        model.sourceDetached = !model.references.isEmpty
+        focus(panel)
+    }
+
+    func windowDidResignKey(_ notification:Notification) {
+        guard let window = notification.object as? KeyPanel else { return }
+        DispatchQueue.main.async { [weak self,weak window] in
+            guard let self, !self.closing, !self.overlays.isEmpty, let window, window.isVisible,
+                  !window.isKeyWindow, self.panel?.isKeyWindow != true, NSApp.keyWindow == nil else { return }
+            if window === self.panel {
+                self.stopPicking()
+                self.model.sourceDetached = !self.model.references.isEmpty
+            } else if self.overlays.contains(window) { self.cancelSelection() }
+        }
+    }
+
+    private func refreshMarks(avoiding frame:CGRect? = nil) {
+        guard !overlays.isEmpty else { return }
+        let marks = model.references.map { ($0.id,$0.area,$0.selection) }
+        let avoid = frame ?? (panel?.isVisible == true ? panel?.frame : nil)
+        for overlay in overlays {
+            (overlay.contentView as? Picker)?.pin(marks,below:anchor?.above == true,avoiding:avoid)
         }
     }
 
     private func select() {
-        guard model.canReselect, !closing, returnCard == nil else { return }
+        guard model.canReselect, !closing, !order.pending else { return }
         if let panel {
             motion.finish(panel)
-            returnCard = panel
+            panel.orderOut(nil)
         }
-        model.correcting = false
-        clearHighlight()
-        panel?.orderOut(nil)
-        guard let screen = NSScreen.screens.first(where:{$0.frame.contains(NSEvent.mouseLocation)}) ?? NSScreen.main else { NSApp.terminate(nil);return }
-        let picker = Picker(frame:NSRect(origin:.zero,size:screen.frame.size))
-        picker.cancel = { [weak self] in self?.cancelSelection() }
-        picker.choose = { [weak self] selection,area in self?.chat(selection,area,screen) }
-        let overlay = KeyPanel(screen.frame,overlay:true)
-        panel = overlay
-        overlay.delegate = self
-        overlay.contentView = picker
-        overlay.setFrame(screen.frame,display:true)
-        overlay.makeKeyAndOrderFront(nil)
-        overlay.makeFirstResponder(picker)
-        picker.start()
+        stopPicking()
+        let screens = NSScreen.screens
+        guard let first = screens.first(where:{$0.frame.contains(NSEvent.mouseLocation)}) ?? NSScreen.main else {
+            dismiss(); return
+        }
+        for screen in screens {
+            let picker = Picker(frame:CGRect(origin:.zero,size:screen.frame.size))
+            picker.order = order
+            picker.cancel = { [weak self] in self?.cancelSelection() }
+            picker.allowsPick = { [weak self] in self?.model.canReselect == true && self?.closing == false }
+            picker.composer = { [weak self] in
+                guard let panel = self?.panel, panel.isVisible else { return nil }
+                return panel.frame
+            }
+            picker.unpick = { [weak self] point in
+                guard let self, let hit = self.model.references.last(where:{ $0.area.contains(point) }) else { return false }
+                self.model.removeReference(hit.id)
+                if let panel = self.panel { self.showComposer(panel) }
+                return true
+            }
+            picker.choose = { [weak self] value,area,adding in
+                self?.chat(value,area,screen,adding:adding)
+            }
+            let overlay = KeyPanel(screen.frame,overlay:true)
+            overlays.append(overlay)
+            overlay.takesFocus = screen === first
+            overlay.delegate = self
+            overlay.contentView = picker
+            overlay.setFrame(screen.frame,display:true)
+            if overlay.takesFocus {
+                overlay.makeKeyAndOrderFront(nil)
+                overlay.makeFirstResponder(picker)
+            } else { overlay.orderFrontRegardless() }
+            picker.start()
+        }
+        refreshMarks()
     }
-    private func chat(_ selection:Selection,_ area:CGRect,_ screen:NSScreen) {
-        let overlay = panel
-        returnCard = nil
-        model.context = selection
-        model.sourceDetached = false
-        model.inspecting = false
+
+    private func showComposer(_ card:KeyPanel) {
+        // Keep all pointer surfaces behind the input panel. A click outside it
+        // should never steal its text selection or interrupt an input method.
+        for overlay in overlays { overlay.takesFocus = false }
+        card.level = overlays.isEmpty ? .floating : NSWindow.Level(rawValue:NSWindow.Level.floating.rawValue+1)
+        focus(card)
+    }
+
+    private func chat(_ selection:Selection,_ area:CGRect,_ screen:NSScreen,adding:Bool) {
+        guard !closing, model.canReselect else { return }
+        let accepted = model.pick(selection,area:area,adding:adding)
         let visible = screen.visibleFrame.insetBy(dx:10,dy:10)
+        if !selection.hasContent && !selection.needsAccessibility && selection.warning.isEmpty {
+            stopPicking()
+            model.sourceDetached = !model.references.isEmpty
+        }
+        if let panel, let host {
+            showComposer(panel)
+            guard accepted else { return }
+            dragged = false
+            let size = host.fittingSize
+            anchor = PanelAnchor(area:area,in:visible,size:size)
+            fit(size,on:screen)
+            return
+        }
         let card = KeyPanel(.zero,overlay:false)
         card.title = "KTeam 随处问"
         card.animationBehavior = .none
@@ -172,14 +204,12 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         card.setFrame(frame, display:false)
         card.contentView = surface
         card.delegate = self
-        if !selection.quote.isEmpty { highlightQuote(area, on:screen, below:placement.above, avoiding:frame) }
+        refreshMarks(avoiding:frame)
         if !reduceMotion {
             card.alphaValue = 0
             card.setFrameOrigin(CGPoint(x:frame.minX, y:frame.minY + (placement.above ? -6 : 6)))
         }
-        card.makeKeyAndOrderFront(nil)
-        overlay?.orderOut(nil)
-        if let editor = model.editor, editor.window === card { card.makeFirstResponder(editor) }
+        showComposer(card)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = reduceMotion ? 0 : 0.12
             card.animator().alphaValue = 1
@@ -188,16 +218,14 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowWillMove(_ notification: Notification) {
-        guard let panel, !(panel.contentView is Picker) else { return }
+        guard let panel, notification.object as? KeyPanel === panel else { return }
         motion.finish(panel)
         dragged = true
     }
 
-    private func fit(_ size: CGSize) {
-        guard let panel, let host, let screen = panel.screen, !closing,
+    private func fit(_ size: CGSize,on destination:NSScreen? = nil) {
+        guard let panel, let host, let screen = destination ?? panel.screen, !closing,
               size.width > 0, size.height > 0 else { return }
-        // A single willMove may span many didMove notifications. Use the
-        // settled frame rather than the first pixel of the drag.
         if dragged {
             anchor = PanelAnchor(moved:panel.frame)
             dragged = false
@@ -207,18 +235,15 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let flip = self.anchor?.above != anchor.above
         self.anchor = anchor
         let frame = anchor.frame(for:size, in:bounds)
-        if let marker = highlight, let area = quoteArea, let mark = marker.contentView as? PointMark,
-           marker.screen === screen, frame != panel.frame {
-            mark.show(marker.convertFromScreen(area), selection:model.context, animated:true,
-                      labelBelow:anchor.above, avoiding:marker.convertFromScreen(frame))
-        }
-        // Measure at the destination size so neither line wrapping nor the
-        // text input client changes while the window grows around the editor.
+        refreshMarks(avoiding:frame)
         host.frame = CGRect(x:0, y:panel.frame.height-frame.height, width:frame.width, height:frame.height)
         let expanding = frame.height - panel.frame.height > 96
-        motion.move(panel, to:frame, duration:flip ? 0 : expanding ? 0.23 : 0.14)
+        let jump = destination != nil && (panel.screen !== screen || abs(frame.midX-panel.frame.midX) > 520 ||
+                                         abs(frame.midY-panel.frame.midY) > 360)
+        motion.move(panel, to:frame, duration:flip || jump ? 0 : expanding ? 0.23 : 0.14)
     }
 }
+
 let application = NSApplication.shared
 let delegate = PointApp()
 application.setActivationPolicy(.accessory)

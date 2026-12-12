@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 
 // Exercise the native composer without a window, microphone or desktop access.
-var outgoing = [[String:String]]()
-func emit(_ event:[String:String]) { outgoing.append(event) }
+var outgoing = [[String:Any]]()
+func emit(_ event:[String:Any]) { outgoing.append(event) }
 
 func input(_ draft: String, expanded: Bool = false, direct: Bool = false) -> InputLayout {
     InputLayout(draft:draft, expanded:expanded, direct:direct, details:false, available:1000)
@@ -58,7 +58,7 @@ noAssistant.chooseMember("b")
 precondition(noAssistant.ready && noAssistant.status.isEmpty && noAssistant.memberName == "项目经理")
 let model = Conversation()
 model.draft = "   哪天评审？   "
-model.context = Selection(app:"日程",quote:"周三",source:.recognized)
+model.pick(Selection(app:"日程",quote:"周三",source:.recognized),area:nearEdge,adding:false)
 model.send()
 precondition(outgoing.isEmpty && !model.expanded)
 model.receive(["type":"choices","defaultBot":"a","members":[["id":"b","name":"项目经理"],["id":"a","name":"助理"]]])
@@ -71,7 +71,7 @@ model.send()
 model.send()
 model.removeReference()
 precondition(outgoing.count == 1 && model.messages.count == 1 && !model.canReselect)
-precondition(outgoing[0]["question"] == "哪天评审？" && outgoing[0]["quote"] == "周三" && outgoing[0]["image"] == nil)
+precondition(outgoing[0]["question"] as? String == "哪天评审？" && outgoing[0]["quote"] as? String == "周三" && outgoing[0]["image"] == nil)
 precondition(model.messages[0].source == "日程" && model.context.hasContent)
 model.receive(["type":"error","text":"服务不可用"])
 precondition(!model.expanded && model.sourceDetached && model.draft == "   哪天评审？   " && model.context.quote == "周三")
@@ -100,10 +100,10 @@ func measure(_ model: Conversation) -> CGSize {
 }
 let ui = Conversation()
 ui.receive(["type":"choices","defaultBot":"a","members":[["id":"a","name":"助理"],["id":"b","name":"项目经理"]]])
-ui.context = Selection(app:"日程",quote:"评审")
+ui.pick(Selection(app:"日程",quote:"评审"),area:nearEdge,adding:false)
 let bar = measure(ui)
 precondition(bar.width == small.width && bar.height < 50)
-noAssistant.context = ui.context
+noAssistant.pick(ui.context,area:nearEdge,adding:false)
 noAssistant.draft = ""
 precondition(measure(noAssistant).width > bar.width)
 ui.chooseMember("b")
@@ -118,4 +118,103 @@ ui.receive(["type":"error","text":"稍后再试"])
 precondition(measure(ui).height > wide.height && ui.context.quote == "评审")
 ui.removeReference()
 precondition(!ui.context.hasContent && !ui.sourceDetached)
+
+outgoing.removeAll()
+let picked = Conversation()
+picked.receive(["type":"choices","defaultBot":"a","members":[["id":"a","name":"助理"]]])
+picked.draft = "比较这几处"
+let date = Selection(app:"日历",quote:"周一")
+let amount = Selection(app:"表格",quote:"100",source:.recognized)
+let secondArea = nearEdge.offsetBy(dx:150,dy:26)
+let thirdArea = nearEdge.offsetBy(dx:-1000,dy:-50)
+var redraws = 0
+picked.referencesChanged = { redraws += 1 }
+precondition(picked.pick(date,area:nearEdge,adding:false))
+let firstID = picked.references[0].id
+picked.pickingPending = true
+picked.send()
+precondition(!picked.ready && outgoing.isEmpty && picked.references.count == 1)
+precondition(picked.pick(amount,area:secondArea,adding:false))
+picked.pickingPending = false
+precondition(picked.references.count == 1 && picked.references[0].area == secondArea && picked.context.quote == "100")
+precondition(picked.draft == "比较这几处" && picked.ready)
+let amountID = picked.references[0].id
+picked.removeReference(firstID)
+precondition(redraws == 2 && picked.references[0].id == amountID)
+precondition(picked.pick(date,area:thirdArea,adding:true))
+precondition(picked.pick(date,area:nearEdge,adding:true))
+let lastID = picked.references.last!.id
+precondition(picked.references.map(\.area) == [secondArea,thirdArea,nearEdge])
+picked.removeReference(lastID)
+precondition(redraws == 5 && picked.references.count == 2 && picked.context.quote == "周一")
+precondition(!picked.pick(Selection(warning:"无法截图"),area:nearEdge,adding:false))
+precondition(picked.selectionNotice.warning == "无法截图" && picked.references.count == 2)
+picked.inspect(amountID)
+precondition(picked.inspecting && picked.context.source == .recognized)
+picked.correcting = true
+precondition(!picked.pick(date,area:nearEdge,adding:false) && !picked.ready)
+picked.removeReference()
+picked.correct(String(repeating:"一",count:picked.correctionLimit+1))
+precondition(picked.context.quote == "100")
+picked.correct("1.00")
+picked.correcting = false
+precondition(picked.references.count == 2 && picked.references[0].selection.quote == "1.00")
+let pixels = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:8,pixelsHigh:8,bitsPerSample:8,
+    samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+let png = pixels.representation(using:.png,properties:[:])!
+precondition(picked.pick(Selection(png:png),area:nearEdge,adding:true))
+let compact = measure(picked)
+precondition(compact.width <= InputLayout.conversationWidth && compact.height > bar.height && compact.height < 120)
+picked.inspect(picked.references.last!.id)
+precondition(measure(picked).height > compact.height)
+picked.inspect(amountID)
+precondition(measure(picked).height > compact.height)
+var submissions = 0
+picked.didSubmit = {
+    precondition(picked.busy && !picked.canReselect && outgoing.count == submissions)
+    submissions += 1
+}
+picked.send()
+picked.send()
+precondition(submissions == 1 && picked.messages.count == 1 && picked.messages.first?.source == "3 处引用")
+let ordered = outgoing.last!["references"] as! [[String:String]]
+precondition(ordered == [["app":"表格","quote":"1.00"],["app":"日历","quote":"周一"],
+                         ["capture":"region","image":png.base64EncodedString()]])
+for key in ["app","quote","capture","image"] { precondition(outgoing.last![key] == nil) }
+precondition(JSONSerialization.isValidJSONObject(outgoing.last!))
+precondition(!picked.pick(date,area:nearEdge,adding:false))
+picked.receive(["type":"error","text":"暂时无法发送"])
+precondition(picked.draft == "比较这几处" && picked.references.count == 3 && picked.sourceDetached)
+picked.send()
+precondition(submissions == 2 && outgoing.last!["references"] as? [[String:String]] == ordered)
+picked.receive(["type":"accepted"])
+precondition(picked.draft.isEmpty && picked.references.isEmpty && picked.previewID == nil)
+picked.receive(["type":"answer","text":"已比较"])
+picked.draft = "继续"
+picked.send()
+precondition(submissions == 3 && outgoing.last!["references"] == nil && outgoing.last!["quote"] == nil)
+
+let limits = Conversation()
+precondition(limits.pick(Selection(),area:nearEdge,adding:false) && limits.references.isEmpty)
+precondition(limits.pick(Selection(needsAccessibility:true),area:nearEdge,adding:false))
+precondition(limits.selectionNotice.needsAccessibility && limits.references.isEmpty)
+for index in 0..<6 {
+    precondition(limits.pick(date,area:nearEdge.offsetBy(dx:CGFloat(index*160),dy:0),adding:true))
+}
+precondition(!limits.pick(amount,area:thirdArea,adding:true) && limits.references.count == 6)
+precondition(!limits.selectionError.isEmpty && measure(limits).width <= InputLayout.conversationWidth)
+precondition(limits.pick(Selection(quote:String(repeating:"😀",count:6000)),area:nearEdge,adding:false))
+precondition(!limits.pick(amount,area:secondArea,adding:true) && limits.references.count == 1)
+precondition(!limits.pick(Selection(png:Data(count:4*1024*1024+1)),area:nearEdge,adding:false))
+precondition(limits.context.quote.utf16.count == 12000)
+precondition(limits.pick(Selection(png:Data(count:4*1024*1024)),area:nearEdge,adding:false))
+precondition(!limits.pick(Selection(png:Data(count:2*1024*1024)),area:secondArea,adding:true))
+precondition(limits.references.count == 1)
+limits.removeReference()
+for index in 0..<4 {
+    precondition(limits.pick(Selection(png:png),area:nearEdge.offsetBy(dx:CGFloat(index*160),dy:0),adding:true))
+}
+precondition(!limits.pick(Selection(png:png),area:thirdArea,adding:true) && limits.references.count == 4)
+for item in limits.references { limits.removeReference(item.id) }
+precondition(limits.references.isEmpty && limits.previewID == nil && limits.selectionError.isEmpty)
 print("passed")

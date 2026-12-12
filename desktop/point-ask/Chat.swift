@@ -13,6 +13,31 @@ struct Bubble: Identifiable {
     var source = ""
 }
 
+struct PointReference: Identifiable {
+    let id = UUID()
+    var selection: Selection
+    let area: CGRect
+    let image: NSImage?
+
+    init(selection:Selection, area:CGRect) {
+        self.selection = selection
+        self.area = area
+        self.image = selection.png.flatMap { NSImage(data:$0) }
+    }
+
+    var payload: [String:String] {
+        var value: [String:String] = [:]
+        if !selection.app.isEmpty { value["app"] = selection.app }
+        if let png = selection.png {
+            value["capture"] = "region"
+            value["image"] = png.base64EncodedString()
+        } else {
+            value["quote"] = selection.quote
+        }
+        return value
+    }
+}
+
 final class Conversation: ObservableObject {
     @Published var members = [Member]()
     private(set) var defaultBot = ""
@@ -22,10 +47,15 @@ final class Conversation: ObservableObject {
         if bot.isEmpty { status = "" }
         bot = id
     }
-    @Published var context = Selection() {
-        didSet { if context.quote.isEmpty { clearHighlight?() } }
-    }
-    var clearHighlight: (() -> Void)?
+    @Published private(set) var references: [PointReference] = []
+    @Published private(set) var previewID: UUID?
+    @Published private(set) var selectionNotice = Selection()
+    @Published private(set) var selectionError = ""
+    @Published var pickingPending = false
+    var referencesChanged: (() -> Void)?
+    var didSubmit: (() -> Void)?
+    var preview: PointReference? { references.first(where: { $0.id == previewID }) }
+    var context: Selection { preview?.selection ?? Selection() }
     @Published var draft = ""
     @Published var messages = [Bubble]()
     @Published var busy = false
@@ -42,36 +72,93 @@ final class Conversation: ObservableObject {
     var memberName: String { members.first(where: { $0.id == bot })?.name ?? "KTeam" }
     var expanded: Bool { !messages.isEmpty }
     var canReselect: Bool { !busy && !uncertain && !correcting }
-    func removeReference() {
-        guard canReselect else { return }
-        context = Selection()
+    var correctionLimit: Int {
+        12000 - references.filter { $0.id != previewID }.reduce(0) { $0 + $1.selection.quote.utf16.count }
+    }
+
+    @discardableResult
+    func pick(_ value: Selection, area: CGRect, adding: Bool) -> Bool {
+        guard canReselect else { return false }
+        selectionError = ""
+        selectionNotice = Selection()
+        if !value.hasContent {
+            selectionNotice = value
+            return references.isEmpty
+        }
+        let previous = adding ? references : []
+        func refuse(_ reason:String) -> Bool {
+            selectionError = reason
+            return false
+        }
+        guard previous.count < 6 else { return refuse("最多选取 6 处，请先移除一处。") }
+        if let png = value.png {
+            let images = previous.compactMap { $0.selection.png }
+            guard images.count < 4 else { return refuse("最多选取 4 张截图，请先移除一张。") }
+            let encodedSize = (images + [png]).reduce(0) { $0 + (($1.count + 2) / 3) * 4 }
+            guard value.quote.isEmpty, !png.isEmpty, png.count <= 4*1024*1024, encodedSize <= 8*1024*1024 else {
+                return refuse("截图过大，请缩小范围或移除其他截图。")
+            }
+        } else {
+            guard !value.quote.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return false }
+            let length = previous.reduce(value.quote.utf16.count) { $0 + $1.selection.quote.utf16.count }
+            guard length <= 12000 else { return refuse("引用文字合计不能超过 12000 字，请缩小选取范围。") }
+        }
+        let item = PointReference(selection:value,area:area)
+        references = previous + [item]
+        previewID = item.id
         inspecting = false
         sourceDetached = false
+        referencesChanged?()
+        return true
+    }
+    func inspect(_ id:UUID) {
+        guard canReselect, references.contains(where: { $0.id == id }) else { return }
+        inspecting = previewID != id || !inspecting
+        previewID = id
+    }
+    func correct(_ text:String) {
+        guard correcting, !busy, !uncertain, let index = references.firstIndex(where: { $0.id == previewID }),
+              references[index].selection.source == .recognized, !text.isEmpty, text.utf16.count <= correctionLimit else { return }
+        references[index].selection.quote = text
+        referencesChanged?()
+    }
+    func removeReference(_ id:UUID? = nil) {
+        guard canReselect else { return }
+        if let id {
+            guard let index = references.firstIndex(where: { $0.id == id }) else { return }
+            references.remove(at:index)
+        } else { references.removeAll() }
+        if id == nil || id == previewID { previewID = references.last?.id }
+        selectionNotice = Selection()
+        selectionError = ""
+        inspecting = false
+        if references.isEmpty { sourceDetached = false }
+        referencesChanged?()
     }
     weak var editor: Editor?
     var ready: Bool {
-        !busy && !uncertain && !correcting && !bot.isEmpty && !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && draft.utf16.count <= 8192
+        canReselect && !pickingPending && !bot.isEmpty && !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && draft.utf16.count <= 8192
     }
     func send() {
         guard ready else { return }
         let text = draft.trimmingCharacters(in:.whitespacesAndNewlines)
-        var event = ["type":"ask","bot":bot,"id":UUID().uuidString,"question":text]
-        if !context.app.isEmpty { event["app"] = context.app }
-        if !context.quote.isEmpty { event["quote"] = context.quote }
-        if let png = context.png {
-            event["capture"] = "region"
-            event["image"] = png.base64EncodedString()
+        var event: [String:Any] = ["type":"ask","bot":bot,"id":UUID().uuidString,"question":text]
+        if references.count > 1 {
+            event["references"] = references.map(\.payload)
+        } else if let first = references.first {
+            for (key,value) in first.payload { event[key] = value }
         }
         // Show the outgoing bubble immediately, but retain the draft and
         // selection until the host confirms delivery of this exact turn.
-        let source = context.png != nil ? "区域截图" : context.app
-        let turn = Bubble(mine:true, text:text, icon:context.appIcon, source:source)
+        let multiple = references.count > 1
+        let source = multiple ? "\(references.count) 处引用" : (context.png != nil ? "区域截图" : context.app)
+        let turn = Bubble(mine:true, text:text, icon:multiple ? nil : context.appIcon, source:source)
         pending = turn
         messages.append(turn)
-        clearHighlight?()
         busy = true
         inspecting = false
         status = "正在发送…"
+        didSubmit?()
         emit(event)
     }
     func receive(_ event:[String:Any]) {
@@ -97,7 +184,12 @@ final class Conversation: ObservableObject {
             guard pending != nil else { return }
             pending = nil
             draft = ""
-            context = Selection()
+            references.removeAll()
+            previewID = nil
+            selectionNotice = Selection()
+            selectionError = ""
+            sourceDetached = false
+            referencesChanged?()
             editor?.undoManager?.removeAllActions()
             status = "正在处理…"
         case "answer","paused":
@@ -119,8 +211,8 @@ final class Conversation: ObservableObject {
 
 final class Editor: NSTextView {
     var submit: (() -> Void)?
-    // Reselecting creates a new panel. SwiftUI may attach its editor after
-    // makeKeyAndOrderFront, by which time the old editor has lost its window.
+    // SwiftUI may attach the editor after the panel first becomes key.
+    // Never take focus away from another field, such as the OCR editor.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let window else { return }
@@ -231,8 +323,9 @@ struct Chat: View {
     }
     private var showsReference: Bool {
         let ref = model.context
-        return model.pending == nil && (model.inspecting || model.correcting || ref.source == .recognized ||
-            ref.png != nil || (model.sourceDetached && ref.hasContent) || ref.needsAccessibility || !ref.warning.isEmpty)
+        return model.pending == nil && (model.references.count > 1 || model.inspecting || model.correcting ||
+            ref.source == .recognized || ref.png != nil || (model.sourceDetached && ref.hasContent) ||
+            model.selectionNotice.needsAccessibility || !model.selectionNotice.warning.isEmpty || !model.selectionError.isEmpty)
     }
     private var recipientWidth: CGFloat {
         guard !model.expanded, !model.bot.isEmpty, model.bot != model.defaultBot else { return 0 }
@@ -265,7 +358,8 @@ struct Chat: View {
             }
             Button("重新选取，保留问题") { model.reselect?() }.disabled(!model.canReselect)
             if model.context.hasContent {
-                Button("移除引用") { model.removeReference() }.disabled(!model.canReselect)
+                Button(model.references.count > 1 ? "移除全部引用" : "移除引用") { model.removeReference() }
+                    .disabled(!model.canReselect)
             }
             Button("在 KTeam 中打开") { emit(["type":"open"]) }
             Button("关闭随处问") { model.dismiss?() }
@@ -303,6 +397,39 @@ struct Chat: View {
         DispatchQueue.main.async { model.editor?.window?.makeFirstResponder(model.editor) }
     }
 
+    private func referenceChip(_ item:PointReference) -> some View {
+        let ref = item.selection
+        let title = ref.png != nil ? "截图" : ref.quote
+        let selected = item.id == model.previewID && model.inspecting
+        return HStack(spacing:0) {
+            Button { model.inspect(item.id) } label: {
+                HStack(spacing:5) {
+                    if let image = item.image {
+                        Image(nsImage:image).resizable().scaledToFill().frame(width:34,height:22)
+                            .clipShape(RoundedRectangle(cornerRadius:4))
+                    } else if ref.source == .recognized {
+                        Image(systemName:"text.viewfinder")
+                    } else if let icon = ref.appIcon {
+                        Image(nsImage:icon).resizable().frame(width:16,height:16)
+                    } else { Image(systemName:"text.quote") }
+                    Text(title).lineLimit(1).frame(maxWidth:.infinity,alignment:.leading)
+                }.padding(.leading,8).frame(height:30).contentShape(Rectangle())
+            }.buttonStyle(.plain).help("查看引用" + (ref.app.isEmpty ? "" : " · " + ref.app))
+            icon("xmark.circle.fill","移除引用 " + String(title.prefix(18))) { model.removeReference(item.id) }
+        }.font(.system(size:12)).foregroundColor(accent)
+            .background(accent.opacity(selected ? 0.16 : 0.07),in:RoundedRectangle(cornerRadius:9))
+            .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(accent.opacity(selected ? 0.55 : 0)))
+            .disabled(!model.canReselect)
+    }
+
+    private var referenceStrip: some View {
+        let count = model.references.count
+        let columns = count == 2 || count == 4 || available.width < 336 ? 2 : 3
+        return LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:6),count:columns),spacing:6) {
+            ForEach(model.references) { item in referenceChip(item) }
+        }
+    }
+
     @ViewBuilder private var reference: some View {
         let context = model.context
         if !context.quote.isEmpty {
@@ -314,10 +441,10 @@ struct Chat: View {
                     Spacer()
                     if model.correcting {
                         let value = correction.trimmingCharacters(in:.whitespacesAndNewlines)
-                        if value.utf16.count > 12000 { Text("文字过长").foregroundColor(.secondary) }
+                        if value.utf16.count > model.correctionLimit { Text("文字过长").foregroundColor(.secondary) }
                         Button("取消") { finishCorrection() }.foregroundColor(.secondary)
-                        Button("完成") { model.context.quote = value; finishCorrection() }
-                            .disabled(value.isEmpty || value.utf16.count > 12000)
+                        Button("完成") { model.correct(value); finishCorrection() }
+                            .disabled(value.isEmpty || value.utf16.count > model.correctionLimit)
                     } else {
                         Button {
                             correction = context.quote
@@ -349,11 +476,13 @@ struct Chat: View {
                             }.contentShape(Rectangle())
                         }.buttonStyle(.plain).help("查看引用原文")
                     }
-                    icon("xmark.circle.fill","移除引用") { model.removeReference() }
-                        .disabled(model.busy)
+                    if model.references.count == 1 {
+                        icon("xmark.circle.fill","移除引用") { model.removeReference() }
+                            .disabled(!model.canReselect)
+                    }
                 }.font(.system(size:12)).foregroundColor(accent).frame(height:height)
             }
-        } else if let png = context.png, let image = NSImage(data:png) {
+        } else if let image = model.preview?.image {
             HStack(spacing:8) {
                 Button { model.inspecting.toggle() } label: {
                     HStack(spacing:9) {
@@ -367,8 +496,17 @@ struct Chat: View {
                         Spacer(minLength:0)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).help("展开或收起选取内容")
-                icon("xmark.circle.fill","移除引用") { model.removeReference() }
-            }.font(.system(size:12)).padding(9).background(accent.opacity(0.08),in:RoundedRectangle(cornerRadius:10)).disabled(model.busy)
+                if model.references.count == 1 {
+                    icon("xmark.circle.fill","移除引用") { model.removeReference() }.disabled(!model.canReselect)
+                }
+            }.font(.system(size:12)).padding(9).background(accent.opacity(0.08),in:RoundedRectangle(cornerRadius:10))
+        }
+    }
+
+    @ViewBuilder private var noticeForSelection: some View {
+        let context = model.selectionNotice
+        if !model.selectionError.isEmpty {
+            Text(model.selectionError).font(.system(size:12)).foregroundColor(.secondary)
         } else if context.needsAccessibility {
             VStack(alignment:.leading,spacing:7) {
                 Text("开启辅助功能后，就能点击引用文字、按钮和单元格。")
@@ -480,8 +618,10 @@ struct Chat: View {
             }
             Spacer(minLength:0)
             if model.pending == nil && model.context.hasContent {
-                icon(model.inspecting ? "chevron.up" : model.context.png != nil ? "photo" : "text.quote",
-                     model.inspecting ? "收起引用" : "查看引用，校对或移除") { model.inspecting.toggle() }
+                let count = model.references.count
+                let symbol = count > 1 ? "\(count).circle.fill" : model.context.png != nil ? "photo" : "text.quote"
+                icon(model.inspecting ? "chevron.up" : symbol,
+                     model.inspecting ? "收起引用" : "查看 \(count) 处引用，校对或移除") { model.inspecting.toggle() }
                     .background(accent.opacity(0.09),in:Circle()).disabled(model.correcting)
             } else if !model.expanded {
                 icon("cursorarrow.click","选取内容") { model.reselect?() }
@@ -506,7 +646,7 @@ struct Chat: View {
             inputControls
             ZStack(alignment:.topLeading) {
                 if empty {
-                    Text(model.loading ? "连接中…" : model.expanded ? "继续追问…" : recipientWidth > 0 ? "输入问题…" : "问问" + model.memberName + "…")
+                    Text(placeholder)
                         .font(.system(size:15)).lineLimit(1).truncationMode(.tail)
                         .foregroundColor(.secondary).padding(.leading,5).padding(.top,4).allowsHitTesting(false)
                 }
@@ -522,6 +662,15 @@ struct Chat: View {
         .animation(reduceMotion || model.pending != nil ? nil : .easeOut(duration:0.13),value:stacked)
     }
 
+    private var placeholder: String {
+        if model.loading { return "连接中…" }
+        if model.pickingPending { return "正在选取…" }
+        if model.references.count > 1 { return "询问这 \(model.references.count) 处内容…" }
+        if model.expanded { return "继续追问…" }
+        if model.references.count == 1 && !model.sourceDetached { return "提问或 ⌘ 点击多选" }
+        return recipientWidth > 0 ? "输入问题…" : "问问" + model.memberName + "…"
+    }
+
     var body: some View {
         let metrics = layout
         let visible = !model.expanded || landed || reduceMotion
@@ -532,7 +681,11 @@ struct Chat: View {
                 transcript
             }
             if showsReference {
-                VStack(alignment:.leading,spacing:7) { reference }.padding(.horizontal,6).padding(.top,4)
+                VStack(alignment:.leading,spacing:7) {
+                    if model.references.count > 1 { referenceStrip }
+                    if model.references.count == 1 || model.inspecting { reference }
+                    noticeForSelection
+                }.padding(.horizontal,6).padding(.top,4)
             }
             if !model.status.isEmpty {
                 notice.opacity(visible ? 1 : 0).animation(reveal,value:visible)

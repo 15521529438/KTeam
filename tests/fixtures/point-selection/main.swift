@@ -77,4 +77,37 @@ precondition(LocalRecognition.read(grid,area:area,point:CGPoint(x:-380,y:240),ki
 precondition(LocalRecognition.read(grid,area:area,point:CGPoint(x:200,y:40),kind:.sheet) == nil)
 precondition(LocalRecognition.read(grid,area:area,point:CGPoint(x:-360,y:220),kind:.slide)?.text == "1411")
 precondition(LocalRecognition.read(grid,area:area,point:CGPoint(x:-185,y:255),kind:.slide) == nil)
+// A second ordinary click wins even if the first lookup is still resolving.
+// Appended targets and removals keep their input order across displays.
+let picks = PointPickOrder()
+let priorArea = CGRect(x:-245,y:160,width:128,height:32)
+let priorPoint = CGPoint(x:-220,y:172)
+precondition(picks.canSkipLookup(at:priorPoint,pinned:[priorArea]))
+precondition(!picks.canSkipLookup(at:.zero,pinned:[priorArea]))
+var pending = false
+picks.pendingChanged = { pending = $0 }
+var applied = [String]()
+picks.press()
+precondition(pending)
+let slow = picks.release(adding:false)
+picks.press()
+let replacement = picks.release(adding:false)
+picks.press()
+precondition(!picks.canSkipLookup(at:priorPoint,pinned:[priorArea]))
+let extra = picks.release(adding:true)
+picks.press()
+let remove = picks.release(adding:true)
+picks.resolve(extra) { applied.append("add") }
+picks.resolve(slow) { preconditionFailure("superseded click") }
+picks.resolve(extra) { preconditionFailure("duplicate") }
+picks.resolve(remove) { applied.append("remove") }
+precondition(applied.isEmpty && pending)
+picks.resolve(replacement) { applied.append("replace") }
+precondition(applied == ["replace","add","remove"] && !pending)
+precondition(picks.canSkipLookup(at:priorPoint,pinned:[priorArea]))
+picks.press()
+let cancelled = picks.release(adding:true)
+picks.cancel()
+picks.resolve(cancelled) { preconditionFailure("after dismissal") }
+precondition(!pending)
 print("passed")

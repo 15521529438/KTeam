@@ -16,7 +16,8 @@ struct Selection {
 }
 
 final class KeyPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
+    var takesFocus = true
+    override var canBecomeKey: Bool { takesFocus }
     override var canBecomeMain: Bool { false }
     override func cancelOperation(_ sender: Any?) { NSApp.terminate(nil) }
     init(_ rect: NSRect, overlay: Bool) {
@@ -24,7 +25,8 @@ final class KeyPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = !overlay
-        level = overlay ? .screenSaver : .floating
+        // Stage the input panel above the picker but below system menus.
+        level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
@@ -201,6 +203,8 @@ func hit(_ point: CGPoint, pid: pid_t, app: String, bundle:String, viewport:CGRe
 enum PointCursor {
     static let pick = arrow(label:"KTeam")
     static let pressed = arrow(label:nil)
+    static let add = arrow(label:"＋ 添加")
+    static let remove = arrow(label:"− 移除")
     private static func arrow(label:String?) -> NSCursor {
         let size = label == nil ? NSSize(width:26,height:26) : NSSize(width:73,height:43)
         let image = NSImage(size:size,flipped:true) { _ in
@@ -264,7 +268,7 @@ enum PointCursor {
     }()
 }
 
-// Shared by the picker and the click-through highlight behind the composer.
+// Hover and pinned marks share a surface below the composer.
 // Keep the label separate so that it never stretches with the outline.
 final class PointMark: NSView {
     private let outline = CALayer()
@@ -367,7 +371,7 @@ final class PointMark: NSView {
     }
 
     func show(_ rect:CGRect, selection:Selection, animated:Bool, labelBelow:Bool = false,
-              selected:Bool = true, avoiding card:CGRect? = nil) {
+              selected:Bool = true, avoiding card:CGRect? = nil, showLabel:Bool = true) {
         guard !rect.isEmpty, selection.hasContent else { hide(animated:false); return }
         let animate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         CATransaction.begin()
@@ -378,6 +382,7 @@ final class PointMark: NSView {
         outline.borderColor = accent.withAlphaComponent(selected ? 1 : 0.60).cgColor
         outline.backgroundColor = accent.withAlphaComponent(selected ? 0.17 : 0.11).cgColor
         move(outline,to:rect.integral.insetBy(dx:-1,dy:-1),animated:animate)
+        guard showLabel else { move(badgeLayer,to:nil,animated:animate); return }
         let image = badge(selection,dark:dark)
         badgeLayer.contentsScale = window?.backingScaleFactor ?? 2
         badgeLayer.contents = image.layerContents(forContentsScale:badgeLayer.contentsScale)
@@ -394,8 +399,55 @@ final class PointMark: NSView {
     }
 }
 
+// A replacement supersedes unresolved clicks. Additions (including removals)
+// commit in pointer order, even when different screens finish out of order.
+final class PointPickOrder {
+    private var issued = 0
+    private var settled = 0
+    private var results: [Int:() -> Void] = [:]
+    private var pressed = false
+    var pendingChanged: ((Bool) -> Void)?
+    var pending: Bool { pressed || issued != settled }
+
+    // An earlier replacement may remove the item currently under the pointer.
+    // In that case resolve the target first and decide whether to toggle in order.
+    func canSkipLookup(at point:CGPoint, pinned:[CGRect]) -> Bool {
+        issued == settled && pinned.contains(where:{ $0.contains(point) })
+    }
+    func press() { pressed = true; pendingChanged?(true) }
+    func release(adding:Bool) -> Int {
+        if !adding { results.removeAll(); settled = issued }
+        issued += 1
+        pressed = false
+        return issued
+    }
+    func resolve(_ ticket:Int, _ apply:@escaping () -> Void) {
+        guard ticket > settled, ticket <= issued, results[ticket] == nil else { return }
+        results[ticket] = apply
+        while let next = results.removeValue(forKey:settled + 1) {
+            settled += 1
+            next()
+        }
+        pendingChanged?(pending)
+    }
+    func cancel() {
+        results.removeAll()
+        settled = issued
+        pressed = false
+        pendingChanged?(false)
+    }
+}
+
 final class Picker: NSView {
-    var choose: ((Selection, CGRect) -> Void)?
+    var order = PointPickOrder()
+    var choose: ((Selection, CGRect, Bool) -> Void)?
+    var unpick: ((CGPoint) -> Bool)?
+    var composer: (() -> CGRect?)?
+    var allowsPick: (() -> Bool)?
+    private var pinned: [UUID:PointMark] = [:]
+    private var selectedAreas: [CGRect] = []
+    private var hoverVersion = 0
+    private var inside = false
     var cancel: (() -> Void)?
     private var origin: CGPoint?
     private var drag: CGRect?
@@ -403,7 +455,7 @@ final class Picker: NSView {
     private var last: CGPoint?
     private var timer: Timer?
     private var probing = false
-    private var choosing = false
+    private var choosing: Bool { order.pending && origin == nil }
     private var pointer: CGPoint?
     private let trusted = AXIsProcessTrusted()
     private var missed = false
@@ -413,15 +465,24 @@ final class Picker: NSView {
     private var local: CanvasKind?
     private let resolver = DispatchQueue(label:"com.kteam.point.selection",qos:.userInteractive)
     override var acceptsFirstResponder: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override var needsPanelToBecomeKey: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     private var activeCursor: NSCursor = PointCursor.pick
     override func resetCursorRects() { addCursorRect(bounds,cursor:activeCursor) }
+    private func isOverCard(_ point:CGPoint) -> Bool {
+        guard bounds.contains(point), let window else { return true }
+        return composer?()?.contains(window.convertPoint(toScreen:point)) == true
+    }
     private func updateCursor() {
+        guard inside || origin != nil else { return }
         let next: NSCursor
         if target?.secure == true { next = .operationNotAllowed }
         else if drag != nil { next = PointCursor.crop }
         else if origin != nil || choosing { next = PointCursor.pressed }
-        else { next = PointCursor.pick }
+        else if NSEvent.modifierFlags.contains(.command) {
+            next = selectedAreas.contains(where: { $0.contains(pointer ?? .zero) }) ? PointCursor.remove : PointCursor.add
+        } else { next = PointCursor.pick }
         guard next !== activeCursor, let window, window.isVisible else { return }
         activeCursor = next
         window.invalidateCursorRects(for:self)
@@ -430,8 +491,30 @@ final class Picker: NSView {
     func start() {
         addSubview(mark)
         timer = Timer.scheduledTimer(withTimeInterval: 1/30, repeats: true) { [weak self] _ in self?.probe() }
-        activeCursor.set()
         probe()
+    }
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        hoverVersion += 1
+    }
+    func pin(_ values:[(UUID,CGRect,Selection)], below:Bool, avoiding card:CGRect?) {
+        guard let window else { return }
+        var previous = pinned
+        pinned.removeAll()
+        selectedAreas = []
+        for (id,area,selection) in values where window.frame.intersects(area) {
+            let rect = window.convertFromScreen(area)
+            let pin = previous.removeValue(forKey:id) ?? PointMark(frame:bounds)
+            if pin.superview == nil { addSubview(pin,positioned:.below,relativeTo:mark) }
+            pinned[id] = pin
+            selectedAreas.append(rect)
+            pin.show(rect, selection:selection, animated:true, labelBelow:below,
+                     avoiding:card.map { window.convertFromScreen($0) }, showLabel:id == values.last?.0)
+        }
+        for pin in previous.values { pin.removeFromSuperview() }
+        updateMark()
+        updateCursor()
     }
     private func locate(_ p: CGPoint, clicked:Bool = false, then: @escaping (PointLookup) -> Void) {
         guard trusted, let window else { then(.empty); return }
@@ -463,6 +546,8 @@ final class Picker: NSView {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                guard let current = PointWindow.at(point), current.id == source.id, current.pid == source.pid,
+                      current.frame == source.frame else { then(.empty); return }
                 guard case .target(var found) = result else { then(result); return }
                 found.windowID = source.id
                 if found.secure { then(.target(found)); return }
@@ -476,6 +561,26 @@ final class Picker: NSView {
     private func probe() {
         guard !choosing, origin == nil, let window, window.isVisible else { return }
         let p = window.mouseLocationOutsideOfEventStream
+        if isOverCard(p) || allowsPick?() == false {
+            if inside {
+                inside = false
+                hoverVersion += 1
+                last = nil
+                target = nil
+                local = nil
+                missed = false
+                mark.hide()
+                needsDisplay = true
+                if bounds.contains(p) { NSCursor.arrow.set() }
+            }
+            return
+        }
+        if !inside {
+            inside = true
+            activeCursor = PointCursor.pick
+            activeCursor.set()
+        }
+        updateCursor()
         if pointer != p {
             pointer = p
             if missed || local != nil || !trusted || target?.secure == true { needsDisplay = true }
@@ -489,10 +594,12 @@ final class Picker: NSView {
         guard trusted, !probing, p != last else { return }
         last = p
         probing = true
+        let version = hoverVersion
         locate(p) { [weak self] found in
             guard let self else { return }
             self.probing = false
-            guard !self.choosing, self.origin == nil, let window = self.window, window.isVisible else { return }
+            guard self.hoverVersion == version, !self.choosing, self.origin == nil,
+                  let window = self.window, window.isVisible, !self.isOverCard(window.mouseLocationOutsideOfEventStream) else { return }
             // A slow AX reply can arrive while the mouse is still moving.
             // Reuse it only inside the same object. Clicks always hit-test anew.
             let latest = window.mouseLocationOutsideOfEventStream
@@ -523,8 +630,10 @@ final class Picker: NSView {
         return window.convertFromScreen(flipped(target.frame)).intersection(bounds)
     }
     private func updateMark() {
-        if drag == nil, let target, !target.secure, let rect = targetRect {
-            mark.show(rect,selection:target.selection,animated:true,selected:origin != nil || choosing)
+        if drag == nil, let target, !target.secure, let rect = targetRect,
+           !selectedAreas.contains(where:{ $0.equalTo(rect) }) {
+            let avoid = composer?().flatMap { window?.convertFromScreen($0) }
+            mark.show(rect,selection:target.selection,animated:true,selected:origin != nil || choosing,avoiding:avoid)
         } else { mark.hide(animated:drag == nil && target?.secure != true) }
     }
     override func draw(_ dirtyRect: NSRect) {
@@ -543,6 +652,7 @@ final class Picker: NSView {
                 dot.fill(); dot.stroke()
             }}
         }
+        guard inside || drag != nil else { return }
         let hint: String
         if target?.secure == true { hint = "密码输入框不可选取" }
         else if let drag { hint = "\(Int(drag.width)) × \(Int(drag.height))    松开截图" }
@@ -566,7 +676,11 @@ final class Picker: NSView {
         label.draw(at:NSPoint(x:pill.minX+11,y:round(pill.midY-size.height/2)))
     }
     override func mouseDown(with event:NSEvent) {
-        guard !choosing else { return }
+        guard allowsPick?() != false else { return }
+        order.press()
+        hoverVersion += 1
+        last = nil
+        inside = true
         origin = event.locationInWindow
         pointer = origin
         if target?.secure != true, targetRect?.contains(event.locationInWindow) != true { target = nil }
@@ -584,73 +698,72 @@ final class Picker: NSView {
         needsDisplay = true
     }
     override func mouseUp(with event:NSEvent) {
-        guard !choosing, let start = origin else { return }
-        defer { updateCursor() }
-        origin = nil
+        guard let start = origin, let window else { return }
+        let adding = event.modifierFlags.contains(.command)
+        let removing = adding && drag == nil && order.canSkipLookup(at:start,pinned:selectedAreas)
+        let ticket = order.release(adding:adding)
         let box = drag
+        origin = nil
         drag = nil
         needsDisplay = true
-        if let box {
-            guard box.width >= 5, box.height >= 5, target?.secure != true else { updateMark(); return }
-            captureDrag(box)
-            return
-        }
-        // Clicks can quote text only. Region capture is exclusive to a drag.
-        guard trusted else {
-            if let window {
-                finish(Selection(needsAccessibility:true),CGRect(origin:window.convertPoint(toScreen:start),size:.zero))
-            }
-            return
-        }
-        // Recheck the exact click instead of using a stale hover target.
-        choosing = true
-        locate(start,clicked:true) { [weak self] result in
-            guard let self, self.choosing, let window = self.window, window.isVisible else { return }
-            self.target = nil
-            self.choosing = false
-            self.needsDisplay = true
-            switch result {
-            case .target(let found):
-                self.target = found
-                if found.secure { self.updateMark(); self.updateCursor(); return }
-                if !found.quote.isEmpty, let rect = self.targetRect {
-                    self.finish(found.selection,window.convertToScreen(rect))
+        let point = window.convertPoint(toScreen:start)
+        let area = CGRect(origin:point,size:.zero)
+        func complete(_ result:PointLookup, selection:Selection? = nil, rect:CGRect? = nil) {
+            order.resolve(ticket) { [weak self] in
+                guard let self, let window = self.window, window.isVisible, self.allowsPick?() != false else { return }
+                defer { self.updateMark(); self.updateCursor(); self.needsDisplay = true }
+                self.target = nil
+                self.missed = false
+                if adding && box == nil && self.unpick?(point) == true { return }
+                if let selection {
+                    self.choose?(selection,rect ?? area,adding)
                     return
                 }
-            case .needsScreen:
-                self.finish(Selection(warning:"本机文字识别需要屏幕录制权限。识别的画面不会保存或上传。"),
-                            CGRect(origin:window.convertPoint(toScreen:start),size:.zero))
-                return
-            default: break
+                switch result {
+                case .target(let found):
+                    if found.secure { self.target = found; return }
+                    let rect = flipped(found.frame).intersection(window.frame)
+                    if !found.quote.isEmpty, !rect.isEmpty {
+                        self.choose?(found.selection,rect,adding)
+                        return
+                    }
+                case .needsScreen:
+                    self.choose?(Selection(warning:"本机文字识别需要屏幕录制权限。识别的画面不会保存或上传。"),area,adding)
+                    return
+                default: break
+                }
+                self.missed = true
             }
-            self.missed = true
-            self.updateMark()
-            self.updateCursor()
+        }
+        if let box {
+            guard box.width >= 5, box.height >= 5, target?.secure != true else { complete(.empty); return }
+            let bounds = window.convertToScreen(box)
+            complete(.empty,selection:captureDrag(bounds,below:window),rect:bounds)
+        } else if removing {
+            complete(.empty)
+        } else if !trusted {
+            complete(.empty,selection:Selection(needsAccessibility:true))
+        } else {
+            // Recheck the exact click. Hover never supplies the quoted text.
+            updateCursor()
+            locate(start,clicked:true) { complete($0) }
         }
     }
-    private func captureDrag(_ rect: CGRect) {
-        guard let window else { return }
-        let area = window.convertToScreen(rect)
+    private func captureDrag(_ area: CGRect, below window:NSWindow) -> Selection {
         guard CGPreflightScreenCaptureAccess() else {
-            finish(Selection(warning:"框选需要屏幕录制权限，授权后重新唤起随处问。"),area)
-            return
+            return Selection(warning:"框选需要屏幕录制权限，授权后重新唤起随处问。")
         }
+        // The composer is above this window. All marks are its subviews.
         guard let image = CGWindowListCreateImage(flipped(area),.optionOnScreenBelowWindow,CGWindowID(window.windowNumber),[.bestResolution]),
-              let data = NSBitmapImageRep(cgImage:image).representation(using:.png,properties:[:]), data.count <= 6*1024*1024 else {
-            finish(Selection(warning:"无法截取此区域，请缩小范围后重选。"),area);return
+              let data = NSBitmapImageRep(cgImage:image).representation(using:.png,properties:[:]), data.count <= 4*1024*1024 else {
+            return Selection(warning:"无法截取此区域，请缩小范围后重选。")
         }
-        finish(Selection(png:data),area)
-    }
-    private func finish(_ selection:Selection,_ area:CGRect) {
-        choosing = false
-        timer?.invalidate()
-        NSCursor.arrow.set()
-        choose?(selection,area)
+        return Selection(png:data)
     }
     override func rightMouseDown(with event:NSEvent) { cancel?() }
     override func keyDown(with event:NSEvent) {
         if event.keyCode == 53 { cancel?(); return }
-        if event.keyCode == 49 && !choosing { finish(Selection(),CGRect(origin:NSEvent.mouseLocation,size:.zero)) }
+        if event.keyCode == 49 && !order.pending { choose?(Selection(),CGRect(origin:NSEvent.mouseLocation,size:.zero),false) }
         if event.keyCode == 0 && !trusted {
             requestTextSelection()
         }
