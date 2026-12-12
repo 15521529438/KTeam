@@ -71,7 +71,7 @@ Boundaries in three buckets: **shipped / limited / explicitly out**. Undelivered
 - **Approval boundary:** Outbound, dangerous writes, and out-of-scope paths still need approval and cannot be bypassed by voice or any other channel; ordinary files inside the default KTeamSpace can skip repeat confirms.
 - **GitHub Connect:** Unavailable until the official Client ID is configured; if Outlook has no preconfigured official Client ID, enter your own app Client ID.
 - **Local agents:** Depend on each CLI’s protocol and login state; Windows discovery uses native executables and npm shim paths.
-- **Team Command Room** shows work by conversation and traces assignments and returns from handoff records. Refresh the snapshot manually and handle approvals in the inbox. Staged delivery is available in pilot rooms.
+- **Team Command Room** maps team activity. On desktop, new handoffs light up in the selected group while the room is open. Switch between the flow and star views or scrub the timeline to replay assignments and returns. Refresh the work snapshot manually and handle approvals in the inbox. Staged delivery is available in pilot rooms.
 - **Platforms:** macOS is Apple silicon only; Windows packages are unsigned for now.
 
 ### Explicitly out (this release and near term)

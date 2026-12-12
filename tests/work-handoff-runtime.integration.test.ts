@@ -53,6 +53,13 @@ test('the original HTTP adapter, AgentRuntime and SessionStore yield after a rea
    rooms:async()=>(await f.upstream.listTeams()).rooms,bots:async()=>(await f.upstream.listBots()).agents,now:Date.now,
   });
   const waiting=await board.refresh();
+  const saved=board.view(),memberIds=bots.map(bot=>bot.id);
+  const readRoutes=async()=>{
+   const ids=store.workPage(roomId).jobs.map(job=>job.originId);
+   const {exchanges}=await reader.list(roomId,{originIds:ids});
+   return commandRoutes(exchanges,ids,memberIds);
+  };
+  assert.deepEqual((await readRoutes()).map(line=>line.kind),['request','request']);
   const children=waiting.blocks.inProgress.filter(item=>item.jobId!=='native-handoff-root');
   assert.equal(children.length,2);
   assert.deepEqual(commandRooms(waiting).map(room=>[room.roomId,room.entries.length]),[[roomId,3]]);
@@ -66,6 +73,8 @@ test('the original HTTP adapter, AgentRuntime and SessionStore yield after a rea
   assert.equal(existsSync(prematurePath),false,'later tools in the same model response must not run while waiting');assert.equal(approvals.list().length,0);const until=Date.now()+90000;while(store.jobs().some(job=>job.trigger==='peer'&&!['delivered','blocked','unknown','stopped'].includes(job.state))&&Date.now()<until)await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(store.jobs().some(job=>job.trigger==='peer'&&!['delivered','blocked','unknown','stopped'].includes(job.state)),false,'original peer work must reach a known terminal state before the test ticks the waiting parent');
   const continuation=automation.tick();const approvalDeadline=Date.now()+90000;while(!approvals.list().length&&Date.now()<approvalDeadline)await new Promise(resolve=>setTimeout(resolve,20));const pending=approvals.list()[0];assert.ok(pending,JSON.stringify(store.job('native-handoff-root')));assert.equal(pending.toolName,'write');assert.equal(existsSync(reportPath),false);await approvals.decide({id:pending.id,expectedHash:pending.hash,decision:'allow_once'});await continuation;await automation.tick();const root=store.job('native-handoff-root');assert.equal(root.state,'delivered',JSON.stringify(root));assert.equal(root.handoffResume.readonly,false,JSON.stringify(store.jobs()));assert.equal(parentRequests,3);assert.match(readFileSync(reportPath,'utf8'),/合成交接报告/);assert.equal(restoredReceipt,true,'the original session lost its tool result across the waiting boundary');assert.equal(root.results.length,1);assert.equal(existsSync(prematurePath),false);assert.deepEqual(errors,[]);
+  assert.deepEqual((await readRoutes()).map(line=>line.kind),['result','result','request','request']);
+  assert.deepEqual(board.view(),saved);
   const snapshot=await board.refresh();
   assert.deepEqual(snapshot.origins,[{roomId,originIds:[origin.messageId]}]);
   const {originIds}=snapshot.origins[0]!;

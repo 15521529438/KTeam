@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Animated, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import { ArrowUpRight, ChevronLeft, ChevronRight, Inbox, Layers, MessagesSquare, MoveRight, Radar, RefreshCw } from "lucide-react-native";
+import React, { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ArrowUpRight, ChevronLeft, ChevronRight, Inbox, Layers, MessagesSquare, MoveRight, Pause, Play, Radar, RefreshCw } from "lucide-react-native";
 import Svg, { Circle, Defs, G, Line, Path, RadialGradient, Stop } from "react-native-svg";
 import { commandRooms, commandRoutes, routeStations, stationsFor, type CommandRoom, type CommandKind, type CommandRoute, type Station } from "../../src/protocol/command-map";
 import { mobileGroupMemberIds } from "../../src/protocol/mobile-sync";
@@ -30,27 +30,40 @@ const kinds = {
   needsYou: { label: "待处理", color: "#ffd073" },
 };
 const pageSize = 6;
+const transferDuration = 1850;
+const transferColor = { request: "#f4d99b", result: "#77eed2" };
 const center = { x: 160, y: 120 };
 const anchor = ({ x, y }: typeof center) => ({ left: `${x / 320 * 100}%`, top: `${y / 260 * 100}%` } as const);
 
 function usePhase(duration: number) {
   const phase = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    const animation = Animated.loop(Animated.timing(phase, {
-      toValue: 1, duration, isInteraction: false, useNativeDriver: true,
-    }));
+    const animation = Animated.timing(phase, {
+      toValue: 1, duration, easing: Easing.linear, isInteraction: false, useNativeDriver: true,
+    });
     animation.start();
     return () => animation.stop();
   }, [phase, duration]);
   return phase;
 }
 
-function FocusRing({ color }: { color: string }) {
-  const phase = usePhase(2100);
-  return <Animated.View pointerEvents="none" style={[styles.disc, {
-    position: "absolute", borderColor: color, backgroundColor: "transparent", opacity: phase.interpolate({ inputRange: [0, 1], outputRange: [0.85, 0] }),
-    transform: [{ scale: phase.interpolate({ inputRange: [0, 1], outputRange: [1, 1.65] }) }],
-  }]} />;
+function NodeVisual({ active, related, motion, children }: {
+  active: boolean; related: boolean; motion?: boolean; children: React.ReactNode;
+}) {
+  const target = active ? 1 : related ? 0.85 : 0;
+  const focus = useRef(new Animated.Value(target)).current;
+  useEffect(() => {
+    if (!motion) { focus.setValue(target); return; }
+    const shift = Animated.timing(focus, {
+      toValue: target, duration: 240, easing: Easing.out(Easing.cubic), useNativeDriver: true, isInteraction: false,
+    });
+    shift.start();
+    return () => shift.stop();
+  }, [focus, target, motion]);
+  return <Animated.View style={[styles.visual, {
+    opacity: focus.interpolate({ inputRange: [0, 1], outputRange: [0.76, 1] }),
+    transform: [{ scale: focus.interpolate({ inputRange: [0, 1], outputRange: [0.9, 1] }) }],
+  }]}>{children}</Animated.View>;
 }
 
 type Point = typeof center;
@@ -87,21 +100,47 @@ function trajectory(start: Point, end: Point, nodes: Point[]) {
   return { at, arrow, path, angle: Math.atan2(tangent.y - arrow.y, tangent.x - arrow.x) * 180 / Math.PI };
 }
 
-function Signal({ arc, size }: { arc: ReturnType<typeof trajectory>; size: { width: number; height: number } }) {
-  const phase = usePhase(2600);
-  const inputRange = Array.from({ length: 13 }, (_, i) => i / 12);
-  const axis = (key: keyof Point, scale: number) => phase.interpolate({
-    inputRange, outputRange: inputRange.map(t => scale * arc.at(t)[key]),
-  });
-  return <Animated.View pointerEvents="none" style={[styles.signal, {
-    opacity: phase.interpolate({ inputRange: [0, 0.16, 0.84, 1], outputRange: [0, 1, 1, 0] }),
-    transform: [{ translateX: axis("x", size.width / 320) }, { translateY: axis("y", size.height / 260) }],
-  }]} />;
-}
+// The beam, its tail and both terminal pulses share one native clock for a single receipt.
+const Signal = React.memo(function Signal({ arc, size, color }: {
+  arc: ReturnType<typeof trajectory>; size: { width: number; height: number }; color: string;
+}) {
+  const phase = usePhase(transferDuration);
+  const samples = Array.from({ length: 17 }, (_, i) => arc.at(i / 16));
+  return <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+    {[0, 1].map(endpoint => {
+      const start = endpoint ? 0.67 : 0;
+      return <Animated.View key={endpoint} style={[styles.pulse, anchor(arc.at(endpoint)), {
+        borderColor: color, shadowColor: color,
+        opacity: phase.interpolate({ inputRange: [start, start + 0.08, start + 0.32], outputRange: [0, 1, 0], extrapolate: "clamp" }),
+        transform: [{ scale: phase.interpolate({
+          inputRange: [start, start + 0.32], outputRange: [1, 1.9], extrapolate: "clamp",
+        }) }],
+      }]} />;
+    })}
+    {Array.from({ length: 12 }, (_, i) => {
+      const start = 0.07 + 0.009 * i;
+      const inputRange = samples.map((_, j) => start + 0.65 * j / (samples.length - 1));
+      const axis = (key: keyof Point, scale: number) => phase.interpolate({
+        inputRange, outputRange: samples.map(p => scale * p[key]), extrapolate: "clamp",
+      });
+      return <Animated.View key={i} style={[styles.signal, {
+        backgroundColor: i ? color : "#ffffff", shadowColor: color,
+        opacity: phase.interpolate({
+          inputRange: [start, start + 0.1, start + 0.55, start + 0.65],
+          outputRange: [0, 1 - i * 0.07, 1 - i * 0.07, 0], extrapolate: "clamp",
+        }),
+        transform: [
+          { translateX: axis("x", size.width / 320) }, { translateY: axis("y", size.height / 260) }, { scale: 1 - i * 0.07 },
+        ],
+      }]} />;
+    })}
+  </View>;
+}, (a, b) => a.arc.path === b.arc.path && a.color === b.color &&
+  a.size.width === b.size.width && a.size.height === b.size.height);
 
-function WorkMap({ entries, room, selected, motion, onSelect, empty, route }: {
+function WorkMap({ entries, room, selected, motion, onSelect, empty, route, pass, paused }: {
   entries: Station[]; room?: string; selected?: number; motion?: boolean; onSelect?(index: number): void;
-  empty?: string; route?: CommandRoute;
+  empty?: string; route?: CommandRoute; pass?: number; paused?: boolean;
 }) {
   const [size, setSize] = useState({ width: 0, height: 0 });
   const hub = entries.length === 1 && room ? { x: 90, y: center.y } : center;
@@ -113,6 +152,7 @@ function WorkMap({ entries, room, selected, motion, onSelect, empty, route }: {
   const start = route && points[entries.findIndex(node => node.botId === route.from)];
   const end = route && points[entries.findIndex(node => node.botId === route.to)];
   const arc = start && end && start !== end ? trajectory(start, end, [hub, ...points]) : undefined;
+  const beam = route && transferColor[route.kind];
   return <View style={styles.map} onLayout={event => setSize(event.nativeEvent.layout)}>
     <Svg width="100%" height="100%" viewBox="0 0 320 260" preserveAspectRatio="none" pointerEvents="none">
       <Defs>
@@ -133,14 +173,16 @@ function WorkMap({ entries, room, selected, motion, onSelect, empty, route }: {
           <Circle cx={x} cy={y} r="42" fill="url(#glow)" />
           <Circle cx={x} cy={y} r="26" stroke={color} strokeOpacity={0.4} fill="none" />
         </G>)}
-      {arc && <G>
-        <Path d={arc.path} fill="none" stroke="#f4d99b" strokeWidth="6" opacity={0.13} />
-        <Path d={arc.path} fill="none" stroke="#f4d99b" strokeWidth="1.6" />
-        <Path d="M-6 -5L6 0L-6 5L-3 0Z" fill="#fff2c7"
+      {arc && beam && <G>
+        <Path d={arc.path} fill="none" stroke={beam} strokeWidth="11" opacity={0.08} />
+        <Path d={arc.path} fill="none" stroke={beam} strokeWidth="5" opacity={0.17} />
+        <Path d={arc.path} fill="none" stroke={beam} strokeWidth="1.6" />
+        <Path d="M-6 -5L6 0L-6 5L-3 0Z" fill={beam}
           transform={`translate(${arc.arrow.x} ${arc.arrow.y}) rotate(${arc.angle})`} />
       </G>}
     </Svg>
-    {motion && arc && size.width > 0 && <Signal key={route?.messageId} arc={arc} size={size} />}
+    {motion && !paused && arc && beam && size.width > 0 &&
+      <Signal key={route?.messageId + ":" + pass} arc={arc} size={size} color={beam} />}
     {!!room && <View style={[styles.node, anchor(hub)]}>
       <View style={[styles.disc, { borderColor: "#72e7da" }]}><MessagesSquare size={20} color="#b8eee6" /></View>
       <Text style={styles.nodeLabel} maxFontSizeMultiplier={1.2} numberOfLines={1}>{room}</Text>
@@ -151,13 +193,14 @@ function WorkMap({ entries, room, selected, motion, onSelect, empty, route }: {
       return <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: active }}
         accessibilityLabel={[`第 ${index + 1} 项`, name, work[0]?.item.label ?? "群成员"].filter(Boolean).join("，")}
         onPress={() => onSelect?.(index)} style={[styles.node, anchor(points[index])]}>
-        <View style={[styles.disc, { borderColor: color, backgroundColor: active ? "#204444" : "#10292c" }]}>
-          {active && motion && <FocusRing color={color} />}
-          {botId || work[0]?.item.memberName ? <MobileAvatar id={botId} name={name} size={34} /> :
-            <Layers size={19} color={color} />}
-        </View>
-        <Text style={[styles.nodeLabel, { color: active ? "#061619" : color, backgroundColor: active ? color : "#09171a" }]}
-          numberOfLines={1} maxFontSizeMultiplier={1.2}>{name}</Text>
+        <NodeVisual active={active} related={points[index] === start || points[index] === end} motion={motion}>
+          <View style={[styles.disc, { borderColor: color, backgroundColor: active ? "#204444" : "#10292c" }]}>
+            {botId || work[0]?.item.memberName ? <MobileAvatar id={botId} name={name} size={34} /> :
+              <Layers size={19} color={color} />}
+          </View>
+          <Text style={[styles.nodeLabel, { color: active ? "#061619" : color, backgroundColor: active ? color : "#09171a" }]}
+            numberOfLines={1} maxFontSizeMultiplier={1.2}>{name}</Text>
+        </NodeVisual>
       </Pressable>;
     })}
     {empty && <View style={styles.empty}>
@@ -216,6 +259,8 @@ function Stations({ room, contacts, loading, bots, motion, onInbox }: Pick<RoomC
   const [focus, setFocus] = useState(0);
   const [index, setIndex] = useState(0);
   const [handoff, setHandoff] = useState(0);
+  const [pass, setPass] = useState(0);
+  const [playback, setPlayback] = useState<"single" | "sequence" | "paused">("single");
   const [pinned, setPinned] = useState<CommandRoute>();
   const routes = contacts?.routes ?? [];
   const people = useMemo(() => new Map(bots.map(bot => [bot.id, bot])), [bots]);
@@ -240,17 +285,35 @@ function Stations({ room, contacts, loading, bots, motion, onInbox }: Pick<RoomC
   };
   const targets = routes[handoff] ? endpoints(routes[handoff]) : [];
   const canLocate = targets.every(i => i >= 0) && targets.some(i => i < first || i >= first + pageSize);
+  const pause = () => setPlayback("paused");
+  const show = (next: number, sequence = false) => {
+    locate(next);
+    setPass(value => value + 1);
+    setPlayback(sequence ? "sequence" : "single");
+  };
+  const playing = playback === "sequence";
+  const advance = useEffectEvent(() => {
+    if (handoff > 0) locate(handoff - 1);
+    else setPlayback("single");
+  });
+  useEffect(() => {
+    if (!motion) { setPlayback("paused"); return; }
+    if (!playing) return;
+    const timer = setTimeout(advance, transferDuration + 320);
+    return () => clearTimeout(timer);
+  }, [motion, playing, handoff]);
   return <>
     <WorkMap room={room.roomId ? room.title : undefined} entries={stations.slice(first, first + pageSize)}
-      selected={current - first} onSelect={i => pick(first + i)} motion={motion} route={routes[handoff]} />
+      selected={current - first} onSelect={i => { pause(); pick(first + i); }} motion={motion}
+      route={routes[handoff]} pass={pass} paused={playback === "paused"} />
     {stations.length > pageSize && <View style={styles.bar}>
       <Text style={styles.mapTitle}>节点</Text>
-      <PageButtons index={first / pageSize} total={Math.ceil(stations.length / pageSize)} label="页" change={page => pick(page * pageSize)} />
+      <PageButtons index={first / pageSize} total={Math.ceil(stations.length / pageSize)} label="页" change={page => { pause(); pick(page * pageSize); }} />
     </View>}
     {selected && <View style={styles.detail}>
       <View style={styles.bar}>
         <Text style={[styles.mapTitle, entry && { color: kinds[entry.kind].color }]}>{item?.label ?? "群成员"}</Text>
-        {selected.entries.length > 1 && <PageButtons index={index} total={selected.entries.length} label="项" change={setIndex} />}
+        {selected.entries.length > 1 && <PageButtons index={index} total={selected.entries.length} label="项" change={value => { pause(); setIndex(value); }} />}
       </View>
       <Text style={styles.context}>{[...new Set([item ? item.memberName : selected.name, room.title].filter(Boolean))].join(" · ")}</Text>
       {item && "title" in item && !!item.title && <Text style={styles.subject}>{item.title}</Text>}
@@ -263,12 +326,17 @@ function Stations({ room, contacts, loading, bots, motion, onInbox }: Pick<RoomC
     {contacts === null && <Text style={styles.notice}>群内交接记录暂不可用，可手动刷新后重试。</Text>}
     {loading && <Text style={styles.notice}>正在读取群内交接…</Text>}
     {contacts && !routes.length && <Text style={styles.notice}>近期工作暂无可显示的交接记录。</Text>}
-    {!!routes.length && <Handoffs routes={routes} people={people} index={handoff} locate={locate} canLocate={canLocate} />}
+    {!!routes.length && <Handoffs routes={routes} people={people} index={handoff} locate={show} canLocate={canLocate}
+      playing={playing} toggle={motion ? () => {
+        if (playing) pause();
+        else show(playback === "paused" && handoff > 0 ? handoff : routes.length - 1, true);
+      } : undefined} />}
   </>;
 }
 
-function Handoffs({ routes, people, index, locate, canLocate }: {
-  routes: CommandRoute[]; people: ReadonlyMap<string, { name: string }>; index: number; locate(index: number): void; canLocate: boolean;
+function Handoffs({ routes, people, index, locate, canLocate, playing, toggle }: {
+  routes: CommandRoute[]; people: ReadonlyMap<string, { name: string }>; index: number; locate(index: number): void;
+  canLocate: boolean; playing: boolean; toggle?: () => void;
 }) {
   const route = routes[index];
   const actor = (id: string) => {
@@ -278,14 +346,21 @@ function Handoffs({ routes, people, index, locate, canLocate }: {
       <Text style={styles.actorName}>{name}</Text>
     </View>;
   };
-  const color = "#f4d99b";
+  const color = transferColor[route.kind];
+  const Icon = playing ? Pause : Play;
   return <View style={styles.handoffs}>
-    <View style={styles.bar}>
+    <View style={[styles.bar, { flexWrap: "wrap" }]}>
       <Text style={styles.mapTitle}>交接记录</Text>
+      {toggle && <Pressable style={styles.play} accessibilityRole="button"
+        accessibilityLabel={playing ? "暂停交接回放" : "回放交接记录"} onPress={toggle}>
+        <Icon size={15} color="#8cf1de" />
+        <Text style={{ color: "#8cf1de" }}>{playing ? "暂停" : "回放"}</Text>
+      </Pressable>}
       {routes.length > 1 && <PageButtons index={index} total={routes.length} label="条交接" change={locate} />}
     </View>
-    <Pressable style={styles.row} accessibilityRole={canLocate ? "button" : "text"}
-      disabled={!canLocate} onPress={() => locate(index)}>
+    <Pressable style={styles.row} accessibilityRole={canLocate || toggle ? "button" : "text"}
+      accessibilityHint={canLocate ? "在地图上定位交接双方" : toggle ? "重放这一条交接" : undefined}
+      disabled={!canLocate && !toggle} onPress={() => locate(index)}>
       {actor(route.from)}
       <View style={{ alignItems: "center" }}>
         <Text style={{ color }}>{route.kind === "request" ? "派发" : "回传"}</Text>
@@ -430,8 +505,11 @@ const styles = StyleSheet.create({
   row: { flexDirection: "row", alignItems: "center" },
   arrow: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
   counter: { fontSize: 13, color: "#abccc8", fontVariant: ["tabular-nums"] },
-  signal: { position: "absolute", width: 8, height: 8, left: -4, top: -4, borderRadius: 4,
-    backgroundColor: "#fff8d9", borderWidth: 1, borderColor: "#f4d99b", shadowColor: "#ffd88b", shadowOpacity: 1, shadowRadius: 7 },
+  signal: { position: "absolute", width: 8, height: 8, left: -4, top: -4, borderRadius: 4, shadowOpacity: 1, shadowRadius: 6 },
+  pulse: { position: "absolute", width: 40, height: 40, borderRadius: 20, marginTop: -20, marginLeft: -20,
+    borderWidth: 1.5, shadowOpacity: 0.85, shadowRadius: 5 },
+  visual: { width: "100%", gap: 3, alignItems: "center" },
+  play: { flexDirection: "row", alignItems: "center", gap: 5, minHeight: 44, paddingHorizontal: 4 },
   map: { width: "100%", aspectRatio: 320 / 260, minHeight: 256 },
   empty: { ...StyleSheet.absoluteFill, alignItems: "center", justifyContent: "center", gap: 14, padding: 16 },
   node: { position: "absolute", width: 80, marginLeft: -40, marginTop: -20, gap: 3, alignItems: "center" },

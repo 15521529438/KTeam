@@ -1,16 +1,18 @@
 import {useEffect,useMemo,useRef,useState} from 'react';
-import {Activity,ArrowRight,ArrowUpRight,ChevronDown,CircleAlert,Expand,Inbox,Layers,Minimize2,Network,Pause,Play,Radar,RefreshCw,UsersRound,X} from 'lucide-react';
+import {Activity,ArrowRight,ArrowUpRight,ChevronDown,CircleAlert,Expand,Inbox,Layers,Orbit,Waypoints,Minimize2,Network,Pause,Play,Radar,RefreshCw,UsersRound,X} from 'lucide-react';
 import type {StatusBoardSnapshot} from '../../../src/protocol/status-board';
-import {commandRooms,commandRoutes,stationsFor,type CommandKind,type CommandRoute,type CommandEntry} from '../../../src/protocol/command-map';
+import {commandRooms,stationsFor,type CommandKind,type CommandRoute,type CommandEntry} from '../../../src/protocol/command-map';
 import {api,type Bot,type Room} from './api';
 import {Avatar} from './avatar';
 import {CommandChart,category,type Sector} from './command-chart';
+import {useRoutes} from './use-command-routes';
 import './status-board.css';
 
 interface Context {
  rooms:Room[];
  bots:Bot[];
  initialRoom?:string;
+ revision?:number;
  onOpenRoom:(roomId:string)=>void;
  onInbox:()=>void;
 }
@@ -19,7 +21,7 @@ const metrics = [
 ] as const;
 const labels = {...category,workingMembers:'工作中成员',teams:'团队'};
 const tones = ['inProgress','blocked','needsYou'] as const;
-const noRoutes:CommandRoute[]=[];
+
 
 function sectorsFor(snapshot:StatusBoardSnapshot|undefined, rooms:Room[], filter?:CommandKind):Sector[] {
  const visible = new Map(rooms.filter(room=>room.kind!=='peer').map(room=>[room.roomId,room]));
@@ -34,25 +36,6 @@ function sectorsFor(snapshot:StatusBoardSnapshot|undefined, rooms:Room[], filter
   }
  }
  return groups;
-}
-
-function useRoutes(sector:Sector|undefined,snapshot?:StatusBoardSnapshot):{routes:CommandRoute[];loading?:boolean;failed?:boolean} {
- const room=sector?.room;
- const source=room?.kind==='group'?snapshot?.origins?.find(item=>item.roomId===room.roomId):undefined;
- // Ignore late reads and discard receipts immediately on room, membership or snapshot change.
- const membership=JSON.stringify([room?.revision,room?.memberAgentIds]);
- const scope=useMemo(()=>({source,membership}),[source,membership]);
- const [result,setResult]=useState<{scope:typeof scope;routes:CommandRoute[];failed?:boolean}>();
- useEffect(()=>{
-  if(!source)return;
-  let active=true;
-  void api.peerExchanges({roomId:source.roomId,originIds:source.originIds}).then(({exchanges})=>{
-   if(active)setResult({scope,routes:commandRoutes(exchanges,source.originIds,room?.memberAgentIds??[])});
-  }).catch(()=>{if(active)setResult({scope,routes:noRoutes,failed:true});});
-  return ()=>{active=false;};
- },[source,scope]);
- if(!source)return {routes:noRoutes};
- return result?.scope===scope?result:{routes:noRoutes,loading:true};
 }
 
 function Metrics({snapshot,filter,choose}:{snapshot?:StatusBoardSnapshot;filter?:CommandKind;choose:(kind?:CommandKind)=>void}) {
@@ -70,7 +53,7 @@ function Metrics({snapshot,filter,choose}:{snapshot?:StatusBoardSnapshot;filter?
  </div>;
 }
 
-function Queue({sectors,selected,choose,filter,onReset}:{sectors:Sector[];selected?:string;choose:(entry:CommandEntry,sector:Sector)=>void;filter?:CommandKind;onReset:()=>void}) {
+function Queue({sectors,selected,choose,filter,onReset,onPreview}:{onPreview:(sector?:Sector,entry?:CommandEntry)=>void;sectors:Sector[];selected?:string;choose:(entry:CommandEntry,sector:Sector)=>void;filter?:CommandKind;onReset:()=>void}) {
  const entries=sectors.flatMap(sector=>sector.entries.map(entry=>({entry,sector})));
  return <section className="cr-queue">
   <header><h2>{filter?category[filter]:'工作队列'} <small>{entries.length}</small></h2>
@@ -79,7 +62,7 @@ function Queue({sectors,selected,choose,filter,onReset}:{sectors:Sector[];select
   <div className="cr-scroll">
    {!entries.length?<p className="cr-note">快照中没有{filter?category[filter]+'的':'待跟进的'}工作。</p>:
     entries.map(({entry,sector})=><button className="cr-row" key={entry.key} data-tone={entry.kind} aria-pressed={selected===entry.key}
-      onClick={()=>choose(entry,sector)}>
+      onPointerEnter={()=>onPreview(sector,entry)} onPointerLeave={()=>onPreview()} onClick={()=>choose(entry,sector)}>
      <span><i/>{category[entry.kind]}</span>
      <strong>{entry.item.memberName||'—'}</strong>
      <span>{sector.title}</span>
@@ -90,9 +73,10 @@ function Queue({sectors,selected,choose,filter,onReset}:{sectors:Sector[];select
  </section>;
 }
 
-export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,onOpenRoom,onInbox}: Context & {snapshot?:StatusBoardSnapshot;error?:string}) {
+export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,revision,onOpenRoom,onInbox}: Context & {snapshot?:StatusBoardSnapshot;error?:string}) {
  const [filter,setFilter]=useState<CommandKind>();
- const [target,setTarget]=useState<{sector:string;station?:string;entry?:string}>();
+ const [target,setTarget]=useState<{sector:string;station?:string;entry?:string;at?:string}>();
+ const chosen=target?.at===snapshot?.ranAt?target?.entry:undefined;
  const sectors=useMemo(()=>sectorsFor(snapshot,rooms,filter),[snapshot,rooms,filter]);
  const botMap=useMemo(()=>new Map(bots.map(bot=>[bot.id,bot])),[bots]);
  const sector=sectors.find(group=>group.key===target?.sector)
@@ -100,10 +84,29 @@ export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,onOpen
   ??sectors.find(group=>group.room?.kind==='group'&&group.entries.length)
   ??sectors.find(group=>group.room?.kind==='group'&&snapshot?.origins?.some(item=>item.roomId===group.roomId))
   ??sectors.find(group=>group.entries.length)??sectors.find(group=>group.roomId===initialRoom)??sectors[0];
- const {routes:allRoutes,loading,failed}=useRoutes(sector,snapshot);
+ const {routes:allRoutes,newRoutes,jobBots,loading,failed}=useRoutes(sector,snapshot,revision);
+ const [sky,setSky]=useState(false);
+ const [preview,setPreview]=useState<string>();
+ const stationKey=(entry:CommandEntry)=>{
+  const bot=entry.item.botId??('jobId' in entry.item?jobBots?.get(entry.item.jobId):undefined);
+  return bot?'bot:'+bot:entry.key;
+ };
  const stations=useMemo(()=>{
   if(!sector)return [];
-  const nodes=stationsFor(sector,botMap);
+  const entries=sector.entries.map(entry=>{
+   const item=entry.item;
+   const botId=!item.botId&&'jobId' in item?jobBots?.get(item.jobId):undefined;
+   return botId?{...entry,item:{...item,botId}}:entry;
+  });
+  let nodes=stationsFor({...sector,entries},botMap);
+  // A historical item without an identity is work, not another copy of a member.
+  if(sector.room?.memberAgentIds?.length){
+   const detached=nodes.filter(n=>!n.botId);
+   if(detached.length>0){
+    nodes=nodes.filter(n=>n.botId);
+    nodes.push({key:'unassigned',name:'未关联成员',entries:detached.flatMap(n=>n.entries)});
+   }
+  }
   // Keep the same actors in place as a handoff moves from waiting to review.
   if(nodes.length<=6&&sector.room?.memberAgentIds){
    const senders=new Set(allRoutes.filter(r=>r.kind==='request').map(r=>r.from));
@@ -112,26 +115,55 @@ export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,onOpen
    nodes.sort((a,b)=>rank(a.botId)-rank(b.botId));
   }
   return nodes;
- },[sector,botMap,allRoutes]);
- const focused=sector?.key===target?.sector?stations.find(node=>node.key===target?.station):undefined;
- const current=focused?.entries.find(entry=>entry.key===target?.entry)??focused?.entries[0]??(!focused?sector?.entries[0]:undefined);
+ },[sector,botMap,allRoutes,jobBots]);
+ const focused=sector?.key===target?.sector?stations.find(node=>node.key===target?.station||node.entries.some(e=>e.key===chosen)):undefined;
+ const current=focused?.entries.find(entry=>entry.key===chosen)??focused?.entries[0]??(!focused?sector?.entries[0]:undefined);
  const routes=useMemo(()=>focused ? allRoutes.filter(r=>r.from===focused.botId||r.to===focused.botId) : allRoutes,[allRoutes,focused?.key]);
- const [step,setStep]=useState<number>();
- const [playing,setPlaying]=useState(false);
- const route=step===undefined?undefined:routes[step];
- const stop=()=>{setStep(undefined);setPlaying(false);};
- useEffect(()=>{setStep(undefined);setPlaying(false);},[routes]);
+ // Store message IDs, never list offsets. A new receipt can arrive during replay.
+ const [playback,setPlayback]=useState<{ids:string[];index:number;mode:'play'|'pause'|'inspect';serial:number}>();
+ const [peek,setPeek]=useState<CommandRoute>();
+ const serial=useRef(0);
+ const selected=playback?routes.find(r=>r.messageId===playback.ids[playback.index]):undefined;
+ const live=newRoutes?.find(r=>routes.includes(r));
  useEffect(()=>{
-  if(!playing||step===undefined)return;
-  const timer=setTimeout(()=>{
-   if(step<=0)setPlaying(false);
-   else setStep(step-1);
-  },1800);
-  return ()=>clearTimeout(timer);
- },[playing,step]);
+  if(live)setPlayback(current=>current?.mode==='inspect'?undefined:current);
+ },[live]);
+ const route=selected??live??routes.find(r=>r===peek);
+ const playing=!!selected&&playback?.mode==='play';
+ const history=useRef<HTMLDivElement>(null);
+ const stop=()=>{setPlayback(undefined);setPeek(undefined);setPreview(undefined);};
+ const inspect=(index:number)=>{
+  if(!routes[index])return;
+  setPeek(undefined);
+  setPlayback({ids:[routes[index].messageId],index:0,mode:'inspect',serial:++serial.current});
+ };
+ const play=()=>{
+  setPeek(undefined);
+  if(selected&&playback&&playback.mode!=='inspect'){
+   setPlayback({...playback,mode:playing?'pause':'play'});
+  }else if(routes.length){
+   setPlayback({ids:routes.map(r=>r.messageId).reverse(),index:0,mode:'play',serial:++serial.current});
+  }
+ };
+ const finish=()=>{
+  setPlayback(value=>{
+   if(value!==playback||!value||value.mode!=='play')return value;
+   const next=value.index+1;
+   return next<value.ids.length?{...value,index:next}:{...value,mode:'inspect'};
+  });
+ };
+ useEffect(()=>{if(playback&&!selected)setPlayback(undefined);},[playback,selected]);
+ useEffect(()=>{
+  const list=history.current;
+  const marked=list?.querySelector<HTMLElement>('[aria-pressed=true]');
+  if(!list||!marked||(!selected&&!live))return;
+  const top=marked.offsetTop-list.scrollTop;
+  if(top<0)list.scrollTop+=top;
+  else if(top+marked.offsetHeight>list.clientHeight)list.scrollTop+=top+marked.offsetHeight-list.clientHeight;
+ },[selected?.messageId,live?.messageId]);
  const name=(id:string)=>botMap.get(id)?.name.replace(/ · KTeam .+$/,'')||'成员';
  const changeFilter=(kind?:CommandKind)=>{setFilter(kind);setTarget(undefined);stop();};
- const select=(key:string,station?:string,entry?:string)=>{stop();setTarget({sector:key,station,entry});};
+ const select=(key:string,station?:string,entry?:string)=>{stop();setTarget({sector:key,station,entry,at:snapshot?.ranAt});};
  const open=sector?.room?()=>onOpenRoom(sector.roomId):undefined;
  const inbox=current&&'kind' in current.item&&['approval','question'].includes(current.item.kind);
  const rollup=focused?.entries??sector?.entries??[];
@@ -144,6 +176,10 @@ export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,onOpen
    <section className="cr-map">
     <header>
      <h2><Network size={16}/>协作地图</h2>
+     <div className="cr-modes">
+      <button aria-pressed={!sky} onClick={()=>setSky(false)}><Waypoints size={13}/>流转</button>
+      <button aria-pressed={sky} onClick={()=>setSky(true)}><Orbit size={13}/>星图</button>
+     </div>
      {sector&&<label className="cr-select">
       <select aria-label="切换地图会话" value={sector.key} onChange={event=>select(event.target.value)}>
        {sectors.map(group=><option key={group.key} value={group.key}>{group.title}{group.entries.length?' · '+group.entries.length:''}</option>)}
@@ -151,12 +187,14 @@ export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,onOpen
      </label>}
     </header>
     {sector&&stations.length?<CommandChart key={sector.key} sector={sector} stations={stations} bots={botMap}
+      sky={sky} playing={playing} paused={playback?.mode==='pause'} replayId={playback?.serial??0} live={!!live&&!selected} newRoutes={newRoutes}
+      onFinish={finish} onPlay={play} onSeek={inspect} preview={preview}
       routes={routes} route={route} focus={focused?.key} onFocus={station=>select(sector.key,station)} onOpen={open}/>:
      <div className="cr-empty"><Radar size={44} strokeWidth={1.1}/>
       {filter?<button onClick={()=>changeFilter()}>此分类暂无节点，查看全部工作</button>:<span>{snapshot?'暂无可展示的协作节点':'手动刷新后查看团队工作与交接'}</span>}</div>}
    </section>
    <aside className="cr-details" aria-label="协作详情">
-    <header>
+    <header key={focused?.key??sector?.key}>
      {focused?.botId?<Avatar {...botMap.get(focused.botId)} id={focused.botId} name={focused.name} front/>:<UsersRound size={22}/>}
      <div><h2>{focused?.name??sector?.title??'协作详情'}</h2>
       <p>{focused?sector?.title:(stations.length+' 个节点 · '+rollup.length+' 项工作')}</p>
@@ -174,22 +212,21 @@ export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,onOpen
      {open&&<button onClick={open}>打开会话 <ArrowUpRight size={14}/></button>}
     </div>
     <div className="cr-route-heading"><h2>交接记录{routes.length>0&&<small> {routes.length}</small>}</h2>
-     {routes.length>0&&<button aria-label={playing?'暂停回放':'回放交接'} onClick={()=>{
-       if(!playing&&(step===undefined||step===0))setStep(routes.length-1);
-       setPlaying(!playing);
-      }}>{playing?<Pause size={13}/>:<Play size={13}/>} {playing?'暂停':'回放'}</button>}
+     {routes.length>0&&<button aria-label={playing?'暂停回放':'回放交接'} onClick={play}>{playing?<Pause size={13}/>:<Play size={13}/>} {playing?'暂停':'回放'}</button>}
     </div>
-    {route&&<button className="cr-replaying" onClick={stop}>
-     <span>{routes.length-(step??0)} / {routes.length}　{route.kind==='request'?'派发':'回传'}</span>查看全部路径 <X size={12}/>
+    {selected&&<button className="cr-replaying" onClick={stop}>
+     <span>{routes.length-routes.indexOf(selected)} / {routes.length}　{selected.kind==='request'?'派发':'回传'}</span>查看全部路径 <X size={12}/>
     </button>}
-    {routes.length>0?<div className="cr-history">
-     {routes.map(({from,to,kind,messageId},index)=><button key={messageId} data-tone={kind} aria-pressed={route?.messageId===messageId}
-       onClick={()=>{setPlaying(false);setStep(index===step?undefined:index);}}>
+    {routes.length>0?<div className="cr-history" ref={history}>
+     {routes.map(({from,to,kind,messageId},index)=><button key={messageId} data-tone={kind} aria-pressed={route?.messageId===messageId||!!live&&!selected&&!!newRoutes?.includes(routes[index])}
+       onPointerEnter={()=>{if(!selected)setPeek(routes[index]);}} onPointerLeave={()=>setPeek(undefined)}
+       onClick={()=>inspect(index)}>
       <span>{kind==='request'?'派发':'回传'}</span><strong>{name(from)}</strong><ArrowRight size={13}/><strong>{name(to)}</strong>
      </button>)}
-    </div>:<p className="cr-note" role="status">{loading?'正在读取交接记录…':failed?'暂时无法核对交接，请手动刷新。':!snapshot?.origins?'手动刷新后查看交接记录。':focused?'此节点暂无可核对的交接。':'此会话暂无可核对的交接。'}</p>}
+    </div>:<p className="cr-note" role="status">{loading?'正在读取交接记录…':failed?'暂时无法核对交接，请手动刷新。':focused?'此节点暂无可核对的交接。':'此会话暂无可核对的交接。'}</p>}
    </aside>
-   <Queue sectors={sectors} selected={current?.key} choose={(entry,group)=>select(group.key,entry.item.botId?'bot:'+entry.item.botId:entry.key,entry.key)}
+   <Queue sectors={sectors} selected={current?.key} choose={(entry,group)=>select(group.key,group.key===sector?.key?stationKey(entry):undefined,entry.key)}
+    onPreview={(group,entry)=>setPreview(group?.key===sector?.key&&entry?stationKey(entry):undefined)}
     filter={filter} onReset={()=>changeFilter()}/>
   </div>
  </>;
@@ -233,7 +270,7 @@ export function StatusBoardPage({onClose,...context}:Context & {onClose:()=>void
   </header>
   {loading?<p className="cr-note" role="status">正在读取上次结果…</p>:<>
    {!snapshot&&!error&&<p className="cr-warning" role="status">{refreshing?'正在生成快照…':'点击“手动刷新”生成第一份工作快照。'}</p>}
-   <StatusBoardResults key={snapshot?.ranAt} {...context} snapshot={snapshot} error={error}/>
+   <StatusBoardResults {...context} snapshot={snapshot} error={error}/>
   </>}
  </section>;
 }
