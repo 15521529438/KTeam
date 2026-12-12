@@ -1,7 +1,7 @@
 import AppKit
 import CoreText
 
-// Only synthetic pixels. The probe never opens a window or asks for TCC access.
+// Synthetic nodes and pixels only. The probe never opens a window or asks for TCC access.
 let wps = "com.kingsoft.wpsoffice.mac"
 precondition(CanvasKind.allowed(bundle:wps,title:"Quarter.xlsx") == .sheet)
 precondition(CanvasKind.allowed(bundle:wps,title:"工作簿1") == .sheet)
@@ -25,6 +25,110 @@ message.append("@项目组",at:CGRect(x:36,y:43,width:50,height:16))
 message.append("：收到",at:CGRect(x:86,y:43,width:48,height:16))
 message.append("🙂",at:CGRect(x:134,y:38,width:24,height:24))
 precondition(message.quote == "计划：周五上线\n回复@项目组：收到🙂")
+
+struct ListingFixture: ListingNode {
+    var role:String
+    var frame:CGRect
+    var subrole = ""
+    var listingBlocked = false
+    var value:String?
+    var children:[ListingFixture] = []
+    var listingText:String? {
+        precondition(role == "AXStaticText" && !listingBlocked)
+        return value
+    }
+    func listingChildren(limit:Int, deadline:TimeInterval) -> [ListingFixture]? {
+        precondition(!listingBlocked)
+        return children.count <= limit ? children : nil
+    }
+}
+
+func verifyListings() {
+    let viewport = CGRect(x:-900,y:50,width:850,height:650)
+    func offer(_ x:CGFloat, _ name:String, _ price:String) -> ListingFixture {
+        let image = ListingFixture(role:"AXImage",frame:CGRect(x:x,y:80,width:260,height:175))
+        let title = ListingFixture(role:"AXStaticText",frame:CGRect(x:x,y:264,width:150,height:20),value:name)
+        let rating = ListingFixture(role:"AXStaticText",frame:CGRect(x:x+170,y:264,width:65,height:20),value:"★ 4.95")
+        let amount = ListingFixture(role:"AXStaticText",frame:CGRect(x:x,y:305,width:120,height:18),value:price)
+        return ListingFixture(role:"AXListItem",frame:CGRect(x:x,y:80,width:260,height:260),
+                              children:[image,title,rating,amount])
+    }
+    let a = offer(-865,"湖畔民宿","¥ 1,200 / 晚")
+    let b = offer(-575,"山景客栈","860元 / 晚")
+    let list = ListingFixture(role:"AXList",frame:viewport,children:[a,b])
+    func select(_ root:ListingFixture, hit:ListingFixture? = nil, ancestors:[ListingFixture] = [],
+                deadline:TimeInterval = .infinity, bundle:String = "test.browser") -> Target? {
+        let leaf = hit ?? root.children[0]
+        let path = (leaf.role == "AXLink" ? [root] : [leaf,root]) + ancestors
+        return listingTarget(path,bundle:bundle,app:"Browser",point:CGPoint(x:leaf.frame.midX,y:leaf.frame.midY),
+                             viewport:viewport,deadline:deadline)
+    }
+    let first = select(a,ancestors:[list])
+    let second = select(b,ancestors:[list])
+    precondition(first?.frame == a.frame && first?.quote == "湖畔民宿 ★ 4.95\n¥ 1,200 / 晚")
+    precondition(second?.frame == b.frame && second?.quote == "山景客栈 ★ 4.95\n860元 / 晚")
+    precondition(first?.selection.isCard == true && second?.selection.isCard == true)
+    precondition(first?.selection.png == nil && second?.selection.png == nil)
+    var link = a
+    link.role = "AXLink"
+    precondition(select(link,hit:link)?.quote == first?.quote)
+    precondition(select(link,hit:link.children[1]) == nil)
+    let title = link.children[1]
+    precondition(listingTarget([link],bundle:"test.browser",app:"Browser",
+        point:CGPoint(x:title.frame.midX,y:title.frame.midY),viewport:viewport,deadline:.infinity) == nil)
+    let photo = a.children[0]
+    let photoLink = ListingFixture(role:"AXLink",frame:photo.frame,children:[photo])
+    var wrapped = a
+    wrapped.children[0] = photoLink
+    precondition(listingTarget([photo,photoLink,wrapped,list],bundle:"test.browser",app:"Browser",
+        point:CGPoint(x:photo.frame.midX,y:photo.frame.midY),viewport:viewport,deadline:.infinity)?.quote == first?.quote)
+    var group = a
+    group.role = "AXGroup"
+    precondition(select(group) == nil)
+    group.subrole = "AXListItem"
+    precondition(select(group)?.quote == first?.quote)
+    precondition(select(a,ancestors:[ListingFixture(role:"AXCell",frame:viewport)]) == nil)
+    precondition(select(a,ancestors:[ListingFixture(role:"AXGroup",frame:viewport,subrole:"AXApplicationLog")]) == nil)
+    precondition(select(a,bundle:wps) == nil)
+    var invalid = a
+    invalid.frame = a.frame.union(b.frame)
+    invalid.children.append(b)
+    precondition(select(invalid) == nil)
+    invalid.children = a.children + b.children
+    precondition(select(invalid) == nil)
+    for role in ["AXButton","AXTextField","AXTextArea","AXComboBox","AXWebArea","AXScrollArea"] {
+        invalid = a
+        let control = ListingFixture(role:role,frame:a.children[1].frame)
+        invalid.children.append(control)
+        precondition(select(invalid) == nil && select(invalid,hit:control) == nil)
+    }
+    invalid = a
+    invalid.children[2].listingBlocked = true
+    precondition(select(invalid) == nil)
+    invalid = a
+    invalid.frame = invalid.frame.insetBy(dx:-52,dy:0)
+    precondition(select(invalid) == nil)
+    invalid = a
+    invalid.children[2].frame = b.children[2].frame
+    precondition(select(invalid) == nil)
+    invalid = a
+    invalid.children[2].value = "$80"
+    precondition(select(invalid) == nil)
+    invalid = a
+    invalid.children[3].value = "暂无报价"
+    precondition(select(invalid) == nil)
+    invalid.children[3].value = "￥1,200元 / 晚"
+    precondition(select(invalid)?.frame == a.frame)
+    invalid = a
+    invalid.children[1].value = "★"
+    precondition(select(invalid) == nil)
+    invalid = a
+    invalid.children += Array(repeating:a.children[1],count:50)
+    precondition(select(invalid) == nil)
+    precondition(select(a,deadline:0) == nil)
+    precondition(select(a)?.quote == first?.quote)
+}
+verifyListings()
 
 func bitmap(_ width:Int, _ height:Int, _ background:CGFloat = 1) -> CGContext {
     let c = CGContext(data:nil,width:width,height:height,bitsPerComponent:8,bytesPerRow:0,

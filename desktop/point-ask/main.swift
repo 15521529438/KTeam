@@ -9,6 +9,7 @@ func emit(_ event:[String:Any]) {
 
 final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let motion = PanelMotion()
+    private let flight = PointFlight()
     private var anchor: PanelAnchor?
     private weak var host: NSHostingView<Chat>?
     private var dragged = false
@@ -21,6 +22,8 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     private func stopPicking() {
+        flight.stop()
+        model.landingID = nil
         order.cancel()
         for overlay in overlays {
             (overlay.contentView as? Picker)?.stop()
@@ -30,6 +33,15 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         overlays.removeAll()
         panel?.level = .floating
         NSCursor.arrow.set()
+    }
+
+    private func submitted() {
+        stopPicking()
+        // Size the content before the next display pass. Otherwise the first
+        // frame of the outgoing question is clipped by the old single row.
+        guard let host else { return }
+        host.layoutSubtreeIfNeeded()
+        fit(host.fittingSize)
     }
 
     private func dismiss() {
@@ -53,10 +65,17 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if event.keyCode == 53 && (event.window?.firstResponder as? NSTextView)?.hasMarkedText() != true {
                 self?.cancelSelection(); return nil
             }
+            if event.keyCode == 49, let self, event.window === self.panel, !self.overlays.isEmpty,
+               event.modifierFlags.intersection([.command,.option,.control,.shift]).isEmpty,
+               !self.order.pending, self.model.references.isEmpty, self.model.draft.isEmpty,
+               let editor = self.model.editor, event.window?.firstResponder === editor, !editor.hasMarkedText() {
+                self.stopPicking()
+                return nil
+            }
             return event
         }
         order.pendingChanged = { [weak self] in self?.model.pickingPending = $0 }
-        model.didSubmit = { [weak self] in self?.stopPicking() }
+        model.didSubmit = { [weak self] in self?.submitted() }
         model.referencesChanged = { [weak self] in self?.refreshMarks() }
         model.dismiss = { [weak self] in self?.dismiss() }
         model.reselect = { [weak self] in self?.select() }
@@ -133,8 +152,8 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if let panel = self.panel { self.showComposer(panel) }
                 return true
             }
-            picker.choose = { [weak self] value,area,adding in
-                self?.chat(value,area,screen,adding:adding)
+            picker.choose = { [weak self] value,area,adding,point in
+                self?.chat(value,area,screen,adding:adding,point:point)
             }
             let overlay = KeyPanel(screen.frame,overlay:true)
             overlays.append(overlay)
@@ -149,6 +168,10 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             picker.start()
         }
         refreshMarks()
+        // Leave the picker in charge of the A permission shortcut on first use.
+        if panel == nil, (overlays.first?.contentView as? Picker)?.trusted == true {
+            chat(Selection(),.zero,first,adding:false,launching:true)
+        }
     }
 
     private func showComposer(_ card:KeyPanel) {
@@ -159,20 +182,47 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         focus(card)
     }
 
-    private func chat(_ selection:Selection,_ area:CGRect,_ screen:NSScreen,adding:Bool) {
+    private func animatePick(from point:CGPoint) {
+        guard !reduceMotion, let panel, let item = model.references.last else { return }
+        let count = model.references.count
+        let image = count <= model.thumbnails.count ? model.thumbnails[count-1] : pointThumbnail(item.selection,index:count)
+        let id = item.id
+        model.landingID = id
+        flight.fly(image,from:point,destination:{ [weak model,weak panel] in
+            guard let model, model.landingID == id, let panel, panel.isVisible else { return nil }
+            let frame = panel.frame
+            let center = model.landingCenter
+            return CGPoint(x:frame.minX+center.x,y:frame.minY+center.y)
+        },landed:{ [weak model] in
+            if model?.landingID == id { model?.landingID = nil }
+        })
+    }
+
+    private func chat(_ selection:Selection,_ area:CGRect,_ screen:NSScreen,adding:Bool,
+                      point:CGPoint? = nil,launching:Bool = false) {
         guard !closing, model.canReselect else { return }
         let accepted = model.pick(selection,area:area,adding:adding)
         let visible = screen.visibleFrame.insetBy(dx:10,dy:10)
-        if !selection.hasContent && !selection.needsAccessibility && selection.warning.isEmpty {
+        if !launching && !selection.hasContent && !selection.needsAccessibility && selection.warning.isEmpty {
             stopPicking()
             model.sourceDetached = !model.references.isEmpty
+        }
+        defer {
+            if accepted, selection.hasContent, let point {
+                animatePick(from:selection.png == nil ? point : CGPoint(x:area.midX,y:area.midY))
+            }
         }
         if let panel, let host {
             showComposer(panel)
             guard accepted else { return }
-            dragged = false
             let size = host.fittingSize
-            anchor = PanelAnchor(area:area,in:visible,size:size)
+            if adding || selection.isCard {
+                let current = dragged ? PanelAnchor(moved:panel.frame) : anchor
+                anchor = panel.screen === screen ? current : PanelAnchor(dockedIn:visible)
+            } else {
+                anchor = PanelAnchor(area:area,in:visible,size:size)
+            }
+            dragged = false
             fit(size,on:screen)
             return
         }
@@ -184,7 +234,7 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.fit(size)
         })
         let size = view.fittingSize
-        let placement = PanelAnchor(area:area, in:visible, size:size)
+        let placement = launching ? PanelAnchor(dockedIn:visible) : PanelAnchor(area:area,in:visible,size:size)
         dragged = false
         anchor = placement
         let frame = placement.frame(for:size, in:visible)
@@ -197,7 +247,8 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         surface.layer?.borderWidth = 0.75
         surface.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.09).cgColor
         view.frame = surface.bounds
-        view.autoresizingMask = [.minYMargin, .maxXMargin]
+        model.bottomAligned = placement.above
+        view.autoresizingMask = [placement.above ? .maxYMargin : .minYMargin, .maxXMargin]
         surface.addSubview(view)
         host = view
         panel = card
@@ -231,12 +282,18 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             dragged = false
         }
         let bounds = screen.visibleFrame.insetBy(dx:10,dy:10)
-        guard let anchor = anchor?.adjusted(for:size,in:bounds) else { return }
+        guard var anchor = anchor?.adjusted(for:size,in:bounds) else { return }
+        if !overlays.isEmpty && !model.busy && (model.references.count > 1 || model.context.isCard) {
+            let areas = model.references.map(\.area).filter { $0.intersects(bounds) }
+            anchor = anchor.keepingClear(of:areas,size:size,in:bounds)
+        }
         let flip = self.anchor?.above != anchor.above
         self.anchor = anchor
         let frame = anchor.frame(for:size, in:bounds)
         refreshMarks(avoiding:frame)
-        host.frame = CGRect(x:0, y:panel.frame.height-frame.height, width:frame.width, height:frame.height)
+        model.bottomAligned = anchor.above
+        host.autoresizingMask = [anchor.above ? .maxYMargin : .minYMargin, .maxXMargin]
+        host.frame = CGRect(x:0,y:anchor.above ? 0 : panel.frame.height-frame.height,width:frame.width,height:frame.height)
         let expanding = frame.height - panel.frame.height > 96
         let jump = destination != nil && (panel.screen !== screen || abs(frame.midX-panel.frame.midX) > 520 ||
                                          abs(frame.midY-panel.frame.midY) > 360)

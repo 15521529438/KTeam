@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import ImageIO
 import QuartzCore
 
 let jade = NSColor(srgbRed: 36/255, green: 99/255, blue: 75/255, alpha: 1)
@@ -12,7 +13,54 @@ struct Selection {
     var needsAccessibility = false
     var warning = ""
     var appIcon: NSImage?
+    var isCard = false
     var hasContent: Bool { png != nil || !quote.isEmpty }
+}
+
+func pointMonogram(_ text:String,index:Int) -> String {
+    let name = text.prefix(64).split(whereSeparator:\.isNewline).first ?? ""
+    let words = name.split { !$0.isLetter && !$0.isNumber }
+    guard let first = words.first else { return String(index) }
+    if first.first?.isASCII == true && words.count > 1 {
+        return String(words.prefix(2).compactMap(\.first)).uppercased()
+    }
+    return String(first.prefix(2)).uppercased()
+}
+
+// Only a deliberate drag has pixels. Use a local monogram for a text quote,
+// including a listing selected through Accessibility. History owns a small
+// bitmap, never a drawing closure over an attachment or the original quote.
+func pointThumbnail(_ selection:Selection, index:Int) -> NSImage {
+    let size = CGSize(width:80,height:80)
+    let rect = CGRect(origin:.zero,size:size)
+    let result = NSImage(size:size)
+    result.lockFocus()
+    defer { result.unlockFocus() }
+    if let png = selection.png, let source = CGImageSourceCreateWithData(png as CFData,nil),
+       let bitmap = CGImageSourceCreateThumbnailAtIndex(source,0,[
+           kCGImageSourceCreateThumbnailFromImageAlways:true,
+           kCGImageSourceThumbnailMaxPixelSize:192
+       ] as CFDictionary) {
+        let image = NSImage(cgImage:bitmap,size:.zero)
+        let side = min(image.size.width,image.size.height)
+        let crop = CGRect(x:(image.size.width-side)/2,y:(image.size.height-side)/2,width:side,height:side)
+        NSColor.white.setFill()
+        rect.fill()
+        image.draw(in:rect,from:crop,operation:.sourceOver,fraction:1)
+    } else {
+        let hues: [CGFloat] = [0.43,0.56,0.075,0.73,0.93,0.49]
+        let hue = hues[max(0,index-1) % hues.count]
+        let light = NSColor(calibratedHue:hue,saturation:0.52,brightness:0.74,alpha:1)
+        let dark = NSColor(calibratedHue:hue,saturation:0.69,brightness:0.42,alpha:1)
+        NSGradient(starting:dark,ending:light)?.draw(in:rect,angle:65)
+        let title = pointMonogram(selection.quote,index:index)
+        let label = NSAttributedString(string:title,attributes:[
+            .font:NSFont.systemFont(ofSize:title.count > 1 ? 27 : 40,weight:.bold),
+            .foregroundColor:NSColor.white
+        ])
+        label.draw(at:CGPoint(x:round(rect.midX-label.size().width/2),y:round(rect.midY-label.size().height/2)))
+    }
+    return result
 }
 
 final class KeyPanel: NSPanel {
@@ -50,8 +98,9 @@ struct Target {
     var source: QuoteSource = .text
     var appIcon: NSImage?
     var windowID: CGWindowID?
+    var isCard = false
     var selection: Selection {
-        Selection(app:app,quote:quote,source:source,appIcon:appIcon)
+        Selection(app:app,quote:quote,source:source,appIcon:appIcon,isCard:isCard)
     }
 }
 
@@ -130,11 +179,11 @@ func hit(_ point: CGPoint, pid: pid_t, app: String, bundle:String, viewport:CGRe
         guard let item = element, ProcessInfo.processInfo.systemUptime < deadline else { break }
         AXUIElementSetMessagingTimeout(item, 0.12)
         let role = attribute(item,kAXRoleAttribute) as? String ?? ""
-        if role == "AXWebArea" { inWebView = true }
-        if ["AXWindow","AXApplication","AXWebArea","AXScrollArea","AXSplitGroup","AXTable"].contains(role) { break }
         if protectedField(item) {
             return Target(frame:boundsOf(item) ?? CGRect(origin:point,size:CGSize(width:1,height:1)),app:app,quote:"",secure:true)
         }
+        if role == "AXWebArea" { inWebView = true }
+        if ["AXWindow","AXApplication","AXWebArea","AXScrollArea","AXSplitGroup","AXTable"].contains(role) { break }
         if let box = boundsOf(item), box.contains(point) {
             if ["AXTextField","AXTextArea","AXComboBox"].contains(role) {
                 var raw: CFTypeRef?
@@ -164,6 +213,10 @@ func hit(_ point: CGPoint, pid: pid_t, app: String, bundle:String, viewport:CGRe
     if bundle == "com.yzj.cloudhub.mac", let chat = focusedChat(application,point:point,viewport:viewport),
        let message = webTarget(in:chat,point:point,app:app,bundle:bundle,viewport:viewport,deadline:deadline,chatOnly:true) {
         return message
+    }
+    if inWebView, let firstRole, firstRole == candidates.first?.role,
+       let card = listingTarget(candidates,bundle:bundle,app:app,point:point,viewport:viewport,deadline:deadline) {
+        return card
     }
     for candidate in candidates.prefix(6) {
         let (item,role,frame) = (candidate.element,candidate.role,candidate.frame)
@@ -273,10 +326,28 @@ enum PointCursor {
 final class PointMark: NSView {
     private let outline = CALayer()
     private let badgeLayer = CALayer()
+    private let check = CALayer()
+    private static let checkIcon = NSImage(size:NSSize(width:22,height:22),flipped:false) { _ in
+        let circle = NSBezierPath(ovalIn:CGRect(x:1,y:1,width:20,height:20))
+        jade.setFill()
+        circle.fill()
+        NSColor.white.setStroke()
+        circle.lineWidth = 1.7
+        circle.stroke()
+        let tick = NSBezierPath()
+        tick.move(to:CGPoint(x:6.8,y:11))
+        tick.line(to:CGPoint(x:10,y:7.8))
+        tick.line(to:CGPoint(x:15.4,y:14))
+        tick.lineWidth = 2.1
+        tick.lineCapStyle = .round
+        tick.lineJoinStyle = .round
+        tick.stroke()
+        return true
+    }
     override init(frame: NSRect) {
         super.init(frame:frame)
         wantsLayer = true
-        for part in [outline,badgeLayer] {
+        for part in [outline,badgeLayer,check] {
             part.anchorPoint = .zero
             part.opacity = 0
             part.shadowColor = NSColor.black.cgColor
@@ -289,6 +360,10 @@ final class PointMark: NSView {
         outline.borderWidth = 1
         badgeLayer.cornerRadius = 10
         badgeLayer.shadowOpacity = 0.18
+        check.shadowOpacity = 0.23
+        check.shadowRadius = 2
+        check.contentsScale = 2
+        check.contents = Self.checkIcon.layerContents(forContentsScale:2)
     }
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point:NSPoint) -> NSView? { nil }
@@ -371,7 +446,7 @@ final class PointMark: NSView {
     }
 
     func show(_ rect:CGRect, selection:Selection, animated:Bool, labelBelow:Bool = false,
-              selected:Bool = true, avoiding card:CGRect? = nil, showLabel:Bool = true) {
+              selected:Bool = true, avoiding card:CGRect? = nil, showLabel:Bool = true, pinned:Bool = false) {
         guard !rect.isEmpty, selection.hasContent else { hide(animated:false); return }
         let animate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         CATransaction.begin()
@@ -379,10 +454,20 @@ final class PointMark: NSView {
         defer { CATransaction.commit() }
         let dark = effectiveAppearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua
         let accent = dark ? NSColor(srgbRed:0.49,green:0.83,blue:0.69,alpha:1) : jade
-        outline.borderColor = accent.withAlphaComponent(selected ? 1 : 0.60).cgColor
-        outline.backgroundColor = accent.withAlphaComponent(selected ? 0.17 : 0.11).cgColor
+        let large = selection.isCard || (selection.png != nil && rect.height >= 64 && rect.width >= 64)
+        outline.cornerRadius = large ? 12 : 4
+        outline.borderWidth = large && selected ? 2 : 1
+        outline.borderColor = accent.withAlphaComponent(selected ? 1 : 0.74).cgColor
+        outline.backgroundColor = accent.withAlphaComponent(large ? 0.09 : selected ? 0.17 : 0.11).cgColor
         move(outline,to:rect.integral.insetBy(dx:-1,dy:-1),animated:animate)
-        guard showLabel else { move(badgeLayer,to:nil,animated:animate); return }
+        if pinned {
+            let side:CGFloat = large ? 22 : 16
+            let x = large ? rect.minX+7 : rect.minX >= side+2 ? rect.minX-side-2 : rect.maxX+2
+            let y = large ? rect.maxY-side-7 : rect.midY-side/2
+            let box = CGRect(x:max(0,min(x,bounds.width-side)),y:max(0,min(y,bounds.height-side)),width:side,height:side)
+            move(check,to:box.integral,animated:animate && check.opacity == 0)
+        } else { move(check,to:nil,animated:false) }
+        guard showLabel && !large else { move(badgeLayer,to:nil,animated:animate); return }
         let image = badge(selection,dark:dark)
         badgeLayer.contentsScale = window?.backingScaleFactor ?? 2
         badgeLayer.contents = image.layerContents(forContentsScale:badgeLayer.contentsScale)
@@ -395,6 +480,7 @@ final class PointMark: NSView {
         CATransaction.setDisableActions(true)
         move(outline,to:nil,animated:animate)
         move(badgeLayer,to:nil,animated:animate)
+        move(check,to:nil,animated:animate)
         CATransaction.commit()
     }
 }
@@ -440,7 +526,7 @@ final class PointPickOrder {
 
 final class Picker: NSView {
     var order = PointPickOrder()
-    var choose: ((Selection, CGRect, Bool) -> Void)?
+    var choose: ((Selection, CGRect, Bool, CGPoint) -> Void)?
     var unpick: ((CGPoint) -> Bool)?
     var composer: (() -> CGRect?)?
     var allowsPick: (() -> Bool)?
@@ -457,7 +543,7 @@ final class Picker: NSView {
     private var probing = false
     private var choosing: Bool { order.pending && origin == nil }
     private var pointer: CGPoint?
-    private let trusted = AXIsProcessTrusted()
+    let trusted = AXIsProcessTrusted()
     private var missed = false
     private var prepared = Set<pid_t>()
     private var icons = [pid_t:NSImage]()
@@ -482,7 +568,7 @@ final class Picker: NSView {
         else if origin != nil || choosing { next = PointCursor.pressed }
         else if NSEvent.modifierFlags.contains(.command) {
             next = selectedAreas.contains(where: { $0.contains(pointer ?? .zero) }) ? PointCursor.remove : PointCursor.add
-        } else { next = PointCursor.pick }
+        } else { next = selectedAreas.isEmpty && target == nil ? PointCursor.pick : PointCursor.pressed }
         guard next !== activeCursor, let window, window.isVisible else { return }
         activeCursor = next
         window.invalidateCursorRects(for:self)
@@ -510,7 +596,7 @@ final class Picker: NSView {
             pinned[id] = pin
             selectedAreas.append(rect)
             pin.show(rect, selection:selection, animated:true, labelBelow:below,
-                     avoiding:card.map { window.convertFromScreen($0) }, showLabel:id == values.last?.0)
+                     avoiding:card.map { window.convertFromScreen($0) }, showLabel:values.count == 1, pinned:true)
         }
         for pin in previous.values { pin.removeFromSuperview() }
         updateMark()
@@ -716,7 +802,7 @@ final class Picker: NSView {
                 self.missed = false
                 if adding && box == nil && self.unpick?(point) == true { return }
                 if let selection {
-                    self.choose?(selection,rect ?? area,adding)
+                    self.choose?(selection,rect ?? area,adding,point)
                     return
                 }
                 switch result {
@@ -724,11 +810,11 @@ final class Picker: NSView {
                     if found.secure { self.target = found; return }
                     let rect = flipped(found.frame).intersection(window.frame)
                     if !found.quote.isEmpty, !rect.isEmpty {
-                        self.choose?(found.selection,rect,adding)
+                        self.choose?(found.selection,rect,adding,point)
                         return
                     }
                 case .needsScreen:
-                    self.choose?(Selection(warning:"本机文字识别需要屏幕录制权限。识别的画面不会保存或上传。"),area,adding)
+                    self.choose?(Selection(warning:"本机文字识别需要屏幕录制权限。识别的画面不会保存或上传。"),area,adding,point)
                     return
                 default: break
                 }
@@ -763,7 +849,7 @@ final class Picker: NSView {
     override func rightMouseDown(with event:NSEvent) { cancel?() }
     override func keyDown(with event:NSEvent) {
         if event.keyCode == 53 { cancel?(); return }
-        if event.keyCode == 49 && !order.pending { choose?(Selection(),CGRect(origin:NSEvent.mouseLocation,size:.zero),false) }
+        if event.keyCode == 49 && !order.pending { choose?(Selection(),CGRect(origin:NSEvent.mouseLocation,size:.zero),false,NSEvent.mouseLocation) }
         if event.keyCode == 0 && !trusted {
             requestTextSelection()
         }
