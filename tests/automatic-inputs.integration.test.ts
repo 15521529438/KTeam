@@ -1,4 +1,5 @@
 import {ComposerAttachments} from '../src/service/composer-attachments.js';import {ConversationService} from '../src/service/conversation.js';
+import {attachmentMessageView} from '../src/protocol/message-attachments.js';
 import {test} from 'node:test';import assert from 'node:assert/strict';
 import {realUpstreams} from './helpers/real-upstreams.js';import {TeamStore} from '../src/service/team-store.js';import {TeamCoordinator} from '../src/service/coordination.js';import {WorkInputs} from '../src/service/work-inputs.js';import {AutomaticInputs,type InputDecision} from '../src/service/automatic-inputs.js';import {CollaborationService,LOCAL_HUMAN} from '../src/service/collaboration.js';import {intentHash} from '../src/protocol/aimp.js';import {KTeamError} from '../src/errors.js';
 const gate=()=>{let resolve!:()=>void;return {promise:new Promise<void>(r=>resolve=r),resolve:()=>resolve()};};
@@ -14,6 +15,43 @@ test('changed membership and a foreign source cannot inject input or create work
 test('restart during semantic choice never repeats the model request or replays the unknown original work',async()=>{let calls=0;const started=gate(),f=await fixture(async input=>{calls++;started.resolve();await new Promise<void>((_,reject)=>input.signal.addEventListener('abort',()=>reject(Error('aborted')),{once:true}));return 'append_0';});try{const m=await f.send('f','补充当前任务。');await f.automatic.accept(m.roomId,m.id,m.messageId);await started.promise;await f.automatic.close();f.context.close(false);f.store.recover();const restarted=new AutomaticInputs(f.upstream,f.store,f.coordinator,new WorkInputs(f.upstream,f.store,f.coordinator),async()=>{throw Error('must not repeat classification');});await restarted.recover();await restarted.settle();assert.equal(calls,1);assert.equal(f.store.operation('message-handling:'+m.id).chosen,'queue_0');assert.equal(f.store.claim(),null);assert.equal((await f.upstream.messages(m.roomId,0,100)).messages.length,3);await restarted.close();}finally{await f.close();}});
 test('unavailable model keeps the message queued; an idle conversation requires no decision call',async()=>{const f=await fixture(async()=>{throw new KTeamError('model_unavailable',503);});try{const m=await f.send('7','接着处理这项补充。');await f.automatic.accept(m.roomId,m.id,m.messageId);await f.automatic.settle();assert.equal(f.inputs.receipts(m.roomId)[0]!.status,'queued');f.job.state='delivered';f.store.save(f.job);const child=f.store.jobs().find(job=>job.originId===m.messageId);child.state='delivered';f.store.save(child);const next=await f.send('8','全新的问题。');await f.automatic.accept(next.roomId,next.id,next.messageId);assert.ok(f.store.jobs().some(job=>job.originId===next.messageId));assert.equal(f.store.operation('message-handling:'+next.id),null);}finally{await f.close();}});
 
+for(const route of ['new','queue_0','recover-append'] as const){
+ test('an image in a busy assistant conversation keeps its own visual input and one message on '+route,async()=>{
+  const decisions:string[][]=[];
+  const f=await fixture(async input=>{decisions.push(input.choices.map(choice=>choice.id));return route;});
+  try{
+   const roomId=f.a.roomId,id='msg_'+'9'.repeat(32),conversations=new ConversationService(f.root,f.upstream,f.store);
+   const composer=new ComposerAttachments(f.root,f.upstream,f.store,conversations,async()=>{},(room,key,message)=>f.automatic.accept(room,key,message));
+   const {default:sharp}=await import('sharp');
+   const png=await sharp({create:{width:32,height:32,channels:3,background:'green'}}).png().toBuffer();
+   const upload=await composer.stage({roomId,id:'upload_'+'a'.repeat(32),name:'选取区域.png',data:png.toString('base64')});
+   if(route==='recover-append')f.store.setState('all-work-paused',true);
+   const {messageId}=await composer.send({roomId,id,text:'图里是什么颜色？',uploadIds:[upload.upload!.id]});
+   if(route==='recover-append'){
+    // A previous host persisted its choice before offering the input to the live task.
+    const op=f.store.operation('message-handling:'+id);
+    f.store.saveOperation({...op,status:'decided',chosen:'append_0'},op.revision);
+    f.store.setState('all-work-paused',false);
+    await f.automatic.recover();
+   }
+   await f.automatic.settle();
+   await f.automatic.accept(roomId,id,messageId);
+   await f.automatic.settle();
+   assert.deepEqual(decisions,route==='recover-append'?[]:[['new','queue_0']]);
+   assert.equal(f.context.take(),undefined);
+   const job=f.store.job('job-'+messageId);
+   assert.equal(job.originId,messageId);
+   assert.equal(job.afterJobId,route==='new'?undefined:f.job.id);
+   assert.equal(f.store.jobs(roomId).length,2);
+   assert.equal((await f.upstream.messages(roomId,0,100)).messages.length,3);
+   const payload=attachmentMessageView((await f.upstream.conversationMessage(roomId,job.originId)).message);
+   assert.ok(payload);
+   const turn=await conversations.attachmentInputs(roomId,payload,true,async()=>{await f.coordinator.guardConversation(roomId);});
+   assert.equal(turn.images.length,1);
+   assert.equal(turn.materials[0]?.access,'image_input');
+  }finally{await f.close();}
+ });
+}
 test('three ordinary corrections respect the existing two-input boundary limit, retaining the third in the queue',async()=>{const f=await fixture(async()=> 'append_0');try{for(const letter of ['a','b','c']){const m=await f.send(letter,'修正区域 '+letter);await f.automatic.accept(m.roomId,m.id,m.messageId);await f.automatic.settle();}const receipts=f.inputs.receipts(f.a.roomId);assert.equal(receipts.filter(op=>op.status==='waiting_boundary').length,2);assert.equal(receipts.filter(op=>op.status==='queued').length,1);assert.equal(JSON.parse(f.context.take()!).instructions.length,2);assert.equal((await f.upstream.messages(f.a.roomId,0,100)).messages.length,5);assert.equal(f.store.jobs().length,2);}finally{await f.close();}});
 test('classification of a repeated in-flight send is shared and consumes one decision',async()=>{let calls=0;const started=gate(),finish=gate(),f=await fixture(async()=>{calls++;started.resolve();await finish.promise;return 'append_0';});try{const m=await f.send('b','补充第二条约束。');await Promise.all(Array.from({length:4},()=>f.automatic.accept(m.roomId,m.id,m.messageId)));await started.promise;finish.resolve();await f.automatic.settle();assert.equal(calls,1);assert.equal(f.inputs.receipts(m.roomId).length,1);assert.equal(f.store.jobs().length,1);}finally{finish.resolve();await f.close();}});
 test('attachments use the same automatic path with registered Room materials and one original message',async()=>{const f=await fixture(async()=> 'append_0');try{const conversations=new ConversationService(f.root,f.upstream,f.store),attachments=new ComposerAttachments(f.root,f.upstream,f.store,conversations,async()=>{},(room,id,message)=>f.automatic.accept(room,id,message)),upload=await attachments.stage({roomId:f.a.roomId,id:'upload_'+('a'.repeat(32)),name:'补充资料.txt',data:Buffer.from('SYNTHETIC_ONLY').toString('base64')});await attachments.send({roomId:f.a.roomId,id:'msg_'+('9'.repeat(32)),text:'把这份补充资料也纳入原分析。',uploadIds:[upload.upload!.id]});await f.automatic.settle();const offered=JSON.parse(f.context.take()!);assert.match(offered.instructions[0].text,/补充资料/);assert.equal(f.inputs.receipts(f.a.roomId)[0]!.status,'staged');assert.equal(f.store.jobs().length,1);assert.equal((await f.upstream.messages(f.a.roomId,0,100)).messages.length,3);assert.equal(((await conversations.data(f.a.roomId)).library as any[]).length,1);}finally{await f.close();}});

@@ -45,12 +45,24 @@ precondition(!initial.above && flippedAnchor.above)
 precondition(!flippedAnchor.frame(for:tall,in:screen).intersects(nearEdge))
 precondition(!dragged.adjusted(for:tall,in:screen).above)
 
+let noAssistant = Conversation()
+noAssistant.draft = "请核对"
+for missing in ["", "archived"] {
+    noAssistant.receive(["type":"choices","defaultBot":missing,"members":[["id":"b","name":"项目经理"]]])
+    noAssistant.send()
+    precondition(noAssistant.bot.isEmpty && !noAssistant.status.isEmpty && outgoing.isEmpty)
+}
+noAssistant.chooseMember("archived")
+precondition(!noAssistant.ready)
+noAssistant.chooseMember("b")
+precondition(noAssistant.ready && noAssistant.status.isEmpty && noAssistant.memberName == "项目经理")
 let model = Conversation()
 model.draft = "   哪天评审？   "
 model.context = Selection(app:"日程",quote:"周三",source:.recognized)
 model.send()
 precondition(outgoing.isEmpty && !model.expanded)
-model.receive(["type":"choices","members":[["id":"a","name":"助理"]]])
+model.receive(["type":"choices","defaultBot":"a","members":[["id":"b","name":"项目经理"],["id":"a","name":"助理"]]])
+precondition(model.bot == "a")
 model.correcting = true
 model.send()
 precondition(outgoing.isEmpty)
@@ -65,6 +77,9 @@ model.receive(["type":"error","text":"服务不可用"])
 precondition(!model.expanded && model.sourceDetached && model.draft == "   哪天评审？   " && model.context.quote == "周三")
 model.send()
 model.receive(["type":"bound"])
+model.chooseMember("b")
+model.receive(["type":"choices","defaultBot":"b","members":[["id":"b","name":"项目经理"]]])
+precondition(model.bot == "a")
 model.receive(["type":"accepted"])
 model.draft = "还有谁参加？"
 model.receive(["type":"accepted"])
@@ -84,11 +99,14 @@ func measure(_ model: Conversation) -> CGSize {
     return view.fittingSize
 }
 let ui = Conversation()
-ui.receive(["type":"choices","members":[["id":"a","name":"助理"],["id":"b","name":"项目经理"]]])
+ui.receive(["type":"choices","defaultBot":"a","members":[["id":"a","name":"助理"],["id":"b","name":"项目经理"]]])
 ui.context = Selection(app:"日程",quote:"评审")
 let bar = measure(ui)
 precondition(bar.width == small.width && bar.height < 50)
-ui.bot = "b"
+noAssistant.context = ui.context
+noAssistant.draft = ""
+precondition(measure(noAssistant).width > bar.width)
+ui.chooseMember("b")
 precondition(measure(ui).width > bar.width)
 ui.draft = "这周项目的发布评审需要准备哪些材料？"
 let wide = measure(ui)

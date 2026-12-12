@@ -15,7 +15,13 @@ struct Bubble: Identifiable {
 
 final class Conversation: ObservableObject {
     @Published var members = [Member]()
-    @Published var bot = ""
+    private(set) var defaultBot = ""
+    @Published private(set) var bot = ""
+    func chooseMember(_ id:String) {
+        guard !bound, !busy, !uncertain, members.contains(where:{ $0.id == id }) else { return }
+        if bot.isEmpty { status = "" }
+        bot = id
+    }
     @Published var context = Selection() {
         didSet { if context.quote.isEmpty { clearHighlight?() } }
     }
@@ -74,12 +80,18 @@ final class Conversation: ObservableObject {
         case "dismiss": dismiss?()
         case "offline": loading = false; status = "暂时无法连接团队服务"
         case "choices":
+            guard !bound, !busy, !uncertain else { return }
             loading = false
+            members = []
             if let rows = event["members"], let data = try? JSONSerialization.data(withJSONObject:rows),
                let choices = try? JSONDecoder().decode([Member].self, from:data) {
-                members = choices; bot = choices.first?.id ?? ""
+                members = choices
             }
-            status = members.isEmpty ? "请先在 KTeam 配置可用成员" : ""
+            let preferred = event["defaultBot"] as? String ?? ""
+            defaultBot = members.contains(where:{ $0.id == preferred }) ? preferred : ""
+            bot = defaultBot
+            status = members.isEmpty ? "请先在 KTeam 配置可用成员" :
+                (bot.isEmpty ? "点 K 选择成员，或先在 KTeam 配置小K助理" : "")
         case "bound": bound = true
         case "accepted":
             guard pending != nil else { return }
@@ -223,7 +235,7 @@ struct Chat: View {
             ref.png != nil || (model.sourceDetached && ref.hasContent) || ref.needsAccessibility || !ref.warning.isEmpty)
     }
     private var recipientWidth: CGFloat {
-        guard !model.expanded, !model.bot.isEmpty, model.bot != model.members.first?.id else { return 0 }
+        guard !model.expanded, !model.bot.isEmpty, model.bot != model.defaultBot else { return 0 }
         let name = model.memberName as NSString
         return min(98,ceil(name.size(withAttributes:[.font:NSFont.systemFont(ofSize:12,weight:.medium)]).width) + 8)
     }
@@ -243,7 +255,7 @@ struct Chat: View {
             if !model.bound && !model.members.isEmpty {
                 Section("发送给") {
                     ForEach(model.members) { member in
-                        Button { model.bot = member.id } label: {
+                        Button { model.chooseMember(member.id) } label: {
                             if member.id == model.bot { Label(member.name,systemImage:"checkmark") }
                             else { Text(member.name) }
                         }.disabled(model.busy || model.uncertain)
