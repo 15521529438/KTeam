@@ -85,6 +85,7 @@ import {
   Plus,
   QrCode,
   Quote,
+  Radar,
   RefreshCw,
   Smartphone,
   X,
@@ -2929,7 +2930,8 @@ function AppBody() {
             <Pressable accessibilityRole="button" disabled={writesLocked}
               onPress={()=>setToolPanel({kind:"statusBoard"})}
               style={[s.row,{minHeight:48,borderBottomWidth:0,opacity:writesLocked?0.5:1}]}>
-              <Text style={[s.title,{color:colors.text,flex:1}]}>团队状态板</Text>
+              <Radar size={20} color={colors.green}/>
+              <Text style={[s.title,{color:colors.text,flex:1}]}>团队指挥室</Text>
               <ChevronRight size={18} color={colors.muted}/>
             </Pressable>
           </GlassSurface>}
@@ -3448,13 +3450,15 @@ function AppBody() {
         <SafeAreaView style={[s.safe,{backgroundColor:colors.bg}]}>
           <View style={[s.header,{borderBottomColor:colors.line}]}>
             <Text accessibilityRole="header" style={[s.title,{color:colors.text,flex:1}]}>
-              {toolPanel?.kind==="append"&&toolPanel.independent?"另提问题":toolPanel?({work:"工作记录",routines:"例行任务",daily:"简报",published:"简报详情",peers:"成员消息往来",plugins:"插件",commands:"插件命令",member:"创建成员",reference:"引用其他会话的消息",append:"补充当前工作",mail:"邮箱能力",statusBoard:"团队状态板"})[toolPanel.kind]:""}
+              {toolPanel?.kind==="append"&&toolPanel.independent?"另提问题":toolPanel?({work:"工作记录",routines:"例行任务",daily:"简报",published:"简报详情",peers:"成员消息往来",plugins:"插件",commands:"插件命令",member:"创建成员",reference:"引用其他会话的消息",append:"补充当前工作",mail:"邮箱能力",statusBoard:"团队指挥室"})[toolPanel.kind]:""}
             </Text>
             {toolPanel?.kind==="work"&&toolPanel.jobId&&button("全部工作",()=>setToolPanel({kind:"work",roomId:toolPanel.roomId}))}
             {button("关闭",()=>setToolPanel(undefined))}
           </View>
           {toolPanel?.kind==="statusBoard" && !writesLocked && <MobileStatusBoard
             key={computer?.credentialId} colors={colors} call={call} button={button} offline={offline}
+            motion={foreground && motionAllowed && !offline} directory={rooms} bots={bots}
+            onOpenRoom={id=>{setToolPanel(undefined);openInboxRoom(id);}}
             onInbox={()=>{
               setToolPanel(undefined);
               if (!offline) void call("inbox.read").then(updateInbox).catch(tell);

@@ -60,7 +60,7 @@ KTeam 的协作建立在 **AIMP（Agent Intent Messaging Protocol，智能体意
 
 | 类别 | 内容 |
 |---|---|
-| 协作 | 多 Bot 群聊 / 私聊、AIMP 讨论与审批卡、分派与交付、桌面草稿、状态板（手动刷新）、手机配对共用部分会话与审批 |
+| 协作 | 多 Bot 群聊 / 私聊、AIMP 讨论与审批卡、分派与交付、桌面草稿、团队指挥室（协作地图与手动刷新）、手机配对共用部分会话与审批 |
 | 本机 Agent | 内置、xiaok CLI、Codex、Kimi、ZCode、Antigravity、Grok Build、CodeBuddy、Lingee CLI（发现 → 验证登录与真实调用后绑定） |
 | 连接 | 邮箱：Gmail、Outlook、QQ、网易 163、其他 IMAP/SMTP；企业 IM：云之家、企微、钉钉、飞书；Telegram Bot；Obsidian vault；Mac 日历 / 提醒事项 / 地点（Apple 芯片） |
 | 工具 | 网页搜索与读取、技能、插件、MCP |
@@ -71,7 +71,7 @@ KTeam 的协作建立在 **AIMP（Agent Intent Messaging Protocol，智能体意
 - **审批边界：** 外发、危险写入、越权路径仍须审批，不能被语音或其他通道绕过；默认 KTeamSpace 内常规文件操作可少确认。
 - **GitHub Connect：** 官方 Client ID 未配置前不可用；Outlook 若无预置官方 Client ID，需自填应用 Client ID。
 - **本机 Agent：** 可用性取决于各 CLI 的协议与登录状态；Windows 通过原生可执行文件与 npm shim 路径检测。
-- **试点与状态板：** 阶段结果试点仅限登记房间；状态板无定时刷新、无人值守命令、独立手机首页、「待你验收」队列。
+- **团队指挥室** 支持按会话查看工作快照，沿交接记录查看派发和回传。工作快照由你手动刷新，审批仍在收件箱处理。阶段结果试点仅限登记房间。
 - **平台：** macOS 仅 Apple 芯片；Windows 安装包暂未签名。
 
 ### 明确不做（本版及近期）

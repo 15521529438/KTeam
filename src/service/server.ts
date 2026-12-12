@@ -182,6 +182,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
   };
   const statusBoard=new StatusBoard({
     store:teamStore,
+    scope:roomId=>conversations.scope(roomId),peerExchanges,
     approvals:()=>approvals.list(),
     questions:()=>automation.privateChats?.questions()??[],
     proposals:()=>coordinator.proposals().filter(p=>!p.operation&&p.expiresAt>Date.now()),

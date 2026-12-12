@@ -60,7 +60,7 @@ Boundaries in three buckets: **shipped / limited / explicitly out**. Undelivered
 
 | Category | Contents |
 |---|---|
-| Collaboration | Multi-bot group chat / DMs, AIMP discussion and approval cards, dispatch and delivery, desktop drafts, status board (manual refresh), phone pairing for shared session/approval flows |
+| Collaboration | Multi-bot group chat / DMs, AIMP discussion and approval cards, dispatch and delivery, desktop drafts, Team Command Room (collaboration map and manual refresh), phone pairing for shared session/approval flows |
 | Local agents | Built-in, xiaok CLI, Codex, Kimi, ZCode, Antigravity, Grok Build, CodeBuddy, Lingee CLI (discover → bind only after login and a real call succeed) |
 | Connectors | Mail: Gmail, Outlook, QQ, NetEase 163, other IMAP/SMTP; enterprise IM: Yunzhijia, WeCom, DingTalk, Feishu; Telegram Bot; Obsidian vault; Mac calendar / reminders / places (Apple silicon) |
 | Tools | Web search and read, skills, plugins, MCP |
@@ -71,7 +71,7 @@ Boundaries in three buckets: **shipped / limited / explicitly out**. Undelivered
 - **Approval boundary:** Outbound, dangerous writes, and out-of-scope paths still need approval and cannot be bypassed by voice or any other channel; ordinary files inside the default KTeamSpace can skip repeat confirms.
 - **GitHub Connect:** Unavailable until the official Client ID is configured; if Outlook has no preconfigured official Client ID, enter your own app Client ID.
 - **Local agents:** Depend on each CLI’s protocol and login state; Windows discovery uses native executables and npm shim paths.
-- **Pilots and status board:** Staged-delivery pilot is room-gated; status board has no scheduled refresh, unattended commands, separate mobile home, or “ready for your review” queue.
+- **Team Command Room** shows work by conversation and traces assignments and returns from handoff records. Refresh the snapshot manually and handle approvals in the inbox. Staged delivery is available in pilot rooms.
 - **Platforms:** macOS is Apple silicon only; Windows packages are unsigned for now.
 
 ### Explicitly out (this release and near term)

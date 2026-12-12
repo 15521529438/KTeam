@@ -1,40 +1,359 @@
-import React, { useEffect, useRef, useState } from "react";
-import { ScrollView, StyleSheet, Text, View } from "react-native";
-import { RefreshCw } from "lucide-react-native";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Animated, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ArrowUpRight, ChevronLeft, ChevronRight, Inbox, Layers, MessagesSquare, MoveRight, Radar, RefreshCw } from "lucide-react-native";
+import Svg, { Circle, Defs, G, Line, Path, RadialGradient, Stop } from "react-native-svg";
+import { commandRooms, commandRoutes, routeStations, stationsFor, type CommandRoom, type CommandKind, type CommandRoute, type Station } from "../../src/protocol/command-map";
+import { mobileGroupMemberIds } from "../../src/protocol/mobile-sync";
+import type { PeerExchange } from "../../src/protocol/peer-exchange";
 import type { StatusBoardSnapshot } from "../../src/protocol/status-board";
+import { MobileAvatar } from "./avatar";
 
-type BoardItem = StatusBoardSnapshot["blocks"][keyof StatusBoardSnapshot["blocks"]][number];
 type BoardColors = { text: string; muted: string; green: string; panel: string; line: string };
+type DirectoryRoom = { roomId: string; title: string; kind: string; revision?: number; memberAgentIds?: string[] };
 type BoardProps = {
   colors: BoardColors;
   call(method: "statusBoard.view" | "statusBoard.refresh"): Promise<StatusBoardSnapshot | { neverRan: true }>;
+  call(method: "group.members", input: { roomId: string }): Promise<{ members: Parameters<typeof mobileGroupMemberIds>[0] }>;
+  call(method: "peerExchanges.list", input: { roomId: string; originIds: string[] }): Promise<{ exchanges: PeerExchange[] }>;
+  directory: DirectoryRoom[];
+  bots: { name: string; id: string }[];
   button(label: string, onPress: () => void, icon?: React.ReactNode, disabled?: boolean): React.ReactNode;
   offline: boolean;
+  motion: boolean;
   onInbox(): void;
+  onOpenRoom(id: string): void;
 };
 
-function BoardList({ title, items, colors, action }: {
-  title: string;
-  items: BoardItem[];
-  colors: BoardColors;
-  action?: React.ReactNode;
+const kinds = {
+  inProgress: { label: "进行中", color: "#51e5c0" },
+  blocked: { label: "受阻", color: "#ff8c84" },
+  needsYou: { label: "待处理", color: "#ffd073" },
+};
+const pageSize = 6;
+const center = { x: 160, y: 120 };
+const anchor = ({ x, y }: typeof center) => ({ left: `${x / 320 * 100}%`, top: `${y / 260 * 100}%` } as const);
+
+function usePhase(duration: number) {
+  const phase = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    const animation = Animated.loop(Animated.timing(phase, {
+      toValue: 1, duration, isInteraction: false, useNativeDriver: true,
+    }));
+    animation.start();
+    return () => animation.stop();
+  }, [phase, duration]);
+  return phase;
+}
+
+function FocusRing({ color }: { color: string }) {
+  const phase = usePhase(2100);
+  return <Animated.View pointerEvents="none" style={[styles.disc, {
+    position: "absolute", borderColor: color, backgroundColor: "transparent", opacity: phase.interpolate({ inputRange: [0, 1], outputRange: [0.85, 0] }),
+    transform: [{ scale: phase.interpolate({ inputRange: [0, 1], outputRange: [1, 1.65] }) }],
+  }]} />;
+}
+
+type Point = typeof center;
+const positions: [number, number][][] = [
+  [], [[230,120]], [[58,95],[262,146]], [[64,57],[254,49],[159,202]],
+  [[68,48],[252,48],[252,191],[68,191]], [[160,32],[267,89],[223,201],[96,201],[53,89]],
+  [[104,35],[216,35],[270,120],[216,203],[104,203],[50,120]],
+];
+
+// Three static paths keep the decorative star field independent of work counts and render cycles.
+const nebula = [[44,150],[89,58],[174,182],[226,104],[287,52],[284,205]];
+const dust = [560, 260, 52].map((count, layer) => Array.from({ length: count }, (_, i) => {
+  const [cx, cy] = nebula[i % nebula.length];
+  const angle = i * 2.4 + layer, radius = 65 * ((i * 0.75488) % 1) ** 1.5;
+  const x = cx + radius * Math.sin(angle), y = cy + radius * Math.cos(angle) * 0.72;
+  return `M${x.toFixed(1)} ${y.toFixed(1)}h0.1`;
+}).join(""));
+
+function trajectory(start: Point, end: Point, nodes: Point[]) {
+  const dx = end.x - start.x, dy = end.y - start.y, length = Math.hypot(dx, dy);
+  const distance = ((start.x - center.x) * dy - (start.y - center.y) * dx) / length;
+  const bend = (Math.sign(distance) || 1) * Math.max(9, 58 - Math.abs(distance));
+  const mid = { x: start.x + dx / 2 + dy * bend / length, y: start.y + dy / 2 - dx * bend / length };
+  const path = `M${start.x} ${start.y} Q${mid.x + dy * bend / length} ${mid.y - dx * bend / length} ${end.x} ${end.y}`;
+  const at = (t: number) => ({
+    x: start.x + dx * t + 4 * t * (1 - t) * dy * bend / length,
+    y: start.y + dy * t - 4 * t * (1 - t) * dx * bend / length,
+  });
+  const step = [0.5, 0.6, 0.4, 0.7, 0.3, 0.75, 0.25].find(t => {
+    const { x, y } = at(t);
+    return nodes.every(node => Math.abs(x - node.x) > 48 || y < node.y - 27 || y > node.y + 54);
+  }) ?? 0.5;
+  const arrow = at(step), tangent = at(step + 0.001);
+  return { at, arrow, path, angle: Math.atan2(tangent.y - arrow.y, tangent.x - arrow.x) * 180 / Math.PI };
+}
+
+function Signal({ arc, size }: { arc: ReturnType<typeof trajectory>; size: { width: number; height: number } }) {
+  const phase = usePhase(2600);
+  const inputRange = Array.from({ length: 13 }, (_, i) => i / 12);
+  const axis = (key: keyof Point, scale: number) => phase.interpolate({
+    inputRange, outputRange: inputRange.map(t => scale * arc.at(t)[key]),
+  });
+  return <Animated.View pointerEvents="none" style={[styles.signal, {
+    opacity: phase.interpolate({ inputRange: [0, 0.16, 0.84, 1], outputRange: [0, 1, 1, 0] }),
+    transform: [{ translateX: axis("x", size.width / 320) }, { translateY: axis("y", size.height / 260) }],
+  }]} />;
+}
+
+function WorkMap({ entries, room, selected, motion, onSelect, empty, route }: {
+  entries: Station[]; room?: string; selected?: number; motion?: boolean; onSelect?(index: number): void;
+  empty?: string; route?: CommandRoute;
 }) {
-  return <View style={[styles.card, { backgroundColor: colors.panel, borderColor: colors.line }]}>
-    <Text accessibilityRole="header" style={[styles.heading, { color: colors.text }]}>{title}</Text>
-    {!items.length && <Text style={{ color: colors.muted }}>暂无记录</Text>}
-    {items.map((item, index) => {
-      const context = [item.roomTitle, item.memberName].filter(Boolean).join(" · ");
-      return <View key={"jobId" in item ? item.jobId : index} style={styles.item}>
-        <Text style={{ color: colors.text }}>{item.label}</Text>
-        {!!context && <Text style={{ color: colors.muted }}>{context}</Text>}
-        {"title" in item && !!item.title && <Text style={{ color: colors.text }}>{item.title}</Text>}
-      </View>;
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  const hub = entries.length === 1 && room ? { x: 90, y: center.y } : center;
+  const points = entries.map(({ entries: work }, index) => {
+    const [x, y] = positions[entries.length][index];
+    const point = room || entries.length > 1 ? { x, y } : center;
+    return { ...point, color: work[0] ? kinds[work[0].kind].color : "#b4d3d2" };
+  });
+  const start = route && points[entries.findIndex(node => node.botId === route.from)];
+  const end = route && points[entries.findIndex(node => node.botId === route.to)];
+  const arc = start && end && start !== end ? trajectory(start, end, [hub, ...points]) : undefined;
+  return <View style={styles.map} onLayout={event => setSize(event.nativeEvent.layout)}>
+    <Svg width="100%" height="100%" viewBox="0 0 320 260" preserveAspectRatio="none" pointerEvents="none">
+      <Defs>
+        <RadialGradient id="glow">
+          <Stop offset="0" stopColor="#64ede4" stopOpacity={0.65} />
+          <Stop offset="0.4" stopColor="#268d88" stopOpacity={0.2} />
+          <Stop offset="1" stopColor="#07232a" stopOpacity={0} />
+        </RadialGradient>
+      </Defs>
+      {nebula.map(([cx, cy]) => <Circle key={cx} cx={cx} cy={cy} r={58} fill="url(#glow)" opacity={0.48} />)}
+      {dust.map((d, i) => <Path key={i} d={d} stroke="#84e7df" strokeWidth={0.7 + i * 0.6}
+        opacity={0.3 + i * 0.22} strokeLinecap="round" fill="none" />)}
+      <Circle cx={hub.x} cy={hub.y} r="78" fill="url(#glow)" />
+      <Circle cx={hub.x} cy={hub.y} r="35" fill="none" stroke="#70c5bc" strokeOpacity={0.36} strokeDasharray="2 5" />
+      {!!room && points.map(({ x, y, color }, index) =>
+        <G key={entries[index].key} opacity={index === selected ? 1 : 0.56}>
+          <Line x1={hub.x} y1={hub.y} x2={x} y2={y} stroke={color} strokeWidth={1} strokeDasharray="2 3" />
+          <Circle cx={x} cy={y} r="42" fill="url(#glow)" />
+          <Circle cx={x} cy={y} r="26" stroke={color} strokeOpacity={0.4} fill="none" />
+        </G>)}
+      {arc && <G>
+        <Path d={arc.path} fill="none" stroke="#f4d99b" strokeWidth="6" opacity={0.13} />
+        <Path d={arc.path} fill="none" stroke="#f4d99b" strokeWidth="1.6" />
+        <Path d="M-6 -5L6 0L-6 5L-3 0Z" fill="#fff2c7"
+          transform={`translate(${arc.arrow.x} ${arc.arrow.y}) rotate(${arc.angle})`} />
+      </G>}
+    </Svg>
+    {motion && arc && size.width > 0 && <Signal key={route?.messageId} arc={arc} size={size} />}
+    {!!room && <View style={[styles.node, anchor(hub)]}>
+      <View style={[styles.disc, { borderColor: "#72e7da" }]}><MessagesSquare size={20} color="#b8eee6" /></View>
+      <Text style={styles.nodeLabel} maxFontSizeMultiplier={1.2} numberOfLines={1}>{room}</Text>
+    </View>}
+    {entries.map(({ botId, name, key, entries: work }, index) => {
+      const active = index === selected;
+      const { color } = points[index];
+      return <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: active }}
+        accessibilityLabel={[`第 ${index + 1} 项`, name, work[0]?.item.label ?? "群成员"].filter(Boolean).join("，")}
+        onPress={() => onSelect?.(index)} style={[styles.node, anchor(points[index])]}>
+        <View style={[styles.disc, { borderColor: color, backgroundColor: active ? "#204444" : "#10292c" }]}>
+          {active && motion && <FocusRing color={color} />}
+          {botId || work[0]?.item.memberName ? <MobileAvatar id={botId} name={name} size={34} /> :
+            <Layers size={19} color={color} />}
+        </View>
+        <Text style={[styles.nodeLabel, { color: active ? "#061619" : color, backgroundColor: active ? color : "#09171a" }]}
+          numberOfLines={1} maxFontSizeMultiplier={1.2}>{name}</Text>
+      </Pressable>;
     })}
-    {action && <View style={styles.action}>{action}</View>}
+    {empty && <View style={styles.empty}>
+      <Radar size={36} color="#72e7da" />
+      <Text style={[styles.mapTitle, { marginRight: 0, textAlign: "center" }]}>{empty}</Text>
+    </View>}
   </View>;
 }
 
-export function MobileStatusBoard({ colors, call, button, offline, onInbox }: BoardProps) {
+function PageButtons({ index, total, label, change }: {
+  index: number; total: number; label: string; change(index: number): void;
+}) {
+  return <View style={styles.row}>
+    <Pressable accessibilityRole="button" accessibilityLabel={`上一${label}`} disabled={!index}
+      style={styles.arrow} onPress={() => change(index - 1)}>
+      <ChevronLeft color={index ? "#ebf7f4" : "#516968"} size={19} />
+    </Pressable>
+    <Text style={styles.counter}>{index + 1} / {total}</Text>
+    <Pressable accessibilityRole="button" accessibilityLabel={`下一${label}`} disabled={index + 1 === total}
+      style={styles.arrow} onPress={() => change(index + 1)}>
+      <ChevronRight color={index + 1 < total ? "#ebf7f4" : "#516968"} size={19} />
+    </Pressable>
+  </View>;
+}
+
+type RoomContext = Pick<BoardProps, "call" | "bots" | "motion" | "onInbox">;
+type Contacts = { members: string[]; routes: CommandRoute[] };
+
+function RoomScene({ room, call, bots, motion, onInbox, originIds, memberAgentIds, filter }: RoomContext & {
+  room: CommandRoom; originIds?: string[]; memberAgentIds?: string[]; filter?: CommandKind;
+}) {
+  const [contacts, setContacts] = useState<Contacts | null>();
+  const pending = useRef<Promise<Contacts> | null>(null);
+  const roomId = room.roomId;
+  useEffect(() => {
+    if (!originIds?.length) return;
+    let current = true;
+    pending.current ??= Promise.all([
+      call("group.members", { roomId }),
+      call("peerExchanges.list", { roomId, originIds }),
+    ]).then(([membership, data]) => {
+      const members = mobileGroupMemberIds(membership.members).filter(id => !memberAgentIds || memberAgentIds.includes(id));
+      return { members, routes: commandRoutes(data.exchanges, originIds, members) };
+    });
+    void pending.current.then(result => { if (current) setContacts(result); }, () => { if (current) setContacts(null); });
+    return () => { current = false; };
+  }, [call, roomId, originIds, memberAgentIds]);
+
+  return <Stations key={filter} room={room} contacts={contacts} loading={!!originIds?.length && contacts === undefined}
+    bots={bots} motion={motion} onInbox={onInbox} />;
+}
+
+function Stations({ room, contacts, loading, bots, motion, onInbox }: Pick<RoomContext, "bots" | "motion" | "onInbox"> & {
+  room: CommandRoom; contacts?: Contacts | null; loading: boolean;
+}) {
+  const [focus, setFocus] = useState(0);
+  const [index, setIndex] = useState(0);
+  const [handoff, setHandoff] = useState(0);
+  const [pinned, setPinned] = useState<CommandRoute>();
+  const routes = contacts?.routes ?? [];
+  const people = useMemo(() => new Map(bots.map(bot => [bot.id, bot])), [bots]);
+  const stations = routeStations(stationsFor({ ...room, room: { memberAgentIds: contacts?.members } }, people), pinned);
+  const current = stations[focus] ? focus : 0;
+  const selected = stations[current];
+  const entry = selected?.entries[index];
+  const first = current - current % pageSize;
+  const item = entry?.item;
+  const pick = (next: number) => { setFocus(next); setIndex(0); };
+  const endpoints = ({ from, to }: CommandRoute) => [from, to].map(id => stations.findIndex(node => node.botId === id));
+  const locate = (next: number) => {
+    setHandoff(next);
+    const route = routes[next];
+    const [from, to] = endpoints(route);
+    if (from < 0 || to < 0) return;
+    if (Math.floor(from / pageSize) !== Math.floor(to / pageSize)) {
+      setPinned(route);
+      if (current === from || current === to) setFocus(current === from ? 0 : 1);
+      else pick(0);
+    } else if (from < first || from >= first + pageSize) pick(from);
+  };
+  const targets = routes[handoff] ? endpoints(routes[handoff]) : [];
+  const canLocate = targets.every(i => i >= 0) && targets.some(i => i < first || i >= first + pageSize);
+  return <>
+    <WorkMap room={room.roomId ? room.title : undefined} entries={stations.slice(first, first + pageSize)}
+      selected={current - first} onSelect={i => pick(first + i)} motion={motion} route={routes[handoff]} />
+    {stations.length > pageSize && <View style={styles.bar}>
+      <Text style={styles.mapTitle}>节点</Text>
+      <PageButtons index={first / pageSize} total={Math.ceil(stations.length / pageSize)} label="页" change={page => pick(page * pageSize)} />
+    </View>}
+    {selected && <View style={styles.detail}>
+      <View style={styles.bar}>
+        <Text style={[styles.mapTitle, entry && { color: kinds[entry.kind].color }]}>{item?.label ?? "群成员"}</Text>
+        {selected.entries.length > 1 && <PageButtons index={index} total={selected.entries.length} label="项" change={setIndex} />}
+      </View>
+      <Text style={styles.context}>{[...new Set([item ? item.memberName : selected.name, room.title].filter(Boolean))].join(" · ")}</Text>
+      {item && "title" in item && !!item.title && <Text style={styles.subject}>{item.title}</Text>}
+      {item && "kind" in item && (item.kind === "approval" || item.kind === "question") &&
+        <Pressable style={styles.inbox} accessibilityRole="button" onPress={onInbox}>
+          <Inbox color="#ffd073" size={16} />
+          <Text style={{ color: "#ffd073" }}>前往收件箱</Text>
+        </Pressable>}
+    </View>}
+    {contacts === null && <Text style={styles.notice}>群内交接记录暂不可用，可手动刷新后重试。</Text>}
+    {loading && <Text style={styles.notice}>正在读取群内交接…</Text>}
+    {contacts && !routes.length && <Text style={styles.notice}>近期工作暂无可显示的交接记录。</Text>}
+    {!!routes.length && <Handoffs routes={routes} people={people} index={handoff} locate={locate} canLocate={canLocate} />}
+  </>;
+}
+
+function Handoffs({ routes, people, index, locate, canLocate }: {
+  routes: CommandRoute[]; people: ReadonlyMap<string, { name: string }>; index: number; locate(index: number): void; canLocate: boolean;
+}) {
+  const route = routes[index];
+  const actor = (id: string) => {
+    const name = people.get(id)?.name.replace(/ · KTeam .+$/, "") || "成员";
+    return <View style={styles.actor}>
+      <MobileAvatar id={id} name={name} size={32} />
+      <Text style={styles.actorName}>{name}</Text>
+    </View>;
+  };
+  const color = "#f4d99b";
+  return <View style={styles.handoffs}>
+    <View style={styles.bar}>
+      <Text style={styles.mapTitle}>交接记录</Text>
+      {routes.length > 1 && <PageButtons index={index} total={routes.length} label="条交接" change={locate} />}
+    </View>
+    <Pressable style={styles.row} accessibilityRole={canLocate ? "button" : "text"}
+      disabled={!canLocate} onPress={() => locate(index)}>
+      {actor(route.from)}
+      <View style={{ alignItems: "center" }}>
+        <Text style={{ color }}>{route.kind === "request" ? "派发" : "回传"}</Text>
+        <MoveRight size={26} color={color} />
+        {canLocate && <Text style={{ color: "#72e7da", fontSize: 12 }}>定位到地图</Text>}
+      </View>
+      {actor(route.to)}
+    </Pressable>
+  </View>;
+}
+
+function CommandMap({ snapshot, motion, onInbox, onOpenRoom, call, bots, directory, offline }: Omit<BoardProps, "button" | "colors"> & {
+  snapshot: StatusBoardSnapshot;
+}) {
+  const [filter, setFilter] = useState<CommandKind>();
+  const [roomKey, setRoomKey] = useState<string>();
+  const rooms = useMemo(() => {
+    const result = commandRooms(snapshot, filter);
+    if (!filter && !offline) {
+      const included = new Set(result.map(room => room.roomId));
+      for (const { roomId, originIds } of snapshot.origins ?? []) {
+        if (!originIds.length || included.has(roomId)) continue;
+        const group = directory.find(row => row.kind === "group" && row.roomId === roomId);
+        if (!group) continue;
+        included.add(roomId);
+        result.push({ key: "room:" + roomId, roomId, title: group.title || "群聊", entries: [] });
+      }
+    }
+    return result;
+  }, [snapshot, filter, offline, directory]);
+  const roomIndex = Math.max(0, rooms.findIndex(room => room.key === roomKey));
+  const room = rooms[roomIndex];
+  const visible = directory.find(row => row.kind !== "peer" && row.roomId && row.roomId === room?.roomId);
+  const group = visible?.kind === "group" ? visible : undefined;
+  const originIds = !offline && group ? snapshot.origins?.find(origin => origin.roomId === group.roomId)?.originIds : undefined;
+  return <View style={styles.board}>
+    <View style={styles.filters}>
+      {([undefined, "inProgress", "blocked", "needsYou"] as const).map(kind => {
+        const active = filter === kind;
+        const color = kind ? kinds[kind].color : "#d3e9e4";
+        const count = kind ? snapshot.numbers[kind] :
+          snapshot.numbers.inProgress + snapshot.numbers.blocked + snapshot.numbers.needsYou;
+        return <Pressable key={kind ?? "all"} accessibilityRole="button" accessibilityState={{ selected: active }}
+          onPress={() => { setFilter(kind); setRoomKey(undefined); }}
+          style={[styles.filter, active && { backgroundColor: "#163135", borderColor: color }]}>
+          <Text style={[styles.number, { color }]}>{count}</Text>
+          <Text style={{ fontSize: 13, color }}>{kind ? kinds[kind].label : "全部"}</Text>
+        </Pressable>;
+      })}
+    </View>
+    {room && <View style={styles.bar}>
+      {visible ? <Pressable style={[styles.row, { flex: 1, minHeight: 44, gap: 6 }]}
+        accessibilityRole="button" accessibilityLabel={`打开会话，${visible.title}`} onPress={() => onOpenRoom(visible.roomId)}>
+        <Text numberOfLines={1} style={[styles.mapTitle, { marginRight: 0 }]}>{visible.title}</Text>
+        <ArrowUpRight size={16} color="#bcebe4" />
+      </Pressable> : <Text numberOfLines={1} style={styles.mapTitle}>{room.title}</Text>}
+      {rooms.length > 1 && <PageButtons index={roomIndex} total={rooms.length} label="组"
+        change={next => setRoomKey(rooms[next].key)} />}
+    </View>}
+    {room ? <RoomScene
+      key={JSON.stringify([room.key, group?.revision, group?.memberAgentIds, originIds])} filter={filter}
+      room={room} memberAgentIds={group?.memberAgentIds} originIds={originIds} call={call} bots={bots} motion={motion} onInbox={onInbox} /> :
+      <WorkMap entries={[]}
+        empty={filter ? `暂无${kinds[filter].label}事项` : "本次快照暂无工作记录"} />}
+  </View>;
+}
+
+export function MobileStatusBoard({ colors, call, button, offline, motion, onInbox, onOpenRoom, directory, bots }: BoardProps) {
   const [snapshot, setSnapshot] = useState<StatusBoardSnapshot>();
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -46,7 +365,7 @@ export function MobileStatusBoard({ colors, call, button, offline, onInbox }: Bo
     void call("statusBoard.view").then(view => {
       if (active && "ranAt" in view) setSnapshot(view);
     }).catch(() => {
-      if (active) setError("读取状态板失败");
+      if (active) setError("读取指挥室失败");
     }).finally(() => {
       if (active) setLoading(false);
     });
@@ -60,9 +379,10 @@ export function MobileStatusBoard({ colors, call, button, offline, onInbox }: Bo
     setError("");
     try {
       const view = await call("statusBoard.refresh");
-      if ("ranAt" in view) setSnapshot(view);
+      if (!("ranAt" in view)) throw new Error("missing_snapshot");
+      setSnapshot(view);
     } catch {
-      setError("刷新状态板失败");
+      setError("刷新指挥室失败");
     } finally {
       refreshPending.current = false;
       setRefreshing(false);
@@ -70,49 +390,62 @@ export function MobileStatusBoard({ colors, call, button, offline, onInbox }: Bo
   };
 
   return <ScrollView contentContainerStyle={styles.page}>
-    <View style={styles.action}>
+    <View style={styles.toolbar}>
+      <View style={{ flex: 1 }}>
+        {snapshot && <>
+          <Text style={{ color: colors.text }}>工作中成员 {snapshot.numbers.workingMembers} · 团队 {snapshot.numbers.teams ?? "—"}</Text>
+          <Text style={{ color: colors.muted, fontSize: 12 }}>上次刷新 {new Date(snapshot.ranAt).toLocaleString("zh-CN")}</Text>
+        </>}
+      </View>
       {button(refreshing ? "正在刷新…" : "手动刷新", () => void refresh(),
-        <RefreshCw size={16} color={colors.green}/>, offline || loading || refreshing)}
+        <RefreshCw size={16} color={colors.green} />, offline || loading || refreshing)}
     </View>
-    {loading && <Text style={{ color: colors.muted }}>正在读取上次结果…</Text>}
     {offline && <Text style={{ color: colors.muted }}>离线，连接电脑后可刷新。</Text>}
     {!!error && <Text accessibilityRole="alert" style={{ color: colors.text }}>
       {error}{snapshot ? "，仍显示上次保存的结果。" : "。"}
     </Text>}
-    {!loading && !snapshot && !error && <Text style={{ color: colors.muted }}>
-      {refreshing ? "正在生成快照…" : "点击「手动刷新」生成第一份快照。"}
-    </Text>}
-    {snapshot && <>
-      <Text style={{ color: colors.muted }}>上次刷新 {new Date(snapshot.ranAt).toLocaleString("zh-CN")}</Text>
+    {snapshot ? <>
       {!snapshot.run.ok && <Text accessibilityRole="alert" style={{ color: colors.text }}>
         刷新未完成，{snapshot.run.failures.map(failure => failure.source === "teams" ? "团队" : "成员").join("、")}读取失败。以下为本次可用结果。
       </Text>}
-      <BoardList title="等你批准" items={snapshot.blocks.needsYou} colors={colors}
-        action={snapshot.blocks.needsYou.some(item => item.kind === "approval" || item.kind === "question")
-          && button("前往收件箱", onInbox)}/>
-      <BoardList title="进行中" items={snapshot.blocks.inProgress} colors={colors}/>
-      <BoardList title="受阻" items={snapshot.blocks.blocked} colors={colors}/>
-      <View style={[styles.card, { backgroundColor: colors.panel, borderColor: colors.line }]}>
-        <Text accessibilityRole="header" style={[styles.heading, { color: colors.text }]}>关键数字</Text>
-        {([
-          ["进行中", snapshot.numbers.inProgress], ["受阻", snapshot.numbers.blocked],
-          ["等你批准", snapshot.numbers.needsYou], ["正在工作的成员", snapshot.numbers.workingMembers],
-          ["团队", snapshot.numbers.teams ?? "—"],
-        ] as const).map(([label, value]) => <View key={label} style={styles.numberRow}>
-          <Text style={{ color: colors.muted }}>{label}</Text>
-          <Text style={{ color: colors.text }}>{value}</Text>
-        </View>)}
-      </View>
-      {snapshot.limited && <Text style={{ color: colors.muted }}>工作记录读取有上限，每组最多展示 50 条。</Text>}
-    </>}
+      {snapshot.limited && <Text style={{ color: colors.muted }}>工作记录读取有上限，每类最多展示 50 条。</Text>}
+      <CommandMap key={snapshot.ranAt} snapshot={snapshot} motion={motion} onInbox={onInbox}
+        directory={directory} bots={bots} call={call} offline={offline} onOpenRoom={onOpenRoom} />
+    </> : <View style={styles.board}>
+      <WorkMap entries={[]}
+        empty={loading ? "正在读取上次结果…" : refreshing ? "正在生成快照…" : "点击「手动刷新」生成团队快照"} />
+    </View>}
   </ScrollView>;
 }
 
 const styles = StyleSheet.create({
-  page: { padding: 20, paddingBottom: 36, gap: 12 },
-  card: { padding: 16, borderWidth: StyleSheet.hairlineWidth, borderRadius: 18, gap: 8 },
-  heading: { fontSize: 17, fontWeight: "600" },
-  item: { gap: 4, paddingVertical: 4 },
-  action: { alignSelf: "flex-start" },
-  numberRow: { flexDirection: "row", justifyContent: "space-between", gap: 12 },
+  page: { padding: 14, paddingBottom: 36, gap: 12, maxWidth: 560, alignSelf: "center", width: "100%" },
+  toolbar: { flexDirection: "row", alignItems: "center", gap: 8 },
+  board: { borderRadius: 22, overflow: "hidden", backgroundColor: "#081317" },
+  filters: { padding: 10, gap: 4, flexDirection: "row" },
+  filter: { flex: 1, paddingVertical: 8, gap: 3, alignItems: "center", borderRadius: 14, borderWidth: 1, borderColor: "transparent" },
+  number: { fontSize: 21, fontWeight: "700", fontVariant: ["tabular-nums"] },
+  bar: { flexDirection: "row", alignItems: "center", minHeight: 44, paddingLeft: 16, paddingRight: 6, gap: 6 },
+  mapTitle: { color: "#ebf7f4", fontWeight: "600", fontSize: 16, flexShrink: 1, marginRight: "auto" },
+  row: { flexDirection: "row", alignItems: "center" },
+  arrow: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
+  counter: { fontSize: 13, color: "#abccc8", fontVariant: ["tabular-nums"] },
+  signal: { position: "absolute", width: 8, height: 8, left: -4, top: -4, borderRadius: 4,
+    backgroundColor: "#fff8d9", borderWidth: 1, borderColor: "#f4d99b", shadowColor: "#ffd88b", shadowOpacity: 1, shadowRadius: 7 },
+  map: { width: "100%", aspectRatio: 320 / 260, minHeight: 256 },
+  empty: { ...StyleSheet.absoluteFill, alignItems: "center", justifyContent: "center", gap: 14, padding: 16 },
+  node: { position: "absolute", width: 80, marginLeft: -40, marginTop: -20, gap: 3, alignItems: "center" },
+  disc: { width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center",
+    backgroundColor: "#0f2426", borderWidth: 1.5 },
+  nodeLabel: { paddingHorizontal: 5, paddingVertical: 2, fontSize: 12, borderRadius: 5, overflow: "hidden",
+    backgroundColor: "#0f2426", color: "#bcebe4", maxWidth: "100%" },
+  handoffs: { paddingBottom: 16 },
+  actor: { flex: 1, paddingHorizontal: 12, alignItems: "center", gap: 6 },
+  actorName: { color: "#daf2ed", textAlign: "center", fontSize: 13 },
+  notice: { color: "#abccc8", padding: 16 },
+  detail: { backgroundColor: "#112125", paddingBottom: 14 },
+  context: { color: "#b6d1cc", paddingHorizontal: 16, fontSize: 13 },
+  subject: { color: "#f1fbf9", paddingHorizontal: 16, marginTop: 10, fontSize: 15, lineHeight: 23 },
+  inbox: { flexDirection: "row", alignSelf: "flex-start", alignItems: "center", minHeight: 44,
+    marginTop: 10, marginLeft: 16, paddingHorizontal: 14, borderRadius: 14, gap: 6, backgroundColor: "#362f20" },
 });

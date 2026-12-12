@@ -10,7 +10,7 @@ import {createPortal} from 'react-dom';
 import React,{memo,useEffect,useId,useRef,useState} from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import {FileText,Info,MessageCircle,Users,Plus,Paperclip,Settings,Send,Pause,Play,ChevronDown,X,Check,RefreshCw,Search,Inbox,ArrowUp,MoreHorizontal,Pin,Pencil,Trash2,Mail,Reply,Copy,Volume2,Code,RotateCcw,Smile,Quote,LayoutGrid,ListTree} from 'lucide-react';
+import {FileText,Info,MessageCircle,Users,Plus,Paperclip,Settings,Send,Pause,Play,ChevronDown,X,Check,RefreshCw,Search,Inbox,ArrowUp,MoreHorizontal,Pin,Pencil,Trash2,Mail,Reply,Copy,Volume2,Code,RotateCcw,Smile,Quote,Radar,ListTree} from 'lucide-react';
 import type {Bot,Room,Message} from './api';
 import {api,explain} from './api';
 import {Markdown} from './Markdown';
@@ -45,7 +45,7 @@ export function Sidebar({rooms,bots,selected,onSelect,onCreate,onSettings,onInbo
  return <aside className="sidebar">
  <div className="sidebar-top drag">
   <div className="sidebar-top-actions">
-   <button type="button" className="icon-button" aria-label="团队状态板" title="团队状态板" onClick={onStatusBoard}><LayoutGrid size={18}/></button>
+   <button type="button" className="icon-button" aria-label="团队指挥室" title="团队指挥室" onClick={onStatusBoard}><Radar size={18}/></button>
    <button type="button" className="icon-button inbox-icon" aria-label="收件箱" title={inboxCount?'收件箱 · '+inboxCount+' 条未读待办':'收件箱'} onClick={onInbox}><Inbox size={18}/>{inboxCount>0&&<b>{inboxCount>99?'99+':inboxCount}</b>}</button>
    <button type="button" className="icon-button" aria-label="搜索会话" aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K" title={'搜索会话 · '+searchShortcut} onClick={onJump}><Search size={18}/></button>
    <button type="button" className="icon-button" aria-label="新建会话" title="新建会话" onClick={onCreate}><Plus size={21}/></button>

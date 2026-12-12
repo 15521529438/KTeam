@@ -1,4 +1,4 @@
-type HandoffLine = { from: string; to: string; messageId: string; kind: "request" | "result"; text: string };
+type HandoffLine = { at?: string; from: string; to: string; messageId: string; kind: "request" | "result"; text: string };
 
 export interface PeerExchange {
   handoffs?: HandoffLine[];
