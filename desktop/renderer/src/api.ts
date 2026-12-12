@@ -1,3 +1,4 @@
+import type {PointAskSettings,PointShortcut} from '../../point-shortcut';
 import type {CodexModelView} from '../../../src/service/codex-model-settings';
 import type {TeamRolesState} from '../../../src/service/team-roles';
 import type {GitHubCommand, GitHubReadResult, GitHubView, GitHubWriteReceipt} from '../../../src/service/github/contract';
@@ -17,6 +18,9 @@ import type {InlineConversationCard} from '../../../src/protocol/inline-card';
 import type {AssistantDailyCard,DailyAttentionAction,DailyAttentionState,DailyReplyAction,DailyReplyReceipt,DailyAddressAction,DailyQuickReply} from '../../../src/protocol/assistant-daily-card';
 export interface Message {introductionSuggestions?:string[];inlineCard?:InlineConversationCard;assistantDailyCard?:AssistantDailyCard;messageId:string;roomId?:string;sender:{kind:string;logicalAgentId?:string};text?:string;roomSequence:number;createdAt?:string;workRef?:string;workRecordAvailable?:boolean;sourceRef?:any;replyToMessageId?:string;artifactReplyMessageId?:string}
 export interface KTeamAPI {
+ pointAskSettings():Promise<PointAskSettings>;
+ savePointAskSettings(input:{shortcut:PointShortcut;expectedRevision:number}):Promise<PointAskSettings>;
+ onPointAskSettingsChanged?:(listener:()=>void)=>()=>void;
  macPersonalSettings():Promise<MacPersonalView>;controlMacPersonal(input:unknown):Promise<MacPersonalView>;
  sharedGroupSettings():Promise<any>;changeSharedGroupSettings(input:unknown):Promise<any>;sharedGroupClient(input:unknown):Promise<any>;
  mobileSettings():Promise<any>;changeMobileSettings(input:any):Promise<any>;

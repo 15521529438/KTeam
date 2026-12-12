@@ -26,7 +26,8 @@ Checking a date in a calendar or a number in a table? Press <kbd>⇧ Shift</kbd>
 
 - **Click** to quote text, a button label or a cell value. In supported chats, click any line in a bubble to quote the whole message. **Drag** to attach a screenshot of a region. Press Space to ask without a selection or Esc to exit.
 - When a spreadsheet, slide or WeChat bubble exposes no readable text, the cursor shows “本机识别”. Only after you click, KTeam reads a small area of that window on your Mac. The image is never saved or uploaded. Review or edit the recognized text before sending it as a quote.
-- In the macOS menu bar, open **KTeam → 随处问快捷键** to switch to <kbd>⌥ Option</kbd> + <kbd>Space</kbd> or disable the global shortcut. Quoting text requires Accessibility access. On-device recognition and region capture also require Screen Recording permission.
+- Questions go to your existing **小K** assistant conversation by default, even after you close and reopen the panel. Click **K** in the panel to choose another member.
+- Open **设置 → 通用设置 → 随处问快捷键** in Settings or **KTeam → 随处问快捷键** in the macOS menu bar to switch to <kbd>⌥ Option</kbd> + <kbd>Space</kbd> or disable the global shortcut. Quoting text requires Accessibility access. On-device recognition and region capture also require Screen Recording permission.
 
 ### Voice and member settings
 

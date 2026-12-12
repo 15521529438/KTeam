@@ -12,6 +12,7 @@ import {AuthorizationSettings} from './authorization-settings';
 import {VoiceSettings} from './voice-settings';
 import {EnterpriseConnectorSettings} from './enterprise-connectors';
 import {NotificationSettings} from './notification-settings';
+import {PointAskSettings} from './point-ask-settings';
 import {settingsAutosave} from './autosave-api';
 import React,{useEffect,useRef,useState} from 'react';
 import {ArrowLeft,ArrowRight,Check,ChevronDown,Cpu,FolderOpen,Info,Link,LoaderCircle,Palette,RefreshCw,Search,Server,Settings,Shield,SlidersHorizontal,Smartphone,Users} from 'lucide-react';
@@ -102,7 +103,9 @@ function PreferencesPanel({kind,preferences,onSaved}:{kind:'general'|'appearance
  async function save(patch:Partial<AppPreferences>){if(!base)return;setBusy(true);setError('');try{const result=await settingsAutosave.preferences(patch);resource.setData(result);onSaved(result.preferences);}catch(e){setError(explain(e));setDraft(base);}finally{setBusy(false);}}
  if(resource.loading)return <Loading/>;if(resource.error)return <Failure error={resource.error} retry={resource.reload}/>;if(!draft)return null;
  return <><Section title={kind==='general'?'通用设置':'外观设置'} description={kind==='general'?'让日常交流更顺手。':'沿用当前配色与字体。'}>
- {kind==='general'?<label className="settings-field"><span>发送消息<small>输入法选词时不会发送消息。</small></span><select aria-label="发送快捷键" disabled={busy} value={draft.sendShortcut} onChange={e=>change({sendShortcut:e.target.value as AppPreferences['sendShortcut']})}><option value="enter">Enter 发送，Shift Enter 换行</option><option value="modifier-enter">⌘ / Ctrl + Enter 发送，Enter 换行</option></select></label>:<>
+ {kind==='general'?<>
+ <label className="settings-field"><span>发送消息<small>输入法选词时不会发送消息。</small></span><select aria-label="发送快捷键" disabled={busy} value={draft.sendShortcut} onChange={e=>change({sendShortcut:e.target.value as AppPreferences['sendShortcut']})}><option value="enter">Enter 发送，Shift Enter 换行</option><option value="modifier-enter">⌘ / Ctrl + Enter 发送，Enter 换行</option></select></label>
+ <PointAskSettings/></>:<>
  <label className="settings-field"><span>主题</span><select aria-label="界面主题" disabled={busy} value={draft.theme} onChange={e=>change({theme:e.target.value as AppPreferences['theme']})}><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
  <label className="settings-field"><span>消息字号</span><select aria-label="消息字号" disabled={busy} value={draft.fontSize} onChange={e=>change({fontSize:Number(e.target.value) as AppPreferences['fontSize']})}><option value="13">小 · 13</option><option value="14">标准 · 14</option><option value="16">大 · 16</option></select></label>
  <label className="settings-field"><span>会话密度</span><select aria-label="会话密度" disabled={busy} value={draft.density} onChange={e=>change({density:e.target.value as AppPreferences['density']})}><option value="comfortable">舒适</option><option value="compact">紧凑</option></select></label><div className="appearance-preview" style={{fontSize:draft.fontSize}}><span className="preview-avatar">K</span><div><strong>小K</strong><p>把想做的事告诉我，我们一起推进。</p></div></div></>}
