@@ -1,5 +1,6 @@
+import { TouchButton } from "./touch";
 import {useEffect,useMemo,useRef,useState} from "react";
-import {FlatList,Pressable,StyleSheet,Text,View} from "react-native";
+import {FlatList,StyleSheet,Text,View} from "react-native";
 import type {ArtifactReviewView,ReviewLine} from "../../src/protocol/artifact-review";
 
 type Colors = { text:string; muted:string; green:string; line:string };
@@ -58,10 +59,10 @@ export function ArtifactDiff({view,colors,position,onPosition}:{
         {view.baselineSha256?"基线 "+view.baselineSha256.slice(0,12)+" · 新增 "+added+" 行 · 删除 "+removed+" 行":"首次审阅 · "+view.lines.length+" 行"}
       </Text>
     </View>}
-    renderItem={({item})=>"folded" in item ? <Pressable accessibilityRole="button"
+    renderItem={({item})=>"folded" in item ? <TouchButton accessibilityRole="button"
       onPress={()=>setExpanded(old=>new Set([...old,item.key]))} style={styles.folded}>
       <Text style={{color:colors.green}}>展开 {item.folded.length} 行{view.baselineSha256?"未改内容":""}</Text>
-    </Pressable> : <View style={[styles.line,{borderColor:colors.line}]}>
+    </TouchButton> : <View style={[styles.line,{borderColor:colors.line}]}>
       <Text style={[styles.number,{color:colors.muted}]}>
         {item.line.kind==="added"?"+":item.line.kind==="removed"?"−":""} {item.line.after??item.line.before}
       </Text>

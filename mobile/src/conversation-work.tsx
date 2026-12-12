@@ -1,6 +1,7 @@
+import { TouchButton } from "./touch";
 import {messageDisplayText} from '../../src/protocol/message-attachments';
 import {useEffect,useState} from 'react';
-import {ActivityIndicator,Pressable,ScrollView,Text,TextInput,View} from 'react-native';
+import {ActivityIndicator,ScrollView,Text,TextInput,View} from 'react-native';
 import {ChevronDown,ChevronRight} from 'lucide-react-native';
 import {activeWorkLabels,conversationWork} from '../../src/protocol/conversation-work';
 import type {MessageReference} from '../../src/protocol/message-reference';
@@ -56,32 +57,32 @@ export function MobileReferencePicker({room,rooms,call,button,colors,onInsert}:{
  }
  return <ScrollView contentContainerStyle={{padding:16,gap:12}} keyboardShouldPersistTaps="handled">
   <Text style={{color:colors.muted}}>来源会话</Text>
-  <Pressable accessibilityRole="button" accessibilityLabel={`来源会话，${selected?.title ?? "选择会话"}`}
+  <TouchButton accessibilityRole="button" accessibilityLabel={`来源会话，${selected?.title ?? "选择会话"}`}
    accessibilityState={{expanded:selecting}} disabled={busy} onPress={()=>setSelecting(value=>!value)}
    style={{minHeight:48,paddingHorizontal:14,borderRadius:12,backgroundColor:colors.panel,
     flexDirection:'row',alignItems:'center',justifyContent:'space-between',gap:12}}>
    <Text numberOfLines={1} style={{color:colors.text,flex:1}}>{selected?.title ?? "选择会话"}</Text>
    <ChevronDown size={18} color={colors.muted}/>
-  </Pressable>
+  </TouchButton>
   {selecting&&<View style={{paddingHorizontal:12,borderRadius:12,backgroundColor:colors.panel}}>
    {!options.length&&<Text style={{color:colors.muted,paddingVertical:12}}>暂无可引用的会话</Text>}
-   {options.map(value=><Pressable accessibilityRole="button" accessibilityState={{selected:source===value.roomId}}
+   {options.map(value=><TouchButton accessibilityRole="button" accessibilityState={{selected:source===value.roomId}}
     key={value.roomId} onPress={()=>{
      setSelecting(false);
      if(source!==value.roomId){setSource(value.roomId);setMessages([]);setPreview(undefined);setError('');}
     }} style={{minHeight:44,justifyContent:'center',paddingVertical:6}}>
     <Text style={{color:source===value.roomId?colors.green:colors.text}}>{value.title}</Text>
-   </Pressable>)}
+   </TouchButton>)}
   </View>}
   {!!error&&<Text accessibilityRole="alert" style={{color:colors.text}}>{error}</Text>}
   {!selecting&&!!source&&!preview&&(loading
    ? <ActivityIndicator size="small" color={colors.green}/>
-   : messages.length ? messages.map(value=><Pressable accessibilityRole="button" key={value.messageId} disabled={busy}
+   : messages.length ? messages.map(value=><TouchButton accessibilityRole="button" key={value.messageId} disabled={busy}
     onPress={()=>void open(value.messageId)}
     style={{minHeight:48,padding:12,borderRadius:12,backgroundColor:colors.panel,flexDirection:'row',alignItems:'center',gap:10}}>
     <Text numberOfLines={3} style={{color:colors.text,flex:1}}>{value.text}</Text>
     <ChevronRight size={16} color={colors.muted}/>
-   </Pressable>) : !error&&<Text style={{color:colors.muted}}>这段会话暂无可引用的消息</Text>)}
+   </TouchButton>) : !error&&<Text style={{color:colors.muted}}>这段会话暂无可引用的消息</Text>)}
   {!selecting&&preview&&<>
    <Text style={{color:colors.muted}}>将随消息发到「{room.title}」</Text>
    <Text selectable style={{color:colors.text}}>{preview.text}</Text>

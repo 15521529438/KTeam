@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
-import {botFamily,botAvatarSource,botAngle,workingBotAngle,BOT_FAMILIES,BOT_ANGLES} from '../src/bot-appearance.js';
+import {botFamily,botAvatarSource,botAngle,portraitAngle,workingBotAngle,BOT_FAMILIES,BOT_ANGLES} from '../src/bot-appearance.js';
 
 test('master identity and named roles use the supplied hairstyle families',()=>{
  assert.equal(botFamily({name:'小白',isAssistant:true}),'k');
@@ -32,3 +32,13 @@ test('supplied viewpoints vary by identity, survive rename/order, and genuine wo
  const turns=Array.from({length:9},(_,step)=>workingBotAngle('left34',step));assert.ok(turns.includes('front'));assert.ok(turns.includes('down'));assert.ok(!turns.includes('right'));
 });
 test('assistant stays facing the user while idle and working',()=>{for(const id of ['one','two','three','four'])assert.equal(botAngle({name:'小K',id,isAssistant:true}),'front');for(let step=0;step<32;step++)assert.ok(['front','left34','right34'].includes(workingBotAngle('front',step,true)));});
+
+test('chat portraits show both eyes and preserve direction across Bot identities',()=>{
+ for(const name of ['小K','设计师','产品经理','开发','数据','测试']){
+  for(let i=0;i<30;i++){
+   const identity={name,id:String(i)},raw=botAngle(identity),portrait=portraitAngle(identity);
+   assert.equal(portrait,raw==='left'||raw==='right'?raw+'34':raw);
+   for(let step=0;step<8;step++)assert.ok(!['left','right'].includes(workingBotAngle(portrait,step)));
+  }
+ }
+});

@@ -33,6 +33,11 @@ export function botAngle(identity:BotAppearanceIdentity):BotAngle{
  // Stable per-Bot variation; unaffected by sidebar ordering, display rename or job progress.
  const choices:BotAngle[]=[familyAngles[family],'front','left34','right34','left','right','up'];return choices[hash%choices.length]!;
 }
+/** Preserve which way a Bot faces, but keep its eyes legible at chat sizes. */
+export function portraitAngle(identity:BotAppearanceIdentity):BotAngle{
+ const angle=botAngle(identity);
+ return angle==='left'?'left34':angle==='right'?'right34':angle;
+}
 export function workingBotAngle(base:BotAngle,step:number,faceForward=false):BotAngle{
  if(faceForward){const angles:BotAngle[]=['front','left34','front','right34'];return angles[((step%angles.length)+angles.length)%angles.length]!;}
  const sweep:BotAngle[]=base==='front'?['front','left34','front','down','front','right34','front','up']:base==='left'||base==='left34'?['left34','front','down','front','left34',base]:base==='right'||base==='right34'?['right34','front','down','front','right34',base]:[base,'front','left34','front','down','front','right34','front'];

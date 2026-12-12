@@ -62,7 +62,7 @@ test('command room shows partial and saved results without navigating to a missi
  const output=await build({
   entryPoints:['desktop/renderer/src/status-board.tsx'],
   bundle:true,platform:'node',format:'esm',write:false,packages:'external',
-  jsx:'automatic',loader:{'.css':'empty'},define:{window:'{"kteam":{}}'},
+  jsx:'automatic',loader:{'.css':'empty','.svg':'text'},define:{window:'{"kteam":{}}'},
  });
  const temporary=privateTempDir(join(process.cwd(),'node_modules/.kteam-status-render-'));
  try {

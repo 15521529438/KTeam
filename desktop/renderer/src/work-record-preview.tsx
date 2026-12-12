@@ -3,7 +3,7 @@ import {dispatchEvidenceText} from '../../../src/protocol/work-dispatch-evidence
 import {FileText} from 'lucide-react';
 import {showGeneratedFile} from './artifact-viewer';
 import {Markdown,type MessageFile} from './Markdown';
-import {useEffect,useId,useState,type ComponentProps} from 'react';
+import {memo,useEffect,useId,useState,type ComponentProps} from 'react';
 import {activityRecords,activityStateLabels,messageRecordEvents,messageRecordEventLabel,messageRecordEventStatus} from '../../../src/protocol/activity-records';
 import {api,explain,type Bot} from './api';
 import {MessageRow} from './components';
@@ -113,7 +113,7 @@ function MessageRecordEvents({roomId,record,revision}:{roomId:string;record:any;
  </>;
 }
 
-export function ConversationMessage({job,onReading,attachedFiles,...row}:ComponentProps<typeof MessageRow>&{job?:any;attachedFiles?:MessageFile[];onReading?:(id:string,open:boolean)=>void}){
+export const ConversationMessage=memo(function ConversationMessage({job,onReading,attachedFiles,...row}:ComponentProps<typeof MessageRow>&{job?:any;attachedFiles?:MessageFile[];onReading?:(id:string,open:boolean)=>void}){
  const roomId=row.message.roomId!,messageId=row.message.messageId;
  const groupPlan=row.message.sender.kind==='user'&&job?.groupPlanAvailable;
  const [open,setOpen]=useState(false),panelId=useId();
@@ -156,6 +156,6 @@ export function ConversationMessage({job,onReading,attachedFiles,...row}:Compone
    </>}
   </section>}
  </>;
-}
+});
 export function WorkDraft({roomId,job}:{roomId:string;job:any}){const[open,setOpen]=useState(false),read=useRecord({roomId,jobId:job.id,part:'draft'},open,job.viewRevision);return <details className="draft-result" onToggle={event=>setOpen(event.currentTarget.open)}><summary>未交付草稿</summary><ReadState read={read}/>{read.data&&<><pre>{read.data.job?.answerDraft??'原工作没有已保存的草稿正文。'}</pre>{read.data.previewTruncated&&<small>只显示已保存草稿的有限预览。</small>}</>}</details>;}
 export function SharedHistory({roomId,revision}:{roomId:string;revision:number}){const[open,setOpen]=useState(false),[data,setData]=useState<any[]>(),[error,setError]=useState(''),[attempt,setAttempt]=useState(0);useEffect(()=>{if(!open)return;let live=true;setError('');void api.conversationData(roomId).then(value=>{if(live)setData(value.history??[]);}).catch(error=>{if(live)setError(explain(error));});return()=>{live=false;};},[roomId,revision,open,attempt]);return <details className="workspace-section" onToggle={event=>setOpen(event.currentTarget.open)}><summary>历史版本 · 最近 30 次</summary>{error?<p className="flow-error" role="alert">{error}<button className="text-button" onClick={()=>setAttempt(value=>value+1)}>重新读取</button></p>:!data?<p className="muted">正在读取历史版本…</p>:data.length?data.map(entry=><details className="history-version" key={entry.revision}><summary>v{entry.revision} · {new Date(entry.updatedAt).toLocaleString()}</summary><Markdown text={entry.text||'（空）'}/></details>):<p className="muted">尚无已保存的历史版本。</p>}</details>;}

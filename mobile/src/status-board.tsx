@@ -1,3 +1,4 @@
+import { TouchButton } from "./touch";
 import React, { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { ArrowUpRight, ChevronLeft, ChevronRight, Inbox, Layers, MessagesSquare, MoveRight, Pause, Play, Radar, RefreshCw } from "lucide-react-native";
@@ -214,15 +215,15 @@ function PageButtons({ index, total, label, change }: {
   index: number; total: number; label: string; change(index: number): void;
 }) {
   return <View style={styles.row}>
-    <Pressable accessibilityRole="button" accessibilityLabel={`上一${label}`} disabled={!index}
+    <TouchButton accessibilityRole="button" accessibilityLabel={`上一${label}`} disabled={!index}
       style={styles.arrow} onPress={() => change(index - 1)}>
       <ChevronLeft color={index ? "#ebf7f4" : "#516968"} size={19} />
-    </Pressable>
+    </TouchButton>
     <Text style={styles.counter}>{index + 1} / {total}</Text>
-    <Pressable accessibilityRole="button" accessibilityLabel={`下一${label}`} disabled={index + 1 === total}
+    <TouchButton accessibilityRole="button" accessibilityLabel={`下一${label}`} disabled={index + 1 === total}
       style={styles.arrow} onPress={() => change(index + 1)}>
       <ChevronRight color={index + 1 < total ? "#ebf7f4" : "#516968"} size={19} />
-    </Pressable>
+    </TouchButton>
   </View>;
 }
 
@@ -318,10 +319,10 @@ function Stations({ room, contacts, loading, bots, motion, onInbox }: Pick<RoomC
       <Text style={styles.context}>{[...new Set([item ? item.memberName : selected.name, room.title].filter(Boolean))].join(" · ")}</Text>
       {item && "title" in item && !!item.title && <Text style={styles.subject}>{item.title}</Text>}
       {item && "kind" in item && (item.kind === "approval" || item.kind === "question") &&
-        <Pressable style={styles.inbox} accessibilityRole="button" onPress={onInbox}>
+        <TouchButton style={styles.inbox} accessibilityRole="button" onPress={onInbox}>
           <Inbox color="#ffd073" size={16} />
           <Text style={{ color: "#ffd073" }}>前往收件箱</Text>
-        </Pressable>}
+        </TouchButton>}
     </View>}
     {contacts === null && <Text style={styles.notice}>群内交接记录暂不可用，可手动刷新后重试。</Text>}
     {loading && <Text style={styles.notice}>正在读取群内交接…</Text>}
@@ -351,14 +352,14 @@ function Handoffs({ routes, people, index, locate, canLocate, playing, toggle }:
   return <View style={styles.handoffs}>
     <View style={[styles.bar, { flexWrap: "wrap" }]}>
       <Text style={styles.mapTitle}>交接记录</Text>
-      {toggle && <Pressable style={styles.play} accessibilityRole="button"
+      {toggle && <TouchButton style={styles.play} accessibilityRole="button"
         accessibilityLabel={playing ? "暂停交接回放" : "回放交接记录"} onPress={toggle}>
         <Icon size={15} color="#8cf1de" />
         <Text style={{ color: "#8cf1de" }}>{playing ? "暂停" : "回放"}</Text>
-      </Pressable>}
+      </TouchButton>}
       {routes.length > 1 && <PageButtons index={index} total={routes.length} label="条交接" change={locate} />}
     </View>
-    <Pressable style={styles.row} accessibilityRole={canLocate || toggle ? "button" : "text"}
+    <TouchButton style={styles.row} accessibilityRole={canLocate || toggle ? "button" : "text"}
       accessibilityHint={canLocate ? "在地图上定位交接双方" : toggle ? "重放这一条交接" : undefined}
       disabled={!canLocate && !toggle} onPress={() => locate(index)}>
       {actor(route.from)}
@@ -368,7 +369,7 @@ function Handoffs({ routes, people, index, locate, canLocate, playing, toggle }:
         {canLocate && <Text style={{ color: "#72e7da", fontSize: 12 }}>定位到地图</Text>}
       </View>
       {actor(route.to)}
-    </Pressable>
+    </TouchButton>
   </View>;
 }
 
@@ -403,20 +404,20 @@ function CommandMap({ snapshot, motion, onInbox, onOpenRoom, call, bots, directo
         const color = kind ? kinds[kind].color : "#d3e9e4";
         const count = kind ? snapshot.numbers[kind] :
           snapshot.numbers.inProgress + snapshot.numbers.blocked + snapshot.numbers.needsYou;
-        return <Pressable key={kind ?? "all"} accessibilityRole="button" accessibilityState={{ selected: active }}
+        return <TouchButton key={kind ?? "all"} accessibilityRole="button" accessibilityState={{ selected: active }}
           onPress={() => { setFilter(kind); setRoomKey(undefined); }}
           style={[styles.filter, active && { backgroundColor: "#163135", borderColor: color }]}>
           <Text style={[styles.number, { color }]}>{count}</Text>
           <Text style={{ fontSize: 13, color }}>{kind ? kinds[kind].label : "全部"}</Text>
-        </Pressable>;
+        </TouchButton>;
       })}
     </View>
     {room && <View style={styles.bar}>
-      {visible ? <Pressable style={[styles.row, { flex: 1, minHeight: 44, gap: 6 }]}
+      {visible ? <TouchButton style={[styles.row, { flex: 1, minHeight: 44, gap: 6 }]}
         accessibilityRole="button" accessibilityLabel={`打开会话，${visible.title}`} onPress={() => onOpenRoom(visible.roomId)}>
         <Text numberOfLines={1} style={[styles.mapTitle, { marginRight: 0 }]}>{visible.title}</Text>
         <ArrowUpRight size={16} color="#bcebe4" />
-      </Pressable> : <Text numberOfLines={1} style={styles.mapTitle}>{room.title}</Text>}
+      </TouchButton> : <Text numberOfLines={1} style={styles.mapTitle}>{room.title}</Text>}
       {rooms.length > 1 && <PageButtons index={roomIndex} total={rooms.length} label="组"
         change={next => setRoomKey(rooms[next].key)} />}
     </View>}

@@ -1,8 +1,9 @@
+import { TouchButton } from "./touch";
 import {stageStatus} from '../../src/protocol/conversation-work';
 import {dispatchEvidenceText,type WorkDispatchEvidence} from '../../src/protocol/work-dispatch-evidence';
 import {mailCapabilityDescription,mailConnectionText,mailSendAccessText,type MailCapability} from '../../src/protocol/mail-capability';
 import {useEffect,useRef,useState,type ReactNode} from "react";
-import {Alert,Pressable,ScrollView,StyleSheet,Text,TextInput,View} from "react-native";
+import {Alert,ScrollView,StyleSheet,Text,TextInput,View} from "react-native";
 import {activityStateLabels} from "../../src/protocol/activity-records";
 import {MAX_REVIEW_LINES,type ArtifactReviewNote,type ArtifactReviewView} from "../../src/protocol/artifact-review";
 import {memberPresets,planReviewPreset,type MemberPresetId} from "../../src/protocol/member-presets";
@@ -31,9 +32,9 @@ const localInput=(at:number)=>{
 const dateOffset=(at:number)=>new Date(at).getTimezoneOffset()*60000;
 
 export function ToolButton({colors,children,onPress,disabled=false}:{colors:Colors;children:string;onPress:()=>void;disabled?:boolean}){
- return <Pressable accessibilityRole="button" onPress={onPress} disabled={disabled} style={[styles.button,{borderColor:colors.line,backgroundColor:colors.panel,opacity:disabled?.46:1}]}>
+ return <TouchButton accessibilityRole="button" onPress={onPress} disabled={disabled} style={[styles.button,{borderColor:colors.line,backgroundColor:colors.panel,opacity:disabled?.46:1}]}>
   <Text style={{color:colors.text,fontSize:14}}>{children}</Text>
- </Pressable>;
+ </TouchButton>;
 }
 
 function Body({colors,children}:{colors:Colors;children:ReactNode}){
