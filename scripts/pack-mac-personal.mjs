@@ -33,6 +33,6 @@ export default function packMacPersonal({electronPlatformName, arch, appOutDir, 
   const point = join(packager.projectDir, 'desktop', 'point-ask');
   execFileSync('xcrun', ['--sdk', 'macosx', 'swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos12.0',
     join(point, 'Selection.swift'), join(point, 'MessageSelection.swift'), join(point, 'CanvasSelection.swift'),
-    join(point, 'LocalRecognition.swift'), join(point, 'Chat.swift'), join(point, 'main.swift'),
+    join(point, 'LocalRecognition.swift'), join(point, 'PanelLayout.swift'), join(point, 'Chat.swift'), join(point, 'main.swift'),
     '-o', join(contents, '..', '..', 'KTeamPoint')], {stdio: 'inherit'});
 }

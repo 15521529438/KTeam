@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import QuartzCore
 
 let jade = NSColor(srgbRed: 36/255, green: 99/255, blue: 75/255, alpha: 1)
 enum QuoteSource { case text, message, recognized }
@@ -10,6 +11,7 @@ struct Selection {
     var png: Data?
     var needsAccessibility = false
     var warning = ""
+    var appIcon: NSImage?
     var hasContent: Bool { png != nil || !quote.isEmpty }
 }
 
@@ -44,6 +46,11 @@ struct Target {
     let quote: String
     let secure: Bool
     var source: QuoteSource = .text
+    var appIcon: NSImage?
+    var windowID: CGWindowID?
+    var selection: Selection {
+        Selection(app:app,quote:quote,source:source,appIcon:appIcon)
+    }
 }
 
 func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
@@ -193,11 +200,9 @@ func hit(_ point: CGPoint, pid: pid_t, app: String, bundle:String, viewport:CGRe
 // responding to accessibility queries. The hotspot is always the arrow tip.
 enum PointCursor {
     static let pick = arrow(label:"KTeam")
-    static let quote = arrow(label:"点击引用")
-    static let recognize = arrow(label:"本机识别")
     static let pressed = arrow(label:nil)
     private static func arrow(label:String?) -> NSCursor {
-        let size = label == nil ? NSSize(width:30,height:30) : NSSize(width:88,height:48)
+        let size = label == nil ? NSSize(width:26,height:26) : NSSize(width:73,height:43)
         let image = NSImage(size:size,flipped:true) { _ in
             let shadow = NSShadow()
             shadow.shadowColor = NSColor.black.withAlphaComponent(0.24)
@@ -205,23 +210,23 @@ enum PointCursor {
             shadow.shadowOffset = NSSize(width:0,height:-1)
             let tip = NSBezierPath()
             tip.move(to:NSPoint(x:4,y:4))
-            tip.line(to:NSPoint(x:25,y:11))
-            tip.curve(to:NSPoint(x:25,y:13),controlPoint1:NSPoint(x:26.5,y:11.5),controlPoint2:NSPoint(x:26.5,y:12.5))
-            tip.line(to:NSPoint(x:15,y:15))
-            tip.line(to:NSPoint(x:12.5,y:25))
-            tip.curve(to:NSPoint(x:10.5,y:25),controlPoint1:NSPoint(x:12,y:26.5),controlPoint2:NSPoint(x:11,y:26.5))
+            tip.line(to:NSPoint(x:21,y:9))
+            tip.curve(to:NSPoint(x:21,y:11),controlPoint1:NSPoint(x:22.5,y:9.5),controlPoint2:NSPoint(x:22.5,y:10.5))
+            tip.line(to:NSPoint(x:13,y:13))
+            tip.line(to:NSPoint(x:11,y:21))
+            tip.curve(to:NSPoint(x:9,y:21),controlPoint1:NSPoint(x:10.5,y:22.5),controlPoint2:NSPoint(x:9.5,y:22.5))
             tip.close()
             NSGraphicsContext.saveGraphicsState()
             shadow.set()
             tip.lineJoinStyle = .round
-            tip.lineWidth = 3.5
+            tip.lineWidth = 2.5
             NSColor.white.setStroke()
             tip.stroke()
             NSGraphicsContext.restoreGraphicsState()
             jade.setFill()
             tip.fill()
             if let label {
-                let badge = NSBezierPath(roundedRect:NSRect(x:20,y:21,width:64,height:22),xRadius:11,yRadius:11)
+                let badge = NSBezierPath(roundedRect:NSRect(x:17,y:20,width:51,height:19),xRadius:9.5,yRadius:9.5)
                 NSGraphicsContext.saveGraphicsState()
                 shadow.set()
                 badge.fill()
@@ -229,9 +234,9 @@ enum PointCursor {
                 NSColor.white.withAlphaComponent(0.78).setStroke()
                 badge.lineWidth = 1
                 badge.stroke()
-                let title = NSAttributedString(string:label,attributes:[.font:NSFont.systemFont(ofSize:12,weight:.semibold),.foregroundColor:NSColor.white])
+                let title = NSAttributedString(string:label,attributes:[.font:NSFont.systemFont(ofSize:11,weight:.semibold),.foregroundColor:NSColor.white])
                 let text = title.size()
-                title.draw(at:NSPoint(x:round(52-text.width/2),y:round(32-text.height/2)))
+                title.draw(at:NSPoint(x:round(42.5-text.width/2),y:round(29.5-text.height/2)))
             }
             return true
         }
@@ -259,8 +264,139 @@ enum PointCursor {
     }()
 }
 
+// Shared by the picker and the click-through highlight behind the composer.
+// Keep the label separate so that it never stretches with the outline.
+final class PointMark: NSView {
+    private let outline = CALayer()
+    private let badgeLayer = CALayer()
+    override init(frame: NSRect) {
+        super.init(frame:frame)
+        wantsLayer = true
+        for part in [outline,badgeLayer] {
+            part.anchorPoint = .zero
+            part.opacity = 0
+            part.shadowColor = NSColor.black.cgColor
+            part.shadowOffset = CGSize(width:0,height:-2)
+            part.shadowRadius = 5
+            layer?.addSublayer(part)
+        }
+        outline.cornerRadius = 4
+        outline.shadowOpacity = 0.10
+        outline.borderWidth = 1
+        badgeLayer.cornerRadius = 10
+        badgeLayer.shadowOpacity = 0.18
+    }
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point:NSPoint) -> NSView? { nil }
+
+    private func badge(_ selection:Selection, dark:Bool) -> NSImage {
+        let ink = dark ? NSColor.white : NSColor.black
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        func text(_ value:String, weight:NSFont.Weight, alpha:CGFloat) -> NSAttributedString {
+            NSAttributedString(string:value,attributes:[.font:NSFont.systemFont(ofSize:12,weight:weight),
+                .foregroundColor:ink.withAlphaComponent(alpha),.paragraphStyle:style])
+        }
+        let title = text(selection.app.isEmpty ? (selection.png == nil ? "文字" : "区域截图") : selection.app,
+                         weight:.semibold,alpha:0.91)
+        let excerpt = selection.quote.prefix(64).split(whereSeparator: { $0.isWhitespace }).joined(separator:" ")
+        let preview = text(excerpt,weight:.regular,alpha:0.65)
+        let titleWidth = min(104,ceil(title.size().width))
+        let textWidth = min(148,ceil(preview.size().width))
+        let size = NSSize(width:30+titleWidth+(textWidth > 0 ? 5+textWidth : 0)+10,height:28)
+        let icon = selection.appIcon ?? NSImage(systemSymbolName:selection.png == nil ? "text.quote" : "photo",accessibilityDescription:nil)
+        badgeLayer.backgroundColor = (dark ? NSColor(calibratedWhite:0.17,alpha:0.98) :
+            NSColor(srgbRed:0.94,green:0.97,blue:0.96,alpha:0.98)).cgColor
+        return NSImage(size:size,flipped:false) { _ in
+            icon?.draw(in:CGRect(x:6,y:5,width:18,height:18))
+            title.draw(in:CGRect(x:30,y:6,width:titleWidth,height:16))
+            preview.draw(in:CGRect(x:35+titleWidth,y:6,width:textWidth,height:16))
+            return true
+        }
+    }
+
+    private func placement(_ size:CGSize, near rect:CGRect, below:Bool, avoiding card:CGRect?) -> CGRect {
+        let safe = (window.flatMap { panel in panel.screen.map { panel.convertFromScreen($0.visibleFrame) } }
+            ?? bounds).intersection(bounds).insetBy(dx:6,dy:6)
+        let x = max(safe.minX,min(rect.minX,safe.maxX-size.width))
+        func position(_ x:CGFloat, _ y:CGFloat) -> CGRect {
+            CGRect(origin:CGPoint(x:round(x),y:round(max(safe.minY,min(y,safe.maxY-size.height)))),size:size)
+        }
+        let top = rect.maxY+6, bottom = rect.minY-size.height-6
+        let middle = rect.midY-size.height/2
+        let alternative = below ? top : bottom
+        var candidates = [position(x,below ? bottom : top),position(rect.maxX+6,middle),
+                          position(rect.minX-size.width-6,middle),position(x,alternative)]
+        if let card {
+            // For a full-width row on the edge, use the space beside the input bar.
+            candidates += [position(card.maxX+6,alternative),position(card.minX-size.width-6,alternative),
+                           position(x,below ? card.maxY+6 : card.minY-size.height-6)]
+        }
+        return candidates.first { candidate in
+            safe.contains(candidate) && !candidate.intersects(rect.insetBy(dx:-2,dy:-2))
+                && card?.intersects(candidate) != true
+        } ?? candidates[0]
+    }
+
+    private func move(_ part:CALayer, to frame:CGRect?, animated:Bool) {
+        let previous = part.presentation() ?? part
+        let start = previous.frame
+        let alpha = previous.opacity
+        part.removeAllAnimations()
+        part.opacity = frame == nil ? 0 : 1
+        if let frame { part.frame = frame }
+        guard animated else { return }
+        func ease(_ key:String, from:Any, to:Any) {
+            let animation = CABasicAnimation(keyPath:key)
+            animation.fromValue = from
+            animation.toValue = to
+            animation.duration = frame == nil ? 0.065 : 0.095
+            animation.timingFunction = CAMediaTimingFunction(name:.easeOut)
+            part.add(animation,forKey:key)
+        }
+        // A large jump must not sweep over unrelated windows.
+        let nearby = frame.map {
+            start.insetBy(dx:-48,dy:-48).intersects($0) &&
+                abs(start.minX-$0.minX) <= 240 && abs(start.minY-$0.minY) <= 120
+        } ?? true
+        if alpha != part.opacity || !nearby { ease("opacity",from:nearby ? alpha : 0,to:part.opacity) }
+        if let frame, nearby, alpha > 0, start != frame {
+            ease("position",from:start.origin,to:frame.origin)
+            if part === outline { ease("bounds",from:CGRect(origin:.zero,size:start.size),to:part.bounds) }
+        }
+    }
+
+    func show(_ rect:CGRect, selection:Selection, animated:Bool, labelBelow:Bool = false,
+              selected:Bool = true, avoiding card:CGRect? = nil) {
+        guard !rect.isEmpty, selection.hasContent else { hide(animated:false); return }
+        let animate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let dark = effectiveAppearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua
+        let accent = dark ? NSColor(srgbRed:0.49,green:0.83,blue:0.69,alpha:1) : jade
+        outline.borderColor = accent.withAlphaComponent(selected ? 1 : 0.60).cgColor
+        outline.backgroundColor = accent.withAlphaComponent(selected ? 0.17 : 0.11).cgColor
+        move(outline,to:rect.integral.insetBy(dx:-1,dy:-1),animated:animate)
+        let image = badge(selection,dark:dark)
+        badgeLayer.contentsScale = window?.backingScaleFactor ?? 2
+        badgeLayer.contents = image.layerContents(forContentsScale:badgeLayer.contentsScale)
+        move(badgeLayer,to:placement(image.size,near:rect,below:labelBelow,avoiding:card),animated:animate)
+    }
+
+    func hide(animated:Bool = true) {
+        let animate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        move(outline,to:nil,animated:animate)
+        move(badgeLayer,to:nil,animated:animate)
+        CATransaction.commit()
+    }
+}
+
 final class Picker: NSView {
     var choose: ((Selection, CGRect) -> Void)?
+    var cancel: (() -> Void)?
     private var origin: CGPoint?
     private var drag: CGRect?
     private var target: Target?
@@ -272,6 +408,8 @@ final class Picker: NSView {
     private let trusted = AXIsProcessTrusted()
     private var missed = false
     private var prepared = Set<pid_t>()
+    private var icons = [pid_t:NSImage]()
+    private lazy var mark = PointMark(frame:bounds)
     private var local: CanvasKind?
     private let resolver = DispatchQueue(label:"com.kteam.point.selection",qos:.userInteractive)
     override var acceptsFirstResponder: Bool { true }
@@ -283,8 +421,6 @@ final class Picker: NSView {
         if target?.secure == true { next = .operationNotAllowed }
         else if drag != nil { next = PointCursor.crop }
         else if origin != nil || choosing { next = PointCursor.pressed }
-        else if target?.quote.isEmpty == false { next = PointCursor.quote }
-        else if local != nil { next = PointCursor.recognize }
         else { next = PointCursor.pick }
         guard next !== activeCursor, let window, window.isVisible else { return }
         activeCursor = next
@@ -292,7 +428,8 @@ final class Picker: NSView {
         next.set()
     }
     func start() {
-        timer = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in self?.probe() }
+        addSubview(mark)
+        timer = Timer.scheduledTimer(withTimeInterval: 1/30, repeats: true) { [weak self] _ in self?.probe() }
         activeCursor.set()
         probe()
     }
@@ -304,7 +441,7 @@ final class Picker: NSView {
         let maxArea = bounds.width * bounds.height * 0.55
         let prepare = prepared.insert(source.pid).inserted
         let url = prepare ? NSRunningApplication(processIdentifier:source.pid)?.bundleURL : nil
-        resolver.async {
+        resolver.async { [weak self] in
             // Chromium/Electron may not expose the web accessibility tree until requested.
             let chromium = url.map { root in
                 ["Electron Framework","Google Chrome Framework","Chromium Framework","Microsoft Edge Framework"].contains {
@@ -324,10 +461,15 @@ final class Picker: NSView {
                 }
                 return found
             }
-            DispatchQueue.main.async {
-                if case .target(let found) = result, !found.secure, found.frame.width*found.frame.height >= maxArea {
-                    then(.empty)
-                } else { then(result) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard case .target(var found) = result else { then(result); return }
+                found.windowID = source.id
+                if found.secure { then(.target(found)); return }
+                guard found.frame.width*found.frame.height < maxArea else { then(.empty); return }
+                if self.icons[source.pid] == nil { self.icons[source.pid] = NSRunningApplication(processIdentifier:source.pid)?.icon }
+                found.appIcon = self.icons[source.pid]
+                then(.target(found))
             }
         }
     }
@@ -336,9 +478,13 @@ final class Picker: NSView {
         let p = window.mouseLocationOutsideOfEventStream
         if pointer != p {
             pointer = p
+            if missed || local != nil || !trusted || target?.secure == true { needsDisplay = true }
             missed = false
-            if targetRect?.contains(p) != true { target = nil; updateCursor() }
-            needsDisplay = true
+            if target != nil, targetRect?.contains(p) != true {
+                target = nil
+                mark.hide()
+                updateCursor()
+            }
         }
         guard trusted, !probing, p != last else { return }
         last = p
@@ -346,89 +492,94 @@ final class Picker: NSView {
         locate(p) { [weak self] found in
             guard let self else { return }
             self.probing = false
-            guard !self.choosing, self.origin == nil, self.window?.isVisible == true, self.pointer == p else { return }
+            guard !self.choosing, self.origin == nil, let window = self.window, window.isVisible else { return }
+            // A slow AX reply can arrive while the mouse is still moving.
+            // Reuse it only inside the same object. Clicks always hit-test anew.
+            let latest = window.mouseLocationOutsideOfEventStream
+            if latest != p {
+                let point = flipped(CGRect(origin:window.convertPoint(toScreen:latest),size:.zero)).origin
+                guard case .target(let item) = found, item.frame.contains(point),
+                      let current = PointWindow.at(point), current.id == item.windowID else { return }
+            }
+            let old = self.target
+            let oldLocal = self.local
             self.target = nil
             self.local = nil
             switch found {
-            case .target(let item): self.target = item
+            case .target(let item):
+                self.target = item
+                if let old, old.frame == item.frame, old.windowID == item.windowID,
+                   old.quote == item.quote, old.secure == item.secure { return }
             case .local(let kind): self.local = kind
             default: break
             }
+            if oldLocal != self.local || old?.secure == true || self.target?.secure == true { self.needsDisplay = true }
+            if old != nil || self.target != nil { self.updateMark() }
             self.updateCursor()
-            self.needsDisplay = true
         }
     }
     private var targetRect: CGRect? {
         guard let target, let window else { return nil }
         return window.convertFromScreen(flipped(target.frame)).intersection(bounds)
     }
-    private var outline: CGRect? { drag ?? targetRect }
+    private func updateMark() {
+        if drag == nil, let target, !target.secure, let rect = targetRect {
+            mark.show(rect,selection:target.selection,animated:true,selected:origin != nil || choosing)
+        } else { mark.hide(animated:drag == nil && target?.secure != true) }
+    }
     override func draw(_ dirtyRect: NSRect) {
         NSColor.black.withAlphaComponent(drag == nil ? 0.008 : 0.055).setFill()
         bounds.fill()
-        if let rect = outline {
-            let box = NSBezierPath(roundedRect:rect.insetBy(dx:-1,dy:-1), xRadius:5, yRadius:5)
-            (target?.secure == true && drag == nil ? NSColor.systemRed : jade).setStroke()
+        if let rect = drag, target?.secure != true {
+            let box = NSBezierPath(roundedRect:rect.insetBy(dx:-1,dy:-1),xRadius:4,yRadius:4)
+            jade.setStroke()
             jade.withAlphaComponent(0.09).setFill()
             box.fill()
             box.lineWidth = 1.5
             box.stroke()
-            if drag == nil, let target, !target.secure {
-                let preview = target.quote.split(whereSeparator: { $0.isWhitespace }).joined(separator:" ")
-                let source = target.source == .message ? "整条消息" : target.app
-                let title = (source.isEmpty ? "" : source+"  ·  ") + String(preview.prefix(28)) + (preview.count > 28 ? "…" : "")
-                let style = NSMutableParagraphStyle()
-                style.lineBreakMode = .byTruncatingTail
-                let label = NSAttributedString(string:title,attributes:[.font:NSFont.systemFont(ofSize:12,weight:.medium),
-                    .foregroundColor:NSColor.white,.paragraphStyle:style])
-                let width = min(338,bounds.width-16,ceil(label.size().width)+22)
-                let x = max(8,min(rect.minX,bounds.maxX-width-8))
-                let y = rect.maxY+34 <= bounds.maxY ? rect.maxY+5 : rect.minY-31
-                let chip = CGRect(x:x,y:y,width:width,height:26)
-                if bounds.contains(chip) {
-                    jade.setFill()
-                    NSBezierPath(roundedRect:chip,xRadius:9,yRadius:9).fill()
-                    label.draw(in:chip.insetBy(dx:11,dy:5))
-                }
-            }
-            if drag != nil {
-                for x in [rect.minX,rect.maxX] { for y in [rect.minY,rect.maxY] {
-                    NSColor.white.setFill()
-                    let dot = NSBezierPath(ovalIn:NSRect(x:x-3,y:y-3,width:6,height:6))
-                    dot.fill(); dot.stroke()
-                }}
-            }
+            for x in [rect.minX,rect.maxX] { for y in [rect.minY,rect.maxY] {
+                NSColor.white.setFill()
+                let dot = NSBezierPath(ovalIn:NSRect(x:x-3,y:y-3,width:6,height:6))
+                dot.fill(); dot.stroke()
+            }}
         }
         let hint: String
-        if let drag { hint = "\(Int(drag.width)) × \(Int(drag.height))    松开选取    ·    Esc 取消" }
-        else if choosing { hint = local == nil ? "正在选取…" : "正在本机识别文字…    ·    Esc 取消" }
-        else if !trusted { hint = "点选需要辅助功能权限    ·    按 A 开启    ·    拖动截图    ·    Esc 退出" }
-        else if let target {
-            hint = target.secure ? "密码输入框不可选取    ·    Esc 退出" :
-                target.app + "    点击引用    ·    拖动截图    ·    Esc 退出"
-        } else if missed && local != nil { hint = "没有识别到文字    ·    试试点在文字上，或拖动截图" }
-        else if let local { hint = local.hint + "    ·    仅在本机识别，预览后发送文字    ·    Esc 退出" }
-        else if missed { hint = "这里没有可引用的内容    ·    换个位置点选，或拖动截图" }
-        else { hint = "移到内容上，单击引用    ·    拖动截图    ·    空格直接问    ·    Esc 退出" }
-        let label = NSAttributedString(string:hint,attributes:[.font:NSFont.systemFont(ofSize:13,weight:.medium),.foregroundColor:NSColor.white])
+        if target?.secure == true { hint = "密码输入框不可选取" }
+        else if let drag { hint = "\(Int(drag.width)) × \(Int(drag.height))    松开截图" }
+        else if !trusted { hint = "按 A 开启辅助功能，或拖动截图" }
+        else if missed { hint = local == nil ? "请点选文字，或拖动截图" : "没有识别到文字，可拖动截图" }
+        else if let local { hint = choosing ? "正在本机识别文字…" : local.hint + " · 仅在本机处理" }
+        else { return }
+        let label = NSAttributedString(string:hint,attributes:[.font:NSFont.systemFont(ofSize:12,weight:.medium),
+            .foregroundColor:NSColor.labelColor])
         let size = label.size()
-        let top = (window?.mouseLocationOutsideOfEventStream.y ?? 0) < 100
-        let pill = NSRect(x:(bounds.width-size.width)/2-18, y:top ? bounds.maxY-90 : 44, width:size.width+36,height:38)
-        NSColor(calibratedWhite:0.10,alpha:0.91).setFill()
-        NSBezierPath(roundedRect:pill,xRadius:19,yRadius:19).fill()
-        label.draw(at:NSPoint(x:pill.minX+18,y:pill.midY-size.height/2))
+        let p = window?.mouseLocationOutsideOfEventStream ?? .zero
+        let width = ceil(size.width)+22
+        let x = max(8,min(p.x-8,bounds.maxX-width-8))
+        let y = p.y+76 <= bounds.maxY ? p.y+14 : p.y-72
+        let pill = NSRect(x:x,y:y,width:width,height:28)
+        let shape = NSBezierPath(roundedRect:pill,xRadius:10,yRadius:10)
+        NSColor.windowBackgroundColor.setFill()
+        shape.fill()
+        NSColor.separatorColor.setStroke()
+        shape.stroke()
+        label.draw(at:NSPoint(x:pill.minX+11,y:round(pill.midY-size.height/2)))
     }
     override func mouseDown(with event:NSEvent) {
         guard !choosing else { return }
         origin = event.locationInWindow
         pointer = origin
+        if target?.secure != true, targetRect?.contains(event.locationInWindow) != true { target = nil }
+        updateMark()
         updateCursor()
     }
     override func mouseDragged(with event:NSEvent) {
         guard let origin else { return }
         let p = event.locationInWindow
         let rect = CGRect(x:min(origin.x,p.x), y:min(origin.y,p.y),width:abs(p.x-origin.x),height:abs(p.y-origin.y)).intersection(bounds)
+        let dragging = drag != nil
         if max(rect.width,rect.height) >= 5 { drag = rect } else { drag = nil }
+        if dragging != (drag != nil) { updateMark() }
         updateCursor()
         needsDisplay = true
     }
@@ -440,7 +591,7 @@ final class Picker: NSView {
         drag = nil
         needsDisplay = true
         if let box {
-            guard box.width >= 5, box.height >= 5, target?.secure != true else { return }
+            guard box.width >= 5, box.height >= 5, target?.secure != true else { updateMark(); return }
             captureDrag(box)
             return
         }
@@ -461,9 +612,9 @@ final class Picker: NSView {
             switch result {
             case .target(let found):
                 self.target = found
-                if found.secure { self.updateCursor(); return }
+                if found.secure { self.updateMark(); self.updateCursor(); return }
                 if !found.quote.isEmpty, let rect = self.targetRect {
-                    self.finish(Selection(app:found.app,quote:found.quote,source:found.source),window.convertToScreen(rect))
+                    self.finish(found.selection,window.convertToScreen(rect))
                     return
                 }
             case .needsScreen:
@@ -473,6 +624,7 @@ final class Picker: NSView {
             default: break
             }
             self.missed = true
+            self.updateMark()
             self.updateCursor()
         }
     }
@@ -495,9 +647,9 @@ final class Picker: NSView {
         NSCursor.arrow.set()
         choose?(selection,area)
     }
-    override func rightMouseDown(with event:NSEvent) { NSApp.terminate(nil) }
+    override func rightMouseDown(with event:NSEvent) { cancel?() }
     override func keyDown(with event:NSEvent) {
-        if event.keyCode == 53 { NSApp.terminate(nil) }
+        if event.keyCode == 53 { cancel?(); return }
         if event.keyCode == 49 && !choosing { finish(Selection(),CGRect(origin:NSEvent.mouseLocation,size:.zero)) }
         if event.keyCode == 0 && !trusted {
             requestTextSelection()

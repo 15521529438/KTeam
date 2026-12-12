@@ -9,6 +9,8 @@ struct Bubble: Identifiable {
     let id = UUID()
     let mine: Bool
     let text: String
+    var icon: NSImage?
+    var source = ""
 }
 
 final class Conversation: ObservableObject {
@@ -28,8 +30,18 @@ final class Conversation: ObservableObject {
     @Published var inspecting = false
     @Published var correcting = false
     var reselect: (() -> Void)?
-    var resize: ((CGSize) -> Void)?
-    var pending = ""
+    var dismiss: (() -> Void)?
+    @Published var sourceDetached = false
+    @Published private(set) var pending: Bubble?
+    var memberName: String { members.first(where: { $0.id == bot })?.name ?? "KTeam" }
+    var expanded: Bool { !messages.isEmpty }
+    var canReselect: Bool { !busy && !uncertain && !correcting }
+    func removeReference() {
+        guard canReselect else { return }
+        context = Selection()
+        inspecting = false
+        sourceDetached = false
+    }
     weak var editor: Editor?
     var ready: Bool {
         !busy && !uncertain && !correcting && !bot.isEmpty && !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && draft.utf16.count <= 8192
@@ -44,7 +56,13 @@ final class Conversation: ObservableObject {
             event["capture"] = "region"
             event["image"] = png.base64EncodedString()
         }
-        pending = text
+        // Show the outgoing bubble immediately, but retain the draft and
+        // selection until the host confirms delivery of this exact turn.
+        let source = context.png != nil ? "区域截图" : context.app
+        let turn = Bubble(mine:true, text:text, icon:context.appIcon, source:source)
+        pending = turn
+        messages.append(turn)
+        clearHighlight?()
         busy = true
         inspecting = false
         status = "正在发送…"
@@ -53,7 +71,7 @@ final class Conversation: ObservableObject {
     func receive(_ event:[String:Any]) {
         let text = event["text"] as? String ?? ""
         switch event["type"] as? String {
-        case "dismiss": NSApp.terminate(nil)
+        case "dismiss": dismiss?()
         case "offline": loading = false; status = "暂时无法连接团队服务"
         case "choices":
             loading = false
@@ -64,16 +82,23 @@ final class Conversation: ObservableObject {
             status = members.isEmpty ? "请先在 KTeam 配置可用成员" : ""
         case "bound": bound = true
         case "accepted":
-            messages.append(Bubble(mine:true,text:pending))
-            if draft.trimmingCharacters(in:.whitespacesAndNewlines) == pending { draft = "" }
+            guard pending != nil else { return }
+            pending = nil
+            draft = ""
             context = Selection()
             editor?.undoManager?.removeAllActions()
             status = "正在处理…"
         case "answer","paused":
+            guard busy, pending == nil else { return }
             busy = false; status = ""
             messages.append(Bubble(mine:false,text:text))
-        case "progress": status = text
+        case "progress": if busy { status = text }
         case "error","uncertain":
+            if let pending, messages.last?.id == pending.id {
+                messages.removeLast()
+                self.pending = nil
+                sourceDetached = context.hasContent
+            }
             busy = false; status = text; uncertain = event["type"] as? String == "uncertain"
         default: break
         }
@@ -130,7 +155,10 @@ private struct Composer: NSViewRepresentable {
         let scroll = NSScrollView()
         scroll.drawsBackground = false
         let editor = Editor(frame:NSRect(x:0,y:0,width:320,height:32))
-        editor.font = .systemFont(ofSize:15)
+        editor.font = InputLayout.font
+        editor.insertionPointColor = NSColor(name:nil) { appearance in
+            appearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua ? .systemMint : jade
+        }
         editor.isRichText = false
         editor.drawsBackground = false
         editor.isVerticallyResizable = true
@@ -148,8 +176,11 @@ private struct Composer: NSViewRepresentable {
         return scroll
     }
     func updateNSView(_ scroll:NSScrollView,context:Context) {
-        guard let editor = scroll.documentView as? Editor, !editor.hasMarkedText(), editor.string != model.draft else { return }
-        editor.string = model.draft
+        guard let editor = scroll.documentView as? Editor, !editor.hasMarkedText() else { return }
+        let contents = model.pending == nil ? model.draft : ""
+        editor.isEditable = model.pending == nil && !model.uncertain
+        guard editor.string != contents else { return }
+        editor.string = contents
         editor.setSelectedRange(NSRange(location:editor.string.utf16.count,length:0))
     }
 }
@@ -172,12 +203,12 @@ private struct PanelDragArea: NSViewRepresentable {
     func updateNSView(_ view: Surface, context: Context) {}
 }
 
-private struct SizeKey: PreferenceKey {
-    static var defaultValue = CGSize.zero
-    static func reduce(value: inout CGSize, nextValue: () -> CGSize) { value = nextValue() }
-}
 struct Chat: View {
     @ObservedObject var model: Conversation
+    let available: CGSize
+    let resize: (CGSize) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var historyHeight: CGFloat = 0
     @State private var correction = ""
     @FocusState private var correctingText: Bool
     @Environment(\.colorScheme) private var scheme
@@ -186,40 +217,72 @@ struct Chat: View {
         Button(action:action) { Image(systemName:image).font(.system(size:13,weight:.medium)).frame(width:26,height:26).contentShape(Rectangle()) }
             .buttonStyle(.plain).foregroundColor(.secondary).help(label).accessibilityLabel(label)
     }
-    private var header: some View {
-        HStack(spacing:5) {
-            HStack(spacing:5) {
-                Image(systemName:model.context.quote.isEmpty ? "viewfinder" : "text.quote").font(.system(size:15,weight:.semibold)).foregroundColor(accent)
-                if model.context.quote.isEmpty || model.context.app.isEmpty {
-                    Text("KTeam 随处问").font(.system(size:13,weight:.semibold)).fixedSize()
-                } else {
-                    Text(model.context.app).font(.system(size:13,weight:.semibold)).lineLimit(1)
-                        .frame(minWidth:82,maxWidth:110,alignment:.leading).layoutPriority(1)
-                }
-                Divider().frame(height:12).padding(.horizontal,4)
-            }.frame(height:26).overlay(PanelDragArea())
-            if model.loading { Text("连接中…").foregroundColor(.secondary) }
-            else if model.members.isEmpty {
-                Button("重试") { model.loading = true; emit(["type":"list"]) }.buttonStyle(.plain).foregroundColor(accent)
-            } else if model.bound || model.busy {
-                Text(model.members.first(where:{$0.id == model.bot})?.name ?? "成员")
-                    .foregroundColor(.secondary).lineLimit(1).frame(height:26).overlay(PanelDragArea())
-            } else {
-                Menu {
+    private var showsReference: Bool {
+        let ref = model.context
+        return model.pending == nil && (model.inspecting || model.correcting || ref.source == .recognized ||
+            ref.png != nil || (model.sourceDetached && ref.hasContent) || ref.needsAccessibility || !ref.warning.isEmpty)
+    }
+    private var recipientWidth: CGFloat {
+        guard !model.expanded, !model.bot.isEmpty, model.bot != model.members.first?.id else { return 0 }
+        let name = model.memberName as NSString
+        return min(98,ceil(name.size(withAttributes:[.font:NSFont.systemFont(ofSize:12,weight:.medium)]).width) + 8)
+    }
+    private var layout: InputLayout {
+        InputLayout(draft:model.pending == nil ? model.draft : "", expanded:model.expanded,
+                    direct:!model.context.hasContent, details:showsReference || (!model.busy && !model.status.isEmpty),
+                    available:available.width, recipient:recipientWidth)
+    }
+
+    private var badge: some View {
+        Text("K").font(.system(size:13,weight:.heavy,design:.rounded))
+            .foregroundColor(.white).frame(width:22,height:22).background(Color(nsColor:jade),in:Circle())
+    }
+
+    private var actions: some View {
+        Menu {
+            if !model.bound && !model.members.isEmpty {
+                Section("发送给") {
                     ForEach(model.members) { member in
                         Button { model.bot = member.id } label: {
                             if member.id == model.bot { Label(member.name,systemImage:"checkmark") }
                             else { Text(member.name) }
-                        }
+                        }.disabled(model.busy || model.uncertain)
                     }
-                } label: { Text(model.members.first(where:{$0.id == model.bot})?.name ?? "选择成员").lineLimit(1) }
-                .menuStyle(.borderlessButton).frame(maxWidth:145,alignment:.leading)
-                .help("首次发送会创建独立私聊")
+                }
+                Divider()
             }
-            PanelDragArea().frame(maxWidth:.infinity).frame(height:26)
-            icon("arrow.up.right.square","在 KTeam 中打开") { emit(["type":"open"]) }
-            icon("xmark","关闭浮窗 (Esc)，已发任务继续执行") { NSApp.terminate(nil) }
-        }.font(.system(size:12))
+            Button("重新选取，保留问题") { model.reselect?() }.disabled(!model.canReselect)
+            if model.context.hasContent {
+                Button("移除引用") { model.removeReference() }.disabled(!model.canReselect)
+            }
+            Button("在 KTeam 中打开") { emit(["type":"open"]) }
+            Button("关闭随处问") { model.dismiss?() }
+        } label: {
+            Image(systemName:"ellipsis")
+        }.menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width:28,height:28)
+            .overlay {
+                if !model.expanded { badge.allowsHitTesting(false) }
+            }
+            .help(model.expanded ? "更多操作" : "发给" + model.memberName + " · 切换成员或重新选取")
+            .accessibilityLabel("发送给" + model.memberName + "，成员与更多操作")
+    }
+
+    private var header: some View {
+        ZStack {
+            PanelDragArea()
+            HStack(spacing:7) {
+                badge
+                Text(model.memberName).font(.system(size:13,weight:.medium)).lineLimit(1)
+            }.padding(.leading,5).padding(.trailing,12).frame(height:31)
+                .background(.regularMaterial,in:Capsule()).shadow(color:.black.opacity(0.08),radius:2,y:1)
+                .frame(maxWidth:240).overlay(PanelDragArea())
+            HStack {
+                icon("xmark","关闭浮窗 (Esc)，已发任务继续执行") { model.dismiss?() }
+                    .background(.thinMaterial,in:Circle())
+                Spacer()
+                actions.background(.thinMaterial,in:Circle())
+            }
+        }.frame(height:34).padding(.horizontal,6)
     }
 
     private func finishCorrection() {
@@ -274,7 +337,7 @@ struct Chat: View {
                             }.contentShape(Rectangle())
                         }.buttonStyle(.plain).help("查看引用原文")
                     }
-                    icon("xmark.circle.fill","移除引用") { model.context = Selection(); model.inspecting = false }
+                    icon("xmark.circle.fill","移除引用") { model.removeReference() }
                         .disabled(model.busy)
                 }.font(.system(size:12)).foregroundColor(accent).frame(height:height)
             }
@@ -292,7 +355,7 @@ struct Chat: View {
                         Spacer(minLength:0)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).help("展开或收起选取内容")
-                icon("xmark.circle.fill","移除引用") { model.context = Selection(); model.inspecting = false }
+                icon("xmark.circle.fill","移除引用") { model.removeReference() }
             }.font(.system(size:12)).padding(9).background(accent.opacity(0.08),in:RoundedRectangle(cornerRadius:10)).disabled(model.busy)
         } else if context.needsAccessibility {
             VStack(alignment:.leading,spacing:7) {
@@ -319,71 +382,182 @@ struct Chat: View {
         formatted.link = nil
         return formatted
     }
-    private var historyHeight: CGFloat {
-        let rows = model.messages.reduce(0) { total, item in
-            total + max(1,item.text.split(separator:"\n",omittingEmptySubsequences:false).reduce(0) { $0 + max(1,($1.count+25)/26) })
-        }
-        return min(235,CGFloat(rows*23+model.messages.count*18))
-    }
-    private var transcript: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment:.leading,spacing:12) {
-                    ForEach(model.messages) { entry in
-                        if entry.mine {
-                            Text(entry.text).textSelection(.enabled).padding(.horizontal,11).padding(.vertical,8)
-                                .background(accent.opacity(0.11),in:RoundedRectangle(cornerRadius:12))
-                                .frame(maxWidth:.infinity,alignment:.trailing)
-                        } else {
-                            Text(answer(entry.text)).textSelection(.enabled).lineSpacing(4).frame(maxWidth:.infinity,alignment:.leading)
-                        }
-                    }
-                    Color.clear.frame(height:1).id("end")
-                }.padding(.vertical,3)
-            }.onAppear { proxy.scrollTo("end") }.onChange(of:model.messages.count) { _ in proxy.scrollTo("end") }
-        }.font(.system(size:14)).frame(height:historyHeight)
-    }
-    var body: some View {
-        VStack(alignment:.leading,spacing:10) {
-            header
-            if !model.messages.isEmpty { transcript }
-            reference
-            if !model.status.isEmpty {
-                HStack(spacing:8) {
-                    if model.busy { ProgressView().controlSize(.small) }
-                    Text(model.status).lineLimit(4).fixedSize(horizontal:false,vertical:true)
-                    Spacer(minLength:0)
-                    if model.uncertain || model.status.contains("确认") {
-                        Button("打开会话"){ emit(["type":"open"]) }
-                    }
-                }.font(.system(size:12)).foregroundColor(.secondary)
-            }
-            HStack(alignment:.center,spacing:6) {
-                icon("cursorarrow.click","重新选取，保留问题") { model.reselect?() }.disabled(model.busy || model.uncertain)
-                ZStack(alignment:.topLeading) {
-                    if model.draft.isEmpty {
-                        Text(model.bound ? "继续追问…" : model.context.hasContent ? "想了解这部分的什么？" : "给成员发消息…")
-                            .font(.system(size:15)).foregroundColor(.secondary).padding(.leading,5).padding(.top,4).allowsHitTesting(false)
-                    }
-                    Composer(model:model).frame(height:model.draft.count > 20 || model.draft.contains("\n") ? 70 : 28)
+    @State private var landed = false
+
+    private func bubble(_ entry: Bubble) -> some View {
+        HStack(spacing:7) {
+            if entry.mine {
+                Spacer(minLength:20)
+                if !entry.source.isEmpty {
+                    Group {
+                        if let icon = entry.icon { Image(nsImage:icon).resizable() }
+                        else { Image(systemName:entry.source == "区域截图" ? "photo" : "text.quote") }
+                    }.frame(width:22,height:22).help(entry.source).accessibilityLabel(entry.source)
                 }
-                Button { model.send(); model.editor?.window?.makeFirstResponder(model.editor) } label: {
-                    Image(systemName:"arrow.up").font(.system(size:15,weight:.bold)).foregroundColor(.white)
-                        .frame(width:30,height:30).background(Color(nsColor:jade).opacity(model.ready ? 1:0.40),in:Circle())
-                }.buttonStyle(.plain).disabled(!model.ready).accessibilityLabel("发送").help("回车发送，Shift + 回车换行")
+                Text(entry.text).textSelection(.enabled).foregroundColor(.white)
+                    .padding(.horizontal,11).padding(.vertical,7)
+                    .background(Color(nsColor:jade),in:RoundedRectangle(cornerRadius:16,style:.continuous))
+            } else {
+                Text(answer(entry.text)).textSelection(.enabled).lineSpacing(4)
+                    .padding(.horizontal,12).padding(.vertical,9)
+                    .background(Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:16,style:.continuous))
+                Spacer(minLength:20)
             }
-            .padding(7).background(Color.primary.opacity(0.045),in:RoundedRectangle(cornerRadius:14))
-            if model.draft.utf16.count > 8192 { Text("问题过长，请缩短至 8192 字以内。").foregroundColor(.secondary) }
+        }.frame(maxWidth:.infinity).fixedSize(horizontal:false,vertical:true)
+    }
+
+    private var transcript: some View {
+        let ceiling = max(90, min(292, available.height - (showsReference ? 396 : 250)))
+        let height = min(ceiling, max(model.busy ? 94 : 119,historyHeight))
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing:11) {
+                    ForEach(model.messages) { entry in
+                        bubble(entry)
+                            .transition(reduceMotion ? .identity : .opacity.combined(with:.offset(y:8)))
+                    }
+                }
+                .padding(.vertical,2)
+                .background(GeometryReader { geo in
+                    Color.clear
+                        .onAppear { historyHeight = ceil(geo.size.height) }
+                        .onChange(of:geo.size.height) { historyHeight = ceil($0) }
+                })
+                .frame(minHeight:height,alignment:.bottom)
+                .animation(reduceMotion ? nil : .easeOut(duration:0.19),value:model.messages.count)
+            }
+            .onAppear { proxy.scrollTo(model.messages.last?.id,anchor:.bottom) }
+            .onChange(of:model.messages.count) { _ in
+                if let id = model.messages.last?.id {
+                    DispatchQueue.main.async { proxy.scrollTo(id,anchor:.bottom) }
+                }
+            }
         }
-        .padding(14).frame(width:428).fixedSize(horizontal:true,vertical:true)
-        .background(.regularMaterial,in:RoundedRectangle(cornerRadius:21,style:.continuous))
-        .overlay(RoundedRectangle(cornerRadius:21,style:.continuous).strokeBorder(Color.primary.opacity(0.12)))
+        .frame(height:height).font(.system(size:14)).padding(.horizontal,6)
+        .offset(x:landed || reduceMotion ? 0 : -min(168,layout.width * 0.35), y:landed || reduceMotion ? 0 : -108)
+        .onAppear {
+            withAnimation(reduceMotion ? nil : .easeOut(duration:0.22)) { landed = true }
+        }
+        .onDisappear { landed = false }
+    }
+
+    private var notice: some View {
+        HStack(spacing:8) {
+            if model.busy { WorkingDots(accent:accent) }
+            Text(answer(model.status)).lineLimit(4).fixedSize(horizontal:false,vertical:true)
+            Spacer(minLength:0)
+            if model.members.isEmpty && !model.loading {
+                Button("重试") { model.loading = true; model.status = ""; emit(["type":"list"]) }
+            } else if model.uncertain || model.status == "等待你在 KTeam 确认" {
+                Button("打开会话") { emit(["type":"open"]) }
+            }
+        }.font(.system(size:12)).foregroundColor(.secondary).padding(.horizontal,9)
+    }
+
+    private var inputControls: some View {
+        HStack(spacing:5) {
+            if model.expanded {
+                icon("plus","重新选取，保留问题") { model.reselect?() }
+                    .disabled(!model.canReselect).background(Color.primary.opacity(0.06),in:Circle())
+            } else {
+                actions
+                if recipientWidth > 0 {
+                    Text(model.memberName).font(.system(size:12,weight:.medium)).lineLimit(1)
+                        .frame(width:recipientWidth-5,alignment:.leading).help(model.memberName)
+                }
+            }
+            Spacer(minLength:0)
+            if model.pending == nil && model.context.hasContent {
+                icon(model.inspecting ? "chevron.up" : model.context.png != nil ? "photo" : "text.quote",
+                     model.inspecting ? "收起引用" : "查看引用，校对或移除") { model.inspecting.toggle() }
+                    .background(accent.opacity(0.09),in:Circle()).disabled(model.correcting)
+            } else if !model.expanded {
+                icon("cursorarrow.click","选取内容") { model.reselect?() }
+                    .background(Color.primary.opacity(0.06),in:Circle())
+            }
+            if !model.expanded && model.draft.isEmpty {
+                icon("xmark","关闭随处问 (Esc)") { model.dismiss?() }
+                    .background(Color.primary.opacity(0.06),in:Circle())
+            } else {
+                Button { model.send(); model.editor?.window?.makeFirstResponder(model.editor) } label: {
+                    Image(systemName:"arrow.up").font(.system(size:14,weight:.bold)).foregroundColor(.white)
+                        .frame(width:27,height:27).background(Color(nsColor:jade).opacity(model.ready ? 1:0.36),in:Circle())
+                }.buttonStyle(.plain).disabled(!model.ready).accessibilityLabel("发送给" + model.memberName).help("回车发送，Shift + 回车换行")
+            }
+        }.frame(height:28)
+    }
+
+    private func composer(_ layout: InputLayout) -> some View {
+        let stacked = layout.stacked
+        let empty = model.draft.isEmpty || model.pending != nil
+        return ZStack(alignment:.bottom) {
+            inputControls
+            ZStack(alignment:.topLeading) {
+                if empty {
+                    Text(model.loading ? "连接中…" : model.expanded ? "继续追问…" : recipientWidth > 0 ? "输入问题…" : "问问" + model.memberName + "…")
+                        .font(.system(size:15)).lineLimit(1).truncationMode(.tail)
+                        .foregroundColor(.secondary).padding(.leading,5).padding(.top,4).allowsHitTesting(false)
+                }
+                Composer(model:model).frame(height:layout.editorHeight)
+            }
+            .padding(.leading,stacked ? 0 : 32 + recipientWidth)
+            .padding(.trailing,stacked ? 0 : model.expanded && (!model.context.hasContent || model.pending != nil) ? 32 : 64)
+            .padding(.bottom,stacked ? 33 : 1)
+        }
+        .padding(.horizontal,model.expanded ? 6 : 1).padding(.vertical,model.expanded ? 5 : 0)
+        .background(Color.primary.opacity(model.expanded ? 0.025 : 0),in:RoundedRectangle(cornerRadius:19))
+        .overlay(RoundedRectangle(cornerRadius:19).strokeBorder(Color.secondary.opacity(model.expanded ? 0.23 : 0)))
+        .animation(reduceMotion || model.pending != nil ? nil : .easeOut(duration:0.13),value:stacked)
+    }
+
+    var body: some View {
+        let metrics = layout
+        let visible = !model.expanded || landed || reduceMotion
+        let reveal: Animation? = reduceMotion ? nil : .easeOut(duration:0.12).delay(0.09)
+        VStack(alignment:.leading,spacing:10) {
+            if model.expanded {
+                header.opacity(visible ? 1 : 0).animation(reveal,value:visible)
+                transcript
+            }
+            if showsReference {
+                VStack(alignment:.leading,spacing:7) { reference }.padding(.horizontal,6).padding(.top,4)
+            }
+            if !model.status.isEmpty {
+                notice.opacity(visible ? 1 : 0).animation(reveal,value:visible)
+            }
+            composer(metrics).opacity(visible ? 1 : 0).animation(reveal,value:visible)
+            if model.draft.utf16.count > 8192 {
+                Text("问题过长，请缩短至 8192 字以内。").font(.caption).foregroundColor(.secondary)
+            }
+        }
+        .padding(.horizontal,8).padding(.vertical,8)
+        .frame(width:metrics.width).fixedSize(horizontal:true,vertical:true)
+        .background(scheme == .dark ? Color(white:model.expanded ? 0.14 : 0.18) :
+                    model.expanded ? Color(white:0.985) : Color(red:0.937,green:0.969,blue:0.957))
         .overlay(alignment:.top) {
-            Capsule().fill(Color.secondary.opacity(0.38)).frame(width:34,height:4)
-                .frame(maxWidth:.infinity).frame(height:14)
-                .overlay(PanelDragArea()).padding(.horizontal,14)
+            PanelDragArea().frame(height:8).padding(.horizontal,16)
         }
-        .background(GeometryReader { geo in Color.clear.preference(key:SizeKey.self,value:geo.size) })
-        .onPreferenceChange(SizeKey.self) { size in DispatchQueue.main.async { model.resize?(size) } }
+        .background(GeometryReader { geo in
+            Color.clear
+                .onAppear { DispatchQueue.main.async { resize(geo.size) } }
+                .onChange(of:geo.size) { size in DispatchQueue.main.async { resize(size) } }
+        })
+    }
+}
+
+private struct WorkingDots: View {
+    let accent: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        TimelineView(.animation(minimumInterval:1/30,paused:reduceMotion)) { clock in
+            HStack(spacing:3) {
+                ForEach(0..<3) { index in
+                    let phase = clock.date.timeIntervalSinceReferenceDate * 7.5 - Double(index) * 1.25
+                    let lift = reduceMotion ? 0 : (sin(phase) + 1) / 2
+                    Circle().fill(accent).frame(width:5,height:5)
+                        .opacity(0.55 + 0.45 * lift).offset(y:1 - 3 * lift)
+                }
+            }
+        }.accessibilityHidden(true)
     }
 }
