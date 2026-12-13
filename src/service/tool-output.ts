@@ -1,3 +1,4 @@
+import {routineSessionScope} from '../protocol/routine-execution.js';
 import {createHash} from 'node:crypto';
 import {constants,openSync,closeSync,fstatSync,readSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
@@ -19,7 +20,7 @@ export class ToolOutput {
   const botId=text(event.botId,'bot_id'),selected=await new BotCapabilities(this.upstream,this.store).scope(botId,job.roomId),binding=this.store.binding(botId);
   const bot=((await this.upstream.listBots()).agents as any[]).find(bot=>bot.id===botId&&!bot.archivedAt);
   if(!bot||binding?.kind!=='xiaok-hosted')throw new KTeamError('tool_output_scope_changed',409);
-  const p=profile(bot),scope={...selected.scope,bindingRevision:binding.revision,fingerprint:binding.fingerprint};
+  const p=profile(bot),scope={...selected.scope,routine:routineSessionScope(job),bindingRevision:binding.revision,fingerprint:binding.fingerprint};
   // Historical home-based spills remain readable by their original receipt.
   const home=realpathSync(homedir()),legacy=job.harness?.botId===botId&&job.harness.cwd===home&&!configuredWorkspace(this.store,job.roomId,p.workspace);
   const cwd=legacy&&harnessLocation(scope,home).identity===event.output.scopeId?home:effectiveWorkspace(this.store,botId,job.roomId,p.workspace);

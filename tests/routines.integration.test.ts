@@ -183,7 +183,7 @@ test('a group routine can consult a real member, requires an explicit write appr
 });
 test('routine semantic routes require the KTeam user client and real Room membership',async()=>{
  const f=await realUpstreams(),root=join(f.root,'host');initConfig(root,{version:1,brokerUrl:f.upstream.options.brokerUrl,kswarmUrl:f.upstream.options.kswarmUrl});const host=await startHost({root,upstream:f.upstream.options});
- try{await assert.rejects(hostRequest(root,'kteam-companion','/v1/routines?roomId=missing'),/user_action_required/);for(const route of ['/v1/routines','/v1/routines/remove','/v1/routines/pause'])await assert.rejects(hostRequest(root,'kteam-companion',route,{requestSource:'user'}),/user_action_required/);await assert.rejects(hostRequest(root,'kteam-main','/v1/routines?roomId=missing'),/routine_scope_denied/);await assert.rejects(hostRequest(root,'kteam-main','/v1/routines',{requestSource:'user'}),/unknown_field/);}
+ try{await assert.rejects(hostRequest(root,'kteam-companion','/v1/routines?roomId=missing'),/user_action_required/);for(const route of ['/v1/routines','/v1/routines/remove','/v1/routines/pause','/v1/routines/trial'])await assert.rejects(hostRequest(root,'kteam-companion',route,{requestSource:'user'}),/user_action_required/);await assert.rejects(hostRequest(root,'kteam-main','/v1/routines?roomId=missing'),/routine_scope_denied/);await assert.rejects(hostRequest(root,'kteam-main','/v1/routines',{requestSource:'user'}),/unknown_field/);}
  finally{await host.close();await f.close();}
 });
 test('pausing a routine during its real approval stops the old write and rejects the late approval',async()=>{
@@ -249,5 +249,252 @@ test('a paused routine trial uses one work receipt without advancing the recurri
   job.state='unknown';f.store.save(job);
   now+=60000;
   await assert.rejects(routines.trial({...request,requestId:'uncertain-trial'}),/routine_result_needs_review/);
+ }finally{await f.end();}
+});
+test('run now never opens a second parallel run: it either waits for or explicitly cancels the active one',async()=>{
+ const f=await setup();let now=Date.now();const stoppedJobs:string[]=[];
+ const stopRun=async(roomId:string,jobId:string)=>{const job=f.store.job(jobId);assert.equal(job.roomId,roomId);stoppedJobs.push(jobId);job.state='stopped';job.stopCause='manual';job.finishedAt=new Date().toISOString();f.store.save(job);return {ok:true};};
+ const routines=new Routines(f.upstream,f.store,()=>now,()=>{},stopRun);
+ const request=(requestId:string,extra:Record<string,unknown>={})=>({roomId:f.member.roomId,id:'',expectedRevision:0,requestId,...extra});
+ try{
+  const created=await routines.save(input(f,now)),routine=created.routine;
+  assert.equal(routine.taskKind,'ai');
+  assert.equal(routine.continuation,'thread');
+  assert.equal(routine.threadId,'routine-'+routine.id);
+  assert.equal(f.store.operation(routine.id).threadId,routine.threadId);
+  const base={...request('run-now-a'),id:routine.id,expectedRevision:routine.revision};
+  const first=await routines.trial(base);
+  assert.equal(f.store.job(first.jobId).state,'queued');
+  assert.equal(f.store.job(first.jobId).routine.taskKind,'ai');
+  assert.equal(f.store.job(first.jobId).routine.continuation,'thread');
+  const waiting=await routines.trial({...base,requestId:'run-now-b',onActive:'wait'});
+  assert.deepEqual(waiting,{ok:true,waiting:true,reused:true,jobId:first.jobId});
+  assert.equal(f.store.operationsWithPrefix('routine-run:').length,1);
+  await assert.rejects(routines.trial({...base,requestId:'run-now-c'}),/routine_run_active/);
+  await assert.rejects(routines.trial({...base,requestId:'run-now-d',onActive:'cancel'}),/routine_invalid/);
+  const running=f.store.job(first.jobId);running.state='running';f.store.save(running);
+  const started=await routines.trial({...base,requestId:'run-now-e',onActive:'cancel',cancelJobId:first.jobId});
+  assert.deepEqual(stoppedJobs,[first.jobId]);
+  assert.equal(f.store.job(first.jobId).state,'stopped');
+  assert.equal(f.store.job(started.jobId).state,'queued');
+  const runs=f.store.operationsWithPrefix('routine-run:');
+  assert.equal(runs.length,2);
+  assert.equal(runs.filter(run=>{const job=f.store.job(run.jobId);return job&&['queued','running','routing','waiting','stopping','paused'].includes(job.state);}).length,1);
+  const listed=(await routines.list(f.member.roomId)).items[0]!;
+  assert.equal(listed.taskKind,'ai');
+  assert.equal(listed.continuation,'thread');
+  assert.equal(listed.runs.filter(run=>run.state==='queued').length,1);
+ }finally{await f.end();}
+});
+
+test('a stale, conflicting or read-only trial never cancels queued work and each action has a stable receipt',async()=>{
+ const f=await setup(),routines=new Routines(f.upstream,f.store);
+ try{
+  const {routine}=await routines.save(input(f,Date.now()));
+  const initial={roomId:routine.roomId,id:routine.id,expectedRevision:routine.revision,requestId:'first'};
+  const first=await routines.trial(initial);
+  const cancel={...initial,requestId:'replace',onActive:'cancel',cancelJobId:first.jobId};
+  await assert.rejects(routines.trial({...cancel,expectedRevision:0}),/routine_changed/);
+  await assert.rejects(routines.trial({...cancel,requestId:initial.requestId}),/routine_request_conflict/);
+  await assert.rejects(routines.trial({...cancel,mode:'read-only'}),/routine_invalid/);
+  await assert.rejects(routines.trial({...cancel,cancelJobId:'other'}),/routine_run_not_active/);
+  await assert.rejects(routines.trial({...cancel,roomId:'other-room'}),/routine_not_found/);
+  await assert.rejects(routines.trial({...cancel,onActive:'wait'}),/routine_invalid/);
+  await assert.rejects(routines.trial(cancel,()=>{throw new KTeamError('access_revoked',403);}),/access_revoked/);
+  f.store.setState('all-work-paused',true);
+  await assert.rejects(routines.trial(cancel),/routine_room_paused/);
+  f.store.setState('all-work-paused',false);
+  assert.equal(f.store.job(first.jobId).state,'queued');
+  assert.equal(f.store.operationsWithPrefix('routine-run:').length,1);
+  const replacement=await routines.trial(cancel);
+  const restarted=new Routines(f.upstream,f.store);
+  assert.deepEqual(await restarted.trial(cancel),{...replacement,reused:true});
+  await assert.rejects(restarted.trial({...cancel,cancelJobId:replacement.jobId}),/routine_request_conflict/);
+  assert.equal(f.store.job(first.jobId).state,'stopped');
+  assert.equal(f.store.job(replacement.jobId).state,'queued');
+  assert.equal(f.store.operationsWithPrefix('routine-run:').length,2);
+ }finally{await f.end();}
+});
+
+test('waiting binds the request to the observed execution across completion and restart, without a new run',async()=>{
+ const f=await setup(),routines=new Routines(f.upstream,f.store);
+ try{
+  const {routine}=await routines.save(input(f,Date.now()));
+  const initial={roomId:routine.roomId,id:routine.id,expectedRevision:routine.revision,requestId:'first'};
+  const first=await routines.trial(initial);
+  const wait={...initial,requestId:'wait',onActive:'wait'};
+  const seen=await routines.trial(wait);
+  const exact={...wait,requestId:'exact',waitJobId:first.jobId};
+  await assert.rejects(routines.trial({...exact,waitJobId:'other'}),/routine_run_not_active/);
+  assert.deepEqual(await routines.trial(exact),seen);
+  assert.equal((await routines.list(routine.roomId)).items[0]!.activeJobId,first.jobId);
+  assert.deepEqual(seen,{ok:true,jobId:first.jobId,reused:true,waiting:true});
+  const job=f.store.job(first.jobId);
+  job.state='delivered';f.store.save(job);
+  const restarted=new Routines(f.upstream,f.store);
+  assert.deepEqual(await restarted.trial(wait),seen);
+  assert.deepEqual(await restarted.trial(exact),seen);
+  await assert.rejects(restarted.trial({...exact,requestId:'already-done'}),/routine_run_not_active/);
+  assert.equal((await restarted.list(routine.roomId)).items[0]!.activeJobId,null);
+  await assert.rejects(restarted.trial({...wait,onActive:'reject'}),/routine_request_conflict/);
+  assert.equal(f.store.operationsWithPrefix('routine-run:').length,1);
+  assert.equal(f.store.jobs().length,1);
+ }finally{await f.end();}
+});
+
+test('a cancellation is fenced before and after stop, even when the host returns success',async()=>{
+ const f=await setup();
+ try{
+  for(const outcome of ['stopping','unknown','unconfirmed','delivered','revoked','reconfigured','lost-response']){
+   let stops=0,authorized=true;
+   const routines=new Routines(f.upstream,f.store,Date.now,()=>{},async(_roomId,jobId)=>{
+    stops++;
+    const job=f.store.job(jobId);
+    if(outcome==='lost-response')throw new KTeamError('stop_protocol_result_unknown',503);
+    job.state=['unknown','delivered'].includes(outcome)?outcome:'stopped';
+    job.stopCause='manual';job.stopResultUnknown=outcome==='unconfirmed';f.store.save(job);
+    if(outcome==='revoked')authorized=false;
+    if(outcome==='reconfigured'){
+     const row=f.store.operation(job.routine.id);
+     await routines.pause({roomId:row.roomId,id:row.id,expectedRevision:row.revision});
+    }
+    return {ok:true};
+   });
+   const {routine}=await routines.save(input(f,Date.now(),outcome));
+   const base={roomId:routine.roomId,id:routine.id,expectedRevision:routine.revision,requestId:'first'};
+   const {jobId}=await routines.trial(base);
+   const job=f.store.job(jobId);
+   job.state=outcome==='stopping'?'stopping':'running';f.store.save(job);
+   const request={...base,requestId:'replace',onActive:'cancel',cancelJobId:jobId};
+   const check=()=>{if(!authorized)throw new KTeamError('access_revoked',403);};
+   await assert.rejects(routines.trial(request,check),/routine_run_active|stop_protocol_result_unknown|routine_result_needs_review|routine_changed|access_revoked/);
+   assert.equal(stops,outcome==='stopping'?0:1,outcome);
+   assert.equal(f.store.operationsWithPrefix('routine-run:'+routine.id+':').length,1,outcome);
+   if(outcome==='lost-response'){
+    await assert.rejects(routines.trial(request),/stop_protocol_result_unknown/);
+    assert.equal(stops,1);
+   }
+  }
+ }finally{await f.end();}
+});
+
+for(const phase of ['model','approval'])test('concurrent run-now requests stop one real hosted turn before a single replacement starts: '+phase,async()=>{
+ process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');
+ const f=await setup(),approvals=new ToolApprovals(f.store);
+ const workspace=join(f.root,'stop-routine'),file=join(workspace,'must-not-write.txt');
+ mkdirSync(workspace);
+ let automation:TeamAutomation|undefined,requests=0,closed=false;
+ const server=createServer(async(req,res)=>{
+  for await(const _ of req){/* consume the request */}
+  requests++;
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  if(requests===1){
+   if(phase==='model'){res.on('close',()=>{closed=true;});res.flushHeaders();return;}
+   const delta={role:'assistant',tool_calls:[{index:0,id:'pending-write',type:'function',function:{name:'write',arguments:JSON.stringify({file_path:file,content:'old'})}}]};
+   res.end('data: '+JSON.stringify({id:'fixture',choices:[{index:0,delta,finish_reason:'tool_calls'}]})+'\n\ndata: [DONE]\n\n');
+   return;
+  }
+  res.end('data: '+JSON.stringify({id:'fixture',choices:[{index:0,delta:{role:'assistant',content:'新一轮已结束。'},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');
+ });
+ try{
+  await new Promise<void>(done=>server.listen(0,'127.0.0.1',done));
+  const runtime=await sharedRuntime(),config=await runtime.loadConfig();
+  config.providers.openai={protocol:'openai_legacy',apiKey:'fixture',baseUrl:'http://127.0.0.1:'+(server.address() as any).port+'/v1'};
+  config.models.fixture={provider:'openai',model:'fixture'};config.defaultModelId='fixture';
+  writeFileSync(join(process.env.KTEAM_MODEL_CONFIG_DIR!,'config.json'),JSON.stringify(config));
+  const coordinator=new TeamCoordinator(f.upstream,f.store,1,{catalog:models.catalog,identity:modelIdentity});
+  const member=await coordinator.createMember({name:'停止验证',modelId:'fixture',requestId:'stop-routine-member'},{requestSource:'user'});
+  automation=new TeamAutomation(f.upstream,f.store,1,nativeTurn,coordinator,undefined,undefined,approvals);
+  await saveBotProfile(f.upstream,f.store,{botId:member.bot.id,expectedRevision:0,description:'验证立即运行',instructions:'仅处理合成任务',participation:'auto',workspace,followup:false});
+  const routines=automation.routines;
+  const {routine}=await routines.save({...input({member},Date.now()),enabled:false});
+  const base={roomId:member.roomId,id:routine.id,expectedRevision:routine.revision,requestId:'first'};
+  const first=await routines.trial(base);
+  const tick=automation.tick(),deadline=Date.now()+30000;
+  while(!requests&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(requests,1,JSON.stringify(f.store.job(first.jobId)));
+  if(phase==='approval'){
+   await tick;
+   assert.equal(f.store.job(first.jobId).state,'waiting',JSON.stringify(f.store.job(first.jobId)));
+   assert.equal(approvals.list().length,1);
+  }
+  const pending=approvals.list()[0];
+  const cancel={...base,requestId:'replace',onActive:'cancel',cancelJobId:first.jobId};
+  const [a,b]=await Promise.all([routines.trial(cancel),routines.trial(cancel)]);
+  await tick;
+  assert.equal(a.jobId,b.jobId);
+  assert.equal(Number(a.reused)+Number(b.reused),1);
+  assert.equal(requests,1);
+  if(phase==='model')assert.equal(closed,true);
+  if(pending){
+   assert.equal(approvals.list().length,0);
+   await assert.rejects(approvals.decide({id:pending.id,expectedHash:pending.hash,decision:'allow_once'}),/tool_approval_expired/);
+  }
+  const old=f.store.job(first.jobId);
+  assert.equal(old.state,'stopped');
+  assert.equal((await f.upstream.aimp(member.roomId,'tasks')).tasks.find((task:any)=>task.taskRef===old.task.taskRef).state,'halted');
+  assert.equal(f.store.job(a.jobId).state,'queued');
+  await automation.tick();
+  assert.equal(f.store.job(a.jobId).state,'delivered',JSON.stringify(f.store.job(a.jobId)));
+  assert.equal(existsSync(file),false);
+  assert.equal((await routines.trial(cancel)).jobId,a.jobId);
+  assert.equal(f.store.operationsWithPrefix('routine-run:').length,2);
+  assert.equal(requests,2);
+ }finally{
+  approvals.close();await automation?.close();
+  server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));await f.end();
+ }
+});
+
+test('new runs bind the scheduler receipt to one thread and refuse missing or forged execution fields',async()=>{
+ const f=await setup();let now=Date.now();
+ const routines=new Routines(f.upstream,f.store,()=>now);
+ try{
+  const {routine}=await routines.save(input(f,now));
+  now+=61000;
+  await routines.wake();
+  const job=f.store.jobs()[0],receipt=f.store.operation(job.originId);
+  for(const key of ['threadId','taskKind','continuation'] as const){
+   assert.equal(receipt[key],routine[key]);
+   assert.equal(job.routine[key],routine[key]);
+   for(const replacement of [undefined,'unrelated']){
+    const changed={...job,routine:{...job.routine,[key]:replacement}};
+    await assert.rejects(routines.guard(changed),/routine_scope_changed/);
+   }
+  }
+  const {routine:once}=await routines.save({...input(f,now,'once'),schedule:{kind:'once',at:now+60000}});
+  assert.equal(once.threadId,null);
+  const base={roomId:once.roomId,id:once.id,expectedRevision:once.revision};
+  for(const requestId of ['a','b']){
+   const trial=await routines.trial({...base,requestId}),item=f.store.job(trial.jobId);
+   assert.equal(item.routine.threadId,'routine-run-'+trial.jobId);
+   assert.equal(f.store.operation(item.originId).threadId,item.routine.threadId);
+   await routines.guard(item);
+   item.state='delivered';f.store.save(item);
+  }
+ }finally{await f.end();}
+});
+
+test('legacy routine saves and trials retry against their original receipts without changing old thread ownership',async()=>{
+ const f=await setup(),now=Date.now(),routines=new Routines(f.upstream,f.store,()=>now);
+ try{
+  const request=input(f,now);
+  const {routine}=await routines.save(request);
+  const base={roomId:routine.roomId,id:routine.id,expectedRevision:routine.revision,requestId:'before-upgrade'};
+  const first=await routines.trial(base),job=f.store.job(first.jobId);
+  const row=f.store.operation(routine.id),receipt=f.store.operation(job.originId);
+  for(const item of [row,receipt,job.routine]){
+   delete item.taskKind;delete item.continuation;delete item.threadId;
+  }
+  delete receipt.onActive;
+  f.store.saveOperation(row,row.revision);
+  f.store.saveOperation(receipt,receipt.revision);
+  f.store.save(job);
+  const restarted=new Routines(f.upstream,f.store,()=>now);
+  assert.equal((await restarted.save(request)).reused,true);
+  assert.deepEqual(await restarted.trial(base),{...first,reused:true});
+  await restarted.guard(job);
+  assert.equal(f.store.job(first.jobId).routine.threadId,undefined);
+  assert.equal(f.store.jobs().length,1);
  }finally{await f.end();}
 });

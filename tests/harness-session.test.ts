@@ -281,3 +281,36 @@ test('a hostname change during a save leaves no checkpoint lock behind',()=>{
   `,root],{env:{...process.env,KTEAM_MODEL_CONFIG_DIR:join(root,'profile')}});
  }finally{rmSync(root,{recursive:true,force:true});}
 });
+
+test('routine history follows its thread, approval and background references follow only the original occurrence',async()=>{
+ const f=await fixture();
+ let owner:any;
+ try{
+  const routine={threadId:'routine-routine:a',originId:'event-1'};
+  owner=await f.open({routine});
+  const sessionId=owner.session.exportSnapshot().sessionId;
+  owner.session.appendUserText('ROUTINE_HISTORY_42');
+  owner.session.appendAssistantBlocks([{type:'text',text:'FIRST_RESULT_42'}]);
+  owner.session.recordApproval('prior-approval');
+  owner.session.recordBackgroundJob('prior-background');
+  await owner.close();owner=undefined;
+  owner=await f.open({routine});
+  const recovered=owner.session.exportSnapshot();
+  assert.deepEqual(recovered.approvalRefs,['prior-approval']);
+  assert.deepEqual(recovered.backgroundJobRefs,['prior-background']);
+  await owner.close();owner=undefined;
+  owner=await f.open({routine:{...routine,originId:'event-2'}});
+  const next=owner.session.exportSnapshot();
+  assert.equal(next.sessionId,sessionId);
+  assert.match(JSON.stringify(next.messages),/FIRST_RESULT_42/);
+  assert.deepEqual(next.approvalRefs,[]);
+  assert.deepEqual(next.backgroundJobRefs,[]);
+  await owner.close();owner=undefined;
+  for(const separate of [undefined,{...routine,threadId:'routine-routine:b'},{...routine,threadId:'routine-run-job-1'}]){
+   owner=await f.open({routine:separate});
+   assert.notEqual(owner.session.exportSnapshot().sessionId,sessionId);
+   assert.doesNotMatch(JSON.stringify(owner.session.getMessages()),/ROUTINE_HISTORY_42/);
+   await owner.close();owner=undefined;
+  }
+ }finally{await owner?.close();f.close();}
+});
