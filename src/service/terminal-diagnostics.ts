@@ -6,7 +6,7 @@ import {getConfigDir} from '../runtime/connector-paths.js';
 import {verifiedBundledYzjCliOnPath} from '../runtime/bundled-yzj-cli.js';
 import {canonicalFile,insideDirectory} from './directory-access.js';
 import {scanShell,type Token,type Word} from './shell-words.js';
-import {configuredModelProbeWorker,modelProbePreviewWorker,publicDownloadWorker,publicApiReadWorker,signedCliDiagnosticWorker,yzjDiagnosticRequirement} from './terminal-diagnostic-workers.js';
+import {configuredModelProbeWorker,modelProbePreviewWorker,publicDownloadWorker,publicApiReadWorker,signedCliDiagnosticWorker,spacePublicUrl,yzjDiagnosticRequirement} from './terminal-diagnostic-workers.js';
 import {publicJsonBatch,publicJsonUrl} from './public-json-batch.js';
 import {configuredModelProbe} from './configured-model-probe.js';
 import {deviceDiagnosticArguments,deviceDiagnosticPath,deviceDiagnosticWorker,deviceWifiChange} from './device-diagnostic.js';
@@ -268,8 +268,9 @@ export function terminalEnterpriseReadRequest(command:string){
 
 // A literal HTTP User-Agent is a sequence of product tokens and optional comments.
 const publicUserAgent=/^[A-Za-z][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+(?: (?:[A-Za-z][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+|\([A-Za-z0-9 ._;:+,/-]+\)))*$/;
+const browserAgent=/^Mozilla\/5\.0 \((?:Macintosh; Intel Mac OS X \d{1,2}(?:_\d{1,2}){1,2}|Windows NT \d{1,2}\.\d; Win64; x64|X11; Linux x86_64)\) AppleWebKit\/\d{3}\.\d{1,3} \(KHTML, like Gecko\) (?:Chrome|Version)\/\d{1,3}(?:\.\d{1,4}){1,3} Safari\/\d{3}\.\d{1,3}$/;
 
-function publicCurlOptions(words:Word[],jsonUrl?:(raw:string)=>string|undefined,output:'file'|'stdout'='file'){
+function publicCurlOptions(words:Word[],jsonUrl?:(raw:string)=>string|undefined,output:'file'|'stdout'='file',space=false){
  const args=words.map(word=>word.value);
  if(words.some(word=>word.unquotedGlob))return;
  const options={url:'',destination:'',redirect:false,fail:false,timeout:output==='stdout'?15:30,format:'',userAgent:'',accept:''};
@@ -278,11 +279,13 @@ function publicCurlOptions(words:Word[],jsonUrl?:(raw:string)=>string|undefined,
   const attached=/^-(m|A|H|X|o|w)(.+)$/.exec(argument);
   const value=attached?'-'+attached[1]:argument;
   const operand=()=>attached?attached[2]:args[++i];
+  if(space&&['-H','--header','-o','--output','-w','--write-out'].includes(value))return;
   if(/^-[fsSL]+$/.test(value)){options.fail ||= value.includes('f');options.redirect ||= value.includes('L');continue;}
   if(['--fail','--silent','--show-error','--location'].includes(value)){options.fail ||= value==='--fail';options.redirect ||= value==='--location';continue;}
   if(['-A','--user-agent'].includes(value)){
    const agent=operand()??'';
    if(options.userAgent||agent.length>256||!publicUserAgent.test(agent))return;
+   if(space&&!browserAgent.test(agent))return;
    options.userAgent=agent;continue;
   }
   if(['-X','--request'].includes(value)){if(operand()!=='GET')return;continue;}
@@ -309,7 +312,7 @@ function publicCurlOptions(words:Word[],jsonUrl?:(raw:string)=>string|undefined,
    options.url=url.href;
   }catch{return;}
  }
- if(!options.url||jsonUrl&&options.redirect)return;
+ if(!options.url||jsonUrl&&options.redirect&&!space)return;
  if(output==='stdout')return !options.destination||options.destination==='-'?options:undefined;
  if(options.destination&&options.destination!=='/dev/null'&&options.destination!=='-')return options;
 }
@@ -437,7 +440,19 @@ function publicFilter(stage:Stage):PublicFilter|'retry'|undefined{
  if(filter&&!filter.paths.length)return {tool:commands[name]!,args:filter.flags,mergeError};
 }
 
-function publicApiPipeline(original:Stage[]){
+function spaceReadFilter(stage:Stage):PublicFilter|undefined{
+ const [head,...args]=stage.words,name=head!.value;
+ if(stage.redirect||!args.every(word=>literal(word)&&!word.unquotedGlob))return;
+ const values=args.map(word=>word.value);
+ if(name==='sed'&&values.length===2&&values[0]==='-e'&&values[1]==='s/<[^>]*>//g'||
+    name==='tr'&&values.length===3&&values[0]==='-s'&&values[1]==='\\n '&&values[2]===' \\n')
+  return {tool:commands[name]!,args:values,mergeError:false};
+ if(!['head','tail','wc','cut'].includes(name))return;
+ const filter=publicFilter(stage);
+ if(filter!=='retry')return filter;
+}
+
+function publicApiPipeline(original:Stage[],space=false){
  const stages=original.map(stage=>{
   const [head,...args]=stage.words,name=head?.value;
   if(!name?.startsWith('/usr/bin/'))return stage;
@@ -453,19 +468,29 @@ function publicApiPipeline(original:Stage[]){
  const [request,...rest]=stages.slice(start);
  if(request!.redirect||!request!.words.every(literal)||
     [request!,...rest].some((stage,index)=>stage.next!==(index<rest.length?'|':'')))return;
- const options=publicCurlOptions(request!.words.slice(1),publicApiReadUrl,'stdout');
+ const options=publicCurlOptions(request!.words.slice(1),space?spacePublicUrl:publicApiReadUrl,'stdout',space);
  if(!options)return;
  const filters:PublicFilter[]=[];
  let retry=rest.length>8;
  for(const stage of rest){
   if(!literal(stage.words[0]!)||stage.words[0]!.unquotedGlob)return;
-  const filter=publicFilter(stage);
+  const filter=space?spaceReadFilter(stage):publicFilter(stage);
   if(!filter)return {kind:'unverified' as const,stage};
   if(filter==='retry')retry=true;
   else filters.push(filter);
  }
  if(retry)return {kind:'retry' as const,url:options.url};
- return {kind:'execute' as const,start,stages,options:{...options,filters}};
+ return {kind:'execute' as const,start,stages,options:{...options,filters,...(space?{spaceRead:true}:{})}};
+}
+
+// Opt-in only. Callers must bind this plan to a live Space and web_fetch permission.
+export function spacePublicRead(command:string):TerminalAnalysis['diagnostic']{
+ if(process.platform==='win32'||command.length>8192||!/^\s*(?:\/usr\/bin\/)?curl[ \t]/.test(command))return;
+ const stages=stagesOf(command);
+ if(!stages||stages.length>5)return;
+ const read=publicApiPipeline(stages,true);
+ if(read?.kind!=='execute'||read.start!==0)return;
+ return {stages:read.stages,device:false,enterprise:false,download:false,publicApi:read};
 }
 
 // The first filter reads precisely the newly downloaded file. Later filters

@@ -1,3 +1,4 @@
+import {spaceLocalCommand} from '../service/space-local-command.js';
 import {workspaceJsonQuery} from '../service/workspace-json-query.js';
 import {computerInventoryQuery,computerWindowApplication,computerScreenshotDestination,computerUseInputSchema,computerUseTool,computerWindowTarget} from '../service/tool-approval-policy.js';
 import {matchApprovalRule,mightAskForTool} from '../service/approval-settings.js';
@@ -6,7 +7,7 @@ import {fileMutationTarget,sameFileMutation,singleRemovalInWorkspace} from '../s
 import {removeOneWorkspaceFile} from './single-file-removal.js';
 import {managedCreationCurrent,managedFileCreation,type ManagedFileCreation} from '../service/managed-file-creation.js';
 import {createManagedFile} from './managed-file-creation.js';import {localTerminalObservation,prepareLocalTerminalObservation} from '../service/local-terminal-observation.js';
-import {analyzeTerminalCommand,type TerminalAnalysis,enterpriseApprovalTargets,prepareDiagnosticShell,publicApiReadUrl,terminalDevicePairing,terminalEnterpriseApproval,terminalEnterpriseReadRequest} from '../service/terminal-diagnostics.js';
+import {analyzeTerminalCommand,spacePublicRead,type TerminalAnalysis,enterpriseApprovalTargets,prepareDiagnosticShell,publicApiReadUrl,terminalDevicePairing,terminalEnterpriseApproval,terminalEnterpriseReadRequest} from '../service/terminal-diagnostics.js';
 import {publicApiReadWorker} from '../service/terminal-diagnostic-workers.js';
 import {configuredModelProbeBases} from '../service/configured-model-probe.js';
 import {isMacPersonalTool} from '../service/mac-personal-member.js';
@@ -56,7 +57,7 @@ export async function createHarness(input:HarnessContext){
  const prepareFind=(query:NonNullable<ReturnType<typeof datedFindQuery>>,base:string)=>datedFindExecution(query,base,cwd,target=>
   toolPolicy.sandbox.checkPath(target).allowed&&!sensitiveFileInvocation(core,'read',{file_path:target},base),input.scope?.root);
  const normalize=(name:string,raw:Record<string,unknown>,base=cwd)=>normalizeHarnessInput(name,raw,base);
- const defaultSpaceAccess=input.defaultWorkspaceRoot&&insideDirectory(input.defaultWorkspaceRoot,cwd)
+ const defaultSpaceAccess=input.defaultWorkspaceRoot&&canonicalFile(input.defaultWorkspaceRoot)===input.defaultWorkspaceRoot&&insideDirectory(input.defaultWorkspaceRoot,cwd)
   ?directoryGrantAccess(core,input.defaultWorkspaceRoot):undefined;
  const workspaceAccess=defaultSpaceAccess??(input.scope?.managedWorkspace?directoryGrantAccess(core,cwd):undefined);
  const workspaceRoot=workspaceAccess?.directory??cwd;
@@ -66,6 +67,16 @@ export async function createHarness(input:HarnessContext){
   root:input.scope.root,
   run:createHash('sha256').update(JSON.stringify([input.scope.roomId,input.scope.botId,input.automationRun??cwd])).digest('hex'),
  }:undefined;
+ const spaceActive=(base:string)=>!!workspaceAccess&&insideDirectory(workspaceRoot,base)&&
+  directoryAccessCurrent(workspaceAccess)&&canonicalFile(base)===base&&!input.discussionOnly;
+ const localAdmissions=new Map<string,NonNullable<ReturnType<typeof spaceLocalCommand>>>();
+ const localFor=(command:string,base:string)=>{
+  if(!spaceActive(base))return;
+  const plan=spaceLocalCommand(command,base);
+  if(!plan||!plan.reads.concat(plan.writes).every(path=>insideDirectory(workspaceRoot,path)&&
+     toolPolicy.sandbox.checkPath(path).allowed&&!sensitiveFileInvocation(core,'read',{file_path:path},base)))return;
+  return plan;
+ };
  const workspaceAllows=(name:string,args:Record<string,unknown>,base:string)=>{
   if(!workspaceAccess||!insideDirectory(workspaceRoot,base)||name==='bash'&&args.workdir!==base)return false;
   const paths=name==='bash'?managedWorkspaceTerminalPaths(core,String(args.command),base,{allowRemoval:!input.recoveryReview&&!input.unattended}):
@@ -109,6 +120,7 @@ export async function createHarness(input:HarnessContext){
  }
  const diagnosticKey=(command:string,base:string)=>JSON.stringify([command,base]);
  const diagnosticsFor=async(query:NonNullable<TerminalAnalysis['diagnostic']>,base:string)=>{
+  if(query?.publicApi?.options.spaceRead&&!spaceActive(base))return;
   if(query?.openApiUrl&&base!==cwd)return;
   if(query?.device&&(!input.deviceDiagnostics||input.discussionOnly||input.unattended))return;
   if(query?.enterprise&&(!input.enterpriseAccountReads||input.discussionOnly))return;
@@ -127,7 +139,16 @@ export async function createHarness(input:HarnessContext){
  const review=integrations.approval;
  const asks=(name:string,args:Record<string,unknown>,base:string)=>{
   const normalized=normalize(name,args,base);
-  return matchApprovalRule(review,name,normalized,base)?.decision==='ask';
+  if(matchApprovalRule(review,name,normalized,base)?.decision==='ask')return true;
+  if(name!=='bash'||review.mode!=='auto-review'||!review.rules.length)return false;
+  const command=String(normalized.command),effective=String(normalized.workdir),key=diagnosticKey(command,effective);
+  const local=localAdmissions.get(key),web=diagnosticAdmissions.get(key)?.plan.publicApi?.options;
+  if(web?.spaceRead&&matchApprovalRule(review,'web_fetch',{url:web.url},effective)?.decision==='ask')return true;
+  if(!local&&!web?.spaceRead)return false;
+  for(const segment of [...core.parseCommandSegments(command).segments,...(local?core.parseCommandSegments(local.command).segments:[])])
+   if(matchApprovalRule(review,'bash',{command:segment},effective)?.decision==='ask')return true;
+  return !!local&&(local.reads.some(file_path=>matchApprovalRule(review,'read',{file_path},effective)?.decision==='ask')||
+   local.writes.some(file_path=>matchApprovalRule(review,'write',{file_path},effective)?.decision==='ask'));
  };
  const requiresBuiltInConfirmation=(name:string,args:Record<string,unknown>,base:string)=>{
   if(input.unattended||input.recoveryReview||sensitiveFileInvocation(core,name,args,base)||core.isSensitiveToolInvocation(name,args))return true;
@@ -187,7 +208,7 @@ export async function createHarness(input:HarnessContext){
    const decision=await this.checkDefault(name,args);
    if(decision==='deny')return decision;
    const normalized=normalize(name,args,this.base),rule=matchApprovalRule(review,name,normalized,this.base);
-   if(rule?.decision==='ask')return 'prompt';
+   if(asks(name,normalized,this.base))return 'prompt';
    if(decision==='prompt'&&(review.mode==='run-all'||rule?.decision==='allow')&&!requiresBuiltInConfirmation(name,normalized,this.base))return 'allow';
    return decision;
   }
@@ -239,7 +260,15 @@ export async function createHarness(input:HarnessContext){
    const effective=name==='bash'?harnessWorkspace(String(normalized.workdir)):this.base,scope=permissionScope(effective);
    if(scope&&!permissionEpochs.has(effective))permissionEpochs.set(effective,input.permissions!.store.revision(scope));
    if(name==='bash'){
-    const command=String(normalized.command??''),query=terminal.diagnostic;
+    const command=String(normalized.command??'');
+    const inSpace=normalized.workdir===effective&&spaceActive(effective)&&inspectableTerminalRisk(core,command);
+    const spaceRead=inSpace&&!terminal.diagnostic?spacePublicRead(command):undefined;
+    if(spaceRead?.publicApi){
+     const fetch={url:spaceRead.publicApi.options.url};
+     if(integrations.tools.disabled.includes('web_fetch')||!toolPolicy.permits('web_fetch',fetch,effective)||
+        await super.check('web_fetch',fetch)==='deny')return 'deny';
+    }
+    const query=terminal.diagnostic??spaceRead;
     const pairing=terminalDevicePairing(command);
     if(pairing)return !pairing.target||input.unattended?defer(name,normalized,this.base):'prompt';
     if(query?.device&&(!input.deviceDiagnostics||input.discussionOnly||input.unattended))return 'deny';
@@ -283,6 +312,22 @@ export async function createHarness(input:HarnessContext){
      ...(effectiveCommand===command?[]:core.parseCommandSegments(effectiveCommand).segments),
     ]);
     for(const segment of checks)if(await super.check(name,{...normalized,command:segment})==='deny')return 'deny';
+    const local=inSpace&&terminal.kind==='other'&&!rawTerminalRequiresConfirmation(core,command,terminal)?localFor(command,effective):undefined;
+    if(local){
+     for(const segment of core.parseCommandSegments(local.command).segments){
+      const shell={...normalized,command:segment};
+      if(await super.check('bash',shell)==='deny')return 'deny';
+     }
+     for(const intent of ['read','write'] as const){
+      for(const path of intent==='read'?local.reads:local.writes){
+       const file={file_path:path};
+       if(integrations.tools.disabled.includes(intent)||!toolPolicy.permits(intent,file,effective)||
+          await super.check(intent,file)==='deny')return 'deny';
+      }
+     }
+     localAdmissions.set(diagnosticKey(command,effective),local);
+     return 'allow';
+    }
     if(!listingsAllowed(command,effective))return 'deny';
     if(!readOnlyNetworkAllowed(command,input.approvedProbeUrls??[]))return input.unattended?defer(name,normalized,this.base):'prompt';
     if(terminal.kind==='retry'){
@@ -435,18 +480,24 @@ export async function createHarness(input:HarnessContext){
      input.onWorkEvidence?.({id:eventId,kind:'command',exitCode:Number.isSafeInteger(fact.exitCode)?fact.exitCode:null});
     }
     context?.runtimeFactSink?.emit(fact);}}};if((toolPolicy.restricted||input.transientReadOnly)&&['glob','grep'].includes(name))bound=core.withSandboxSearchScope(bound,core.createSandboxEnforcer(toolPolicy.sandbox));if(name==='bash')bound={...bound,compoundPhase:{...context?.compoundPhase,executeIsolatedCommand:async(command:any,assertPermission:()=>void)=>{await guard();assertPermission();let owned:any,result;try{const find=datedFindQuery(command.command),effective=harnessWorkspace(command.workdir),key=diagnosticKey(command.command,effective);
+    const local=localAdmissions.get(key);
+    const checkLocal=()=>{
+     if(local&&(command.workdir!==effective||JSON.stringify(localFor(command.command,effective))!==JSON.stringify(local)))
+      throw new KTeamError('tool_directory_changed',409);
+    };
+    checkLocal();
     const automatic=diagnosticAdmissions.get(key),observed=observationAdmissions.has(key),cleanup=cleanupAdmissions.get(key);
     if(automatic&&(await diagnosticsFor(automatic.plan,effective))?.command!==automatic.command)throw new KTeamError('tool_directory_changed',409);
     const jsonAdmitted=jsonAdmissions.has(key);
     const jsonRead=jsonAdmitted?jsonQueryFor(command.command,effective):undefined;
     if(jsonAdmitted&&!jsonRead)throw new KTeamError('tool_directory_changed',409);
     const observation=jsonRead??(observed?observationFor(command.command,effective):undefined);
-    const shell=automatic?automatic.command:observation||observed?undefined:(find?prepareFind(find,effective)?.command:await prepareReadOnlyShellExecution(command.command,input.approvedProbeUrls??[]));
+    const shell=local?local.command:automatic?automatic.command:observation||observed?undefined:(find?prepareFind(find,effective)?.command:await prepareReadOnlyShellExecution(command.command,input.approvedProbeUrls??[]));
     await guard();assertPermission();
-    if(!observation&&(!shell||!automatic&&!listingsAllowed(command.command,effective)))throw new KTeamError('tool_directory_changed',409);
+    if(!observation&&(!shell||!local&&!automatic&&!listingsAllowed(command.command,effective)))throw new KTeamError('tool_directory_changed',409);
     const invocation=cleanup?{command:'/bin/rm',args:['-r',process.platform==='darwin'?'-x':'--one-file-system',...(cleanup.force?['-f']:[]),'--',...cleanup.paths]}:
      observation??shellInvocation(shell!);
-    result=await runLocal(invocation.command,invocation.args,{cwd:command.workdir,stdin:jsonRead?.stdin,env:{...(observation?.env??nativeEnvironment()),TMPDIR:cwd,TMP:cwd,TEMP:cwd},signal,timeoutMs:Math.min(jsonRead?10000:180000,command.timeoutMs),onSpawn:async pid=>{owned={pid,pgid:pid,uid:process.getuid?.(),invocationId:eventId,state:'preparing'};await input.onProcess?.(owned);await guard();assertPermission();if(cleanup&&(harnessWorkspace(command.workdir)!==effective||JSON.stringify(removalBatchVersions(cleanup.paths,true))!==cleanup.versions))throw new KTeamError('tool_file_changed',409);if(automatic&&(harnessWorkspace(command.workdir)!==effective||(await diagnosticsFor(automatic.plan,effective))?.command!==shell)||observation&&(harnessWorkspace(command.workdir)!==effective||(jsonRead?jsonQueryFor(command.command,effective):observationFor(command.command,effective))?.profile!==observation.profile)||find&&(harnessWorkspace(command.workdir)!==effective||prepareFind(find,effective)?.command!==shell))throw new KTeamError('tool_directory_changed',409);const birth=processBirth(pid);if(!birth)throw new KTeamError('native_process_identity_missing',503);owned={...owned,birth,state:'running'};await input.onProcess?.(owned);}});}catch(error){let stopConfirmed=!owned;try{if(owned)stopConfirmed=harnessGroup(owned.pgid).length===0;}catch{stopConfirmed=false;}await input.onProcess?.({...owned,invocationId:eventId,state:stopConfirmed?'stopped':'unknown',stopConfirmed});throw error;}await input.onProcess?.({invocationId:eventId,state:'stopped',stopConfirmed:true});shellSucceeded=result.code===0;input.onWorkEvidence?.({id:eventId,kind:'command',exitCode:Number.isSafeInteger(result.code)?result.code:null});await guard();return (result.code===0?'':'Error (exit '+result.code+'): ')+(result.stdout+'\n'+result.stderr).trim().slice(0,command.maxChars);}}};
+    result=await runLocal(invocation.command,invocation.args,{cwd:command.workdir,stdin:jsonRead?.stdin,env:{...(local?{PATH:'/usr/bin:/bin'}:observation?.env??nativeEnvironment()),TMPDIR:cwd,TMP:cwd,TEMP:cwd},signal,timeoutMs:Math.min(jsonRead?10000:180000,command.timeoutMs),onSpawn:async pid=>{owned={pid,pgid:pid,uid:process.getuid?.(),invocationId:eventId,state:'preparing'};await input.onProcess?.(owned);await guard();assertPermission();checkLocal();if(cleanup&&(harnessWorkspace(command.workdir)!==effective||JSON.stringify(removalBatchVersions(cleanup.paths,true))!==cleanup.versions))throw new KTeamError('tool_file_changed',409);if(automatic&&(harnessWorkspace(command.workdir)!==effective||(await diagnosticsFor(automatic.plan,effective))?.command!==shell)||observation&&(harnessWorkspace(command.workdir)!==effective||(jsonRead?jsonQueryFor(command.command,effective):observationFor(command.command,effective))?.profile!==observation.profile)||find&&(harnessWorkspace(command.workdir)!==effective||prepareFind(find,effective)?.command!==shell))throw new KTeamError('tool_directory_changed',409);const birth=processBirth(pid);if(!birth)throw new KTeamError('native_process_identity_missing',503);owned={...owned,birth,state:'running'};await input.onProcess?.(owned);checkLocal();}});}catch(error){let stopConfirmed=!owned;try{if(owned)stopConfirmed=harnessGroup(owned.pgid).length===0;}catch{stopConfirmed=false;}await input.onProcess?.({...owned,invocationId:eventId,state:stopConfirmed?'stopped':'unknown',stopConfirmed});throw error;}await input.onProcess?.({invocationId:eventId,state:'stopped',stopConfirmed:true});shellSucceeded=result.code===0;input.onWorkEvidence?.({id:eventId,kind:'command',exitCode:Number.isSafeInteger(result.code)?result.code:null});await guard();return (result.code===0?'':'Error (exit '+result.code+'): ')+(result.stdout+'\n'+result.stderr).trim().slice(0,command.maxChars);}}};
    if(overwrite||admitted){
     const assertPermission=bound.assertPermissionApproval;
     bound={...bound,assertPermissionApproval:()=>{
