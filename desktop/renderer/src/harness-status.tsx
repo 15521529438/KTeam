@@ -1,5 +1,6 @@
 import {modelToolOutputNotice,unexecutedModelToolOutput} from '../../../src/protocol/model-tool-output';
 import {showGeneratedFile} from './artifact-viewer';
+import {MailApprovalFront} from './mail-approval-front';
 import {approvalChangeText,approvalReceiptSummary,applicationApprovalLabel,fileOperationLabel,mixedInspectionWarning,toolApprovalSummary} from '../../../src/protocol/tool-approval-summary';
 import {A2uiArtifactRenderer} from '../../core-ui/renderer/src/components/a2ui/A2uiArtifactRenderer';
 import {Markdown} from './Markdown';
@@ -55,6 +56,7 @@ export function ToolApprovalCard({approval,bot,onDecide}:{approval:any;bot?:Bot;
   <h3><ShieldCheck size={18}/>{bot?.name.replace(/ · KTeam .+$/,'')??'成员'}请求{removalCount?'批量删除 '+removalCount+' 个目标':fileApproval?fileOperationLabel(fileApproval.operation):createFile?'新建文件':description.summary}</h3>
   {target&&<p><code>{target}</code></p>}
   {!fileApproval&&change&&<p>{change}</p>}
+  {!fileApproval&&<MailApprovalFront toolName={String(approval.toolName??'')} display={approval.display}/>}
   {mixedInspection?<p className="approval-warning" role="alert">{mixedInspectionWarning}</p>:
    !fileApproval&&approval.reason&&<p className="approval-reason">{approval.reason}</p>}
   {!fileApproval&&relevant.length>0&&<ul className="approval-targets" aria-label="修改目标">{relevant.map((fact:any)=><li key={fact.kind+':'+fact.target}><span>{fact.kind==='delete'?'删除或清空':fact.kind==='overwrite'?(createFile?'新建':'写入或覆盖'):'目标待核对'}</span><code>{fact.target}</code></li>)}</ul>}
