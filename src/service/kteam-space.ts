@@ -69,11 +69,11 @@ export function spaceSettings(store:TeamStore):SpaceSettings{
  return {...current,defaultPath:defaultPath(store),available};
 }
 
-/** The built-in space owns routine file work for its root and descendants. */
+/** Only the currently selected Space covers shared files. Older assignments keep their own member directory. */
 export function defaultWorkspaceRoot(store:TeamStore,workspace:string|undefined):string|undefined {
  if(!workspace)return;
- const root=defaultPath(store);
- if(settings(store).path!==root||!within(root,workspace))return;
+ const root=settings(store).path;
+ if(!within(root,workspace))return;
  try{if(spaceDirectory(store,root,false)===root&&realpathSync(workspace)===workspace)return root;}catch{/* A changed or unavailable directory is not trusted. */}
 }
 
