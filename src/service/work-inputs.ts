@@ -5,6 +5,7 @@ import type {TeamStore} from './team-store.js';
 import type {TeamCoordinator} from './coordination.js';
 import {agentAddress,CollaborationService,LOCAL_HUMAN} from './collaboration.js';
 import {intentHash} from '../protocol/aimp.js';
+import {attachmentImageType,attachmentMessageView} from '../protocol/message-attachments.js';
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 interface Offered {id:string;messageId:string;body:string;hash:string;quoted?:{messageId:string;text:string;truncated:boolean}}
 interface Port {job:any;botId:string;token:string;signal:AbortSignal;guard:()=>Promise<void>;pending:Offered[];taken:Offered[];closed:boolean}
@@ -51,12 +52,16 @@ export class WorkInputs {
   op=this.queue(this.entry(key));return {ok:true,messageId,receipt:this.project(op)};
   }finally{this.submitting.delete(key);}
  }
+ // Live steering carries text only. Images need a turn built from their original Room message.
+ canAppendPublished(message:any){
+  return String(message.text).length<=6000&&!attachmentMessageView(message)?.attachments.some(file=>attachmentImageType(file.extension));
+ }
  async acceptPublished(input:{roomId:string;jobId:string;id:string;messageId:string;mode:'append'|'queue'}){
   await this.coordinator.guardConversation(input.roomId);const job=this.store.job(input.jobId),message=(await this.upstream.conversationMessage(input.roomId,input.messageId)).message as any,submission=this.store.submission(input.id);
   if(!job||job.roomId!==input.roomId||message?.sender?.kind!=='user'||message.sourceRef?.envelope?.id!==input.id||message.sourceRef.envelope?.from!==LOCAL_HUMAN||message.sourceRef.intentHash!==this.store.submissionIntent(input.id))throw new KTeamError('work_input_source_changed',409);
   const key='work-input:'+input.id;this.submitting.add(key);try{const existing=this.store.operation(key);if(existing){if(existing.roomId!==input.roomId||existing.jobId!==input.jobId||existing.bodyHash!==hash(message.text))throw new KTeamError('work_input_id_conflict',409);if(existing.status==='preparing'||existing.status==='waiting_boundary'&&!this.ports.has(input.jobId))return this.project(this.queue(existing));return this.project(existing);}
   let op=this.store.saveOperation({id:key,roomId:input.roomId,jobId:input.jobId,envelopeId:input.id,messageId:input.messageId,bodyHash:hash(message.text),mode:input.mode,status:'preparing',automatic:true,createdAt:Date.now()},0);
-  const port=this.ports.get(input.jobId);if(input.mode==='append'&&port&&!port.closed&&!port.signal.aborted&&this.store.workInputCount(input.roomId,input.jobId)<=2&&String(message.text).length<=6000){
+  const port=this.ports.get(input.jobId);if(input.mode==='append'&&port&&!port.closed&&!port.signal.aborted&&this.store.workInputCount(input.roomId,input.jobId)<=2&&this.canAppendPublished(message)){
    try{await port.guard();}catch(error){if(!port.closed&&!port.signal.aborted&&!['delivered','noop','blocked','unknown','stopped'].includes(this.store.job(input.jobId)?.state))throw error;}
    if(this.ports.get(input.jobId)===port&&!port.closed&&!port.signal.aborted){const quote=message.replyToMessageId?(await this.upstream.conversationMessage(input.roomId,message.replyToMessageId)).message as any:undefined;op=this.save(op,{status:'waiting_boundary',botId:port.botId});port.pending.push({id:key,messageId:input.messageId,body:String(message.text),hash:op.bodyHash,...(quote?{quoted:{messageId:quote.messageId,text:String(quote.text??'').slice(0,2000),truncated:String(quote.text??'').length>2000}}:{})});return this.project(op);}
   }

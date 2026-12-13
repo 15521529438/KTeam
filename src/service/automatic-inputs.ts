@@ -170,10 +170,11 @@ export class AutomaticInputs {
    signal.throwIfAborted();
   };
   await guard();if(op.status==='deciding')op=this.save(op,{status:'decided',chosen:op.targets.length?'queue_0':'new',reason:'decision_interrupted'});const work:any[]=[];const message=await this.source(op.roomId,op.envelopeId,op.messageId),choices=[{id:'new',description:'独立的新请求或独立核对当前公开资料/代码事实，不补充、重做或重放旧事项；仍按原权限处理。'}];
+  const canAppend=this.inputs.canAppendPublished(message);
   for(const [index,target] of op.targets.entries()){
    const current=this.store.job(target.jobId);if(!current||current.roomId!==op.roomId||current.originId!==target.originId)throw new KTeamError('work_input_target_changed',409);
    const source=(await this.upstream.conversationMessage(op.roomId,target.originId)).message as any;work.push({...target,request:String(source.text??'').slice(0,3000),state:current.state});
-   if(this.inputs.capability(current).supported&&this.store.workInputCount(op.roomId,target.jobId)<2&&String(message.text).length<=6000)choices.push({id:'append_'+index,description:'这是对事项 '+index+' 的修正、补充、约束或进度追问/催办，加入该事项的后续上下文，不重放已完成工具，不代替批准。'});
+   if(canAppend&&this.inputs.capability(current).supported&&this.store.workInputCount(op.roomId,target.jobId)<2)choices.push({id:'append_'+index,description:'这是对事项 '+index+' 的修正、补充、约束或进度追问/催办，加入该事项的后续上下文，不重放已完成工具，不代替批准。'});
    choices.push({id:'queue_'+index,description:'这是与事项 '+index+' 相关的后续要求，等它完成后处理；原事项等待确认或结果不明时继续等待，不自动重做。'});
   }
   let chosen=op.chosen;

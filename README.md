@@ -18,15 +18,19 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 
 ### Ask about anything on your Mac
 
-Checking a date in a calendar or a number in a table? Press <kbd>⇧ Shift</kbd> + <kbd>⌘ Command</kbd> + <kbd>Space</kbd> and click what you want to ask about. In the floating panel, preview the selection, choose a team member, and send your question. Drag the panel by its top edge to keep the original in view as you ask follow-ups.
+Checking a date in a calendar or comparing prices? Press <kbd>⇧ Shift</kbd> + <kbd>⌘ Command</kbd> + <kbd>Space</kbd> and click what you want to ask about. You can also type a question directly into the bar near the bottom of the screen. Drag the top edge to move the panel.
 
 [![Watch the demo. The KTeam pointer highlights a launch date in a project plan.](media/kteam-point-ask.png)](media/kteam-point-ask.mp4)
 
 [Watch the 36-second demo](media/kteam-point-ask.mp4) · [Download the MP4](media/kteam-point-ask.mp4?raw=1)
 
 - **Click** to quote text, a button label or a cell value. In supported chats, click any line in a bubble to quote the whole message. **Drag** to attach a screenshot of a region. Press Space to ask without a selection or Esc to exit.
+- On web pages that expose separate listings, click a product photo to quote the visible name, price and other text from that listing. A checkmark appears on the card. The input bar stays in place when possible as you Command-click more items. Click the circular icons in the bar to review or remove individual selections. Only regions you drag to capture are sent as images.
 - When a spreadsheet, slide or WeChat bubble exposes no readable text, the cursor shows “本机识别”. Only after you click, KTeam reads a small area of that window on your Mac. The image is never saved or uploaded. Review or edit the recognized text before sending it as a quote.
-- In the macOS menu bar, open **KTeam → 随处问快捷键** to switch to <kbd>⌥ Option</kbd> + <kbd>Space</kbd> or disable the global shortcut. Quoting text requires Accessibility access. On-device recognition and region capture also require Screen Recording permission.
+- Before sending, click another item to replace the selection without losing your draft. The panel follows you when you select ordinary text. Hold <kbd>⌘ Command</kbd> while clicking or dragging to add another selection. Command-click a selected area to remove it. Include up to six selections, with at most four screenshots. Click **+** to select new material for a follow-up.
+- Questions go to your existing **小K** assistant conversation by default, even after you close and reopen the panel. Click **K** in the panel to choose another member.
+- Open **设置 → 通用设置 → 随处问快捷键** in Settings or **KTeam → 随处问快捷键** in the macOS menu bar to switch to <kbd>⌥ Option</kbd> + <kbd>Space</kbd> or disable the global shortcut.
+- Check permissions below the shortcut. Quoting text requires Accessibility access. On-device recognition and region capture also require Screen Recording permission. Click **去设置**, drag **KTeam** from the floating card into the permission list and turn it on. If KTeam is already listed, just turn on its switch. If the list does not accept drops, click **+** to add KTeam.
 
 ### Voice and member settings
 
