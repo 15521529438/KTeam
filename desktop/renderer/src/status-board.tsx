@@ -1,5 +1,5 @@
 import {useEffect,useMemo,useRef,useState} from 'react';
-import {Activity,ArrowRight,ArrowUpRight,ChevronDown,CircleAlert,Expand,Inbox,Layers,Orbit,Waypoints,Minimize2,Network,Pause,Play,Radar,RefreshCw,UsersRound,X} from 'lucide-react';
+import {Activity,ArrowRight,ArrowUpRight,CircleAlert,Expand,Inbox,Layers,Orbit,Waypoints,Minimize2,Network,Pause,Play,Radar,RefreshCw,UsersRound,X} from 'lucide-react';
 import type {StatusBoardSnapshot} from '../../../src/protocol/status-board';
 import {commandRooms,stationsFor,type CommandKind,type CommandRoute,type CommandEntry} from '../../../src/protocol/command-map';
 import {api,type Bot,type Room} from './api';
@@ -180,11 +180,9 @@ export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,revisi
       <button aria-pressed={!sky} onClick={()=>setSky(false)}><Waypoints size={13}/>流转</button>
       <button aria-pressed={sky} onClick={()=>setSky(true)}><Orbit size={13}/>星图</button>
      </div>
-     {sector&&<label className="cr-select">
-      <select aria-label="切换地图会话" value={sector.key} onChange={event=>select(event.target.value)}>
-       {sectors.map(group=><option key={group.key} value={group.key}>{group.title}{group.entries.length?' · '+group.entries.length:''}</option>)}
-      </select><ChevronDown size={14}/>
-     </label>}
+     {sector&&<select className="cr-select" aria-label="切换地图会话" value={sector.key} onChange={event=>select(event.target.value)}>
+      {sectors.map(group=><option key={group.key} value={group.key}>{group.title}{group.entries.length?' · '+group.entries.length:''}</option>)}
+     </select>}
     </header>
     {sector&&stations.length?<CommandChart key={sector.key} sector={sector} stations={stations} bots={botMap}
       sky={sky} playing={playing} paused={playback?.mode==='pause'} replayId={playback?.serial??0} live={!!live&&!selected} newRoutes={newRoutes}

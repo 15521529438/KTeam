@@ -121,12 +121,10 @@ export function IMessagePanel({view, members, busy, error, onControl, onOpenPane
           {view.scope && !member ? <div className="imessage-row">
             <span>{busy ? '正在核对已授权成员…' : '已保留原授权，当前找不到对应的私聊。'}</span><button type="button" className="imessage-pill" disabled={busy} onClick={() => void revoke()}>取消授权</button>
           </div> : members.length ? <label className="imessage-row">使用成员
-            <span className="imessage-picker">
-              <select value={member?.roomId ?? ''} disabled={locked} onChange={event => pick(event.target.value)}>
-                {!member && <option value="" disabled>选择成员</option>}
-                {members.map(m => <option key={m.roomId} value={m.roomId}>{m.name}</option>)}
-              </select><ChevronDown size={14} aria-hidden="true"/>
-            </span>
+            <select className="imessage-picker" value={member?.roomId ?? ''} disabled={locked} onChange={event => pick(event.target.value)}>
+              {!member && <option value="" disabled>选择成员</option>}
+              {members.map(m => <option key={m.roomId} value={m.roomId}>{m.name}</option>)}
+            </select>
           </label> : <div className="imessage-row">先与小K助理或本机成员开始私聊，即可开启工具。</div>}
           {pending && <div className="imessage-row imessage-confirm" role="group" aria-label="切换成员">
             <p>切换到{pending.name}会关闭当前成员的所有工具。请为新成员单独开启。</p>

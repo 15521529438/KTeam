@@ -72,17 +72,6 @@
 .notification-settings h2{display:flex;align-items:center;gap:8px}.notification-options{border:0;padding:0;margin:18px 0;min-width:0}.notification-options legend{font-size:12px;color:var(--text-secondary);margin-bottom:12px}.notification-options>label{display:flex;align-items:center;gap:9px;margin:12px 0;font-size:13px}.notification-options input[type=checkbox],.notification-settings .settings-field>input[type=checkbox]{width:16px;height:16px;accent-color:var(--green)}.notification-hours{display:flex;flex-wrap:wrap;gap:12px;margin:16px 0}.notification-hours label{display:flex;flex-direction:column;gap:7px;font-size:12px;min-width:112px;flex:1}.notification-hours label:last-child{flex:2;min-width:150px}.notification-hours input{min-width:0;width:100%;border:1px solid var(--line);border-radius:8px;background:var(--surface-panel);padding:8px;color:var(--text-primary)}.notification-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:18px 0}.notification-actions small,.notification-receipt{font-size:11px;color:var(--text-secondary)}.notification-receipt{margin-top:10px}.notification-settings details{margin-top:22px}.notification-settings summary{font-size:12px;color:var(--text-secondary)}
 
 .settings-content select,.settings-content input{border:1px solid var(--line,#dfe5d9);background:var(--settings-surface,#fff);border-radius:7px;padding:10px 12px;font-size:12px;min-height:39px;color:inherit}
-@media (forced-colors:none){
- .settings-content .settings-field>select{
-  appearance:none;
-  padding-inline-end:34px;
-  background-image:linear-gradient(45deg,transparent 36%,currentColor 45% 55%,transparent 64%),
-                   linear-gradient(-45deg,transparent 36%,currentColor 45% 55%,transparent 64%);
-  background-size:5px 5px;
-  background-position:right 17px center,right 12px center;
-  background-repeat:no-repeat;
- }
-}
 /* Checkboxes keep their native box; the text-field sizing above must not stretch them. */
 .settings-content input[type=checkbox]{width:auto;min-height:0;padding:0;border:0;background:none}.settings-content .secondary{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:9px 13px;font-size:12px;border:1px solid var(--line,#dfe5d9);border-radius:7px;min-height:36px}.settings-content .primary{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:38px;padding:10px 16px;font-size:12px;border-radius:7px;background:var(--green);color:#fff}
 
@@ -182,12 +171,10 @@
 .imessage .settings-toggle-row p,.imessage-row p{font-size:12px;margin:2px 0 0;color:var(--text-secondary);line-height:1.45}
 .imessage .settings-switch:not(.on){background:color-mix(in srgb,currentColor 29%,transparent)}
 .imessage .settings-switch.on{background:#1673da}
-.imessage button.imessage-pill,.imessage .imessage-picker select{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:32px;padding:6px 12px;border:0;border-radius:18px;background:var(--imessage-fill);color:inherit;font-size:13px;font-weight:500;line-height:1.4}
-.imessage button.imessage-pill:hover,.imessage .imessage-picker select:hover{background:var(--imessage-stroke)}
+.imessage button.imessage-pill,.imessage select.imessage-picker{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:32px;padding:6px 12px;border:0;border-radius:18px;background-color:var(--imessage-fill);color:inherit;font-size:13px;font-weight:500;line-height:1.4}
+.imessage button.imessage-pill:hover,.imessage select.imessage-picker:hover{background-color:var(--imessage-stroke)}
 .imessage button.imessage-pill[aria-expanded=true] svg{transform:rotate(180deg)}
-.imessage .imessage-picker{position:relative;max-width:67%;min-width:0}
-.imessage .imessage-picker select{appearance:none;field-sizing:content;max-width:100%;padding-right:32px;text-overflow:ellipsis;cursor:pointer}
-.imessage-picker svg{position:absolute;top:50%;transform:translateY(-50%);right:11px;pointer-events:none}
+.imessage select.imessage-picker{field-sizing:content;max-width:67%;min-width:0;cursor:pointer}
 .imessage .imessage-actions,.imessage-confirm{justify-content:flex-start;gap:8px}
 .imessage .imessage-warning{padding:12px 0;color:var(--danger)}
 .imessage .imessage-warning>div,.imessage-confirm p{flex:1 1 220px}
