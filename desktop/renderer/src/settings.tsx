@@ -126,7 +126,7 @@ function SpaceSettingsPanel(){
   try{const selected=await api.chooseWorkspace();if(!selected.cancelled&&selected.path)setDraft(selected.path);}
   catch(error){setError(explain(error));}
  }
- return <Section title="KTeam Space" description="群组和 Bot 的默认工作目录集中在这里。更换根目录后，新分配的工作区使用新位置。">
+ return <Section title="KTeam Space" description="在此空间工作的内置 Bot 默认可直接读写根目录及其子目录中的普通文件，包括其他成员的共享文件。你设置的确认和禁用规则仍然生效。更换目录后，已有工作区保留原位置。">
   {resource.loading?<Loading/>:resource.error?<Failure error={resource.error} retry={resource.reload}/>:space&&<>
    <label className="settings-field"><span>默认根目录</span><input type="text" aria-label="KTeam Space 默认根目录" value={value} placeholder={space.defaultPath} disabled={busy} onChange={event=>setDraft(event.target.value)}/></label>
    {!space.available&&<p className="settings-description" role="status">已配置的目录当前不可用。可以核对后在原位置恢复；自定义路径缺失时不会自动新建。</p>}
