@@ -1,3 +1,4 @@
+import {spaceReadPipeline} from '../service/space-read-pipeline.js';
 import {spaceLocalCommand} from '../service/space-local-command.js';
 import {workspaceJsonQuery} from '../service/workspace-json-query.js';
 import {computerInventoryQuery,computerWindowApplication,computerScreenshotDestination,computerUseInputSchema,computerUseTool,computerWindowTarget} from '../service/tool-approval-policy.js';
@@ -72,7 +73,7 @@ export async function createHarness(input:HarnessContext){
  const localAdmissions=new Map<string,NonNullable<ReturnType<typeof spaceLocalCommand>>>();
  const localFor=(command:string,base:string)=>{
   if(!spaceActive(base))return;
-  const plan=spaceLocalCommand(command,base);
+  const plan=spaceLocalCommand(command,base)??(defaultSpaceAccess?spaceReadPipeline(command,base):undefined);
   if(!plan||!plan.reads.concat(plan.writes).every(path=>insideDirectory(workspaceRoot,path)&&
      toolPolicy.sandbox.checkPath(path).allowed&&!sensitiveFileInvocation(core,'read',{file_path:path},base)))return;
   return plan;
@@ -432,6 +433,7 @@ export async function createHarness(input:HarnessContext){
   const singleRemoval=removalCwd&&singleRemovalInWorkspace(args,removalCwd);
   const effectiveBase=removalCwd??toolCwd;
   const admitted=workspaceAdmissions.delete(requestKey(name,args,effectiveBase));
+  const local=name==='bash'?localAdmissions.get(diagnosticKey(String(args.command),String(args.workdir))):undefined;
   const overwrite=name==='write'||name==='edit'?fileMutationTarget(core,name,args,toolCwd):undefined;
   const assertOverwrite=()=>{
    if(overwrite&&!sameFileMutation(overwrite,fileMutationTarget(core,name,args,toolCwd)))throw new KTeamError('tool_file_changed',409);
@@ -480,9 +482,8 @@ export async function createHarness(input:HarnessContext){
      input.onWorkEvidence?.({id:eventId,kind:'command',exitCode:Number.isSafeInteger(fact.exitCode)?fact.exitCode:null});
     }
     context?.runtimeFactSink?.emit(fact);}}};if((toolPolicy.restricted||input.transientReadOnly)&&['glob','grep'].includes(name))bound=core.withSandboxSearchScope(bound,core.createSandboxEnforcer(toolPolicy.sandbox));if(name==='bash')bound={...bound,compoundPhase:{...context?.compoundPhase,executeIsolatedCommand:async(command:any,assertPermission:()=>void)=>{await guard();assertPermission();let owned:any,result;try{const find=datedFindQuery(command.command),effective=harnessWorkspace(command.workdir),key=diagnosticKey(command.command,effective);
-    const local=localAdmissions.get(key);
     const checkLocal=()=>{
-     if(local&&(command.workdir!==effective||JSON.stringify(localFor(command.command,effective))!==JSON.stringify(local)))
+     if(local&&(command.workdir!==args.workdir||command.workdir!==effective||JSON.stringify(localFor(command.command,effective))!==JSON.stringify(local)))
       throw new KTeamError('tool_directory_changed',409);
     };
     checkLocal();
