@@ -7,9 +7,11 @@ import {
   estimateTokens,
   mergeUsage,
   planCompaction as buildCompactionPlan,
+  summarizeMessagesForCompaction,
   type CompactionPlan,
 } from './usage.js';
 import { AgentSessionGraph, type CompactionRecord, type SessionGraphSnapshot, type SessionGraphPersistenceFacts } from './session-graph.js';
+import { compactionCheckpoint, hasSummaryHead } from './compaction-checkpoint.js';
 
 export type { CompactionRecord } from './session-graph.js';
 export type { CompactionPlan } from './usage.js';
@@ -210,8 +212,22 @@ export class AgentSessionState {
       return { status: 'invalid_plan', record: null };
     }
 
-    const compacted = applyCompactionPlan(plan, summaryText);
-    if (compacted.status !== 'compacted') {
+    const id = `cmp_${Date.now().toString(36)}_${nextCompactionId += 1}`;
+    const previous = this.graph.getCompactions().at(-1);
+    const prefix = plan.messagesToSummarize;
+    // A failed summarizer leaves untrusted excerpts. Do not interpret their
+    // headings as task state or promote old tool arguments into instructions.
+    const summary = summaryText?.trim() || {
+      fallback: summarizeMessagesForCompaction(
+        prefix.slice(hasSummaryHead(previous, prefix) ? 1 : 0)
+          .map(({ role, content }) => ({ role, content: content.filter(block => block.type === 'text') })),
+      ).text,
+    };
+    const checkpoint = compactionCheckpoint(summary, prefix, id, previous);
+    const compacted = applyCompactionPlan(plan, checkpoint);
+    // A deterministic substitute would discard the verified references. Keep
+    // the complete prefix when adding the checkpoint gives no meaningful gain.
+    if (compacted.status !== 'compacted' || compacted.summary.text !== checkpoint) {
       return { status: 'no_gain', record: null };
     }
 
@@ -228,7 +244,7 @@ export class AgentSessionState {
     });
 
     const record: CompactionRecord = {
-      id: `cmp_${Date.now().toString(36)}_${nextCompactionId += 1}`,
+      id,
       createdAt: Date.now(),
       summary: compacted.summary.text,
       replacedMessages: compacted.summary.replacedMessages,
