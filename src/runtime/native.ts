@@ -9,7 +9,7 @@ import {calendarWindow} from './calendar.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import type {HarnessRuntimeOwner} from './harness-session.js';
 
-const requestBudget=new AsyncLocalStorage<{origin:string;mode?:'shadow'|'enforce';before:()=>void|Promise<void>}>();
+const requestBudget=new AsyncLocalStorage<{origin:string;mode?:'shadow'|'enforce';before:(witness?:any)=>void|Promise<void>}>();
 let accountingCore:any;
 const nativeFetch=globalThis.fetch;
 globalThis.fetch=async(input,init)=>{
@@ -25,6 +25,11 @@ export const runtimeArtifactRevision=()=>artifactRevision??=readFile(entry).then
 let loaded:Promise<any>|undefined;
 export const sharedRuntime=()=>loaded??=import(pathToFileURL(entry).href);
 const finalAnswerInstruction='本轮工具执行已到轮次上限。现在直接向用户交付一份独立完整的答复，只依据已完成的工具结果和已核对的事实。列出已有报告或文件的实际位置，明确哪些部分已完成、哪些尚待核实。不要声称未执行的工作已完成，不要再请求或模拟工具调用。';
+const finalAnswerRecovery={
+ instruction:'上一份总结含有未执行的工具请求。请只用普通文字报告已有回执、未完成事项和验证缺口，省略工具标记和参数。',
+ errorForText:(text:string)=>unexecutedModelToolOutput(text)
+  ?new KTeamError('model_response_protocol_invalid',502,{causeCode:'final_answer_tool_markup'}):undefined,
+};
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 export async function modelCatalog(){
@@ -55,6 +60,11 @@ async function nativeTurnOwned(input:{modelId:string;fingerprint?:string;system:
  const invocationUsage=new Map<string,{inputTokens:number;outputTokens:number}>();
  const observeUsage=(event:any)=>{usageReported=true;if(event.providerUsage&&event.providerInvocationId){const prior=invocationUsage.get(event.providerInvocationId)??{inputTokens:0,outputTokens:0};invocationUsage.set(event.providerInvocationId,{inputTokens:Math.max(prior.inputTokens,event.providerUsage.inputTokens??0),outputTokens:Math.max(prior.outputTokens,event.providerUsage.outputTokens??0)});usage=[...invocationUsage.values()].reduce((sum,next)=>({inputTokens:sum.inputTokens+next.inputTokens,outputTokens:sum.outputTokens+next.outputTokens}),{inputTokens:0,outputTokens:0});}else if(!invocationUsage.size)usage={inputTokens:Math.max(0,event.usage.inputTokens??0),outputTokens:Math.max(0,event.usage.outputTokens??0)};};
  const budgetAbort=new AbortController();let budgetFailure:unknown;
+ const admit=async(witness?:any)=>{
+  budgetAbort.signal.throwIfAborted();
+  try{await input.onRequest?.(witness);}
+  catch(error){budgetFailure=error;budgetAbort.abort(error);throw error;}
+ };
  const signal=AbortSignal.any([input.signal,budgetAbort.signal]);
  const calendar=calendarWindow();
  const time=`当前主机时间：${new Date().toISOString()}。用户时区：${calendar.timeZone}。今天是${calendar.today}（${calendar.weekday}）。本周明确为${calendar.weekStart}至${calendar.weekEnd}，上周为${calendar.lastWeekStart}至${calendar.lastWeekEnd}。自然周为周一至周日，周日仍属于本周。用户说本周即使用上述本周日期，不自行改成上周，也不要求用户二选一。`;
@@ -63,10 +73,10 @@ async function nativeTurnOwned(input:{modelId:string;fingerprint?:string;system:
  const promptSnapshot = snapshot && {...snapshot,rendered:systemPrompt,segments:[
   ...snapshot.segments,{key:'dynamic_context',title:'Host clock',kind:'background_context',text:time,cacheable:false},
  ]};
- const runtime=new core.AgentRuntime({toolApprovalPort:owner?.toolApprovalPort,adapter,registry,session:owner?.session??new core.AgentSessionState(),controller:new core.AgentRunController(),systemPrompt,promptSnapshot,memoryStore:owner?.memoryStore,takePendingInput:input.takePendingInput,contextRecovery:input.contextRecovery,checkpoint:owner?async()=>{await owner.persist();if(input.onInputCheckpoint?.(owner.session.getMessages())){text='';input.onText?.('');}}:undefined,spillDir:owner?.spillDir,maxIterations:input.maxIterations??3,finalAnswerInstruction:input.finalAnswerOnLimit?finalAnswerInstruction:undefined});
+ const runtime=new core.AgentRuntime({toolApprovalPort:owner?.toolApprovalPort,adapter,registry,session:owner?.session??new core.AgentSessionState(),controller:new core.AgentRunController(),systemPrompt,promptSnapshot,memoryStore:owner?.memoryStore,takePendingInput:input.takePendingInput,contextRecovery:input.contextRecovery,checkpoint:owner?async()=>{await owner.persist();if(input.onInputCheckpoint?.(owner.session.getMessages())){text='';input.onText?.('');}}:undefined,spillDir:owner?.spillDir,maxIterations:input.maxIterations??3,...(input.finalAnswerOnLimit?{finalAnswerInstruction,finalAnswerRecovery}:{})});
  try{
   await input.onInputReady?.();
-  await requestBudget.run({origin,mode:input.requestAccountingMode??'enforce',before:async()=>{try{await input.onRequest?.();}catch(error){budgetFailure=error;budgetAbort.abort(error);throw error;}}},()=>owner?owner.runOwned(()=>run()):run());
+  await requestBudget.run({origin,mode:input.requestAccountingMode??'enforce',before:admit},()=>owner?owner.runOwned(()=>run()):run());
   async function run(){return runtime.run(input.images?.length?[{type:'text',text:input.prompt},...input.images]:input.prompt,(event:any)=>{
    if(input.disallowToolCalls&&event.type==='tool_started')throw new KTeamError('routine_readonly_tool_refused',403);
    if(owner&&!['assistant_text','execution_progress'].includes(event.type))owner.onEvent({...event,...(event.error?{error:{name:event.error.name,message:core.redactSecrets(String(event.error.message??event.error)).text.slice(0,1000)}}:{})});
@@ -78,14 +88,14 @@ async function nativeTurnOwned(input:{modelId:string;fingerprint?:string;system:
    if(event.type==='run_completed')completed=true;
    if(event.type==='max_iterations_reached')failure=new KTeamError('iteration_budget_exhausted');
   },signal);}
-  if(owner&&!suspended&&!failure&&!signal.aborted){for(let join=0;;join++){const children=await owner.settleChildren();if(!children.length)break;if(join>=3)throw new KTeamError('subagent_join_budget_exhausted');completed=false;await requestBudget.run({origin,mode:input.requestAccountingMode??'enforce',before:async()=>{await input.onRequest?.();}},()=>owner.runOwned(()=>runtime.run(JSON.stringify({kind:'settled_child_work',instruction:'子任务已返回。核对实际结果并完成原任务；失败不是完成，不要只汇报委派。',children}),(event:any)=>{owner.onEvent({...event,...(event.error?{error:{name:event.error.name,message:core.redactSecrets(String(event.error.message??event.error)).text.slice(0,1000)}}:{})});if(event.type==='final_answer_started'){text='';input.onText?.('');}if(event.type==='assistant_text'){text+=event.delta;input.onText?.(unexecutedModelToolOutput(text)?'':text);}if(event.type==='usage_updated')observeUsage(event);if(event.type==='run_failed')failure=event.error;if(event.type==='run_suspended')suspended=event.approvalId;if(event.type==='max_iterations_reached')failure=new KTeamError('iteration_budget_exhausted');if(event.type==='run_completed')completed=true;},signal)));if(failure||signal.aborted||suspended)break;}}
+  if(owner&&!suspended&&!failure&&!signal.aborted){for(let join=0;;join++){const children=await owner.settleChildren();if(!children.length)break;if(join>=3)throw new KTeamError('subagent_join_budget_exhausted');completed=false;await requestBudget.run({origin,mode:input.requestAccountingMode??'enforce',before:admit},()=>owner.runOwned(()=>runtime.run(JSON.stringify({kind:'settled_child_work',instruction:'子任务已返回。核对实际结果并完成原任务；失败不是完成，不要只汇报委派。',children}),(event:any)=>{owner.onEvent({...event,...(event.error?{error:{name:event.error.name,message:core.redactSecrets(String(event.error.message??event.error)).text.slice(0,1000)}}:{})});if(event.type==='final_answer_started'){text='';input.onText?.('');}if(event.type==='assistant_text'){text+=event.delta;input.onText?.(unexecutedModelToolOutput(text)?'':text);}if(event.type==='usage_updated')observeUsage(event);if(event.type==='run_failed')failure=event.error;if(event.type==='run_suspended')suspended=event.approvalId;if(event.type==='max_iterations_reached')failure=new KTeamError('iteration_budget_exhausted');if(event.type==='run_completed')completed=true;},signal)));if(failure||signal.aborted||suspended)break;}}
   if(budgetFailure)throw budgetFailure;
   signal.throwIfAborted();
   if(suspended)throw new KTeamError('work_waiting_for_approval',409);
   if(failure)throw failure;
   if(!text.trim()||!completed)throw new KTeamError('model_response_incomplete');
   if(unexecutedModelToolOutput(text)){failure=new KTeamError('model_response_protocol_invalid',502);throw failure;}
-  if(owner)await requestBudget.run({origin,mode:input.requestAccountingMode??'enforce',before:async()=>{await input.onRequest?.();}},()=>owner.distill(text));
+  if(owner)await requestBudget.run({origin,mode:input.requestAccountingMode??'enforce',before:async witness=>{await input.onRequest?.(witness);}},()=>owner.distill(text));
   signal.throwIfAborted();
   return {text,usage,usageReported,model,fingerprint};
  }catch(error){if(budgetFailure)throw budgetFailure;if(owner?.session.getToolBatch()&&!suspended)throw new KTeamError('tool_batch_execution_unknown',503);throw error;}
@@ -94,5 +104,11 @@ async function nativeTurnOwned(input:{modelId:string;fingerprint?:string;system:
 
 export async function nativeTurn(input:Parameters<typeof nativeTurnOwned>[0]):ReturnType<typeof nativeTurnOwned>{
  const core=await sharedRuntime();accountingCore=core;
- return core.withKTeamRequestScope({kind:input.requestKind??'chat',observe:async(witness:any)=>{await input.onRequestWitness?.(witness);if(input.requestAccountingMode!=='shadow'&&witness.phase==='reserved'&&!['embedding','tool-web','observation'].includes(witness.kind))await input.onRequest?.(witness);}},()=>nativeTurnOwned(input));
+ return core.withKTeamRequestScope({kind:input.requestKind??'chat',observe:async(witness:any)=>{
+  await input.onRequestWitness?.(witness);
+  if(input.requestAccountingMode==='shadow'||witness.phase!=='reserved'||['embedding','tool-web','observation'].includes(witness.kind))return;
+  // A local refusal must stop the active stream before the SDK treats it as a transport failure.
+  const admit=requestBudget.getStore()?.before??input.onRequest;
+  await admit?.(witness);
+ }},()=>nativeTurnOwned(input));
 }

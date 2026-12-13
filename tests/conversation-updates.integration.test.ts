@@ -201,3 +201,162 @@ test('agent replies advertise local work records only for their own stored resul
   assert.equal(record.jobId,'matching-job');
  }finally{await f.close();}
 });
+
+function countReads({upstream,store,roomId}:Awaited<ReturnType<typeof fixture>>){
+ const counts={membership:0,messages:0,tasks:0,shared:0,jobPages:0};
+ const aimp=upstream.aimp.bind(upstream),data=upstream.conversationData.bind(upstream),page=upstream.messages.bind(upstream);
+ const membership=upstream.membership.bind(upstream),workPage=store.workPage.bind(store);
+ upstream.membership=(id:string)=>{if(id===roomId)counts.membership++;return membership(id);};
+ upstream.messages=(id:string,...args:any[])=>{if(id===roomId)counts.messages++;return page(id,...args);};
+ upstream.aimp=(id:string,method:string,...args:any[])=>{if(id===roomId&&method==='tasks')counts.tasks++;return aimp(id,method,...args);};
+ upstream.conversationData=(id:string)=>{if(id===roomId)counts.shared++;return data(id);};
+ store.workPage=(...args)=>{if(args[0]===roomId)counts.jobPages++;return workPage(...args);};
+ return counts;
+}
+
+test('concurrent readers share owner reads and job pages but keep independent message windows',async t=>{
+ const f=await fixture();try{
+  const {roomId}=f,viewers=5;
+  const messages=[(await f.send('first')).message,(await f.send('second')).message];
+  for(const [index,message] of messages.entries())await f.conversations.updateMessage(roomId,{
+   messageId:message.messageId,action:'react',value:true,emoji:'👍',requestId:'window-'+index,
+  });
+  f.store.markSeen(roomId,[1,2]);
+  for(let i=0;i<20;i++)f.store.enqueue('viewer-job-'+i,roomId,'viewer-origin-'+i);
+  const seed=await f.updates.read({roomId});
+  const counts=countReads(f);
+  // All clients reach the same owner boundary after their individual transcript reads.
+  const page=f.upstream.messages.bind(f.upstream);
+  let complete=0,release!:()=>void;
+  const barrier=new Promise<void>(resolve=>{release=resolve;});
+  f.upstream.messages=async(...args:any[])=>{
+   if(args[1]!==2)return page(...args);
+   try{return await page(...args);}finally{if(++complete===viewers)release();await barrier;}
+  };
+  const results=await Promise.all(Array.from({length:viewers},(_,index)=>{
+   const message=messages[index%2];
+   return f.updates.read({roomId,resumeAfter:2,messageIds:[message.messageId],sequences:[message.roomSequence]});
+  }));
+  t.diagnostic(JSON.stringify({viewers,...counts}));
+  assert.deepEqual(counts,{membership:11,messages:10,tasks:1,shared:1,jobPages:2});
+  for(const [index,result] of results.entries()){
+   const message=messages[index%2];
+   assert.deepEqual(result.errors,[]);
+   assert.equal(result.work.jobs.length,20);
+   assert.deepEqual(result.shared.messageState.map((row:any)=>row.messageId),[message.messageId]);
+   assert.deepEqual(result.settings.seen,[message.roomSequence]);
+  }
+  const behind=await f.updates.read({roomId,cursor:seed.cursor});
+  assert.equal(behind.work.jobs.length,20);
+  const caughtUp=await f.updates.read({roomId,cursor:behind.cursor});
+  assert.equal(caughtUp.work,undefined);
+  assert.deepEqual(counts,{membership:15,messages:12,tasks:1,shared:1,jobPages:2});
+  assert.equal(f.calls,0);
+ }finally{await f.close();}
+});
+
+test('switching back to a warm room keeps the signed position and delivers later local work once',async t=>{
+ const f=await fixture();try{
+  const {roomId}=f;
+  const other=await f.coordinator.newConversation({botId:f.member.bot.id,requestId:'other-view'},{requestSource:'user'});
+  const message=(await f.send('warm switch')).message;
+  const first=await f.updates.read({roomId});
+  const counts=countReads(f);
+  const window={roomId,resumeAfter:message.roomSequence,messageIds:[message.messageId],sequences:[message.roomSequence],force:false,tail:false};
+  await f.updates.read({roomId:other.roomId});
+  const resumed=await f.updates.read({...window,cursor:first.cursor});
+  assert.equal(resumed.reset,false);
+  assert.equal(resumed.messages.messages.length,0);
+  assert.equal(resumed.work,undefined);
+  assert.equal(resumed.shared,undefined);
+  const warm={...counts};
+  assert.deepEqual(warm,{membership:2,messages:1,tasks:0,shared:0,jobPages:0});
+  await f.updates.read({roomId:other.roomId});
+  const reset=await f.updates.read(window);
+  assert.equal(reset.reset,true);
+  const withoutCursor=Object.fromEntries(Object.entries(counts).map(([key,value])=>[key,value-warm[key as keyof typeof warm]]));
+  t.diagnostic(JSON.stringify({warm,withoutCursor}));
+  assert.deepEqual(withoutCursor,{membership:3,messages:2,tasks:1,shared:1,jobPages:2});
+  f.store.enqueue('returned-job',roomId,message.messageId);
+  const resumedWithWork=await f.updates.read({...window,cursor:resumed.cursor});
+  assert.equal(resumedWithWork.work.jobs[0].id,'returned-job');
+  assert.equal((await f.updates.read({...window,cursor:resumedWithWork.cursor})).work,undefined);
+  assert.equal(f.calls,0);
+ }finally{await f.close();}
+});
+
+test('a forced refresh supersedes a delayed shared note and a failed refresh retries on the next read',async()=>{
+ const f=await fixture();try{
+  const {roomId}=f;
+  const first=await f.updates.read({roomId});
+  const data=f.upstream.conversationData.bind(f.upstream);
+  let release!:()=>void,ready!:()=>void,reads=0;
+  const held=new Promise<void>(resolve=>release=resolve),started=new Promise<void>(resolve=>ready=resolve);
+  f.upstream.conversationData=async(id:string)=>{
+   const value=await data(id);
+   if(++reads===1){ready();await held;}
+   return value;
+  };
+  const late=f.updates.read({roomId,cursor:first.cursor,force:true});
+  await started;
+  let current;
+  try{
+   await f.conversations.shared(roomId,{text:'new note',expectedRevision:0,requestId:'replace'});
+   current=await f.updates.read({roomId,cursor:first.cursor,force:true});
+   assert.equal(current.shared.shared.text,'new note');
+  }finally{release();await late;}
+  const next=await f.updates.read({roomId,cursor:current.cursor});
+  assert.equal(next.shared,undefined);
+  assert.equal(reads,2);
+  f.upstream.conversationData=async()=>{throw new KTeamError('broker_unavailable',503);};
+  const failed=await f.updates.read({roomId,cursor:next.cursor,force:true});
+  assert.equal(failed.errors[0]?.section,'shared');
+  f.upstream.conversationData=data;
+  await f.conversations.shared(roomId,{text:'recovered note',expectedRevision:1,requestId:'replace-again'});
+  const recovered=await f.updates.read({roomId,cursor:failed.cursor});
+  assert.equal(recovered.shared.shared.text,'recovered note');
+  assert.equal(f.calls,0);
+ }finally{await f.close();}
+});
+
+test('a warm shared note cannot expose a source after that source loses membership',async()=>{
+ const f=await fixture();try{
+  const {roomId}=f;
+  const source=await f.coordinator.newConversation({botId:f.member.bot.id,requestId:'shared-source'},{requestSource:'user'});
+  const sourceRef={roomId:source.roomId,messageId:'source-message'};
+  const revision=(await f.conversations.data(roomId)).shared.revision;
+  f.store.setState('shared-provenance:'+roomId+':'+revision,{sourceKind:'proposal',sourceRef});
+  const first=await f.updates.read({roomId});
+  assert.deepEqual(first.shared.shared.sourceRef,sourceRef);
+  const room=(await f.upstream.membership(source.roomId)).room;
+  assert.equal(f.broker.room.archiveRoom({roomId:source.roomId,expectedRoomRevision:room.revision},
+   {sessionId:'revoke-source',requestSource:'user',actor:{kind:'user',userId:'user.local'},issuedAt:new Date().toISOString()}).ok,true);
+  const hidden=await f.updates.read({roomId,cursor:first.cursor});
+  assert.equal(hidden.shared.shared.sourceRef,undefined);
+  assert.doesNotMatch(JSON.stringify(hidden),/source-message/);
+  assert.equal(f.calls,0);
+ }finally{await f.close();}
+});
+
+test('a changed room scope rejects the old read and invalidates both cached sections',async()=>{
+ const f=await fixture();try{
+  const {roomId}=f;
+  const first=await f.updates.read({roomId});
+  const {room}=await f.upstream.membership(roomId);
+  const data=f.upstream.conversationData.bind(f.upstream);
+  f.upstream.conversationData=async(id:string)=>{
+   const value=await data(id);
+   await f.upstream.updateTeam(id,{title:'Changed scope',description:'',expectedRoomRevision:room.revision});
+   return value;
+  };
+  await assert.rejects(f.updates.read({roomId,cursor:first.cursor,force:true}),/team_scope_changed/);
+  f.upstream.conversationData=data;
+  const counts=countReads(f);
+  const fresh=await f.updates.read({roomId,cursor:first.cursor});
+  assert.deepEqual(fresh.errors,[]);
+  assert.ok(fresh.work);
+  assert.equal(counts.tasks,1);
+  assert.equal(counts.shared,1);
+  assert.equal(f.calls,0);
+ }finally{await f.close();}
+});

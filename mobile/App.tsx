@@ -10,6 +10,7 @@ import { MobileStatusBoard } from "./src/status-board";
 import { PublishedBrief } from "./src/published-brief";
 import { PeerExchangesPanel } from "./src/peer-exchanges";
 import { MobileAvatar, MobileGroupPortrait } from "./src/avatar";
+import { TouchButton, TouchMotion } from "./src/touch";
 import { MobileGroupActivity } from "./src/group-activity";
 import { attentionMessageExcerpt } from "../src/protocol/assistant-daily-card";
 import { readMobileAsset } from "./src/offline-asset";
@@ -85,6 +86,7 @@ import {
   Plus,
   QrCode,
   Quote,
+  Radar,
   RefreshCw,
   Smartphone,
   X,
@@ -149,8 +151,11 @@ import {
   mobileRoomReadCursor,
   type MobileRoomView,
 } from "../src/protocol/mobile-sync";
+import { readMobileRoomWindow, type MobileRoomWindow } from "../src/protocol/mobile-room-window";
 import { latestMobileInbox } from "../src/protocol/mobile-inbox";
+import { MailApprovalFront } from "./src/mail-approval-front";
 import { mobileApprovalCard } from "../src/protocol/mobile-approval-card";
+import { imessageApprovalFront } from "../src/protocol/imessage-approval";
 import { approvalChangeText,approvalReceiptSummary,applicationApprovalLabel,fileOperationLabel,mixedInspectionWarning,toolApprovalSummary } from "../src/protocol/tool-approval-summary";
 import { mobileRecoveryNotice } from "../src/protocol/work-recovery-view";
 import { currentModelFailure, modelFailureMessage } from "../src/protocol/model-failure-notice";
@@ -198,7 +203,7 @@ function safeHTML(content: string) {
 const MessageRow = memo(function MessageRow({
   message: m,
   work,
-  bots,
+  author,
   colors,
   onReply: setReply,
   onFile: viewFile,
@@ -223,7 +228,6 @@ const MessageRow = memo(function MessageRow({
     );
   const brief = m.assistantDailyCard?.brief;
   const human = m.sender.kind === "user";
-  const author = bots.find((bot: any) => bot.id === m.sender.logicalAgentId);
   const authorName = human ? "我" : (author?.name?.replace(/ · KTeam .+$/, "") ?? (assistant ? "小K助理" : "成员"));
   const content = messageDisplayText(m);
   const plain = /^[^\n`*_#\[\]<>]*$/.test(content) && !/https?:\/\//i.test(content);
@@ -329,24 +333,24 @@ const MessageRow = memo(function MessageRow({
             {directReceipt}
           </Text>}
           {onStarter && m.introductionSuggestions?.map((starter: string) => (
-            <Pressable key={starter} accessibilityRole="button" onPress={() => onStarter(starter)}
+            <TouchButton key={starter} accessibilityRole="button" onPress={() => onStarter(starter)}
               style={[s.button, { borderColor: colors.line, alignSelf: "flex-start", marginTop: 8 }]}>
               <Text style={{ color: colors.green }}>{starter}</Text>
-            </Pressable>
+            </TouchButton>
           ))}
-          {m.assistantDailyCard?.brief && <Pressable accessibilityRole="button" onPress={() => onBrief(m)}
+          {m.assistantDailyCard?.brief && <TouchButton accessibilityRole="button" onPress={() => onBrief(m)}
             style={[s.button, { borderColor: colors.line, alignSelf: "flex-start", marginTop: 8 }]}>
             <Text style={{ color: colors.green }}>查看简报与回复</Text>
-          </Pressable>}
-          {m.assistantDailyCard?.calendarCheckDraft && <Pressable accessibilityRole="button" onPress={() => onCalendarDraft(m)}
+          </TouchButton>}
+          {m.assistantDailyCard?.calendarCheckDraft && <TouchButton accessibilityRole="button" onPress={() => onCalendarDraft(m)}
             style={[s.button, { borderColor: colors.line, alignSelf: "flex-start", marginTop: 8 }]}>
             <Text style={{ color: colors.green }}>核对日程</Text>
-          </Pressable>}
+          </TouchButton>}
           {m.sender.kind === "user" && work?.answerReceipts?.filter((item: any) => item.answerMessageId === m.messageId)
-            .map((item: any) => <Pressable key={item.jobId} accessibilityRole="button" onPress={() => onAnswerOrigin(item)}
+            .map((item: any) => <TouchButton key={item.jobId} accessibilityRole="button" onPress={() => onAnswerOrigin(item)}
               style={[s.button, { borderColor: colors.line, alignSelf: "flex-start", marginTop: 8 }]}>
               <Text style={{ color: colors.green }}>回答已收到 · {item.status} · 查看原工作</Text>
-            </Pressable>)}
+            </TouchButton>)}
           {attachmentMessageView(m)?.attachments.map((file) => (
             <Attachment
               key={file.fileId}
@@ -358,17 +362,17 @@ const MessageRow = memo(function MessageRow({
               colors={colors}
             />
           ))}
-          {m.sender.kind==="user"&&messageAnchors(messageDisplayText(m)).map((anchor,index)=><Pressable key={index} accessibilityRole="button" onPress={()=>onReference(m.roomId,anchor)} style={{paddingVertical:6}}>
+          {m.sender.kind==="user"&&messageAnchors(messageDisplayText(m)).map((anchor,index)=><TouchButton key={index} accessibilityRole="button" onPress={()=>onReference(m.roomId,anchor)} style={{paddingVertical:6}}>
             <Text style={{color:colors.green}}>打开引用原消息</Text>
-          </Pressable>)}
+          </TouchButton>)}
           {(job?.groupPlanAvailable||job?.workEvidenceAvailable||job?.peerReviewVersion||job?.dispatchEvidence)&&(
-            <Pressable accessibilityRole="button" style={[s.button,{borderColor:colors.line,alignSelf:"flex-start",marginTop:8}]}
+            <TouchButton accessibilityRole="button" style={[s.button,{borderColor:colors.line,alignSelf:"flex-start",marginTop:8}]}
               onPress={()=>onWork(m.roomId,job.id)}>
               <Text style={{color:colors.green}}>{job.groupPlanAvailable?"群计划":job.peerReviewVersion?"复核记录":job.workEvidenceAvailable?"本轮变更与检查":"触发依据"}</Text>
-            </Pressable>
+            </TouchButton>
           )}
           {receipts.map((f: any) => (
-            <Pressable
+            <TouchButton
               key={f.id}
               onPress={() => void viewFile(f, receipts)}
               style={[
@@ -396,7 +400,7 @@ const MessageRow = memo(function MessageRow({
                 </Text>
               </View>
               <ChevronRight size={15} color={colors.muted} />
-            </Pressable>
+            </TouchButton>
           ))}
         </View>
       </View>
@@ -421,6 +425,8 @@ function LeftEdgeBack({ onBack }: { onBack: () => void }) {
   return <View {...handlers} collapsable={false} style={s.leftEdgeBack} />;
 }
 
+const roomTitle = (target: { kind: string; title: string }) => target.kind === "assistant" ? "小K助理" : target.title;
+
 function AppBody() {
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
@@ -435,13 +441,13 @@ function AppBody() {
   const dark = useColorScheme() === "dark",
     colors = useMemo(
       () => ({
-        bg: dark ? "#111914" : "#f5f7f2",
-        panel: dark ? "#202a23" : "#ffffff",
-        text: dark ? "#edf3e9" : "#24372a",
-        muted: dark ? "#9eae9b" : "#74816f",
-        line: dark ? "#354235" : "#e1e8de",
-        green: dark ? "#a8d3ae" : "#276747",
-        user: dark ? "#314331" : "#e6efe2",
+        bg: dark ? "#141c1c" : "#f5f8f7",
+        panel: dark ? "#202b2b" : "#ffffff",
+        text: dark ? "#ecf6f3" : "#20312e",
+        muted: dark ? "#afc3be" : "#5c6e69",
+        line: dark ? "#364644" : "#e2eae7",
+        green: dark ? "#81dfc5" : "#107462",
+        user: dark ? "#23443e" : "#dff2ec",
       }),
       [dark],
     );
@@ -493,11 +499,12 @@ function AppBody() {
     [latest, setLatest] = useState(true),
     [permission, requestPermission] = useCameraPermissions();
   const [groupPortraits, setGroupPortraits] = useState<GroupPortraits>({});
+  const botById = useMemo(() => new Map(bots.map(bot => [bot.id, bot])), [bots]);
   const members = useMemo(() => roomMembers.flatMap((member: any) => {
     if (member.status !== "active" || member.subject?.kind !== "agent") return [];
     const botId = member.subject.logicalAgentId;
-    return [{ address: mentionAgentAddress(botId), name: bots.find(bot => bot.id === botId)?.name ?? "成员", botId }];
-  }), [roomMembers, bots]);
+    return [{ address: mentionAgentAddress(botId), name: botById.get(botId)?.name ?? "成员", botId }];
+  }), [roomMembers, botById]);
   const [attentionSelection, setAttentionSelection] = useState<{id:string; kind:"approval"|"question"}>();
   const [openApprovalDetails,setOpenApprovalDetails] = useState<string>();
   const [attentionRoom, setAttentionRoom] = useState(false);
@@ -605,6 +612,7 @@ function AppBody() {
     roomRef = useRef<any>(undefined),
     messagesRef = useRef<any[]>([]),
     roomView = useRef<MobileRoomView>({ messages: [] }),
+    roomWindow = useRef<MobileRoomWindow | undefined>(undefined),
     roomLoaded = useRef<Promise<void>>(Promise.resolve()),
     overview = useRef<MobileOverview>({}),
     groupRosters = useRef<GroupPortraits>({}),
@@ -768,6 +776,7 @@ function AppBody() {
           overview.current = {};
           inboxRef.current = undefined;
           roomView.current = { messages: [] };
+          roomWindow.current = undefined;
           messagesRef.current = [];
           lastOverviewRead.current = 0;
           nextSync.current = 0;
@@ -1040,19 +1049,21 @@ function AppBody() {
       const dailyCardIds = recent.filter(message => message.assistantDailyCard).map(message => message.messageId);
       let v;
       try {
-        v = await call("conversations.updates", {
+        const result = await readMobileRoomWindow({
           roomId: r.roomId,
           ...(cursor ? { cursor } : {}),
           messageIds: recent.map(m => m.messageId),
           ...(dailyCardIds.length ? { dailyCardIds } : {}),
-        }, 12000);
+        }, roomWindow.current, input => call("conversations.updates", input, 12000), () => current() && transport.isReady);
+        if (!current()) return;
+        roomWindow.current = result.window;
+        v = result.update;
       } catch (error) {
         if (!current() || !transport.isReady) throw error;
         if (!readTranscript && !await syncTranscript().catch(() => false)) throw error;
         if (current()) setStaleWork(true);
         return;
       }
-      if (!current()) return;
       if (v.reset || !roomHistoryChecked.current && !previous.messages.length) updateEarlier(mobileHistoryBefore(v.messages));
       const observed = v.messages.toSequence ?? 0;
       transcriptThrough.current = v.reset ? observed : Math.max(transcriptThrough.current, observed);
@@ -1175,6 +1186,7 @@ function AppBody() {
     blockedAssetRooms.current.clear();
     filesRequest.current++;
     roomView.current = { messages: [] };
+    roomWindow.current = undefined;
     overview.current = {};
     groupRosters.current = {};
     setGroupPortraits({});
@@ -1228,6 +1240,7 @@ function AppBody() {
       (code) => {
         if (connection.current !== transport) return;
         connectionCycle.current++;
+        roomWindow.current = undefined;
         refreshing.current = undefined;
         overviewRefreshing.current = undefined;
         refreshRoster.current = true;
@@ -1313,6 +1326,7 @@ function AppBody() {
   useEffect(() => {
     const g = ++generation.current;
     roomView.current = { messages: [] };
+    roomWindow.current = undefined;
     lastRoomCached.current = 0;
     nextSync.current = 0;
     roomLoaded.current = Promise.resolve();
@@ -1923,8 +1937,9 @@ function AppBody() {
       tell(e);
     }
   };
+  const visibleDirectory = useMemo(() => visibleRooms(rooms), [rooms]);
   const requestFiles = async () => {
-    const selected = visibleRooms(rooms);
+    const selected = visibleDirectory;
     const owner = computerRef.current;
     const token = writeBarrier.current.token();
     const request = ++filesRequest.current;
@@ -1951,13 +1966,13 @@ function AppBody() {
   };
   const loadFiles = useRef(requestFiles);
   loadFiles.current = requestFiles;
-  const artifactRoomIds = JSON.stringify(visibleRooms(rooms).map(value => value.roomId));
+  const artifactRoomIds = useMemo(() => JSON.stringify(visibleDirectory.map(value => value.roomId)), [visibleDirectory]);
   useEffect(() => {
     if (tab === "产物" && computer) void loadFiles.current();
     return () => { filesRequest.current++; };
   }, [tab, computer?.credentialId, artifactRoomIds, offline]);
 
-  const hotRooms = recentArtifactRooms(visibleRooms(rooms), room?.roomId);
+  const hotRooms = useMemo(() => recentArtifactRooms(visibleDirectory, room?.roomId), [visibleDirectory, room?.roomId]);
   const prefetchKey = JSON.stringify(hotRooms.map(value => [value.roomId, value.lastMessage?.messageId]));
   const prefetchRooms = useRef(hotRooms);
   prefetchRooms.current = hotRooms;
@@ -2042,7 +2057,7 @@ function AppBody() {
     icon?: React.ReactNode,
     disabled = false,
   ) => (
-    <Pressable
+    <TouchButton
       accessibilityRole="button"
       accessibilityHint={label === "图片" ? "长按可粘贴剪贴板图片" : undefined}
       onLongPress={label === "图片" ? () => void paste() : undefined}
@@ -2056,7 +2071,7 @@ function AppBody() {
     >
       {icon}
       <Text style={{ color: colors.text, fontSize: 14 }}>{label}</Text>
-    </Pressable>
+    </TouchButton>
   );
   const attentionItems = useMemo(() => [
     ...(inbox?.approvals ?? []).map((item:any) => ({ item, kind:"approval" as const })),
@@ -2076,7 +2091,7 @@ function AppBody() {
     kind === "question" ? item.question : approvalDescription(item).summary;
   const attentionSource = (item:any) => [
     rooms.find((r) => r.roomId === (item.sourceRoomId ?? item.roomId))?.title,
-    bots.find((b) => b.id === item.botId)?.name,
+    botById.get(item.botId)?.name,
   ].filter(Boolean).join(" · ");
   const openAttention = ({item,kind}:typeof attentionItems[number]) => {
     setAttentionSelection({id:item.id,kind});
@@ -2092,12 +2107,15 @@ function AppBody() {
   const previewIndex = previewFiles.findIndex((file) => (file.toolCallId ?? file.id) === preview?.toolCallId);
   const diffKey = diff?.view && preview?.roomId && JSON.stringify([computer?.credentialId,preview.roomId,preview.toolCallId,diff.view.sha256]);
   const reversedMessages = useMemo(() => [...messages].reverse(), [messages]);
-  const roomTitle = (target: any) => target.kind === "assistant" ? "小K助理" : target.title;
   const search = queryText.trim().toLowerCase();
-  const filtered = visibleRooms(rooms).filter(r =>
-    `${roomTitle(r)} ${r.title ?? ""}`.toLowerCase().includes(search));
-  const pinnedRooms = filtered.filter(r => r.pinnedAt).sort((a, b) => a.pinnedAt.localeCompare(b.pinnedAt));
-  const regularRooms = filtered.filter(r => !r.pinnedAt).sort((a, b) => Number(b.kind === "assistant") - Number(a.kind === "assistant"));
+  const { pinnedRooms, regularRooms } = useMemo(() => {
+    const filtered = visibleDirectory.filter(r =>
+      !search || `${roomTitle(r)} ${r.title ?? ""}`.toLowerCase().includes(search));
+    return {
+      pinnedRooms: filtered.filter(r => r.pinnedAt).sort((a, b) => a.pinnedAt.localeCompare(b.pinnedAt)),
+      regularRooms: filtered.filter(r => !r.pinnedAt).sort((a, b) => Number(b.kind === "assistant") - Number(a.kind === "assistant")),
+    };
+  }, [visibleDirectory, search]);
   const query = mentionQuery(text, text.length),
     choices = query
       ? mentionOptions.filter((m) =>
@@ -2156,17 +2174,17 @@ function AppBody() {
   const roomMemberIds = (target: any): string[] => target.memberAgentIds ?? groupPortraits[target.roomId]?.ids ?? [];
   const roomAvatar = (target: any) => (
     target.kind === "group"
-      ? <MobileGroupPortrait ids={roomMemberIds(target)} bots={bots} color={colors.muted} />
-      : <MobileAvatar {...bots.find(bot => bot.id === (target.botId ?? target.memberAgentIds?.[0]))}
+      ? <MobileGroupPortrait ids={roomMemberIds(target)} botById={botById} color={colors.muted} />
+      : <MobileAvatar {...botById.get(target.botId ?? target.memberAgentIds?.[0])}
           id={target.botId ?? target.memberAgentIds?.[0] ?? target.roomId}
           name={roomTitle(target)} isAssistant={target.kind === "assistant"} />
   );
   const roomOptions = (target: any, pinned = false) => (
-    <Pressable accessibilityRole="button" accessibilityLabel={`${roomTitle(target)}的会话操作`}
+    <TouchButton accessibilityRole="button" accessibilityLabel={`${roomTitle(target)}的会话操作`}
       disabled={offline || writesLocked} onPress={() => organizeRoom(target)}
       style={[s.iconControl, pinned && s.pinnedOptions, { opacity: offline || writesLocked ? 0.45 : 1 }]}>
       <MoreHorizontal size={21} color={colors.muted} />
-    </Pressable>
+    </TouchButton>
   );
   const pendingRoom = uncertain.filter((v) => v.input?.roomId === room?.roomId);
   const publishedCard = toolPanel?.kind === "published"
@@ -2194,12 +2212,13 @@ function AppBody() {
     if (room?.kind !== "group") return [];
     const ids: string[] = members.length ? members.map(member => member.botId) : room.memberAgentIds ?? groupPortraits[room.roomId]?.ids ?? [];
     return [...new Set(ids)].map(id => {
-      const bot = bots.find(candidate => candidate.id === id);
+      const bot = botById.get(id);
       return { ...bot, id, name: bot?.name?.replace(/ · KTeam .+$/, "") ?? "群成员" };
     });
-  }, [bots, groupPortraits, members, room]);
+  }, [botById, groupPortraits, members, room]);
   const liveWork = !offline && !staleWork && historyState === "ready";
-  const liveMotion = foreground && motionAllowed && liveWork;
+  const allowMotion = foreground && motionAllowed;
+  const liveMotion = allowMotion && liveWork && latest && !toolPanel && !preview && !pairing && !scan;
   const availableHistory = earlier !== undefined && !offline;
   const historyFooter = availableHistory ? (loadingEarlier ? (
     <View accessibilityLiveRegion="polite" style={s.historyLoading}>
@@ -2210,9 +2229,9 @@ function AppBody() {
   const runningJob = room && work?.jobs?.find((job: any) =>
     job.roomId === room.roomId && ["routing", "running", "stopping"].includes(job.state));
   const replyingBotId = runningJob?.activeBotId ?? runningJob?.execution?.botId ?? room?.botId;
-  const replyingName = bots.find(bot => bot.id === replyingBotId)?.name ??
+  const replyingName = botById.get(replyingBotId)?.name ??
     (room?.kind === "assistant" ? "小K助理" : room?.kind === "direct"
-      ? bots.find(bot => bot.id === members[0]?.botId)?.name ?? room.title
+      ? botById.get(members[0]?.botId)?.name ?? room.title
       : "成员");
   const feedbackInRoom = !!room && sendFeedback?.roomId === room.roomId &&
     sendFeedback?.credentialId === computer?.credentialId ? sendFeedback : undefined;
@@ -2231,16 +2250,17 @@ function AppBody() {
     else setRoom(undefined);
   };
   return (
+    <TouchMotion.Provider value={allowMotion}>
     <SafeAreaView style={[s.safe, { backgroundColor: colors.bg }]}>
       <StatusBar style={dark ? "light" : "dark"} />
       <View
         pointerEvents="none"
-        style={[s.ambient, { backgroundColor: dark ? "#284338" : "#dceada" }]}
+        style={[s.ambient, { backgroundColor: dark ? "#23443e" : "#dbefe9" }]}
       />
       <GlassGroup style={[s.header, assistantOpen && s.conversationColumn]}>
         {headerTitle ? (
           <GlassSurface interactive style={s.circleControl}>
-            <Pressable
+            <TouchButton
               accessibilityRole="button"
               accessibilityLabel={room ? (attentionRoom ? "返回待办详情" : "返回会话") :
                 inboxOpen && attentionSelection ? "返回待办列表" : "返回"}
@@ -2252,7 +2272,7 @@ function AppBody() {
               style={s.iconControl}
             >
               <ArrowLeft color={colors.text} size={21} />
-            </Pressable>
+            </TouchButton>
           </GlassSurface>
         ) : (
           <Text style={[s.brand, { color: colors.text }]}>
@@ -2283,7 +2303,7 @@ function AppBody() {
         ]),undefined,offline||writesLocked)}
         {!room && computer && !pairing && !inboxOpen && !settingsOpen && (
           <GlassSurface interactive style={s.circleControl}>
-            <Pressable
+            <TouchButton
               accessibilityRole="button"
               accessibilityLabel={newAttention ? `待办，${newAttention} 项未读` : "待办"}
               onPress={showInbox}
@@ -2293,12 +2313,12 @@ function AppBody() {
               {newAttention > 0 && (
                 <View style={[s.headerDot, { backgroundColor: colors.green, borderColor: colors.bg }]} />
               )}
-            </Pressable>
+            </TouchButton>
           </GlassSurface>
         )}
         {!pairing && !settingsOpen && (
           <GlassSurface interactive style={s.circleControl}>
-            <Pressable
+            <TouchButton
               accessibilityRole="button"
               accessibilityLabel="设置"
               accessibilityHint={computer ? status : "连接电脑和管理应用"}
@@ -2316,13 +2336,13 @@ function AppBody() {
                   borderColor: colors.bg,
                 }]} />
               )}
-            </Pressable>
+            </TouchButton>
           </GlassSurface>
         )}
       </GlassGroup>
       {tab === "会话" && room?.kind === "group" && (
         <MobileGroupActivity key={room.roomId} roomId={room.roomId} members={groupMembers} messages={messages}
-          work={work} online={!offline} fresh={liveWork} motion={liveMotion} muted={colors.muted} accent={colors.green} />
+          work={work} online={!offline} fresh={liveWork} motion={liveMotion} muted={colors.muted} accent={colors.green} panel={colors.panel} />
       )}
       {room && attentionRoom && (
         <View style={[s.attentionCard,{borderColor:colors.line,marginHorizontal:16}]}>
@@ -2372,7 +2392,7 @@ function AppBody() {
                   }}
                 />
               </View>
-              <Pressable
+              <TouchButton
                 accessibilityRole="button"
                 accessibilityLabel="创建成员"
                 disabled={offline || writesLocked}
@@ -2383,7 +2403,7 @@ function AppBody() {
                 }]}
               >
                 <Plus size={25} strokeWidth={2.4} color={colors.green} />
-              </Pressable>
+              </TouchButton>
             </View>
           )}
           {!computer ? (
@@ -2453,7 +2473,7 @@ function AppBody() {
                   </Text>
                 </GlassSurface>
               </View>
-              <Pressable
+              <TouchButton
                 accessibilityRole="button"
                 accessibilityLabel="扫码连接电脑"
                 disabled={pairing}
@@ -2471,7 +2491,7 @@ function AppBody() {
                   color={colors.bg}
                   style={{ transform: [{ rotate: "45deg" }] }}
                 />
-              </Pressable>
+              </TouchButton>
               <Text
                 style={[
                   s.caption,
@@ -2481,7 +2501,7 @@ function AppBody() {
                 在电脑端打开「设置 → 手机连接」，再用手机扫码。首次连接使用同一
                 Wi-Fi，电脑保持唤醒
               </Text>
-              <Pressable
+              <TouchButton
                 accessibilityRole="button"
                 onPress={() => {
                   setManualPair(true);
@@ -2492,7 +2512,7 @@ function AppBody() {
                 <Text style={{ color: colors.green, fontSize: 14 }}>
                   粘贴配对链接
                 </Text>
-              </Pressable>
+              </TouchButton>
             </ScrollView>
           ) : (
             <FlatList
@@ -2509,13 +2529,13 @@ function AppBody() {
                     {pinnedRooms.map(r => (
                       <View key={r.roomId} style={[s.pinnedCell, { width: width >= 700 ? "20%" : "33.333%" }]}>
                         <View style={[s.pinnedCard, { backgroundColor: colors.panel }]}>
-                          <Pressable accessibilityRole="button" accessibilityLabel={roomTitle(r)}
+                          <TouchButton respond unstable_pressDelay={40} accessibilityRole="button" accessibilityLabel={roomTitle(r)}
                             accessibilityHint={["置顶", r.unread && "未读", r.kind === "group" && roomMemberIds(r).length > 0 &&
                               `${roomMemberIds(r).length} 位 Bot`].filter(Boolean).join("，")}
                             onPress={() => openRoom(r)} onLongPress={() => organizeRoom(r)} style={s.pinnedTarget}>
                             {roomAvatar(r)}
                             <Text numberOfLines={2} style={[s.caption, { color: colors.text, textAlign: "center" }]}>{roomTitle(r)}</Text>
-                          </Pressable>
+                          </TouchButton>
                           {r.unread && <View style={[s.dot, s.pinnedUnread, { backgroundColor: colors.green }]} />}
                           {roomOptions(r, true)}
                         </View>
@@ -2533,7 +2553,7 @@ function AppBody() {
               }
               renderItem={({ item: r }) => (
                 <View style={[s.roomCard, r.kind === "assistant" && s.assistantRow, { backgroundColor: colors.panel }]}>
-                 <Pressable
+                 <TouchButton respond unstable_pressDelay={40}
                   accessibilityRole="button"
                   onPress={() => openRoom(r)}
                   onLongPress={() => organizeRoom(r)}
@@ -2556,7 +2576,7 @@ function AppBody() {
                   {r.unread && (
                     <View style={[s.dot, { backgroundColor: colors.green }]} />
                   )}
-                 </Pressable>
+                 </TouchButton>
                  {roomOptions(r)}
                 </View>
               )}
@@ -2634,7 +2654,7 @@ function AppBody() {
                   message={m}
                   assistant={assistantOpen}
                   work={work}
-                  bots={bots}
+                  author={botById.get(m.sender.logicalAgentId)}
                   colors={colors}
                   onReply={setReply}
                   onFile={viewFile}
@@ -2664,7 +2684,7 @@ function AppBody() {
               )}
             />
             {!latest && (
-              <Pressable
+              <TouchButton
                 accessibilityLabel="到最新消息"
                 onPress={() => {
                   followLatest.current = true;
@@ -2677,7 +2697,7 @@ function AppBody() {
                 ]}
               >
                 <ArrowDown size={22} color={colors.text} />
-              </Pressable>
+              </TouchButton>
             )}
           </View>
           {(() => {
@@ -2687,7 +2707,7 @@ function AppBody() {
             const modelMessage = failure && modelFailureMessage(failure.code, failure.phase);
             const job = notice?.job ?? recoveryJob;
             if (!job) return null;
-            const member = bots.find(bot => bot.id === failure?.botId)?.name ?? "成员";
+            const member = botById.get(failure?.botId)?.name ?? "成员";
             return (
               <View
                 style={[
@@ -2779,7 +2799,7 @@ function AppBody() {
                 )
                 .slice(0, 5)
                 .map((k) => (
-                  <Pressable
+                  <TouchButton
                     key={k.name}
                     onPress={() => setText("/" + k.name + " ")}
                     style={s.mention}
@@ -2793,7 +2813,7 @@ function AppBody() {
                     >
                       {k.description}
                     </Text>
-                  </Pressable>
+                  </TouchButton>
                 ))}
             </View>
           )}
@@ -2805,13 +2825,13 @@ function AppBody() {
               ]}
             >
               {choices.slice(0, 6).map((m) => (
-                <Pressable
+                <TouchButton
                   key={m.address}
                   onPress={() => selectMention(m)}
                   style={s.mention}
                 >
                   <Text style={{ color: colors.text }}>@ {m.name}</Text>
-                </Pressable>
+                </TouchButton>
               ))}
             </View>
           )}
@@ -2857,7 +2877,7 @@ function AppBody() {
             </View>
           )}
           <GlassSurface style={s.composer}>
-            <Pressable
+            <TouchButton
               accessibilityRole="button"
               accessibilityLabel="添加图片或文件"
               accessibilityState={{ expanded: attachmentMenu }}
@@ -2865,8 +2885,8 @@ function AppBody() {
               style={s.iconControl}
             >
               <Plus size={22} color={colors.text} />
-            </Pressable>
-            <Pressable
+            </TouchButton>
+            <TouchButton
               accessibilityRole="button"
               accessibilityLabel="引用其他会话"
               disabled={offline || writesLocked}
@@ -2874,7 +2894,7 @@ function AppBody() {
               style={[s.iconControl, { opacity: offline || writesLocked ? 0.45 : 1 }]}
             >
               <Quote size={20} color={colors.text} />
-            </Pressable>
+            </TouchButton>
             <TextInput
               ref={composer}
               accessibilityLabel="消息"
@@ -2888,7 +2908,7 @@ function AppBody() {
               }}
               style={[s.input, { color: colors.text }]}
             />
-            <Pressable
+            <TouchButton
               accessibilityRole="button"
               accessibilityLabel="发送"
               disabled={
@@ -2910,7 +2930,7 @@ function AppBody() {
               ]}
             >
               <ArrowUp size={20} color={colors.bg} />
-            </Pressable>
+            </TouchButton>
           </GlassSurface>
         </KeyboardAvoidingView>
       )}
@@ -2926,12 +2946,13 @@ function AppBody() {
           }} scrollEventThrottle={64}>
           <Text accessibilityRole="header" style={[s.sectionTitle,{color:colors.text}]}>需要你处理</Text>
           {computer && <GlassSurface style={{borderRadius:20,marginBottom:14}}>
-            <Pressable accessibilityRole="button" disabled={writesLocked}
+            <TouchButton accessibilityRole="button" disabled={writesLocked}
               onPress={()=>setToolPanel({kind:"statusBoard"})}
               style={[s.row,{minHeight:48,borderBottomWidth:0,opacity:writesLocked?0.5:1}]}>
-              <Text style={[s.title,{color:colors.text,flex:1}]}>团队状态板</Text>
+              <Radar size={20} color={colors.green}/>
+              <Text style={[s.title,{color:colors.text,flex:1}]}>团队指挥室</Text>
               <ChevronRight size={18} color={colors.muted}/>
-            </Pressable>
+            </TouchButton>
           </GlassSurface>}
           {offline && inbox?.receivedAt && <Text style={{color:colors.muted}}>
             离线 · 上次读取于 {new Date(inbox.receivedAt).toLocaleTimeString()}
@@ -2941,23 +2962,23 @@ function AppBody() {
           </Text>}
           {attentionItems.map(entry => {
             const deadline = attentionDeadline(entry.item.expiresAt);
-            return <Pressable key={entry.kind+":"+entry.item.id} accessibilityRole="button"
+            return <TouchButton key={entry.kind+":"+entry.item.id} accessibilityRole="button"
               onPress={() => openAttention(entry)} style={[s.card,{backgroundColor:colors.panel,borderColor:colors.line}]}>
               <Text style={[s.title,{color:colors.text}]} numberOfLines={2}>{attentionTitle(entry)}</Text>
               <Text style={{color:colors.muted}}>{attentionSource(entry.item)}</Text>
               {Number.isFinite(deadline) && <Text style={{color:colors.muted}}>有效期至 {new Date(deadline).toLocaleString()}</Text>}
-            </Pressable>;
+            </TouchButton>;
           })}
           {!!inbox?.recentApprovals?.length && <Text accessibilityRole="header" style={[s.sectionTitle,{color:colors.text}]}>最近确认记录</Text>}
           {inbox?.recentApprovals?.map((item:any)=>{
             const result=approvalReceiptSummary(item);
             if(!result)return null;
-            return <Pressable key={item.id} accessibilityRole="button"
+            return <TouchButton key={item.id} accessibilityRole="button"
               onPress={()=>setAttentionSelection({id:item.id,kind:"approval"})}
               style={[s.card,{backgroundColor:colors.panel,borderColor:colors.line}]}>
               <Text style={[s.title,{color:colors.text}]}>{approvalDescription(item).summary}</Text>
               <Text style={{color:colors.muted}}>{result.title}</Text>
-            </Pressable>;
+            </TouchButton>;
           })}
         </ScrollView>
       )}
@@ -2976,6 +2997,7 @@ function AppBody() {
             const card = mobileApprovalCard(a);
             const allowDecision=card.decisions.find(decision=>decision!=="deny");
             const description=toolApprovalSummary(card.toolName,card.parameters),change=approvalChangeText(a.change);
+            const imessage=imessageApprovalFront(card.toolName,card.parameters);
             const target=a.fileMutation?.path??(a.canAllowWindow===true?a.windowAppName:description.target);
             return (
             <View
@@ -2986,10 +3008,11 @@ function AppBody() {
               ]}
             >
               <Text style={[s.title, { color: colors.text }]}>
-                {bots.find((b: any) => b.id === a.botId)?.name ?? "成员"}请求{a.fileMutation?fileOperationLabel(a.fileMutation.operation):description.summary}
+                {botById.get(a.botId)?.name ?? "成员"}请求{a.fileMutation?fileOperationLabel(a.fileMutation.operation):description.summary}
               </Text>
               {target && <Text style={{color:colors.muted}}>{target}</Text>}
               {change && <Text style={{ color: colors.text, marginBottom: 8 }}>{change}</Text>}
+              <MailApprovalFront toolName={card.toolName} display={card.parameters} colors={colors}/>
               {card.reason ? (
                 <Text style={{ color: colors.text, marginBottom: 8 }}>{card.reason}</Text>
               ) : null}
@@ -3009,6 +3032,12 @@ function AppBody() {
                   涉及目录 {directory}
                 </Text>
               ))}
+              {imessage && <>
+                <Text style={{ color: colors.text, marginTop: 8 }}>收件人</Text>
+                <Text selectable style={{ color: colors.text }}>{imessage.recipient}</Text>
+                <Text style={{ color: colors.text, marginTop: 8 }}>完整正文</Text>
+                <Text selectable style={{ color: colors.text }}>{imessage.text}</Text>
+              </>}
               {button(openApprovalDetails===a.id?"收起技术详情":"技术详情",
                 ()=>setOpenApprovalDetails(current=>current===a.id?undefined:a.id))}
               {openApprovalDetails===a.id && <Text
@@ -3084,7 +3113,7 @@ function AppBody() {
             </Text>
           )}
           {files.map((f) => (
-            <Pressable
+            <TouchButton
               key={f.id}
               onPress={() => void viewFile(f)}
               style={[s.row, { borderBottomColor: colors.line }]}
@@ -3099,7 +3128,7 @@ function AppBody() {
                 </Text>
               </View>
               <ChevronRight size={17} color={colors.muted} />
-            </Pressable>
+            </TouchButton>
           ))}
         </ScrollView>
       )}
@@ -3127,7 +3156,7 @@ function AppBody() {
           </View>
           <View style={s.pairingActions}>
             {pairingPhase === "confirming" && (
-              <Pressable
+              <TouchButton
                 accessibilityRole="button"
                 onPress={() => {
                   pairConfirmed.current = true;
@@ -3135,16 +3164,14 @@ function AppBody() {
                   if (held) void commitPair.current(held).catch((e) => tell(e));
                   else setPairingPhase("waiting");
                 }}
-                style={({ pressed }) => [
-                  s.pairingConfirm, { backgroundColor: colors.green, opacity: pressed ? 0.8 : 1 },
-                ]}
+                style={[s.pairingConfirm, { backgroundColor: colors.green }]}
               >
                 <Text style={[s.pairingActionText, { color: colors.bg }]}>确认连接</Text>
-              </Pressable>
+              </TouchButton>
             )}
-            <Pressable accessibilityRole="button" onPress={cancelPair} style={s.pairingCancel}>
+            <TouchButton accessibilityRole="button" onPress={cancelPair} style={s.pairingCancel}>
               <Text style={{ color: colors.muted, fontSize: 15 }}>取消连接</Text>
-            </Pressable>
+            </TouchButton>
           </View>
         </ScrollView>
       )}
@@ -3223,7 +3250,7 @@ function AppBody() {
             pairing,
           )}
           {!manualPair && !pairing && (
-            <Pressable
+            <TouchButton
               accessibilityRole="button"
               style={{ paddingVertical: 20 }}
               onPress={() => setManualPair(true)}
@@ -3231,7 +3258,7 @@ function AppBody() {
               <Text style={{ color: colors.green }}>
                 无法扫码？粘贴配对链接
               </Text>
-            </Pressable>
+            </TouchButton>
           )}
           {manualPair && (
             <>
@@ -3284,7 +3311,7 @@ function AppBody() {
               ["产物", "产物", FolderOpen],
             ] as const
           ).map(([value, label, Icon]) => (
-            <Pressable
+            <TouchButton
               key={value}
               accessibilityRole="tab"
               accessibilityLabel={label}
@@ -3306,7 +3333,7 @@ function AppBody() {
               >
                 {label}
               </Text>
-            </Pressable>
+            </TouchButton>
           ))}
         </GlassSurface>
       )}
@@ -3316,7 +3343,7 @@ function AppBody() {
         presentationStyle="fullScreen"
         onRequestClose={() => setScan(false)}
       >
-        <View style={{ flex: 1, backgroundColor: "#111914" }}>
+        <View style={{ flex: 1, backgroundColor: "#141c1c" }}>
           {scan && (
             <CameraView
               style={StyleSheet.absoluteFill}
@@ -3366,14 +3393,14 @@ function AppBody() {
           </View>
           <SafeAreaView collapsable={false} style={s.scanChrome}>
             <View style={s.scanHeader}>
-              <Pressable
+              <TouchButton
                 accessibilityRole="button"
                 accessibilityLabel="关闭扫码"
                 onPress={() => setScan(false)}
                 style={s.scanClose}
               >
                 <X size={23} color="white" />
-              </Pressable>
+              </TouchButton>
               <Text style={{ color: "white", fontSize: 18, fontWeight: "600" }}>
                 连接电脑
               </Text>
@@ -3392,7 +3419,7 @@ function AppBody() {
               </Text>
               <Text
                 style={{
-                  color: "#d8e2d8",
+                  color: "#d8e8e4",
                   fontSize: 14,
                   textAlign: "center",
                   marginTop: 12,
@@ -3414,7 +3441,7 @@ function AppBody() {
               >
                 {scanError || "识别后自动连接，无需再次点击"}
               </Text>
-              <Pressable
+              <TouchButton
                 accessibilityRole="button"
                 accessibilityLabel={torch ? "关闭手电筒" : "打开手电筒"}
                 onPress={() => setTorch(!torch)}
@@ -3425,8 +3452,8 @@ function AppBody() {
                 ) : (
                   <Zap size={23} color="white" />
                 )}
-              </Pressable>
-              <Pressable
+              </TouchButton>
+              <TouchButton
                 accessibilityRole="button"
                 onPress={() => {
                   setScan(false);
@@ -3438,7 +3465,7 @@ function AppBody() {
                 <Text style={{ color: "white", fontSize: 14 }}>
                   无法扫码？粘贴链接
                 </Text>
-              </Pressable>
+              </TouchButton>
             </View>
           </SafeAreaView>
         </View>
@@ -3448,13 +3475,15 @@ function AppBody() {
         <SafeAreaView style={[s.safe,{backgroundColor:colors.bg}]}>
           <View style={[s.header,{borderBottomColor:colors.line}]}>
             <Text accessibilityRole="header" style={[s.title,{color:colors.text,flex:1}]}>
-              {toolPanel?.kind==="append"&&toolPanel.independent?"另提问题":toolPanel?({work:"工作记录",routines:"例行任务",daily:"简报",published:"简报详情",peers:"成员消息往来",plugins:"插件",commands:"插件命令",member:"创建成员",reference:"引用其他会话的消息",append:"补充当前工作",mail:"邮箱能力",statusBoard:"团队状态板"})[toolPanel.kind]:""}
+              {toolPanel?.kind==="append"&&toolPanel.independent?"另提问题":toolPanel?({work:"工作记录",routines:"例行任务",daily:"简报",published:"简报详情",peers:"成员消息往来",plugins:"插件",commands:"插件命令",member:"创建成员",reference:"引用其他会话的消息",append:"补充当前工作",mail:"邮箱能力",statusBoard:"团队指挥室"})[toolPanel.kind]:""}
             </Text>
             {toolPanel?.kind==="work"&&toolPanel.jobId&&button("全部工作",()=>setToolPanel({kind:"work",roomId:toolPanel.roomId}))}
             {button("关闭",()=>setToolPanel(undefined))}
           </View>
           {toolPanel?.kind==="statusBoard" && !writesLocked && <MobileStatusBoard
             key={computer?.credentialId} colors={colors} call={call} button={button} offline={offline}
+            motion={allowMotion && !offline} directory={rooms} bots={bots}
+            onOpenRoom={id=>{setToolPanel(undefined);openInboxRoom(id);}}
             onInbox={()=>{
               setToolPanel(undefined);
               if (!offline) void call("inbox.read").then(updateInbox).catch(tell);
@@ -3562,7 +3591,7 @@ function AppBody() {
               data={notices}
               keyExtractor={(n) => n.name + "@" + n.version}
               renderItem={({ item: n }) => (
-                <Pressable
+                <TouchButton
                   onPress={() =>
                     setPreview({
                       kind: "text",
@@ -3576,7 +3605,7 @@ function AppBody() {
                     {n.name} {n.version}
                   </Text>
                   <Text style={{ color: colors.muted }}>{n.license}</Text>
-                </Pressable>
+                </TouchButton>
               )}
             />
           ) : preview?.kind === "html" ? (
@@ -3665,6 +3694,7 @@ function AppBody() {
       </Modal>
       {!!room && !preview && !toolPanel && !pairing && !scan && <LeftEdgeBack onBack={leaveRoom} />}
     </SafeAreaView>
+    </TouchMotion.Provider>
   );
 }
 function Attachment({ message, file, readAsset, onOpen, offline, colors }: any) {
@@ -3682,7 +3712,7 @@ function Attachment({ message, file, readAsset, onOpen, offline, colors }: any) 
     return () => { current = false; };
   }, [readAsset, target, offline]);
   return (
-    <Pressable
+    <TouchButton
       onPress={() => void onOpen(target)}
       accessibilityRole="button"
       style={image ? s.fileImage : [s.file, { borderColor: colors.line }]}
@@ -3700,7 +3730,7 @@ function Attachment({ message, file, readAsset, onOpen, offline, colors }: any) 
           <Text style={{ color: colors.green }}>{file.name}</Text>
         </>
       )}
-    </Pressable>
+    </TouchButton>
   );
 }
 function Question({ q, colors, disabled, onOpen, onAnswer }: any) {
@@ -3715,9 +3745,9 @@ function Question({ q, colors, disabled, onOpen, onAnswer }: any) {
       ]}
     >
       <Text style={[s.title, { color: colors.text }]}>{q.question}</Text>
-      {onOpen && <Pressable onPress={onOpen} accessibilityRole="button">
+      {onOpen && <TouchButton onPress={onOpen} accessibilityRole="button">
         <Text style={{color: colors.green}}>原会话</Text>
-      </Pressable>}
+      </TouchButton>}
       <TextInput
         accessibilityLabel="回答问题"
         editable={!disabled}
@@ -3726,7 +3756,7 @@ function Question({ q, colors, disabled, onOpen, onAnswer }: any) {
         onChangeText={setAnswer}
         style={[s.search, { color: colors.text, borderColor: colors.line }]}
       />
-      <Pressable
+      <TouchButton
         accessibilityRole="button"
         disabled={disabled || busy || !answer.trim()}
         onPress={() => {
@@ -3738,7 +3768,7 @@ function Question({ q, colors, disabled, onOpen, onAnswer }: any) {
         style={s.button}
       >
         <Text style={{ color: colors.green }}>发送回答</Text>
-      </Pressable>
+      </TouchButton>
       {error && <Text style={{ color: colors.muted }}>{error}</Text>}
     </View>
   );
@@ -3814,7 +3844,7 @@ const s = StyleSheet.create({
     position: "absolute",
     width: 34,
     height: 34,
-    borderColor: "#e9f8e9",
+    borderColor: "#e3faf4",
   },
   scanTopLeft: {
     top: 0,
@@ -3962,12 +3992,12 @@ const s = StyleSheet.create({
   },
   roomDirectory: { flex: 1, width: "100%", maxWidth: 900, alignSelf: "center" },
   headerTitle: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 },
-  roomTarget: { flex: 1, minHeight: 68, paddingVertical: 10, paddingLeft: 14, flexDirection: "row", gap: 12, alignItems: "center" },
+  roomTarget: { borderRadius: 22, flex: 1, minHeight: 68, paddingVertical: 10, paddingLeft: 14, flexDirection: "row", gap: 12, alignItems: "center" },
   pinnedSection: { gap: 7, marginBottom: 9 },
   pinnedGrid: { flexDirection: "row", flexWrap: "wrap", marginHorizontal: -4 },
   pinnedCell: { paddingHorizontal: 4, paddingBottom: 8 },
   pinnedCard: { borderRadius: 16, flex: 1 },
-  pinnedTarget: { alignItems: "center", justifyContent: "center", gap: 6, padding: 8, minHeight: 84 },
+  pinnedTarget: { borderRadius: 16, alignItems: "center", justifyContent: "center", gap: 6, padding: 8, minHeight: 84 },
   pinnedOptions: { position: "absolute", top: 0, right: 0 },
   pinnedUnread: { position: "absolute", left: 8, top: 8 },
   welcome: {
@@ -4112,7 +4142,7 @@ const s = StyleSheet.create({
     flexDirection: "row",
     padding: 7,
     borderRadius: 38,
-    shadowColor: "#13271a",
+    shadowColor: "#112e28",
     shadowOffset: { width: 0, height: 6 },
     shadowOpacity: 0.08,
     shadowRadius: 20,

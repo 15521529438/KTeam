@@ -23,11 +23,47 @@ function sequence(value:unknown):number {
  return Number(value);
 }
 type Cursor={v:1;room:string;epoch:string;seq:number;work:number;shared:string;settings:string;global:number;tasksAt:number};
-type Cached={at:number;data?:any;tasks?:any;tasksAt:number};
+const CACHE_MS=4000;
+const scopeKey=({room,members}:{room?:unknown;members?:unknown})=>digest({room,members});
+type ReadContext={now:number;force:boolean;key:string};
+
+/** Only identical in-flight owner reads can be joined. A new read supersedes the
+ * old one even on the same clock tick. Rejections never populate the cache. */
+class Section<T> {
+ private current?:{at:number;value:T};
+ private pending?:{at:number;key:string;task:Promise<T>};
+ read({now,force,key}:ReadContext,refresh:boolean,load:()=>Promise<T>):Promise<T>{
+  if(!force){
+   if(this.pending?.key===key&&now>=this.pending.at&&now-this.pending.at<CACHE_MS)return this.pending.task;
+   if(!refresh&&this.current&&now>=this.current.at&&now-this.current.at<CACHE_MS)return Promise.resolve(this.current.value);
+  }
+  this.current=undefined;
+  const task=load().then(value=>{
+   if(this.pending?.task===task)this.current={at:now,value};
+   return value;
+  }).finally(()=>{if(this.pending?.task===task)this.pending=undefined;});
+  this.pending={at:now,key,task};
+  return task;
+ }
+}
+
+async function loadWork(upstream:Upstreams,store:TeamStore,roomId:string,stamp:number){
+ const snapshot=await upstream.aimp(roomId,'tasks');
+ const page=store.workPage(roomId),active=store.workPage(roomId,undefined,true);
+ const jobs=[...new Map([...active.jobs,...page.jobs].map(job=>[job.id,job])).values()]
+  .sort((a,b)=>String(b.createdAt??'').localeCompare(String(a.createdAt??''))).map(job=>store.withModelBudgetEvidence(job));
+ const wanted=new Set(jobs.map(job=>job.task?.taskRef));
+ const allTasks=(snapshot.tasks??[]) as any[];
+ const tasks=allTasks.filter(task=>wanted.has(task.taskRef)||!['accepted','halted','cancelled'].includes(task.state)).slice(-50).map(task=>({taskRef:task.taskRef,threadId:task.threadId,state:task.state,revision:task.revision,headId:task.headId,headHash:task.headHash,terms:{description:String(task.terms?.description??'').slice(0,1024)}}));
+ return {stamp,allTasks,jobs,tasks,recordCursor:page.nextBefore,activeLimited:active.nextBefore!==undefined};
+}
+
+type Cached={scope:string;version:number;work:Section<Awaited<ReturnType<typeof loadWork>>>;data:Section<Record<string,any>>};
 /** Signed read positions over the original owners. This is not an execution event log. */
 export class ConversationUpdates {
  private key=randomBytes(32);
  private cache=new Map<string,Cached>();
+ private lastStamp=0;
  constructor(
   private upstream:Upstreams,private store:TeamStore,private conversations:ConversationService,
   private automation:TeamAutomation,private coordinator:TeamCoordinator,private approvals:ToolApprovals,
@@ -52,11 +88,15 @@ export class ConversationUpdates {
   const bytes=Buffer.from(JSON.stringify(value));
   return bytes.toString('base64url')+'.'+createHmac('sha256',this.key).update(bytes).digest('hex');
  }
- private entry(roomId:string):Cached {
+ private entry(roomId:string,scope:string,version:number):Cached {
   const found=this.cache.get(roomId);
-  if(found){this.cache.delete(roomId);this.cache.set(roomId,found);return found;}
+  this.cache.delete(roomId);
+  if(found?.scope===scope){
+   if(found.version!==version){found.version=version;found.work=new Section();}
+   this.cache.set(roomId,found);return found;
+  }
   while(this.cache.size>=8)this.cache.delete(this.cache.keys().next().value!);
-  const value={at:0,tasksAt:0};this.cache.set(roomId,value);return value;
+  const value:Cached={scope,version,work:new Section(),data:new Section()};this.cache.set(roomId,value);return value;
  }
  private shared(data:any,ids:Set<string>){
   const states=(data.messageState??[]).filter((state:any)=>ids.has(state.messageId)||state.pinned);
@@ -64,7 +104,7 @@ export class ConversationUpdates {
  }
  private async sameScope(roomId:string,before:any){
   const after=await this.conversations.scope(roomId);
-  if(digest({room:after.room,members:after.members})!==digest({room:before.room,members:before.members}))throw new KTeamError('team_scope_changed',409);
+  if(scopeKey(after)!==scopeKey(before))throw new KTeamError('team_scope_changed',409);
   return after;
  }
  async read(value:unknown){
@@ -84,42 +124,43 @@ export class ConversationUpdates {
   if(reset&&resume>0&&!input.tail){const head=await conversationPage(this.upstream,roomId,{tail:true,limit:1});if(resume>Number(head.toSequence??0))after=0;}
   const messages=await conversationPage(this.upstream,roomId,{after,tail:!!input.tail||reset&&after===0,limit:50},this.store);
   for(const message of messages.messages){ids.add(message.messageId);sequences.add(message.roomSequence);}
-  const observed=Math.max(after,messages.toSequence??0),version=this.store.viewRevision(roomId),global=this.store.viewRevision(),cache=this.entry(roomId),now=Date.now(),errors:{section:string;code:string}[]=[];
+  const observed=Math.max(after,messages.toSequence??0),version=this.store.viewRevision(roomId),global=this.store.viewRevision(),cache=this.entry(roomId,scopeKey(scope),version),now=Date.now(),errors:{section:string;code:string}[]=[];
   let work:any,shared:any,settings:any,roles:any,proposals:any,workVersion=prior?.work??0,taskStamp=prior?.tasksAt??0;
-  const needWork=input.force||reset||prior?.work!==version||now-cache.tasksAt>=4000||messages.messages.length>0;
-  const needShared=input.force||reset||now-cache.at>=4000||messages.messages.length>0;
+  const context={now,force:input.force===true,key:JSON.stringify([version,global,observed,messages.totalMessages])};
+  const changed=reset||messages.messages.length>0||observed!==prior?.seq;
   const [taskRead,sharedRead]=await Promise.allSettled([
-   needWork?this.upstream.aimp(roomId,'tasks'):Promise.resolve(cache.tasks),
-   needShared?this.conversations.data(roomId):Promise.resolve(cache.data),
+   cache.work.read(context,changed,()=>{
+    this.lastStamp=Math.max(now,this.lastStamp+1);
+    return loadWork(this.upstream,this.store,roomId,this.lastStamp);
+   }),
+   cache.data.read(context,changed,()=>this.conversations.data(roomId)),
   ]);
-  if(needWork){
-   if(taskRead!.status==='fulfilled'&&taskRead!.value){
-    const snapshot=taskRead!.value;
-    // Concurrent old reads may be returned to their caller, but cannot regress the shared cache.
-    if(now>=cache.tasksAt){cache.tasks=snapshot;cache.tasksAt=now;}
-    const page=this.store.workPage(roomId),active=this.store.workPage(roomId,undefined,true);
-    const jobs=[...new Map([...active.jobs,...page.jobs].map(job=>[job.id,job])).values()]
-     .sort((a,b)=>String(b.createdAt??'').localeCompare(String(a.createdAt??''))).map(job=>this.store.withModelBudgetEvidence(job));
-    const wanted=new Set(jobs.map(job=>job.task?.taskRef));
-    const tasks=(snapshot.tasks??[]).filter((task:any)=>wanted.has(task.taskRef)||!['accepted','halted','cancelled'].includes(task.state)).slice(-50).map((task:any)=>({taskRef:task.taskRef,threadId:task.threadId,state:task.state,revision:task.revision,headId:task.headId,headHash:task.headHash,terms:{description:String(task.terms?.description??'').slice(0,1024)}}));
-    work={ok:true,jobs,tasks,answerReceipts:this.automation.privateChats?.answerReceipts?.(roomId,ids)??[],stagedInputReceipts:this.store.stagedInputReceipts(roomId,[...ids]),recordCursor:page.nextBefore,activeLimited:active.nextBefore!==undefined,tasksLimited:(snapshot.tasks??[]).length>tasks.length,
+  if(taskRead.status==='fulfilled'){
+   // The caller may still have an old cursor even when another client refreshed this room.
+   const {stamp,jobs,tasks,allTasks,recordCursor,activeLimited}=taskRead.value;
+   if(stamp!==taskStamp){
+    work={ok:true,jobs,tasks,answerReceipts:this.automation.privateChats?.answerReceipts?.(roomId,ids)??[],stagedInputReceipts:this.store.stagedInputReceipts(roomId,[...ids]),recordCursor,activeLimited,tasksLimited:allTasks.length>tasks.length,
      workingBotIds:this.store.workingBotIds(),questions:this.automation.privateChats?.questions(roomId)??[],approvals:this.approvals.list(roomId),connection:this.links.forRoom(roomId),
-     recovery:jobs.some(job=>['unknown','blocked','stopped'].includes(job.state))?this.recovery.view(roomId,snapshot.tasks??[]):undefined,
+     recovery:jobs.some(job=>['unknown','blocked','stopped'].includes(job.state))?this.recovery.view(roomId,allTasks):undefined,
      pendingSubmissions:this.store.pendingSubmissions(roomId),inputReceipts:[...this.automation.automatic?.receipts(roomId)??[],...this.automation.inputs?.receipts(roomId)??[]],
      inputCapabilities:jobs.filter(job=>['routing','running','waiting'].includes(job.state)).map(job=>this.automation.inputs?.capability(job))};
-    workVersion=version;taskStamp=now;proposals=this.coordinator.proposals(roomId);
+    workVersion=version;taskStamp=stamp;proposals=this.coordinator.proposals(roomId);
     if(this.store.settings(roomId)?.kind==='group'){
      try{roles=(await this.roles.view(roomId)).roles;}catch(error){errors.push({section:'roles',code:error instanceof KTeamError?error.code:'team_roles_unavailable'});}
     }
-   }else errors.push({section:'work',code:taskRead!.status==='rejected'&&taskRead!.reason instanceof KTeamError?taskRead!.reason.code:'conversation_work_unavailable'});
-  }
+   }
+  }else errors.push({section:'work',code:taskRead.reason instanceof KTeamError?taskRead.reason.code:'conversation_work_unavailable'});
   let sharedHash=prior?.shared??'';
-  if(sharedRead!.status==='fulfilled'&&sharedRead!.value){
-   const data=sharedRead!.value;
-   if(needShared&&now>=cache.at){cache.data=data;cache.at=now;}
-   const projection=this.shared(data,ids),hash=digest(projection);
+  if(sharedRead.status==='fulfilled'){
+   const projection=this.shared(sharedRead.value,ids);
+   // The source of a shared note may have its own, independently revoked membership.
+   if(projection.shared?.sourceRef){
+    try{await this.conversations.scope(projection.shared.sourceRef.roomId);}
+    catch{projection.shared={...projection.shared,sourceRef:undefined};}
+   }
+   const hash=digest(projection);
    if(reset||input.force||hash!==sharedHash){shared=projection;sharedHash=hash;}
-  }else errors.push({section:'shared',code:sharedRead!.status==='rejected'&&sharedRead!.reason instanceof KTeamError?sharedRead!.reason.code:'conversation_shared_unavailable'});
+  }else errors.push({section:'shared',code:sharedRead.reason instanceof KTeamError?sharedRead.reason.code:'conversation_shared_unavailable'});
   const current=await this.sameScope(roomId,scope);
   const view={settings:this.store.settings(roomId),seen:this.store.seenWithin(roomId,[...sequences]),members:current.members},settingsHash=digest(view);
   if(reset||input.force||settingsHash!==prior?.settings)settings=view;

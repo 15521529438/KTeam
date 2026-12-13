@@ -1,4 +1,5 @@
 import {MacPersonalSettings} from './mac-personal-settings';
+import {IMessageSettings} from './imessage-connector';
 import {SettingsTabs} from './settings-shared';
 import {buildDetails,buildTooltip} from './build-info';
 import {SharedGroupsSettings} from './shared-groups';
@@ -12,6 +13,7 @@ import {AuthorizationSettings} from './authorization-settings';
 import {VoiceSettings} from './voice-settings';
 import {EnterpriseConnectorSettings} from './enterprise-connectors';
 import {NotificationSettings} from './notification-settings';
+import {PointAskSettings} from './point-ask-settings';
 import {settingsAutosave} from './autosave-api';
 import React,{useEffect,useRef,useState} from 'react';
 import {ArrowLeft,ArrowRight,Check,ChevronDown,Cpu,FolderOpen,Info,Link,LoaderCircle,Palette,RefreshCw,Search,Server,Settings,Shield,SlidersHorizontal,Smartphone,Users} from 'lucide-react';
@@ -70,7 +72,7 @@ function ConnectorSettings({initialConnector,bots,onBot,onCreate,onOpenConversat
   ]}/></Section>
   {tab==='agents'
    ?<div role="tabpanel" aria-label="本机 Agent"><AgentsPanel bots={bots} onBot={onBot} onCreate={onCreate}/></div>
-   :<div role="tabpanel" aria-label="应用连接器"><LingeeConnectorSettings onOpenConversation={onOpenConversation}/><div ref={mail} tabIndex={-1}><MailConnectorSettings/><TelegramConnectorSettings/><MailSettings/></div><GitHubConnectorSettings bots={bots}/><ObsidianConnectorSettings bots={bots}/><MacPersonalSettings/><div ref={enterprise} tabIndex={-1}><EnterpriseConnectorSettings/></div></div>}
+   :<div role="tabpanel" aria-label="应用连接器"><LingeeConnectorSettings onOpenConversation={onOpenConversation}/><div ref={mail} tabIndex={-1}><MailConnectorSettings/><TelegramConnectorSettings/><MailSettings/></div><GitHubConnectorSettings bots={bots}/><ObsidianConnectorSettings bots={bots}/><MacPersonalSettings/><IMessageSettings/><div ref={enterprise} tabIndex={-1}><EnterpriseConnectorSettings/></div></div>}
  </>;
 }
 
@@ -102,7 +104,9 @@ function PreferencesPanel({kind,preferences,onSaved}:{kind:'general'|'appearance
  async function save(patch:Partial<AppPreferences>){if(!base)return;setBusy(true);setError('');try{const result=await settingsAutosave.preferences(patch);resource.setData(result);onSaved(result.preferences);}catch(e){setError(explain(e));setDraft(base);}finally{setBusy(false);}}
  if(resource.loading)return <Loading/>;if(resource.error)return <Failure error={resource.error} retry={resource.reload}/>;if(!draft)return null;
  return <><Section title={kind==='general'?'通用设置':'外观设置'} description={kind==='general'?'让日常交流更顺手。':'沿用当前配色与字体。'}>
- {kind==='general'?<label className="settings-field"><span>发送消息<small>输入法选词时不会发送消息。</small></span><select aria-label="发送快捷键" disabled={busy} value={draft.sendShortcut} onChange={e=>change({sendShortcut:e.target.value as AppPreferences['sendShortcut']})}><option value="enter">Enter 发送，Shift Enter 换行</option><option value="modifier-enter">⌘ / Ctrl + Enter 发送，Enter 换行</option></select></label>:<>
+ {kind==='general'?<>
+ <label className="settings-field"><span>发送消息<small>输入法选词时不会发送消息。</small></span><select aria-label="发送快捷键" disabled={busy} value={draft.sendShortcut} onChange={e=>change({sendShortcut:e.target.value as AppPreferences['sendShortcut']})}><option value="enter">Enter 发送，Shift Enter 换行</option><option value="modifier-enter">⌘ / Ctrl + Enter 发送，Enter 换行</option></select></label>
+ <PointAskSettings/></>:<>
  <label className="settings-field"><span>主题</span><select aria-label="界面主题" disabled={busy} value={draft.theme} onChange={e=>change({theme:e.target.value as AppPreferences['theme']})}><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
  <label className="settings-field"><span>消息字号</span><select aria-label="消息字号" disabled={busy} value={draft.fontSize} onChange={e=>change({fontSize:Number(e.target.value) as AppPreferences['fontSize']})}><option value="13">小 · 13</option><option value="14">标准 · 14</option><option value="16">大 · 16</option></select></label>
  <label className="settings-field"><span>会话密度</span><select aria-label="会话密度" disabled={busy} value={draft.density} onChange={e=>change({density:e.target.value as AppPreferences['density']})}><option value="comfortable">舒适</option><option value="compact">紧凑</option></select></label><div className="appearance-preview" style={{fontSize:draft.fontSize}}><span className="preview-avatar">K</span><div><strong>小K</strong><p>把想做的事告诉我，我们一起推进。</p></div></div></>}
@@ -126,7 +130,7 @@ function SpaceSettingsPanel(){
   try{const selected=await api.chooseWorkspace();if(!selected.cancelled&&selected.path)setDraft(selected.path);}
   catch(error){setError(explain(error));}
  }
- return <Section title="KTeam Space" description="群组和 Bot 的默认工作目录集中在这里。更换根目录后，新分配的工作区使用新位置。">
+ return <Section title="KTeam Space" description="在此空间工作的内置 Bot 默认可直接读写根目录及其子目录中的普通文件，包括其他成员的共享文件。你设置的确认和禁用规则仍然生效。更换目录后，已有工作区保留原位置。">
   {resource.loading?<Loading/>:resource.error?<Failure error={resource.error} retry={resource.reload}/>:space&&<>
    <label className="settings-field"><span>默认根目录</span><input type="text" aria-label="KTeam Space 默认根目录" value={value} placeholder={space.defaultPath} disabled={busy} onChange={event=>setDraft(event.target.value)}/></label>
    {!space.available&&<p className="settings-description" role="status">已配置的目录当前不可用。可以核对后在原位置恢复；自定义路径缺失时不会自动新建。</p>}

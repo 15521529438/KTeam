@@ -3,6 +3,7 @@ import {TelegramConnector,TelegramStore} from '../src/service/telegram/telegram-
 import {confirmTelegramSend} from './telegram-approval.js';
 import {desktopGitHubConnector,startGitHubMemberBridge} from './github-connector.js';
 import {macPersonalDesktop,startMacPersonalMemberBridge} from './mac-personal-connector.js';
+import {imessageDesktop,startIMessageMemberBridge} from './imessage-connector.js';
 import {SplashService} from './splash-service.js';
 import {SPLASH_SHA256} from './splash-runtime-identity.js';
 import {desktopGeneration} from './host-generation.js';
@@ -141,6 +142,10 @@ if(locked){
   app.once('before-quit',startMacPersonalMemberBridge(macPersonal,
    ()=>!!window&&!window.isDestroyed()&&!window.webContents.isCrashed(),
    input=>connectedRequest('/v1/app/mac-personal/bridge',input)));
+  const imessage=imessageDesktop(root);
+  app.once('before-quit',startIMessageMemberBridge(imessage,
+   ()=>!!window&&!window.isDestroyed()&&!window.webContents.isCrashed(),
+   input=>connectedRequest('/v1/app/imessage/bridge',input)));
   notificationDelivery=new NotificationDelivery({request:connectedRequest,supported:()=>Notification.isSupported(),foreground:()=>!!window&&!window.isDestroyed()&&window.isVisible()&&window.isFocused(),create:options=>new Notification(nativeNotificationOptions(process.platform,options)),navigate:async navigation=>{pendingNotificationNavigation=navigation;await show();window?.webContents.send('kteam:notification-open');}});
   if(process.platform==='win32')Notification.handleActivation(details=>void notificationActivations.receive(details));
   notificationTimer=setInterval(()=>void notificationDelivery?.poll(),2000);notificationTimer.unref();
@@ -150,16 +155,16 @@ if(locked){
    process.execPath,
    join(app.isPackaged?join(process.resourcesPath,'app.asar.unpacked'):app.getAppPath(),'build','agent-cli.cjs'),
   ];
-  const api=createDesktopAPI(async(route,value)=>{if(!hostReady)await ensureHost();const result=await connectedRequest(route,value);return route==='/v1/status'?{...result,desktop:buildInfo}:result;},{nativeActions:{...nativeActions(root,()=>window),telegramConnector:input=>telegram.control(input,'user'),githubConnector:async()=>github.view(),controlGitHubConnector:input=>github.control(input,'user'),obsidianVault:async()=>obsidian.view(),controlObsidianVault:input=>obsidian.control(input,'user'),macPersonalSettings:()=>macPersonal.view(),controlMacPersonal:input=>macPersonal.control(input,'user'),openSplash:input=>splash.open(input,'user'),updateStatus:async()=>projectUpdate(updater),checkForUpdates:async()=>{await updater.checkForUpdates({requestSource:'user'});return projectUpdate(updater);},downloadUpdate:async()=>{await updater.downloadUpdate({requestSource:'user'});return projectUpdate(updater);},installUpdate:async()=>{if(process.platform==='win32')await stopWindowsHostIfNeeded();const outcome=updaterHandoff.begin({requestSource:'user'});logUpdater('install-requested',outcome.status);return {...projectUpdate(updater),outcome};},openKTeamReleases,takeNotificationNavigation:async()=>{const navigation=pendingNotificationNavigation;pendingNotificationNavigation=undefined;return {ok:true,navigation};},testDesktopNotification:async()=>notificationDelivery!.test(),notificationDeliveryState:async()=>{const state=notificationDelivery!.status();let testInSystemCenter:boolean|undefined;if(process.platform==='darwin'&&state.lastTestId)try{testInSystemCenter=(await Notification.getHistory()).some(notice=>notice.id===state.lastTestId);}catch{}return {ok:true,...state,testInSystemCenter};}},agentLauncher,agentLauncherShell:packagedMac?undefined:process.platform==='win32'?'powershell':'electron-posix'});
+  const pointAsk=installPointAsk(()=>api,roomId=>{
+   if(roomId)pendingNotificationNavigation={roomId};
+   void show().then(()=>{if(roomId)window?.webContents.send('kteam:notification-open');});
+  },()=>window?.webContents.send('kteam:point-settings-changed'));
+  const api=createDesktopAPI(async(route,value)=>{if(!hostReady)await ensureHost();const result=await connectedRequest(route,value);return route==='/v1/status'?{...result,desktop:buildInfo}:result;},{nativeActions:{...nativeActions(root,()=>window),...pointAsk.nativeActions,telegramConnector:input=>telegram.control(input,'user'),githubConnector:async()=>github.view(),controlGitHubConnector:input=>github.control(input,'user'),obsidianVault:async()=>obsidian.view(),controlObsidianVault:input=>obsidian.control(input,'user'),macPersonalSettings:()=>macPersonal.view(),controlMacPersonal:input=>macPersonal.control(input,'user'),imessageSettings:async()=>imessage.view(),controlIMessage:input=>imessage.control(input,'user'),openSplash:input=>splash.open(input,'user'),updateStatus:async()=>projectUpdate(updater),checkForUpdates:async()=>{await updater.checkForUpdates({requestSource:'user'});return projectUpdate(updater);},downloadUpdate:async()=>{await updater.downloadUpdate({requestSource:'user'});return projectUpdate(updater);},installUpdate:async()=>{if(process.platform==='win32')await stopWindowsHostIfNeeded();const outcome=updaterHandoff.begin({requestSource:'user'});logUpdater('install-requested',outcome.status);return {...projectUpdate(updater),outcome};},openKTeamReleases,takeNotificationNavigation:async()=>{const navigation=pendingNotificationNavigation;pendingNotificationNavigation=undefined;return {ok:true,navigation};},testDesktopNotification:async()=>notificationDelivery!.test(),notificationDeliveryState:async()=>{const state=notificationDelivery!.status();let testInSystemCenter:boolean|undefined;if(process.platform==='darwin'&&state.lastTestId)try{testInSystemCenter=(await Notification.getHistory()).some(notice=>notice.id===state.lastTestId);}catch{}return {ok:true,...state,testInSystemCenter};}},agentLauncher,agentLauncherShell:packagedMac?undefined:process.platform==='win32'?'powershell':'electron-posix'});
   ipcMain.handle('kteam:semantic',async(event,method,args)=>{
    if(!window||!trustedFrame(event.senderFrame,window.webContents.mainFrame))return {ok:false,code:'desktop_sender_forbidden'};
    try{return await dispatchDesktop(api,method,args);}catch(error){return {ok:false,code:(error as {code?:string}).code??'desktop_request_failed'};}
   });
-  const pointMenu=installPointAsk(api,roomId=>{
-   if(roomId)pendingNotificationNavigation={roomId};
-   void show().then(()=>{if(roomId)window?.webContents.send('kteam:notification-open');});
-  });
-  Menu.setApplicationMenu(Menu.buildFromTemplate([{label:'KTeam',submenu:[...pointMenu,{label:'关于 KTeam',role:'about'},{label:'检查更新…',click:()=>void checkForUpdatesFromMenu()},{type:'separator'},{label:'隐藏 KTeam',role:'hide'},{type:'separator'},{label:'退出 KTeam（后台继续工作）',accelerator:'Command+Q',click:()=>app.quit()}]},{label:'编辑',submenu:[{role:'undo'},{role:'redo'},{type:'separator'},{role:'cut'},{role:'copy'},{role:'paste'},{role:'selectAll'}]},{label:'窗口',submenu:[{role:'minimize'},{role:'zoom'}]}]));
+  Menu.setApplicationMenu(Menu.buildFromTemplate([{label:'KTeam',submenu:[...pointAsk.menu,{label:'关于 KTeam',role:'about'},{label:'检查更新…',click:()=>void checkForUpdatesFromMenu()},{type:'separator'},{label:'隐藏 KTeam',role:'hide'},{type:'separator'},{label:'退出 KTeam（后台继续工作）',accelerator:'Command+Q',click:()=>app.quit()}]},{label:'编辑',submenu:[{role:'undo'},{role:'redo'},{type:'separator'},{role:'cut'},{role:'copy'},{role:'paste'},{role:'selectAll'}]},{label:'窗口',submenu:[{role:'minimize'},{role:'zoom'}]}]));
   await show();
   telegram.start();
   await notificationActivations.connect(id=>notificationDelivery!.activate(id));

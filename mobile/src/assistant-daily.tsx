@@ -1,5 +1,6 @@
+import { TouchButton } from "./touch";
 import {useEffect,useRef,useState} from "react";
-import {Linking,Pressable,ScrollView,StyleSheet,Text,TextInput,View} from "react-native";
+import {Linking,ScrollView,StyleSheet,Text,TextInput,View} from "react-native";
 import {AssistantWatches} from "./assistant-watch";
 import * as Clipboard from "expo-clipboard";
 import {ToolButton,type ToolProps} from "./conversation-tools";
@@ -64,16 +65,16 @@ function PlanCard({draft,previous,roomId,colors,call,mutate,disabled,onSaved,onC
   {draft.config.middayUrgentOnly&&<Text style={{color:colors.muted}}>午报只显示紧急事项</Text>}
   {!!draft.change.removeSourceKinds?.length&&<Text style={{color:colors.muted}}>停用后台读取 · {draft.change.removeSourceKinds.map(kind=>sourceLabel[kind]).join("、")}</Text>}
   {draft.change.skipToday&&<Text style={{color:colors.muted}}>今日跳过{labels[draft.change.skipToday]}</Text>}
-  <Pressable accessibilityRole="button" accessibilityState={{expanded:showSources}} onPress={()=>setShowSources(open=>!open)} style={styles.check}>
+  <TouchButton accessibilityRole="button" accessibilityState={{expanded:showSources}} onPress={()=>setShowSources(open=>!open)} style={styles.check}>
    <Text style={{color:colors.text}}>读取来源 · {selected.length?"已选 "+selected.length+" 项":"尚未选择"} {showSources?"⌃":"⌄"}</Text>
-  </Pressable>
+  </TouchButton>
   {showSources&&<>
   {visible.map(source=>{
    const key=sourceKey(source);
    const checked=selected.some(item=>sourceKey(item)===key&&item.revision===source.revision);
-   return <Pressable key={key} disabled={pending||disabled} accessibilityRole="checkbox" accessibilityState={{checked}} onPress={()=>setSelected(values=>[...values.filter(item=>sourceKey(item)!==key),...(checked?[]:[source])])} style={styles.check}>
+   return <TouchButton key={key} disabled={pending||disabled} accessibilityRole="checkbox" accessibilityState={{checked}} onPress={()=>setSelected(values=>[...values.filter(item=>sourceKey(item)!==key),...(checked?[]:[source])])} style={styles.check}>
     <Text style={{color:colors.text}}>{checked?"✓ ":"○ "}{sourceLabel[source.kind]} · {source.label}</Text>
-   </Pressable>;
+   </TouchButton>;
   })}
   <View style={styles.actions}>
    <ToolButton colors={colors} disabled={pending||disabled} onPress={()=>discover(false)}>选择邮箱</ToolButton>
@@ -179,7 +180,7 @@ export function AssistantDailyPanel({roomId,rooms,onDraft,onAttention,...props}:
    {!plan.config&&<Text style={{color:colors.muted}}>默认在周一到周五运行。选好后可以添加读取来源。</Text>}
    {dailyPresetIds.map(preset=>{
     const choice=dailyPresets[preset],selected=plan.draft?.preset===preset;
-    return <Pressable key={preset} accessibilityRole="button" accessibilityState={{selected,disabled:pending||disabled}} disabled={pending||disabled}
+    return <TouchButton key={preset} accessibilityRole="button" accessibilityState={{selected,disabled:pending||disabled}} disabled={pending||disabled}
      style={[styles.choice,{borderColor:selected?colors.muted:colors.line}]}
      onPress={()=>void act(async()=>{
       try {
@@ -190,7 +191,7 @@ export function AssistantDailyPanel({roomId,rooms,onDraft,onAttention,...props}:
      })}>
      <View style={{flex:1}}><Text style={{color:colors.text,fontWeight:"600"}}>{choice.label}</Text><Text style={{color:colors.muted,marginTop:3}}>{choice.detail}</Text></View>
      <Text style={{color:colors.muted}}>{selected?"✓":"›"}</Text>
-    </Pressable>;
+    </TouchButton>;
    })}
    <View style={styles.actions}>
     {(plan.config||plan.draft)&&<ToolButton colors={colors} disabled={pending||disabled} onPress={()=>setShowChoices(false)}>{plan.draft?"返回待确认方案":"取消"}</ToolButton>}

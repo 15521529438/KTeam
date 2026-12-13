@@ -230,7 +230,14 @@ export class WorkHandoffs {
     if(op.questionId){const answer=await this.chats.answeredQuestion(op.questionId);if(!answer){const current=this.store.operation(op.id);this.store.saveOperation({...current,lastCheckedAt:this.now(),pollAt:this.now()+5000,retryAt:null},current.revision);continue;}const {answer:privateBody,...receipt}=answer;results.push(receipt);}
     if(op.condition){const observed=await this.conditions.observe(job,op);if(!observed.ready){const current=this.store.operation(op.id);this.store.saveOperation({...current,lastCheckedAt:this.now(),pollAt:this.now()+5000,retryAt:null,readFailures:0,lastError:null},current.revision);if(job.handoffWait?.lastError){delete job.handoffWait.lastError;this.store.save(job);}continue;}results.push(...observed.results!);}
     for(const child of children){
-     if(child.job?.state!=='delivered'){results.push({botId:child.botId,state:child.job?.state??'unknown',reason:child.job?.reason??'child_result_missing'});continue;}
+     if(child.job?.state!=='delivered'){
+      const failure=executionFailure(child.job);
+      const invalidSummary=child.job?.state==='blocked'&&child.job.reason==='model_response_protocol_invalid'
+       &&failure?.code===child.job.reason&&failure?.phase==='model'&&failure.evidence==='captured'&&failure.causeCode==='final_answer_tool_markup';
+      results.push({botId:child.botId,state:child.job?.state??'unknown',reason:child.job?.reason??'child_result_missing',
+       ...(invalidSummary?{explanation:'工具轮次已用完，模型在总结时仍返回了工具请求文本。该请求未执行，之前的工作进度需核对原记录。'}:{})});
+      continue;
+     }
      await this.chats.validatePeer(child.job);await this.coordinator.guardConversation(child.roomId);const receipt=handoffChildReceipt(child.job,child.botId);if(!receipt)throw new KTeamError('handoff_result_invalid',409);
      const actual=(await this.upstream.conversationMessage(child.roomId,receipt.messageId)).message as any;
      const task=((await this.upstream.aimp(child.roomId,'tasks')).tasks as any[]).find(task=>task.taskRef===receipt.taskRef);

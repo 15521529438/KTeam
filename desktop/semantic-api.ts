@@ -39,8 +39,13 @@ export function createDesktopAPI(call:Call,options:{agentLauncher?:string[];agen
   return {...result,command,instruction};
  };
  return {
+ pointAskSettings:()=>options.nativeActions?.pointAskSettings?.()??Promise.resolve({supported:false,shortcut:'off',revision:0}),
+ savePointAskSettings:(input:unknown)=>options.nativeActions?.savePointAskSettings?.(input)??Promise.reject(Error('point_settings_unavailable')),
+ openPointAskPermission:(input:unknown)=>options.nativeActions?.openPointAskPermission?.(input)??Promise.reject(Error('point_settings_unavailable')),
  macPersonalSettings:()=>options.nativeActions?.macPersonalSettings?.()??Promise.reject(Error('mac_personal_unavailable')),
  controlMacPersonal:(input:unknown)=>options.nativeActions?.controlMacPersonal?.(input)??Promise.reject(Error('mac_personal_unavailable')),
+ imessageSettings:()=>options.nativeActions?.imessageSettings?.()??Promise.reject(Error('imessage_unavailable')),
+ controlIMessage:(input:unknown)=>options.nativeActions?.controlIMessage?.(input)??Promise.reject(Error('imessage_unavailable')),
  sharedGroupSettings:()=>call('/v1/shared-groups/settings'),
  changeSharedGroupSettings:(input:unknown)=>call('/v1/shared-groups/settings',input),
  sharedGroupClient:(input:unknown)=>call('/v1/shared-groups/client',input),
@@ -50,6 +55,7 @@ export function createDesktopAPI(call:Call,options:{agentLauncher?:string[];agen
  openSplash:(input:unknown)=>options.nativeActions?.openSplash?.(input)??Promise.reject(Error('desktop_action_unavailable')),
  controlCua:(input:unknown)=>call('/v1/app/integrations/cua',input),
  openComputerPermissionSettings:(input:unknown)=>options.nativeActions?.openComputerPermissionSettings?.(input)??Promise.reject(Error('desktop_action_unavailable')),
+ watchDesktopChanges:(input:unknown)=>call('/v1/conversation-view/watch',input),
  toolOutput:(input:unknown)=>call('/v1/conversation-view/output',input),conversationUpdates:(input:unknown)=>call('/v1/conversation-view/updates',input),conversationHistory:(input:unknown)=>call('/v1/conversation-view/history',input),workRecords:(input:unknown)=>call('/v1/conversation-view/records',input),workRecord:(input:unknown)=>call('/v1/conversation-view/detail',input),
  memberWorkspace:(input:{botId:string;roomId:string})=>call('/v1/member-workspace?botId='+room(input.botId)+'&roomId='+room(input.roomId)),memberLibrary:(input:{botId:string;roomId:string})=>call('/v1/member-workspace/library?botId='+room(input.botId)+'&roomId='+room(input.roomId)),checkMemberWorkspace:(input:{botId:string;roomId:string})=>call('/v1/member-workspace/check?botId='+room(input.botId)+'&roomId='+room(input.roomId)),recoverMemberWorkspace:(input:{botId:string;roomId:string;expectedProfileRevision:number})=>call('/v1/member-workspace/recover',input),
  botMemory:(input:{botId:string;roomId?:string;backend?:string;layer?:number;after?:string;query?:string})=>call('/v1/bot-memory?'+new URLSearchParams(Object.entries(input).filter(([,value])=>value!==undefined).map(([key,value])=>[key,String(value)])).toString()),botMemoryDetail:(input:unknown)=>call('/v1/bot-memory/detail',input),previewBotMemory:(input:unknown)=>call('/v1/bot-memory/preview',input),changeBotMemory:(input:unknown)=>call('/v1/bot-memory/change',input),undoBotMemory:(input:unknown)=>call('/v1/bot-memory/undo',input),

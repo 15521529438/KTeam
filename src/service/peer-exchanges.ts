@@ -17,15 +17,16 @@ export class PeerExchanges{
    const entry:NonNullable<typeof prior>=prior??{view:{id,originId:root.originId,rootJobId:root.id,participantIds:ids,messageCount:0,state:'complete' as PeerExchange['state'],createdAt:root.createdAt},roomId:op.roomId,receipts:new Map<string,Receipt>()};if(prior&&JSON.stringify([...prior.view.participantIds].sort())!==JSON.stringify([...ids].sort()))throw new KTeamError('peer_exchange_scope_changed',409);
    if(op.messageId)entry.receipts.set(op.messageId,{messageId:op.messageId,senderId:op.fromBotId,sourceRoomId:op.sourceRoomId,kind:'request',originId:sourceJob.originId,exchangeId:op.id,recipientId:op.toBotId});
    const job=op.jobId?this.store.job(op.jobId):undefined;
-   if(job?.roomId===op.roomId&&job.originId===op.messageId&&job.peer?.sourceJobId===op.sourceJobId&&job.peer?.rootJobId===op.rootJobId&&job.peer?.fromBotId===op.fromBotId&&job.peer?.toBotId===op.toBotId){for(const result of job.results??[])if(result.botId===op.toBotId&&result.messageId)entry.receipts.set(result.messageId,{messageId:result.messageId,senderId:op.toBotId,sourceRoomId:op.sourceRoomId,kind:'reply',taskRef:result.taskRef,job});}
+   const matches=job?.roomId===op.roomId&&job.originId===op.messageId&&job.peer?.sourceJobId===op.sourceJobId&&job.peer?.rootJobId===op.rootJobId&&job.peer?.fromBotId===op.fromBotId&&job.peer?.toBotId===op.toBotId;
+   if(matches){for(const result of job.results??[])if(result.botId===op.toBotId&&result.messageId)entry.receipts.set(result.messageId,{messageId:result.messageId,senderId:op.toBotId,sourceRoomId:op.sourceRoomId,kind:'reply',taskRef:result.taskRef,job});}
    if(op.status==='unknown'||job?.state==='unknown')entry.view.state='unknown';else if(entry.view.state!=='unknown'&&['queued','routing','running','stopping','held'].includes(job?.state))entry.view.state='working';else if(entry.view.state==='complete'&&(!job||['blocked','stopped','noop'].includes(job.state)))entry.view.state=['preparing','sending'].includes(op.status)?'working':'interrupted';
    if(op.handoffId&&op.status==='sent'&&op.messageId&&op.sourceRoomId===sourceRoom){
     const handoff=this.store.operation(op.handoffId),request=handoff?.requests?.find((r:any)=>r.botId===op.toBotId);
     if(handoff?.jobId===sourceJob.id&&request&&handoff.children?.some((c:any)=>c.jobId===op.jobId&&c.requestMessageId===op.messageId)){
      const lines=entry.view.handoffs??=[];
-     lines.push({from:op.fromBotId,to:op.toBotId,messageId:op.messageId,kind:'request',text:String(request.message).slice(0,180)});
+     lines.push({from:op.fromBotId,to:op.toBotId,messageId:op.messageId,kind:'request',at:matches?job.createdAt:undefined,text:String(request.message).slice(0,180)});
      const result=handoff.results?.find((r:any)=>r.botId===op.toBotId&&r.state==='delivered'&&r.roomId===op.roomId&&entry.receipts.has(r.messageId));
-     if(result)lines.push({from:op.toBotId,to:op.fromBotId,messageId:result.messageId,kind:'result',text:String(result.text).slice(0,180)});
+     if(result)lines.push({from:op.toBotId,to:op.fromBotId,messageId:result.messageId,kind:'result',at:matches?job.finishedAt:undefined,text:String(result.text).slice(0,180)});
     }
    }
    entry.view.messageCount=entry.receipts.size;groups.set(id,entry);

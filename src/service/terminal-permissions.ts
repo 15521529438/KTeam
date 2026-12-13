@@ -1,6 +1,6 @@
 import {localTerminalObservation} from './local-terminal-observation.js';
 import {analyzeTerminalCommand,type TerminalAnalysis,terminalDevicePairing,terminalEnterpriseApproval} from './terminal-diagnostics.js';
-export const HARNESS_PERMISSION_POLICY_VERSION='tool-actions-29';
+export const HARNESS_PERMISSION_POLICY_VERSION='tool-actions-30';
 import {readOnlyShell,routineShell} from './read-only-shell.js';
 import {readOnlyWindowsShell} from './windows-shell.js';
 import {gitCommandRisk} from './git-command-risk.js';

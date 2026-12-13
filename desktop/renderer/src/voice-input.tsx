@@ -1,17 +1,20 @@
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useRef,useState,useSyncExternalStore} from 'react';
 import {Mic,Square,LoaderCircle,Check} from 'lucide-react';
 import {api,explain} from './api';
 import {clientPlatform} from './platform';
 import {microphone,utterance} from './voice-capture';
 import {PauseDetector} from './voice-audio';
+import {createVoiceAvailability} from './voice-availability';
 
+const availability=createVoiceAvailability(window,async()=>(await api.integrationSettings()).settings.voice.asrEnabled===true);
 const mac=clientPlatform()==='mac';
 export const voiceShortcut=mac?'⌘ ⇧ M':'Ctrl + Shift + M';
 type Handlers={onText:(text:string)=>void;onPreview?:(text:string|null)=>void;disabled:boolean;onConfigure?:()=>void};
 type Phase='idle'|'starting'|'listening'|'finishing'|'done';
 
 export function VoiceInput(props:Handlers){
- const [enabled,setEnabled]=useState(false),[phase,setPhase]=useState<Phase>('idle'),[error,setError]=useState('');
+ const enabled=useSyncExternalStore(availability.subscribe,availability.getSnapshot,availability.getSnapshot);
+ const [phase,setPhase]=useState<Phase>('idle'),[error,setError]=useState('');
  const callbacks=useRef(props);callbacks.current=props;
  const button=useRef<HTMLButtonElement>(null);
  const active=useRef<{cancel:()=>void;finish:()=>void}|null>(null);
@@ -24,9 +27,6 @@ export function VoiceInput(props:Handlers){
   if(field)field.scrollTop=field.scrollHeight;
  });
  useEffect(()=>{
-  let alive=true;
-  const refresh=()=>void api.integrationSettings().then(r=>{if(alive)setEnabled(r.settings.voice.asrEnabled);}).catch(()=>{});
-  refresh();
   const stop=()=>active.current?.cancel();
   window.addEventListener('kteam:calling',stop);
   const key=(event:KeyboardEvent)=>{
@@ -39,10 +39,8 @@ export function VoiceInput(props:Handlers){
    event.preventDefault();if(!event.repeat)toggle.current();
   };
   window.addEventListener('keydown',key,true);
-  window.addEventListener('kteam:integration-settings-saved',refresh);
   return ()=>{
-   alive=false;window.removeEventListener('keydown',key,true);window.removeEventListener('kteam:calling',stop);
-   window.removeEventListener('kteam:integration-settings-saved',refresh);
+   window.removeEventListener('keydown',key,true);window.removeEventListener('kteam:calling',stop);
    active.current?.cancel();clearTimeout(timer.current);
   };
  },[composer]);

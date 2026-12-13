@@ -1,3 +1,4 @@
+import {imessageApprovalFront, imessageSendTool} from './imessage-approval.js';
 /** Presentation only. Never used to grant permission or classify a command as safe. */
 export interface ApprovalSummary {summary:string;target?:string}
 export const mixedInspectionWarning = '这条命令包含检查和删除。允许本次将执行完整命令，请先核对命令及删除目标。';
@@ -88,6 +89,7 @@ function terminalReadSummary(command:string):string|undefined{
  return Object.hasOwn(terminalReadLabels,verb)?terminalReadLabels[verb]:undefined;
 }
 export function toolApprovalSummary(toolName:string,display:string):ApprovalSummary {
+ if(toolName==='send_mail'||toolName==='send_connected_mail')return {summary:'发送邮件'};
  let input:Record<string,unknown>;try{input=JSON.parse(display);if(!input||Array.isArray(input)||typeof input!=='object')throw Error();}catch{return {summary:'执行一项需要你确认的操作'};}
  if(toolName==='bash'){
   if(typeof input.command==='string'&&input.command.length<=2048){
@@ -114,6 +116,10 @@ export function toolApprovalSummary(toolName:string,display:string):ApprovalSumm
  if(Object.hasOwn(files,toolName))return {summary:files[toolName]!,target:name(input.file_path??input.path)};
  if(toolName==='web_fetch'){let target:string|undefined;try{const url=new URL(String(input.url));target=url.hostname;}catch{}return {summary:'读取网页内容',target};}
  if(toolName==='web_search')return {summary:'搜索网络资料'};
+ if(toolName===imessageSendTool){
+  const front=imessageApprovalFront(toolName, display);
+  return {summary:'发送 iMessage', ...(front?{target:front.recipient}:{})};
+ }
  return {summary:'执行一项需要你确认的操作'};
 }
 
@@ -149,10 +155,11 @@ export function approvalNotificationPreview(approval:ApprovalPreview):string{
  if(approval.fileMutation?.operation==='delete'||approval.fileMutation?.operation==='overwrite')
   summary=fileOperationLabel(approval.fileMutation.operation);
  else if(approval.change?.kind==='create')summary='新建文件';
- else if(approval.change?.kind==='mail'||approval.toolName==='send_connected_mail')summary='发送邮件';
+ else if(approval.change?.kind==='mail'||approval.toolName==='send_connected_mail'||approval.toolName==='send_mail')summary='发送邮件';
  else if(approval.toolName==='bash')summary=terminalApprovalPreview(approval,summary);
  if(summary==='执行一项需要你确认的操作')return '有一项工具操作需要你批准';
- const target=(approval.toolName==='bash'?undefined:approval.windowAppName??action.target)
+ const mail=approval.toolName==='send_mail'||approval.toolName==='send_connected_mail'||approval.change?.kind==='mail';
+ const target=(approval.toolName==='bash'||mail?undefined:approval.windowAppName??action.target)
   ?.replace(/[\p{Cc}\p{Cf}]/gu,' ').replace(/\s+/gu,' ').trim().slice(0,60);
  return '请求'+summary+(target?'（'+target+'）':'')+'，待你批准';
 }

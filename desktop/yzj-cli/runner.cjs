@@ -76,7 +76,11 @@ async function updateCli(input, deps = {}) {
     log(`云之家 CLI 已更新: ${version}`);
     return 0;
   } finally {
-    try { if (stage) fs.rmSync(stage, { recursive: true, force: true, maxRetries: 3 }); }
+    // Windows may still hold a handle after candidate verification. Keep the
+    // update lock until cleanup settles and retry only this private directory.
+    try {
+      if (stage) await fs.promises.rm(stage, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
+    }
     finally { fs.rmSync(lock, {recursive:true,force:true}); }
   }
 }

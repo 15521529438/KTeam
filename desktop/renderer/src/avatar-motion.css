@@ -1,0 +1,60 @@
+/* Keep the hit area steady. Only the foreground artwork responds to the pointer. */
+:is(.room-item,.group-tile) .bot-avatar { position:relative }
+.avatar-face { display:none }
+@media (prefers-reduced-motion:no-preference) {
+ :is(.room-item,.group-tile) .bot-avatar:has(>.avatar-face)>img {
+  opacity:0;
+  transition:opacity .115s ease-out;
+  animation:none;
+ }
+ .bot-avatar>.avatar-face {
+  --lean:3deg;
+  --lift:1.035;
+  --wink-delay:190ms;
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  display:block;
+  pointer-events:none;
+  overflow:visible;
+  animation:avatar-turn-in .14s ease-out;
+ }
+ .bot-avatar[data-family="k"]>.avatar-face { --lift:1.07; --wink-delay:330ms }
+ .bot-avatar[data-family="design"]>.avatar-face { --lean:5deg; --wink-delay:245ms }
+ .bot-avatar[data-family="dev"]>.avatar-face { --lean:2deg; --wink-delay:120ms }
+ .bot-avatar[data-family="pm"]>.avatar-face { --lift:1.06; --wink-delay:275ms }
+ .bot-avatar[data-family="qa"]>.avatar-face { --lean:-3deg; --wink-delay:410ms }
+ .avatar-lean {
+  transform-origin:50px 90px;
+  transform:translate(calc(2px * var(--avatar-x)),calc(1px * var(--avatar-y))) rotate(calc(var(--lean) * var(--avatar-x))) scale(var(--lift));
+  transition:transform .28s cubic-bezier(.2,1.32,.36,1);
+ }
+ .avatar-turn {
+  transform-origin:50px 60px;
+  transform:translate(calc(14px * var(--avatar-x)),calc(8px * var(--avatar-y))) scaleX(calc(1 - .09 * abs(var(--avatar-x))));
+  transition:transform .19s cubic-bezier(.18,.8,.27,1);
+ }
+ .avatar-look {
+  transform:translate(calc(3.5px * var(--avatar-x)),calc(2.8px * var(--avatar-y)));
+  transition:transform .1s ease-out;
+ }
+ @starting-style {
+  .avatar-lean,.avatar-turn,.avatar-look { transform:none }
+ }
+ .avatar-blink {
+  transform-box:fill-box;
+  transform-origin:center;
+  animation:avatar-blink .165s ease-in-out var(--wink-delay);
+ }
+ :is(.room-item,.group-tile):focus-visible .bot-avatar:not(:has(>.avatar-face))>img {
+  transform-origin:50% 90%;
+  animation:avatar-greet .42s ease-out;
+ }
+}
+@keyframes avatar-turn-in { from { opacity:.18 } }
+@keyframes avatar-blink { 42% { transform:scaleY(.09) } }
+@keyframes avatar-greet {
+ 32% { transform:translateY(-5%) scale(1.06) rotate(2deg) }
+ 65% { transform:translateY(1%) scale(.99) rotate(-1deg) }
+}

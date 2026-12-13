@@ -105,13 +105,15 @@ function tunnelAddress(target,addresses){
  const route=spawnSync('/sbin/route',['-n','get',candidate.address],{encoding:'utf8',timeout:750});
  if(route.status===0&&/^\s*interface:\s*utun\d+\s*$/m.test(route.stdout))return candidate;
 }
-async function open(target,signal,headers){
+async function open(target,signal,headers,spaceRead=false){
  const addresses=await lookup(target.hostname,{all:true});
- const selected=addresses.find(({address,family})=>family===4?!v4.check(address):family===6&&v6.check(address,'ipv6')&&!specialV6.check(address,'ipv6'))??tunnelAddress(target,addresses);
+ const selected=addresses.find(({address,family})=>family===4?!v4.check(address)&&
+  (!spaceRead||!address.startsWith('192.88.99.')&&address!=='168.63.129.16'):family===6&&v6.check(address,'ipv6')&&!specialV6.check(address,'ipv6'))??
+  tunnelAddress(target,addresses);
  if(!selected)throw Error('下载地址不是公开网络地址');
  return new Promise((resolve,reject)=>{
   const request=target.protocol==='https:'?secure:plain;
-  request(target,{signal,headers,autoSelectFamily:false,lookup:(_host,_options,callback)=>callback(null,selected.address,selected.family)},resolve).on('error',reject).end();
+  request(target,{signal,headers,...(spaceRead?{agent:false}:{}),autoSelectFamily:false,lookup:(_host,_options,callback)=>callback(null,selected.address,selected.family)},resolve).on('error',reject).end();
  });
 }
 `;
@@ -199,15 +201,40 @@ async function download({url,destination,redirect,fail,timeout,format,userAgent,
 })().catch(error=>{console.error(error.message);process.exitCode=1;});
 `;
 
+// Keep this function self-contained. The worker applies the same grammar to every redirect.
+export function spacePublicUrl(raw:string){
+ if(raw.length>256||!/^https:\/\/(?:[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?\.){1,5}[a-z]{2,16}(?:\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}(?:\.(?:html?|json|txt|xml|md|csv|rss))?){0,8}\/?$/.test(raw))return;
+ let url:URL;
+ try{url=new URL(raw);}catch{return;}
+ if(url.href!==raw&&url.href!==raw+'/'||url.hostname.includes('xn--')||
+    /\.(?:test|invalid|example|onion|arpa)$/.test(url.hostname)||
+    /(?:^|\.)(?:localhost|localdomain|local|internal|intranet|lan|home|corp|private|metadata|nip\.io|sslip\.io|xip\.io|lvh\.me)(?:\.|$)/.test(url.hostname))return;
+ // Dedicated API routes must still satisfy their own global policy.
+ if(['api.github.com','api.fxtwitter.com','publish.x.com'].includes(url.hostname))return;
+ if(/(?:admin|token|secret|passwd|password|credential|private|auth|signin|login|logout|signout|magic|invite|register|activate|redirect|subscribe|callback|webhook|payment|session|key|cookie|verify|reset|confirm|send|delete|remove|update|create|edit|upload|revoke|approve)/i.test(raw))return;
+ return url.href;
+}
+
 export const publicApiReadWorker=publicHttpRequest+String.raw`
-const {url,timeout,filters,userAgent,accept,format,fail,openApiPaths}=JSON.parse(process.argv[1]);
+const spaceUrl=${spacePublicUrl.toString()};
+const {url,timeout,filters,userAgent,accept,format,fail,openApiPaths,spaceRead,redirect}=JSON.parse(process.argv[1]);
 const fromShell=typeof fail==='boolean',started=Date.now();
 const github=new URL(url).hostname==='api.github.com',service=github?'GitHub API':'公开 API';
 const limit=2*1024*1024;
 (async()=>{
- const response=await open(new URL(url),AbortSignal.timeout(timeout*1000),{
-  'user-agent':userAgent||'KTeam','accept':accept||(github?'application/vnd.github+json':'application/json'),
- });
+ const original=new URL(url),signal=AbortSignal.timeout(timeout*1000);
+ const headers={'user-agent':userAgent||'KTeam','accept':accept||(spaceRead?'*/*':github?'application/vnd.github+json':'application/json')};
+ let target=original,response;
+ for(let hop=0;;hop++){
+  if(spaceRead&&(!spaceUrl(target.href)||target.origin!==original.origin))throw Error('公开读取地址超出允许范围');
+  response=await open(target,signal,headers,spaceRead);
+  if(!spaceRead||!redirect||![301,302,303,307,308].includes(response.statusCode)||!response.headers.location)break;
+  response.destroy();
+  const location=response.headers.location;
+  if(hop>=4||!(location.startsWith('https://')?spaceUrl(location):/^\/(?!\/)/.test(location)&&spaceUrl(original.origin+location)))
+   throw Error('公开读取重定向超出允许范围');
+  target=new URL(location,target);
+ }
  if(openApiPaths&&response.statusCode!==200){response.destroy();throw Error('OpenAPI HTTP '+response.statusCode);}
  if((github||!fromShell||fail)&&(response.statusCode<200||response.statusCode>=300)){
   response.destroy();

@@ -11,7 +11,7 @@ import {KTeamError,record,fields,text} from '../errors.js';
 export type PermissionScope={botId:string;cwd:string;bindingRevision?:number};
 type ApplicationGrant=ApplicationSigningIdentity&{id:string;kind:'application';botId:string;appName?:string;toolName:string;createdAt:string;revokedAt?:string};
 type FileGrant={id:string;kind:'file';botId:string;path:string;operation:FileOperation;parent:FileMutation['parent'];toolName:string;createdAt:string;revokedAt?:string};
-export function persistentToolEligible(core:any,name:string,input:Record<string,unknown>){return name!==computerUseTool&&!sensitiveFileInvocation(core,name,input,String(input.workdir??process.cwd()))&&!['export_redacted_evidence','backup_database','send_mail','send_connected_mail','install_skill','uninstall_skill'].includes(name)&&!core.isSensitiveToolInvocation(name,input)&&!(name==='bash'&&rawTerminalRequiresConfirmation(core,String(input.command??'')));}
+export function persistentToolEligible(core:any,name:string,input:Record<string,unknown>){if(name==='send_imessage')return false;return name!==computerUseTool&&!sensitiveFileInvocation(core,name,input,String(input.workdir??process.cwd()))&&!['export_redacted_evidence','backup_database','send_mail','send_connected_mail','install_skill','uninstall_skill'].includes(name)&&!core.isSensitiveToolInvocation(name,input)&&!(name==='bash'&&rawTerminalRequiresConfirmation(core,String(input.command??'')));}
 /** Human grants only: creation is private to the live approval decision path. */
 export class ToolPermissions{
  constructor(private store:TeamStore){this.restoreTerminalDirectories();}

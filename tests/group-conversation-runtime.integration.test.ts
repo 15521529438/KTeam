@@ -118,8 +118,42 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
   const origin=await send('Please discuss the broken preview from each relevant role, then fix and independently verify it.','a');
   if(!legacyRecovery){assert.equal(store.job(workId).state,'held');assert.equal(store.claim(),null);store.resume(roomId);}
   if(legacyRecovery){const prior=store.job(originalId);Object.assign(prior,{state:'blocked',activeBotId:ids[0],members:[ids[0]],reason:'execution_admission_unverified',partialText:'已收集问题，尚未实现；请核对剩余工作',failure:{code:'execution_admission_unverified',phase:'model',evidence:'captured'}});store.save(prior);const preserved=JSON.stringify(prior),recovery=new WorkRecovery(f.upstream,store,coordinator);const next=await recovery.continue(roomId,{jobId:originalId,requestId:'legacy-resume'});assert.equal(next.jobId,workId);assert.equal((await recovery.continue(roomId,{jobId:originalId,requestId:'legacy-double-click'})).jobId,workId);assert.equal(JSON.stringify(store.job(originalId)),preserved);assert.equal(store.job(workId).recoveryContext.draft,undefined);}await automation.tick();assert.equal(store.job(workId).state,'queued');assert.equal(plannerCalls,1);
-  let restarted=false;const until=Date.now()+(90000*(process.platform==='win32'?3:1));while(store.job(workId).state!=='delivered'&&Date.now()<until){await automation.tick();for(const pending of approvals.list()){assert.equal(pending.botId,ids[2]);assert.equal(pending.toolName,'write');assert.equal(existsSync(artifact),false);await approvals.decide({id:pending.id,expectedHash:pending.hash,decision:'allow_directory_routine'});}if(!restarted&&store.job(workId).state==='waiting'){const deadline=Date.now()+(15000*(process.platform==='win32'?3:1));while(store.jobs().some(j=>j.trigger==='peer'&&['queued','routing','running'].includes(j.state))&&Date.now()<deadline)await new Promise(r=>setTimeout(r,20));assert(store.jobs().some(j=>j.trigger==='peer'&&j.state==='delivered'),JSON.stringify(store.jobs().map(j=>({state:j.state,trigger:j.trigger,reason:j.reason,failure:j.failure}))));await automation.close();automation=make();restarted=true;}await new Promise(r=>setTimeout(r,20));}
-  assert.equal(store.job(workId).state,'delivered',JSON.stringify(store.jobs().map(j=>({id:j.id,state:j.state,reason:j.reason}))));assert.equal(parallelStarts,4);assert.deepEqual([...publicRoles].sort(),['cto','pm','dev','qa'].sort());assert.deepEqual(workerRoles,['pm','dev','qa']);assert.equal(readFileSync(artifact,'utf8'),'VERIFIED_PREVIEW_ARTIFACT');assert.equal(devHistory.some((m:any)=>m.text.includes('PUBLIC_')),false,'independent turns use the pre-response history rather than waiting for a sibling');assert(restarted);assert.deepEqual(errors,[]);
+  const stageEvidence=()=>{
+   const root=store.job(workId);
+   const stages=(root.groupPlan?.stageOperations??[]).map((ref:string)=>{
+    const op=store.operation(ref);
+    return {status:op?.status,results:op?.results?.map((r:any)=>r.state),dispatchFailures:op?.dispatchFailures?.length};
+   });
+   const peers=store.jobs().filter(j=>j.peer?.sourceJobId===workId)
+    .map(j=>({stage:ids.indexOf(j.peer.toBotId),state:j.state,code:j.failure?.code,phase:j.failure?.phase}));
+   return JSON.stringify({state:root.state,code:root.failure?.code,stages,peers,fixtureErrors:errors.length});
+  };
+  let restarted=false;
+  const until=Date.now()+(90000*(process.platform==='win32'?3:1));
+  while(store.job(workId).state!=='delivered'&&Date.now()<until){
+   await automation.tick();
+   for(const pending of approvals.list()){
+    assert.equal(pending.botId,ids[2]);assert.equal(pending.toolName,'write');assert.equal(existsSync(artifact),false);
+    await approvals.decide({id:pending.id,expectedHash:pending.hash,decision:'allow_directory_routine'});
+   }
+   const root=store.job(workId);
+   if(!restarted&&root.state==='waiting'){
+    // The parent enters waiting before the upstream park operation has committed.
+    const handoff=()=>store.operation(root.currentHandoffId);
+    const busy=()=>store.jobs().some(j=>j.trigger==='peer'&&['queued','routing','running'].includes(j.state));
+    const deadline=Date.now()+(15000*(process.platform==='win32'?3:1));
+    while((handoff()?.status==='parking'||busy())&&Date.now()<deadline)await new Promise(r=>setTimeout(r,20));
+    assert.equal(handoff()?.status,'parked',stageEvidence());
+    assert.equal(busy(),false,stageEvidence());
+    assert(store.jobs().some(j=>j.trigger==='peer'&&j.peer?.sourceJobId===workId&&j.peer.toBotId===ids[1]&&j.state==='delivered'),stageEvidence());
+    await automation.close();automation=make();restarted=true;
+   }
+   await new Promise(r=>setTimeout(r,20));
+  }
+  assert.equal(store.job(workId).state,'delivered',stageEvidence());
+  assert.equal(parallelStarts,4);assert.deepEqual([...publicRoles].sort(),['cto','pm','dev','qa'].sort());
+  assert.deepEqual(workerRoles,['pm','dev','qa'],stageEvidence());
+  assert.equal(readFileSync(artifact,'utf8'),'VERIFIED_PREVIEW_ARTIFACT');assert.equal(devHistory.some((m:any)=>m.text.includes('PUBLIC_')),false,'independent turns use the pre-response history rather than waiting for a sibling');assert(restarted);assert.deepEqual(errors,[]);
   const messages=(await f.upstream.messages(roomId,0,100)).messages as any[];assert.equal(messages.filter(m=>m.sender.kind==='agent'&&(m.text.startsWith('PUBLIC_')||m.text.startsWith('FINAL_COORDINATOR'))).length,5,JSON.stringify(messages.map(m=>({text:m.text,sourceRef:m.sourceRef}))));assert.equal(new Set(messages.filter(m=>m.sender.kind==='agent').map(m=>m.sender.logicalAgentId)).size,4);assert.equal(messages.at(-1).sender.logicalAgentId,ids[0]);assert(messages.at(-1).text.includes('FINAL_COORDINATOR'));assert.equal(messages.filter(m=>m.sender.kind==='user').length,1);assert.equal(messages[0].messageId,origin);
   const projected=projectGroupPlan(store,store.job(workId))!;
   assert.equal(projected.ownerId,ids[0]);

@@ -31,7 +31,7 @@ export function loopbackUrl(input: string): string {
 export class Upstreams {
   private transport:ServiceTransport;
   private rejectionLogs=new Map<string,number>();
-  constructor(private options: UpstreamOptions) {
+  constructor(private options: UpstreamOptions,private readonly onWrite?:()=>void) {
     this.transport={brokerUrl:loopbackUrl(options.brokerUrl),kswarmUrl:loopbackUrl(options.kswarmUrl),windowsServiceFile:options.windowsServiceFile};
   }
   private async request(component: 'broker' | 'kswarm', route: string, method = 'GET', body?: unknown, readOnly = method === 'GET', sharedHeaders?: Record<string, string>): Promise<Record<string, unknown>> {
@@ -98,6 +98,7 @@ export class Upstreams {
         if(code==='upstream_rejected'&&!readOnly&&response.status>=500)throw new KTeamError('upstream_operation_unknown',503);
         throw new KTeamError(code,response.status>=400?response.status:409);
       }
+      if(!readOnly)this.onWrite?.();
       return result;
     } catch (error) {
       if (error instanceof KTeamError) throw error;

@@ -1,0 +1,179 @@
+/* Controls share the same response times regardless of the surrounding view. */
+:root {
+ --press-time: 90ms;
+ --response-time: 160ms;
+ --settle-time: 230ms;
+ --ease-out: cubic-bezier(.2,.75,.25,1);
+ --ease-settle: cubic-bezier(.2,.84,.26,1.22);
+ --hover-surface: color-mix(in srgb, var(--green) 8%, var(--paper));
+ --selected-surface: color-mix(in srgb, var(--green) 12%, var(--paper));
+ --focus-halo: color-mix(in srgb, var(--green) 13%, transparent);
+ --soft-shadow: 0 1px 2px #0b382809, 0 4px 16px #0b38280a;
+ --popup-shadow: 0 2px 5px #0b231810, 0 12px 40px #0b231816;
+ --paper: #fff;
+ --on-accent: white;
+}
+:root:not([data-app-theme=dark]) {
+ --green: #107462;
+ --rail: #f5f8f7;
+ --line: #e2eae7;
+ --muted: #647570;
+ --text-primary: #20312e;
+ --text-secondary: #61736f;
+ --message-bot-bg: #f4f7f6;
+ --message-self-bg: #154e44;
+ --message-self-text: #f6fffc;
+}
+:root[data-app-theme=dark] {
+ --paper: var(--surface-panel);
+ --on-accent: #0e3028;
+ --message-bot-bg: #222f2e;
+ --message-self-bg: #24594e;
+ --message-self-text: #f0fffb;
+ --soft-shadow: 0 2px 8px #0002;
+ --popup-shadow: 0 8px 36px #0005;
+}
+:where(button, summary, input, select, textarea, .jump-row) {
+ accent-color: var(--green);
+ -webkit-tap-highlight-color: transparent;
+}
+:root :is(button,summary,[role=option]):focus-visible {
+ outline: 2px solid var(--green);
+ outline-offset: 2px;
+}
+:root :is(.room-item,.group-tile,.settings-nav nav button,.icon-button):focus-visible {outline-offset:-2px}
+:is(.settings-content,.modal) :is(input:not([type=checkbox],[type=radio],[type=range]),select,textarea):focus-visible,
+.settings-search:focus-within {
+ outline: none;
+ border-color: var(--green);
+ box-shadow: 0 0 0 3px var(--focus-halo);
+}
+:root :is(.primary,.send-button):enabled {
+ background-color: var(--green);
+ color: var(--on-accent);
+}
+:root :is(.primary,.send-button):enabled:hover {
+ background-color: color-mix(in srgb,var(--green) 88%,var(--text-primary));
+}
+:root :is(.secondary,.icon-button,.starter-list button,.create-options button,.settings-nav nav button,
+ .message-menu [role=menuitem],.conversation-menu button,.existing-members button):enabled:hover {
+ background-color: var(--hover-surface);
+}
+:root :is(.icon-button,.settings-back):enabled:hover {color:var(--green)}
+:root :is(.workspace-tabs [aria-current=page],.settings-nav nav button[aria-current=page],
+ .settings-tabs [aria-pressed=true],.bot-tabs [aria-selected=true],.activity-tabs [aria-selected=true],
+ .jump-row[aria-selected=true],.composer-mentions button[aria-selected=true]) {
+ background-color: var(--selected-surface);
+ color: var(--green);
+}
+:root :is(.conversation-menu,.message-menu,.composer-mentions,.message-reaction-picker,.conversation-work-controls ul) {
+ box-shadow: var(--popup-shadow);
+}
+:root .modal-backdrop {background:rgb(10 28 26 / 32%)}
+:root .modal {box-shadow:var(--popup-shadow)}
+:root .conversation-title {border-radius:16px;box-shadow:var(--soft-shadow)}
+:root .conversation-title:is(:hover,[aria-expanded=true]) {background:var(--hover-surface);border-color:var(--focus-halo)}
+:root .conversation-work-controls {background:var(--rail);color:var(--green);border-radius:10px}
+:root .conversation-work-disclosure summary {color:var(--green)}
+:root .conversation-work-disclosure summary:hover {color:var(--text-primary)}
+
+/* Keep the hit area and preview line fixed as the overflow action appears. */
+:root .sidebar-top-actions>.icon-button {border-radius:9px}
+:root .sidebar-top-actions>.icon-button:last-child {background:var(--selected-surface);color:var(--green)}
+:root .sidebar-top-actions>.icon-button:last-child:hover {background:var(--green);color:var(--on-accent)}
+:root .sidebar .group-tile {border-radius:13px}
+:root .sidebar .room-item {position:relative;border-radius:13px}
+:root .sidebar :is(.group-tile,.room-item,.settings-button):hover {background-color:var(--hover-surface)}
+:root .sidebar :is(.room-item,.group-tile).active {background-color:var(--selected-surface)}
+:root .sidebar :is(.room-item,.group-tile).active :is(.group-tile-name,strong) {color:var(--green);font-weight:600}
+.room-item::before {
+ content:"";
+ position:absolute;
+ left:0; top:calc(50% - 11px);
+ width:3px;height:22px;
+ border-radius:4px;
+ background:var(--green);
+ opacity:0;scale:1 .3;
+}
+.room-item.active::before {opacity:1;scale:1}
+:root .conversation-unread {background:var(--green)}
+:root .room-copy strong {font-size:14px}
+:root .room-copy .room-preview {color:var(--text-secondary)}
+:root .sidebar .conversation-more {
+ background:var(--paper);
+ color:var(--text-secondary);
+ box-shadow:0 0 0 1px var(--line);
+}
+:root .sidebar .conversation-more:hover {color:var(--green)}
+@media (width>650px) {
+ .room-entry:is(:hover,:focus-within) .room-item:not(:has(>small)) .room-copy {
+  mask-image:linear-gradient(to right,#000 calc(100% - 36px),transparent calc(100% - 18px));
+ }
+ .room-entry:is(:hover,:focus-within) .room-item>small:not(.conversation-unread,.attention-dot) {opacity:0}
+ .room-entry:is(:hover,:focus-within) :is(.conversation-unread,.attention-dot) {translate:0 19px}
+ .room-entry>.conversation-more {right:7px;width:25px;height:25px}
+ .sidebar-pinned {padding-bottom:9px;border-bottom:1px solid var(--line);max-height:calc(2 * var(--pinned-row-height) + var(--pinned-gap) + 10px)}
+ .sidebar .user-profile-entry {margin-top:10px}
+}
+:root:not([data-density=compact]) .message-row {margin-bottom:16px}
+:root .message-byline {gap:8px;margin-bottom:5px}
+:root .message-byline strong {color:var(--text-primary);font-size:12px}
+:root .message-byline time {color:var(--muted);font-variant-numeric:tabular-nums}
+:root .message-row .message-text {line-height:1.75}
+:root .message-actions>.icon-button {border-radius:8px}
+:root .composer {
+ border-radius:20px;
+ background:var(--paper);
+ box-shadow:var(--soft-shadow);
+}
+:root .composer:focus-within {
+ border-color:color-mix(in srgb,var(--green) 68%,var(--paper));
+ box-shadow:0 0 0 3px var(--focus-halo),var(--soft-shadow);
+}
+:root .send-button:disabled {background:var(--hover-surface);color:var(--text-secondary)}
+:root .composer textarea::placeholder {color:var(--muted)}
+:root .composer-hint {color:var(--muted)}
+
+@media (prefers-reduced-motion:no-preference) {
+ :where(button,summary,.jump-row) {
+  transition:background-color var(--response-time) var(--ease-out),color var(--response-time) var(--ease-out),
+    border-color var(--response-time) var(--ease-out),opacity var(--response-time) var(--ease-out),
+    scale var(--settle-time) var(--ease-settle);
+ }
+ :is(.icon-button,.send-button,.primary,.secondary,.text-button,.settings-back,.conversation-title,
+   .group-tile,.reaction,.reaction-options button,.create-options button,.starter-list button,
+   .settings-tabs button,.settings-nav button,.workspace-tabs button,.jump-to-latest,.agent-pill):enabled:active {
+  scale:.97;
+  transition-duration:var(--press-time);
+ }
+ :is(.icon-button,.send-button,.reaction-options button):enabled:active {scale:.91}
+ .room-item::before,.sidebar-top-actions svg,.conversation-title>svg:last-child,.conversation-work-disclosure summary::before,
+ .send-button svg,.settings-back svg,.reaction-options button,.starter-list button svg,.create-options button>svg:last-child {
+  transition:translate var(--settle-time) var(--ease-settle),rotate var(--settle-time) var(--ease-out),
+   transform var(--settle-time) var(--ease-out),scale var(--settle-time) var(--ease-settle),opacity var(--response-time);
+ }
+ .sidebar-top-actions button:first-child:hover svg {rotate:38deg}
+ .sidebar-top-actions button:last-child:hover svg {rotate:90deg}
+ .sidebar-top-actions button:not(:first-child,:last-child):hover svg,.send-button:enabled:hover svg {translate:0 -2px}
+ .send-button:disabled svg {scale:.88}
+ .conversation-title[aria-expanded=true]>svg:last-child {rotate:180deg}
+ .settings-back:hover svg {translate:-3px 0}
+ .reaction-options button:hover {scale:1.16;translate:0 -2px}
+ :is(.starter-list,.create-options) button:hover>svg:last-child {translate:3px 0}
+ .room-item>small {transition:opacity var(--press-time) var(--ease-out),translate var(--response-time) var(--ease-out)}
+ .message-actions {translate:0 -2px;transition:opacity 120ms var(--ease-out),translate var(--response-time) var(--ease-out)}
+ .message-row:is(:hover,:focus-within,.touch-actions) .message-actions,.message-actions.is-open {translate:0 0}
+ :is(.composer,.settings-search,.settings-field input,.modal input,.modal textarea) {
+  transition:box-shadow var(--response-time) var(--ease-out),border-color var(--response-time) var(--ease-out);
+ }
+ .modal-backdrop {animation:ui-fade var(--response-time) var(--ease-out)}
+ .modal,.conversation-toast,.jump-to-latest,.composer-reply:not([hidden]),.message-reaction-picker,
+ .message-menu,.conversation-menu,.composer-mentions,.conversation-work-disclosure[open] ul {
+  animation:ui-open var(--response-time) var(--ease-out);
+ }
+ .conversation-workspace {animation:ui-panel var(--settle-time) var(--ease-out)}
+ .settings-workspace,.status-board-page,.message-viewport {animation:ui-fade var(--response-time) var(--ease-out)}
+}
+@keyframes ui-fade {from{opacity:0}}
+@keyframes ui-open {from{opacity:0;translate:0 5px;scale:.987}}
+@keyframes ui-panel {from{opacity:0;translate:10px 0}}

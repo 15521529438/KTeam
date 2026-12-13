@@ -1,4 +1,6 @@
 import type {DailyCardUpdates} from '../../../src/protocol/assistant-daily-card';
+import {watchSidebar} from './sidebar-attention';
+import {observeReading} from './message-visibility';
 import {SidebarUpdate} from './sidebar-update';
 import {approvalSystemNotice} from '../../../src/protocol/system-notice';
 import {mentionQuery,rebaseMentions,selectedMentions,type MentionMember,type MentionToken} from '../../../src/protocol/mentions';
@@ -7,10 +9,10 @@ import {messageDisplayText,messagePreviewText,attachmentMessageView} from '../..
 import {MessageAttachments} from './message-attachments';
 import {VoiceInput} from './voice-input';
 import {createPortal} from 'react-dom';
-import React,{memo,useEffect,useId,useRef,useState} from 'react';
+import React,{memo,useCallback,useEffect,useId,useRef,useState} from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import {FileText,Info,MessageCircle,Users,Plus,Paperclip,Settings,Send,Pause,Play,ChevronDown,X,Check,RefreshCw,Search,Inbox,ArrowUp,MoreHorizontal,Pin,Pencil,Trash2,Mail,Reply,Copy,Volume2,Code,RotateCcw,Smile,Quote,LayoutGrid,ListTree} from 'lucide-react';
+import {FileText,Info,MessageCircle,Users,Plus,Paperclip,Settings,Send,Pause,Play,ChevronDown,X,Check,RefreshCw,Search,Inbox,ArrowUp,MoreHorizontal,Pin,Pencil,Trash2,Mail,Reply,Copy,Volume2,Code,RotateCcw,Smile,Quote,Radar,ListTree} from 'lucide-react';
 import type {Bot,Room,Message} from './api';
 import {api,explain} from './api';
 import {Markdown} from './Markdown';
@@ -29,35 +31,46 @@ export function GroupAvatar({room,bots,workingBotIds=[]}:{room:Room;bots:Bot[];w
  const ids=[...new Set(room.memberAgentIds??[])].slice(0,3);
  return <span className={'group-portrait size-'+(ids.length+1)} aria-label="群成员头像"><Avatar name="我" human/>{ids.map(id=>{const bot=bots.find(b=>b.id===id);return <Avatar key={id} {...bot} id={id} name={bot?.name??'成员'} working={workingBotIds.includes(id)}/>;})}</span>;
 }
+const SidebarRooms=memo(function SidebarRooms({rooms,bots,selected,onSelect,openMenu,attentionRoomIds,workingBotIds}:{
+ rooms:Room[];bots:Bot[];selected?:string;onSelect:(id:string)=>void;openMenu:(event:React.MouseEvent,room:Room)=>void;
+ attentionRoomIds:string[];workingBotIds:string[];
+}){
+ const botById=new Map(bots.map(bot=>[bot.id,bot])),needsReply=new Set(attentionRoomIds);
+ const visible=rooms.filter(r=>r.kind!=='peer'),pinned=visible.filter(r=>r.pinnedAt).sort((a,b)=>a.pinnedAt!.localeCompare(b.pinnedAt!)),regular=visible.filter(r=>!r.pinnedAt);
+ const portrait=(room:Room)=>room.kind==='group'?<GroupAvatar room={room} bots={bots} workingBotIds={workingBotIds}/>:<Avatar {...botById.get(room.botId??'')} name={room.title} id={room.botId} isAssistant={room.kind==='assistant'} working={!!room.botId&&workingBotIds.includes(room.botId)}/>;
+ const preview=(room:Room)=>{const last=room.lastMessage;if(!last)return '暂无消息';const sender=last.sender.kind==='user'?'我':botById.get(last.sender.logicalAgentId??'')?.name??'成员';return (room.kind==='group'?sender+'：':'')+(last.text||'[消息]');};
+ const more=(room:Room)=><button className="icon-button conversation-more" aria-label={room.title+'的会话操作'} aria-haspopup="menu" onClick={event=>openMenu(event,room)}><MoreHorizontal size={17}/></button>;
+ return <>
+ {pinned.length>0&&<div className="sidebar-pinned" aria-label="置顶会话">{pinned.map(room=><div className="pinned-entry" key={room.roomId} onContextMenu={event=>openMenu(event,room)}><button data-room-id={room.roomId} aria-current={room.roomId===selected?'page':undefined} aria-label={room.title} className={'group-tile '+(room.roomId===selected?'active':'')} title={room.title} onClick={()=>onSelect(room.roomId)}>{portrait(room)}<span className="group-tile-name">{room.title}</span>{room.unread&&<small className="conversation-unread pinned-unread" aria-label="未读"/>}{needsReply.has(room.roomId)&&<small className="group-attention" aria-label="需要你回复"/>}</button>{more(room)}</div>)}</div>}
+ <div className="conversation-list" aria-label="会话">{regular.map(room=>{const text=preview(room);return <div className="room-entry" key={room.roomId} onContextMenu={event=>openMenu(event,room)}><button data-room-id={room.roomId} aria-current={room.roomId===selected?'page':undefined} aria-label={room.title} onClick={()=>onSelect(room.roomId)} className={'room-item '+(room.roomId===selected?'active':'')} title={room.title}>{portrait(room)}<span className="room-copy"><strong>{room.title}</strong><span className="room-preview" title={text}>{text}</span></span>{room.unread&&<small className="conversation-unread" aria-label="未读"/>}{needsReply.has(room.roomId)?<small className="attention-dot" aria-label="需要你回复">●</small>:room.kind==='assistant'&&<small>助理</small>}</button>{more(room)}</div>})}</div>
+ </>;
+});
+
 export function Sidebar({rooms,bots,selected,onSelect,onCreate,onSettings,onInbox,onStatusBoard,onJump,onPin,onConversationAction,inboxCount,attentionRoomIds=[],workingBotIds=[]}:{rooms:Room[];bots:Bot[];selected?:string;onSelect:(id:string)=>void;onCreate:()=>void;onSettings:()=>void;onInbox:()=>void;onStatusBoard:()=>void;onJump:()=>void;onPin:(id:string,pinned:boolean)=>void;onConversationAction:(room:Room,action:'rename'|'delete'|'unread',input?:{title?:string;requestId?:string})=>Promise<void>;inboxCount:number;attentionRoomIds?:string[];workingBotIds?:string[]}){
  const user=useUserProfile();
  const [dialog,setDialog]=useState<{room:Room;action:'rename'|'delete';requestId:string}>(),[title,setTitle]=useState(''),[actionBusy,setActionBusy]=useState(false),[actionError,setActionError]=useState('');const actionPending=useRef(false);
  const [menu,setMenu]=useState<{room:Room;x:number;y:number}>();const menuRef=useRef<HTMLDivElement>(null);
  useEffect(()=>{if(!menu)return;const close=(e:MouseEvent)=>{if(!menuRef.current?.contains(e.target as Node))setMenu(undefined);};const key=(e:KeyboardEvent)=>{if(e.key==='Escape')setMenu(undefined);};document.addEventListener('mousedown',close);document.addEventListener('keydown',key);return()=>{document.removeEventListener('mousedown',close);document.removeEventListener('keydown',key);};},[menu]);
- const visible=rooms.filter(r=>r.kind!=='peer'),pinned=visible.filter(r=>r.pinnedAt).sort((a,b)=>a.pinnedAt!.localeCompare(b.pinnedAt!)),regular=visible.filter(r=>!r.pinnedAt);
- const portrait=(room:Room)=>room.kind==='group'?<GroupAvatar room={room} bots={bots} workingBotIds={workingBotIds}/>:<Avatar {...bots.find(bot=>bot.id===room.botId)} name={room.title} id={room.botId} isAssistant={room.kind==='assistant'} working={!!room.botId&&workingBotIds.includes(room.botId)}/>;
- const openMenu=(event:React.MouseEvent,room:Room)=>{event.preventDefault();setMenu({room,x:Math.max(8,Math.min(event.clientX,window.innerWidth-180)),y:Math.max(8,Math.min(event.clientY,window.innerHeight-205))});};
- const preview=(room:Room)=>{const last=room.lastMessage;if(!last)return '暂无消息';const sender=last.sender.kind==='user'?'我':bots.find(bot=>bot.id===last.sender.logicalAgentId)?.name??'成员';return (room.kind==='group'?sender+'：':'')+(last.text||'[消息]');};
+ const openMenu=useCallback((event:React.MouseEvent,room:Room)=>{event.preventDefault();setMenu({room,x:Math.max(8,Math.min(event.clientX,window.innerWidth-180)),y:Math.max(8,Math.min(event.clientY,window.innerHeight-205))});},[]);
  const runAction=async(room:Room,action:'rename'|'delete'|'unread',input?:{title?:string;requestId?:string})=>{if(actionPending.current)return;actionPending.current=true;setActionBusy(true);setActionError('');try{await onConversationAction(room,action,input);setDialog(undefined);}catch(e){setActionError(explain(e));}finally{actionPending.current=false;setActionBusy(false);}};
  const edit=(action:'rename'|'delete')=>{if(!menu)return;setTitle(menu.room.title);setActionError('');setDialog({room:menu.room,action,requestId:crypto.randomUUID()});setMenu(undefined);};
- const more=(room:Room)=><button className="icon-button conversation-more" aria-label={room.title+'的会话操作'} aria-haspopup="menu" onClick={event=>openMenu(event,room)}><MoreHorizontal size={17}/></button>;
  const searchShortcut=navigator.platform.startsWith('Mac')?'⌘ K':'Ctrl K';
- return <aside className="sidebar">
+ return <aside className="sidebar" ref={watchSidebar}>
  <div className="sidebar-top drag">
   <div className="sidebar-top-actions">
-   <button type="button" className="icon-button" aria-label="团队状态板" title="团队状态板" onClick={onStatusBoard}><LayoutGrid size={18}/></button>
+   <button type="button" className="icon-button" aria-label="团队指挥室" title="团队指挥室" onClick={onStatusBoard}><Radar size={18}/></button>
    <button type="button" className="icon-button inbox-icon" aria-label="收件箱" title={inboxCount?'收件箱 · '+inboxCount+' 条未读待办':'收件箱'} onClick={onInbox}><Inbox size={18}/>{inboxCount>0&&<b>{inboxCount>99?'99+':inboxCount}</b>}</button>
    <button type="button" className="icon-button" aria-label="搜索会话" aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K" title={'搜索会话 · '+searchShortcut} onClick={onJump}><Search size={18}/></button>
    <button type="button" className="icon-button" aria-label="新建会话" title="新建会话" onClick={onCreate}><Plus size={21}/></button>
   </div>
  </div>
- {pinned.length>0&&<div className="sidebar-pinned" aria-label="置顶会话">{pinned.map(room=><div className="pinned-entry" key={room.roomId} onContextMenu={event=>openMenu(event,room)}><button data-room-id={room.roomId} aria-label={room.title} className={'group-tile '+(room.roomId===selected?'active':'')} title={room.title} onClick={()=>onSelect(room.roomId)}>{portrait(room)}<span className="group-tile-name">{room.title}</span>{room.unread&&<small className="conversation-unread pinned-unread" aria-label="未读"/>}{attentionRoomIds.includes(room.roomId)&&<small className="group-attention" aria-label="需要你回复"/>}</button>{more(room)}</div>)}</div>}
- <div className="conversation-list" aria-label="会话">{regular.map(room=><div className="room-entry" key={room.roomId} onContextMenu={event=>openMenu(event,room)}><button data-room-id={room.roomId} aria-label={room.title} onClick={()=>onSelect(room.roomId)} className={'room-item '+(room.roomId===selected?'active':'')} title={room.title}>{portrait(room)}<span className="room-copy"><strong>{room.title}</strong><span className="room-preview" title={preview(room)}>{preview(room)}</span></span>{room.unread&&<small className="conversation-unread" aria-label="未读"/>}{attentionRoomIds.includes(room.roomId)?<small className="attention-dot" aria-label="需要你回复">●</small>:room.kind==='assistant'&&<small>助理</small>}</button>{more(room)}</div>)}</div>
+ <SidebarRooms rooms={rooms} bots={bots} selected={selected} onSelect={onSelect} openMenu={openMenu} attentionRoomIds={attentionRoomIds} workingBotIds={workingBotIds}/>
  {menu&&<div ref={menuRef} className="conversation-menu" role="menu" style={{left:menu.x,top:menu.y}}><button role="menuitem" autoFocus onClick={()=>{onPin(menu.room.roomId,!menu.room.pinnedAt);setMenu(undefined);}}><Pin size={17}/>{menu.room.pinnedAt?'取消置顶':'置顶'}</button><button role="menuitem" onClick={()=>edit('rename')}><Pencil size={17}/>{menu.room.kind==='direct'?'重命名 Bot':'重命名会话'}</button><button role="menuitem" onClick={()=>{const room=menu.room;setMenu(undefined);void runAction(room,'unread');}}><Mail size={17}/>标记未读</button><button role="menuitem" className="danger" onClick={()=>edit('delete')}><Trash2 size={17}/>删除</button></div>}
  {actionError&&!dialog&&<p className="sidebar-action-error" role="alert">{actionError}</p>}
  {dialog&&<Modal title={dialog.action==='rename'?(dialog.room.kind==='direct'?'重命名 Bot':'重命名会话'):'删除会话'} onClose={()=>{if(!actionBusy)setDialog(undefined);}}><form onSubmit={event=>{event.preventDefault();void runAction(dialog.room,dialog.action,{requestId:dialog.requestId,...(dialog.action==='rename'?{title:title.trim()}:{})});}}>{dialog.action==='rename'?<label>{dialog.room.kind==='direct'?'Bot 名称':'会话名称'}<input autoFocus aria-label={dialog.room.kind==='direct'?'Bot 名称':'会话名称'} maxLength={80} value={title} disabled={actionBusy} onChange={e=>setTitle(e.target.value)}/></label>:<p className="form-note">确定删除“{dialog.room.title}”？此会话将被删除，Bot 本身会保留。会话中正在进行的工作会停止。</p>}{dialog.action==='rename'&&dialog.room.kind==='direct'&&<p className="form-note">将同时更新 Bot 名称，聊天、操作确认和群聊都会使用新名称。</p>}{actionError&&<p className="flow-error" role="alert">{actionError}</p>}<div className="modal-actions"><button type="button" className="secondary" disabled={actionBusy} onClick={()=>setDialog(undefined)}>取消</button><button className={dialog.action==='delete'?'danger-button':'primary'} disabled={actionBusy||dialog.action==='rename'&&!title.trim()}>{actionBusy?'正在处理…':dialog.action==='rename'?'保存':'删除会话'}</button></div></form></Modal>}
  <SidebarUpdate/><button className="settings-button user-profile-entry" aria-label="设置" onClick={onSettings}><Avatar name={user.displayName} human/><span>{user.displayName}</span><small>设置</small><Settings size={16}/></button></aside>;
 }
+const clock=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
 export const MessageRow=memo(function MessageRow({message,bots,onAction,onDailyUpdate,roomKind,state,speakingId,replyMessage,cards,files,sourceTitle,controlLabel,recordAction,readable=true}:{roomKind?:Room['kind'];onDailyUpdate?:(room:string,update:DailyCardUpdates)=>void;controlLabel?:React.ReactNode;recordAction?:{label:string;panelId:string;expanded:boolean;toggle:()=>void};readable?:boolean;message:Message;bots:Bot[];onAction:(action:string,message:Message,emoji?:string)=>void;state?:any;speakingId?:string;replyMessage?:Message;cards?:any[];files?:any[];sourceTitle?:string}){
  const[menu,setMenu]=useState(false),[reactions,setReactions]=useState(false),[touchActions,setTouchActions]=useState(false),[below,setBelow]=useState(false);const menuRef=useRef<HTMLDivElement>(null);
  useEffect(()=>{if(!menu&&!reactions)return;const close=(e:MouseEvent)=>{if(!menuRef.current?.contains(e.target as Node)){setMenu(false);setReactions(false);}};const key=(e:KeyboardEvent)=>{if(e.key==='Escape'){setMenu(false);setReactions(false);}};document.addEventListener('mousedown',close);document.addEventListener('keydown',key);return()=>{document.removeEventListener('mousedown',close);document.removeEventListener('keydown',key);};},[menu,reactions]);
@@ -68,17 +81,12 @@ export const MessageRow=memo(function MessageRow({message,bots,onAction,onDailyU
  const bot=bots.find(bot=>bot.id===message.sender.logicalAgentId),name=message.sender.kind==='user'?user.displayName:bot?.name?.replace(/ · KTeam .+$/,'')??'团队成员';
  useEffect(()=>{
   const target=ref.current;if(!target||!readable)return;
-  let timer:ReturnType<typeof setTimeout>|undefined;
-  let fullyVisible=false;
-  const check=()=>{clearTimeout(timer);if(fullyVisible&&document.visibilityState==='visible'&&document.hasFocus())timer=setTimeout(()=>{if(fullyVisible&&document.visibilityState==='visible'&&document.hasFocus())seen((message as any).roomId,message.roomSequence);},1000);};
-  const observer=new IntersectionObserver(entries=>{fullyVisible=entries[0]?.intersectionRatio===1;check();},{threshold:1});
-  document.addEventListener('visibilitychange',check);window.addEventListener('focus',check);window.addEventListener('blur',check);
-  observer.observe(target);return()=>{clearTimeout(timer);observer.disconnect();document.removeEventListener('visibilitychange',check);window.removeEventListener('focus',check);window.removeEventListener('blur',check);};
- },[message.messageId,message.roomSequence,readable]);
+  return observeReading(target,()=>seen(message.roomId??'',message.roomSequence));
+ },[message.roomId,message.messageId,message.roomSequence,readable]);
  const replyAuthor=replyMessage&&(replyMessage.sender.kind==='user'
   ?user.displayName
   :bots.find(bot=>bot.id===replyMessage.sender.logicalAgentId)?.name?.replace(/ · KTeam .+$/,'')??'团队成员');
- const time=message.createdAt&&Number.isFinite(Date.parse(message.createdAt))?new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(message.createdAt)):'时间未知';
+ const time=message.createdAt&&Number.isFinite(Date.parse(message.createdAt))?clock.format(new Date(message.createdAt)):'时间未知';
  const attachments=attachmentMessageView(message);
  const text=attachments?.text??message.text??'';
  const attachmentsOnly=!!attachments&&!!message.roomId&&!text.trim()&&!cards?.length&&!message.assistantDailyCard;

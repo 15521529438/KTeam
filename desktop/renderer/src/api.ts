@@ -1,7 +1,9 @@
+import type {PointAskSettings,PointPermission,PointShortcut} from '../../point-shortcut';
 import type {CodexModelView} from '../../../src/service/codex-model-settings';
 import type {TeamRolesState} from '../../../src/service/team-roles';
 import type {GitHubCommand, GitHubReadResult, GitHubView, GitHubWriteReceipt} from '../../../src/service/github/contract';
 import {macPersonalErrors} from '../../../src/service/mac-personal-contract';
+import {imessageErrors, type ChatMessage, type Conversation, type IMessageView} from '../../../src/service/imessage/contract';
 import type {SpaceSettings} from '../../../src/service/kteam-space';
 import type {MacPersonalView} from './mac-personal-settings';
 import type {DailyPresetSelection} from '../../../src/protocol/assistant-daily-types';
@@ -17,7 +19,12 @@ import type {InlineConversationCard} from '../../../src/protocol/inline-card';
 import type {AssistantDailyCard,DailyAttentionAction,DailyAttentionState,DailyReplyAction,DailyReplyReceipt,DailyAddressAction,DailyQuickReply} from '../../../src/protocol/assistant-daily-card';
 export interface Message {introductionSuggestions?:string[];inlineCard?:InlineConversationCard;assistantDailyCard?:AssistantDailyCard;messageId:string;roomId?:string;sender:{kind:string;logicalAgentId?:string};text?:string;roomSequence:number;createdAt?:string;workRef?:string;workRecordAvailable?:boolean;sourceRef?:any;replyToMessageId?:string;artifactReplyMessageId?:string}
 export interface KTeamAPI {
+ pointAskSettings():Promise<PointAskSettings>;
+ savePointAskSettings(input:{shortcut:PointShortcut;expectedRevision:number}):Promise<PointAskSettings>;
+ openPointAskPermission(input:{permission:PointPermission}):Promise<{ok:true}>;
+ onPointAskSettingsChanged?:(listener:()=>void)=>()=>void;
  macPersonalSettings():Promise<MacPersonalView>;controlMacPersonal(input:unknown):Promise<MacPersonalView>;
+ imessageSettings():Promise<IMessageView>;controlIMessage(input:unknown):Promise<IMessageView|{conversations:Conversation[]}|{messages:ChatMessage[]}>;
  sharedGroupSettings():Promise<any>;changeSharedGroupSettings(input:unknown):Promise<any>;sharedGroupClient(input:unknown):Promise<any>;
  mobileSettings():Promise<any>;changeMobileSettings(input:any):Promise<any>;
  teamWorkspace(roomId:string):Promise<any>;saveTeamWorkspace(input:any):Promise<any>;
@@ -30,6 +37,7 @@ export interface KTeamAPI {
  ensureAssistant():Promise<any>;
  pasteAttachments(input:{roomId:string;allowFiles?:boolean}):Promise<{ok:boolean;count:number;directories?:string[];duplicates?:string[]}>;
  toolOutput(input:{roomId:string;jobId:string;eventId:string;offset?:number}):Promise<any>;
+ watchDesktopChanges(input:{cursor?:string}):Promise<{cursor:string;changed:boolean;upstreamChanged:boolean}>;
  conversationUpdates(input:{roomId:string;cursor?:string;resumeAfter?:number;tail?:boolean;messageIds?:string[];dailyCardIds?:string[];sequences?:number[];force?:boolean}):Promise<any>;conversationHistory(input:{roomId:string;after?:number;before?:number;tail?:boolean}):Promise<any>;workRecords(input:{roomId:string;before?:number}):Promise<any>;workRecord(input:{roomId:string;jobId?:string;messageId?:string;eventId?:string;part?:'summary'|'draft'|'cards'}):Promise<any>;
  memberWorkspace(input:{botId:string;roomId:string}):Promise<any>;memberLibrary(input:{botId:string;roomId:string}):Promise<any>;checkMemberWorkspace(input:{botId:string;roomId:string}):Promise<any>;recoverMemberWorkspace(input:{botId:string;roomId:string;expectedProfileRevision:number}):Promise<any>;openMemberWorkspace(input:{botId:string;roomId:string;expectedProfileRevision:number}):Promise<any>;
  botMemory(input:any):Promise<any>;botMemoryDetail(input:any):Promise<any>;previewBotMemory(input:any):Promise<any>;changeBotMemory(input:any):Promise<any>;undoBotMemory(input:any):Promise<any>;
@@ -59,7 +67,7 @@ export interface KTeamAPI {
  setDailyAttention(input:DailyAttentionAction):Promise<{state:DailyAttentionState;conflict?:boolean}>;
  dailyWorkOriginal(input:{id:string}|{messageId:string;itemId:string}):Promise<any>;
  assistantWorkbench():Promise<any>;locateAttention(input:{id:string;expectedRevision:number;expectedHash?:string}):Promise<any>;
- trialRoutine(input:{roomId:string;id:string;expectedRevision:number;requestId:string;mode?:'read-only'}):Promise<{jobId:string;reused:boolean}>;
+ trialRoutine(input:{roomId:string;id:string;expectedRevision:number;requestId:string}&import('../../../src/protocol/routine-execution').RoutineTrialAction):Promise<{jobId:string;reused:boolean;waiting?:boolean}>;
  pauseRoutine(input:{roomId:string;id:string;expectedRevision:number}):Promise<any>;routines(roomId:string):Promise<any>;saveRoutine(input:any):Promise<any>;removeRoutine(input:{roomId:string;id:string;expectedRevision:number}):Promise<any>;
  teamRoles(roomId:string):Promise<{roles:TeamRolesState|null}>;ensureTeamRoles(input:{roomId:string;force?:boolean}):Promise<any>;assignTeamCoordinator(input:{roomId:string;coordinatorBotId:string;expectedRevision:number;requestId:string}):Promise<{roles:TeamRolesState}>;
  skillLearning(input:{botId:string;roomId?:string}):Promise<any>;saveLearnedSkill(input:any):Promise<any>;undoLearnedSkill(input:any):Promise<any>;dismissLearnedSkill(input:any):Promise<any>;
@@ -162,6 +170,7 @@ const reasons:Record<string,string>={
  obsidian_write_unknown:'写入结果待核对。请先检查仓库中的文件，再决定是否重新提交。',
  obsidian_read_unavailable:'本机 Obsidian 笔记暂时无法读取。',
  ...macPersonalErrors,
+ ...imessageErrors,
  plugin_manifest_version:'此插件需要受支持的清单版本。',
  plugin_preview_changed:'清单内容已变化，请重新预览。',
  plugin_changed:'插件状态已变化，请刷新后重试。',
@@ -223,7 +232,7 @@ const reasons:Record<string,string>={
  member_preset_unknown:'此成员模板不可用，请重新选择。',invalid_member_preset_description:'请填写模板职责，最多 512 字。',invalid_member_preset_instructions:'请填写评审要求，最多 8192 字。',
  bot_not_group_member:'当前 Bot 没有加入该群。',bot_name_ambiguous:'有多个同名 Bot，请在输入框用 @ 选中收件人。',group_name_ambiguous:'有多个已加入的同名群，请指定目标群。',handoff_human_needed:'成员仍需本人确认，未自动继续执行',work_waiting_for_members:'工作已保存，等待成员的真实结果',work_waiting_for_approval:'工作已保存，等待本人审批',tool_batch_execution_unknown:'此前工具结果暂无法确认，已暂停，请先核对原有结果',tool_approval_result_unknown:'批准后的执行结果待核对，不会自动重做',handoff_input_invalid:'请为 1–3 位不同成员指定工作和完成条件',handoff_capacity_exceeded:'后台等待队列暂满，请稍后继续',handoff_budget_exhausted:'旧版审批计数已停止本项工作，可继续接续原任务',harness_session_persist_failed:'工作进度暂未保存成功，可继续接续并核对已有结果',handoff_scope_changed:'原会话、成员职责或执行来源已变化，已暂停自动接续',handoff_result_unknown:'交接结果待核对，不会自动重派或重做旧操作',handoff_result_invalid:'成员结果的来源暂无法确认，已暂停自动接续',handoff_wait_expired:'等待成员结果已超时，原结果保留供核对',handoff_resume_blocked:'原工作还有未解除的阻塞，暂不自动接续',handoff_source_unavailable:'暂时无法读取交接来源，正在稍后重查',
 
- artifact_peer_unavailable:'请选择原会话中另一位使用内置 Agent 的成员',artifact_peer_restart_required:'请在当前产物版本重新发起复核',routine_run_active:'这项例行任务已有未结束的运行',routine_review_private_required:'请在 Bot 私聊配置跨会话复盘',routine_review_source_changed:'复盘来源的访问范围已变化，请重新运行',routine_scope_denied:'你暂时无法在这个会话管理例行任务',routine_bot_unavailable:'请选择本会话中的 KTeam 内置 Agent 或本机 Grok',routine_input_invalid:'请检查例行任务的内容和运行次数',routine_time_invalid:'请选择有效的未来时间、周期与结束条件',routine_timezone_invalid:'请输入有效时区，例如 Asia/Shanghai',routine_room_paused:'请先恢复会话并退出安静状态，再启用例行任务',routine_changed:'这项例行任务已变化，请重新读取后保存',routine_scope_changed:'成员、会话或执行来源已变化，请核对后重新启用',routine_missed:'本次已错过执行时间，不会补跑旧工作',routine_source_unavailable:'暂时无法读取来源，正在退避重试，没有推进执行时间',routine_schedule_ended:'计划中的触发已结束，运行结果请查看历史',routine_result_needs_review:'上次工作需要核对，已停止后续触发',routine_limit_reached:'已达到计划的运行次数或会话例行任务上限',routine_request_conflict:'这次保存的内容与原请求不同，请重新打开编辑',user_paused:'你已暂停后续触发',user_removed:'例行任务已移除',
+ artifact_peer_unavailable:'请选择原会话中另一位使用内置 Agent 的成员',artifact_peer_restart_required:'请在当前产物版本重新发起复核',routine_run_active:'这项例行任务还在运行，请等待当前结果',routine_run_not_active:'当前运行已变化，请刷新后核对。没有启动新任务。',routine_cancel_unavailable:'暂时无法停止这次运行，请等待当前结果',routine_cancelled:'已按你的要求停止本次运行',routine_review_private_required:'请在 Bot 私聊配置跨会话复盘',routine_review_source_changed:'复盘来源的访问范围已变化，请重新运行',routine_scope_denied:'你暂时无法在这个会话管理例行任务',routine_bot_unavailable:'请选择本会话中的 KTeam 内置 Agent 或本机 Grok',routine_input_invalid:'请检查例行任务的内容和运行次数',routine_time_invalid:'请选择有效的未来时间、周期与结束条件',routine_timezone_invalid:'请输入有效时区，例如 Asia/Shanghai',routine_room_paused:'请先恢复会话并退出安静状态，再启用例行任务',routine_changed:'这项例行任务已变化，请重新读取后保存',routine_scope_changed:'成员、会话或执行来源已变化，请核对后重新启用',routine_missed:'本次已错过执行时间，不会补跑旧工作',routine_source_unavailable:'暂时无法读取来源，正在退避重试，没有推进执行时间',routine_schedule_ended:'计划中的触发已结束，运行结果请查看历史',routine_result_needs_review:'上次工作需要核对，已停止后续触发',routine_limit_reached:'已达到计划的运行次数或会话例行任务上限',routine_request_conflict:'这次保存的内容与原请求不同，请重新打开编辑',user_paused:'你已暂停后续触发',user_removed:'例行任务已移除',
  bot_tool_scope_invalid:'工具范围配置不完整或已损坏，请核对目录与服务列表后保存',bot_tool_scope_path_changed:'所选目录不存在或已被替换，请重新选择真实目录',bot_tool_scope_denied:'这个工具或路径超出当前成员范围，未执行',bot_tool_scope_external_unverified:'当前外接 Agent 尚未验证此工具范围，已停止执行，请切回内置 Agent 或核对原 Agent 设置',
  skill_learning_input_invalid:'请使用 3–64 位小写英文技能名，并填写说明与方法正文',skill_learning_secret:'方法中含有疑似凭据，请去掉后再保存',skill_learning_source_changed:'来源工作或成员范围已变化，请重新读取并审阅',skill_learning_source_pending:'来源工作尚未交回可核实的答复，候选仍保留',skill_learning_source_unavailable:'暂时无法核实来源工作，请稍后重新读取',skill_learning_not_found:'这条方法候选已不存在或不属于本会话',skill_learning_path_invalid:'技能目录不可安全写入，请核对本机目录',skill_learning_file_changed:'这份技能已被修改或来源不唯一，未覆盖或移除，请在技能页核对',skill_learning_install_unknown:'保存或撤销结果待核对，请重新读取，不会自动重复操作',skill_learning_conflict:'本轮已有同名方法候选，请审阅已有版本',skill_learning_limit:'本会话待审阅候选或本轮候选已达上限，请先处理已有候选',skill_learning_changed:'候选状态已变化，请重新读取',skill_learning_name_exists:'已发现同名技能，请换一个名字，已有技能不会被覆盖',
  member_preset_builtin_required:'此模板需要内置 Agent 才能限制文件写入和终端',

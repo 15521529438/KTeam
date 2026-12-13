@@ -20,6 +20,7 @@ import {runtimeIntegrationRevision} from './integration-settings.js';
 import {sharedRuntime,modelIdentity,runtimeArtifactRevision} from '../runtime/native.js';
 import {processBirth} from '../runtime/platform-process.js';
 import {routineWork} from './routines.js';
+import {imessageSendApproval, imessageSendTool} from '../protocol/imessage-approval.js';
 export type DirectoryGroup={roomId:string;revision:number;settingsRevision:number;members:{botId:string;name:string;bindingRevision?:number;profileRevision:number;sourceFingerprint?:string}[]};
 type Pending={record:any;resolve:(value:boolean)=>void;assertCurrent:()=>Promise<void>;directoryAccess?:DirectoryAccess};
 type ApprovalDevice={id:string;epoch:number};
@@ -63,6 +64,7 @@ export class ToolApprovals{
  setDurableGuard(guard:(approval:any)=>Promise<void>){this.durableGuard=guard;}
  constructor(private store:TeamStore,private readonly windowApplication=computerWindowApplication,private readonly applicationSigning=computerApplicationSigning){this.permissions=new ToolPermissions(store);for(const old of store.operationsWithPrefix('tool-approval:').filter(v=>v.status==='pending'&&!v.durable))store.saveOperation({...old,status:'cancelled',reason:'host_restarted',cancelledAt:Date.now()},old.revision);}
  private access(core:any,scope:any,name:string,input:Record<string,unknown>,fresh=false,terminal=name==='bash'?analyzeTerminalCommand(String(input.command??'')):undefined){
+  if(name===imessageSendTool)return imessageSendApproval();
   if(name==='bash'&&typeof input.command==='string'&&terminalEnterpriseApproval(input.command)&&
      !core.isSensitiveToolInvocation(name,input)){
    const targets=enterpriseApprovalTargets(input.command);

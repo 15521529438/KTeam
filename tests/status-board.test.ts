@@ -7,6 +7,7 @@ import {build} from 'esbuild';
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {statusBoardSharePage,statusBoardSnapshot} from '../src/protocol/status-board.js';
+import {commandRooms,commandRoutes,stationsFor,routeStations} from '../src/protocol/command-map.js';
 import {privateTempDir} from './helpers/private-temp.js';
 
 const confidential={
@@ -51,29 +52,88 @@ test('share omits commands, secrets, questions and task content from all free-fo
  const html=statusBoardSharePage(snapshot);
  for(const value of Object.values(confidential))assert.ok(!html.includes(value));
  assert.doesNotMatch(html,/<(?:script|a|form|button)\b/i);
- for(const heading of ['进行中','受阻','等你批准'])assert.ok(html.includes('<h2>'+heading+'</h2>'));
+ for(const heading of ['进行中','受阻','待处理'])assert.ok(html.includes('<h2>'+heading+'</h2>'));
+ assert.match(html,/团队指挥室/);
  assert.match(html,/关键数字/);
  assert.match(html,/部分来源读取未完成/);
 });
 
-test('desktop results show failures alongside all four blocks and the saved refresh time',async()=>{
+test('command room shows partial and saved results without navigating to a missing room',async()=>{
  const output=await build({
   entryPoints:['desktop/renderer/src/status-board.tsx'],
   bundle:true,platform:'node',format:'esm',write:false,packages:'external',
-  loader:{'.css':'empty'},define:{window:'{"kteam":{}}'},
+  jsx:'automatic',loader:{'.css':'empty','.svg':'text'},define:{window:'{"kteam":{}}'},
  });
  const temporary=privateTempDir(join(process.cwd(),'node_modules/.kteam-status-render-'));
  try {
   const file=join(temporary,'render.mjs');
   writeFileSync(file,output.outputFiles[0]!.text);
   const {StatusBoardResults}=await import(pathToFileURL(file).href);
-  const html=renderToStaticMarkup(createElement(StatusBoardResults,{snapshot,error:'刷新状态板失败'}));
-  assert.match(html,/role="alert">刷新状态板失败，仍显示上次保存的结果/);
+  const html=renderToStaticMarkup(createElement(StatusBoardResults,{snapshot,bots:[],rooms:[],error:'刷新团队指挥室失败'}));
+  assert.match(html,/role="alert">刷新团队指挥室失败，仍显示上次保存的结果/);
   assert.match(html,/团队读取失败/);
-  assert.match(html,/2026-01-01T00:00:00.000Z/);
-  for(const heading of ['进行中','受阻','等你批准','关键数字'])assert.ok(html.includes('<h2>'+heading+'</h2>'));
+  assert.match(html,/协作地图/);
+  assert.doesNotMatch(html,/打开会话/);
+  assert.match(html,/前往收件箱/);
+  for(const heading of ['进行中','受阻','待处理','关键数字'])assert.ok(html.includes(heading));
   for(const label of ['待批准的工具操作','成员提问待回复','创建方案待确认','创建结果待核对'])assert.ok(html.includes(label));
  } finally {
   rmSync(temporary,{recursive:true,force:true});
  }
+});
+
+test('command map scopes work by ID, keeps unscoped requests separate, and handles old snapshots',()=>{
+ const view=structuredClone(snapshot);
+ const work=view.blocks.inProgress[0]!;
+ const blocked=view.blocks.blocked[0]!;
+ work.botId='same-name-other-id';
+ work.roomId='peer';
+ work.sourceRoomId='room';
+ work.sourceRoomTitle='群';
+ view.blocks.needsYou.forEach(item=>{item.roomId='';});
+ const rooms=commandRooms(view);
+ assert.equal(rooms.length,5);
+ const group=rooms.find(room=>room.roomId==='room')!;
+ assert.equal(group.entries.length,2);
+ assert.equal(stationsFor(group,new Map()).length,2);
+ work.botId=blocked.botId;
+ assert.equal(stationsFor(group,new Map()).length,1);
+ delete work.botId;
+ delete blocked.botId;
+ assert.equal(stationsFor(group,new Map()).length,2);
+ assert.equal(commandRooms(view,'inProgress')[0]!.title,'群');
+ assert.equal(commandRooms(view,'needsYou').length,4);
+ assert.equal(work.roomId,'peer');
+});
+
+test('only distinct handoff receipts within the selected group and current members yield routes',()=>{
+ const request={from:'a',to:'b',messageId:'message-1',kind:'request' as const,text:'private'};
+ const result={from:'b',to:'a',messageId:'message-2',kind:'result' as const,text:'private'};
+ const exchange={id:'e',originId:'o',rootJobId:'job',participantIds:['a','b'],state:'complete' as const,createdAt:'',messageCount:2,handoffs:[request,result]};
+ const routes=commandRoutes([exchange,exchange],['o'],['a','b']);
+ assert.deepEqual(routes.map(route=>route.kind),['result','request']);
+ assert.ok(!JSON.stringify(routes).includes('private'));
+ assert.deepEqual(commandRoutes([exchange],['another'],['a','b']),[]);
+ assert.deepEqual(commandRoutes([exchange],['o'],['a']),[]);
+ assert.deepEqual(commandRoutes([{...exchange,handoffs:undefined},{...exchange,sentTo:{botId:'b'}},
+  {...exchange,participantIds:['a','c']},{...exchange,handoffs:[{...request,to:'a'}]}],['o'],['a','b','c']),[]);
+});
+
+test('queued work uses only a matching handoff recipient and stays separate from an unrelated job',()=>{
+ const view=statusBoardSnapshot({
+  jobs:[{id:'one',roomId:'peer',state:'queued'},{id:'two',roomId:'peer',state:'queued',activeBotId:'other'},
+    {id:'three',roomId:'another',state:'queued'}],
+  approvals:[],questions:[],proposals:[],creations:[],workingBotIds:[],teams:1,
+  rooms:{group:'群'},bots:{bot:'成员',other:'其他'},run:{at:'2026-01-01',failures:[]},
+  handoffs:new Map(['one','two','three'].map(id=>[id,{roomId:'peer',sourceRoomId:'group',botId:'bot'}])),
+ });
+ assert.deepEqual(view.blocks.inProgress.map(item=>[item.botId,item.sourceRoomId]),[['bot','group'],['other',undefined],[undefined,undefined]]);
+});
+
+test('a route spanning two map pages keeps both ends visible and preserves all stations',()=>{
+ const nodes=Array.from({length:9},(_,i)=>({key:String(i),botId:String(i),name:'同名',entries:[]}));
+ const route={from:'2',to:'8',kind:'request' as const,messageId:'delivery'};
+ assert.deepEqual(routeStations(nodes,route).map(n=>n.key),['2','8','0','1','3','4','5','6','7']);
+ assert.equal(routeStations(nodes,{...route,to:'removed'}),nodes);
+ assert.equal(nodes[0]?.key,'0');
 });

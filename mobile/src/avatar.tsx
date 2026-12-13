@@ -1,8 +1,10 @@
-import { memo, useEffect, useRef } from "react";
-import { Animated, Easing, View, StyleSheet } from "react-native";
+import { memo, useContext, useEffect } from "react";
+import { Animated, Easing, View, StyleSheet, useAnimatedValue } from "react-native";
 import { UserRound, UsersRound } from "lucide-react-native";
-import { SvgXml } from "react-native-svg";
-import { botAngle, botFamily, type BotAngle, type BotAppearanceIdentity, type BotFamily } from "../../src/bot-appearance";
+import { parse, SvgAst, type JsxAST } from "react-native-svg";
+import { BotResponse } from "./touch";
+import { eyeLayers, workMotion } from "./gestures";
+import { portraitAngle, botFamily, type BotAngle, type BotAppearanceIdentity, type BotFamily } from "../../src/bot-appearance";
 import { activityCues, type ActivityCue } from "../../src/protocol/group-activity";
 
 const art: Record<BotFamily, Record<BotAngle, string>> = {
@@ -62,17 +64,29 @@ const art: Record<BotFamily, Record<BotAngle, string>> = {
   },
 };
 
-const gestures: Partial<Record<ActivityCue, { y: number; tilt: number; scale: number; duration: number }>> = {
-  "file-read": { y: 2, tilt: 6, scale: 1, duration: 600 },
-  "file-write": { y: 2, tilt: 8, scale: 1, duration: 590 },
-  command: { y: 2, tilt: 0, scale: 0.94, duration: 480 },
-  "web-search": { y: -4, tilt: -8, scale: 1.03, duration: 680 },
-  "web-fetch": { y: 2, tilt: 5, scale: 1, duration: 610 },
-  model: { y: -3, tilt: -3, scale: 1.04, duration: 840 },
-  busy: { y: -2, tilt: 4, scale: 1.02, duration: 760 },
-  idle: { y: 0, tilt: 0, scale: 1.04, duration: 1650 },
-  group: { y: -5, tilt: -8, scale: 1.06, duration: 670 },
-};
+// Keys come exclusively from the finite set of bundled poses above.
+const images = new Map<string, JsxAST | null>();
+const layers = new Map<string, ReturnType<typeof eyeLayers>>();
+function image(xml: string, size: number) {
+  if (!images.has(xml)) images.set(xml, parse(xml));
+  return <SvgAst ast={images.get(xml) ?? null} override={{ width: size, height: size }} />;
+}
+
+function portrait(xml: string, size: number, blink?: Animated.AnimatedInterpolation<number>) {
+  if (!blink) return image(xml, size);
+  if (!layers.has(xml)) layers.set(xml, eyeLayers(xml));
+  const layer = layers.get(xml);
+  if (!layer) return image(xml, size);
+  const offset = size * (layer.centerY / 100 - 0.5);
+  return <>
+    {image(layer.body, size)}
+    <Animated.View style={[StyleSheet.absoluteFill, { transform: [
+      { translateY: offset }, { scaleY: blink }, { translateY: -offset },
+    ] }]}>
+      {image(layer.eyes, size)}
+    </Animated.View>
+  </>;
+}
 
 type AvatarProps = BotAppearanceIdentity & {
   size?: number;
@@ -86,14 +100,14 @@ type AvatarProps = BotAppearanceIdentity & {
 
 export const MobileAvatar = memo(function MobileAvatar({ name, id, description, isAssistant,
   human = false, size = 38, cue, motion = false, motionKey, background, color }: AvatarProps) {
-  const pulse = useRef(new Animated.Value(0)).current;
-  const gesture = !human && motion && cue ? gestures[cue] : undefined;
+  const response = useContext(BotResponse);
+  const pulse = useAnimatedValue(0);
+  const gesture = !human && motion && cue ? workMotion[cue] : undefined;
   useEffect(() => {
     if (!gesture) return;
-    const timing = (toValue: number, duration: number) => Animated.timing(pulse, {
-      toValue, duration, easing: Easing.inOut(Easing.ease), useNativeDriver: true, isInteraction: false,
+    const animation = Animated.timing(pulse, {
+      toValue: 1, duration: gesture.duration, easing: Easing.linear, useNativeDriver: true, isInteraction: false,
     });
-    const animation = Animated.sequence([timing(1, gesture.duration * 0.45), timing(0, gesture.duration * 0.55)]);
     const running = cue === "group" ? animation : Animated.loop(animation);
     running.start();
     return () => { running.stop(); pulse.setValue(0); };
@@ -101,25 +115,38 @@ export const MobileAvatar = memo(function MobileAvatar({ name, id, description, 
 
   const identity = { name, id, description, isAssistant };
   const family = botFamily(identity);
-  const angle = cue ? activityCues[cue].pose : botAngle(identity);
-  const transform = gesture ? [
-    { translateY: pulse.interpolate({ inputRange: [0, 1], outputRange: [0, gesture.y] }) },
-    { rotate: pulse.interpolate({ inputRange: [0, 1], outputRange: ["0deg", `${gesture.tilt}deg`] }) },
-    { scale: pulse.interpolate({ inputRange: [0, 1], outputRange: [1, gesture.scale] }) },
+  const angle = cue ? activityCues[cue].pose : portraitAngle(identity);
+  const beat = gesture && pulse.interpolate({
+    inputRange: [0, 0.12, 0.27, 0.39, 0.56, 0.78, 1], outputRange: [0, 0.8, 1, 0.4, 0.66, 0, 0],
+  });
+  const transform = response ? [
+    { translateY: response.press.interpolate({ inputRange: [0, 1], outputRange: [0, -1.4] }) },
+    { rotate: response.press.interpolate({ inputRange: [0, 1], outputRange: ["0deg", angle.startsWith("left") ? "8deg" : "-8deg"] }) },
+  ] : beat && gesture ? [
+    { translateY: beat.interpolate({ inputRange: [0, 1], outputRange: [0, gesture.y] }) },
+    { rotate: beat.interpolate({ inputRange: [0, 1], outputRange: ["0deg", `${gesture.tilt}deg`] }) },
+    { scale: beat.interpolate({ inputRange: [0, 1], outputRange: [1, gesture.scale] }) },
   ] : undefined;
+  // Tiny faces in a multi-member portrait share the tilt without adding a second SVG per face.
+  const blink = size <= 20 ? undefined : response ? response.blink.interpolate({
+    inputRange: [0, 0.28, 0.45, 1], outputRange: [1, 0.13, 0.13, 1],
+  }) : gesture ? pulse.interpolate({
+    inputRange: cue === "group" ? [0, 0.09, 0.16, 0.28] : [0.59, 0.61, 0.625, 0.655],
+    outputRange: [1, 0.13, 0.13, 1], extrapolate: "clamp",
+  }) : undefined;
   const label = cue ? `${name}，${activityCues[cue].label}` : `${name}的头像`;
   return (
     <Animated.View accessible accessibilityRole="image" accessibilityLabel={label}
       style={[styles.avatar, { width: size, height: size, transform }, human && { backgroundColor: background }]}>
       {human ? <UserRound size={Math.round(size * 0.52)} color={color} /> :
-        <View pointerEvents="none"><SvgXml xml={art[family][angle]} width={size} height={size} /></View>}
+        <View pointerEvents="none">{portrait(art[family][angle], size, blink)}</View>}
     </Animated.View>
   );
 });
 
-export function MobileGroupPortrait({ ids, bots, color }: {
+export const MobileGroupPortrait = memo(function MobileGroupPortrait({ ids, botById, color }: {
   ids: readonly string[];
-  bots: Array<BotAppearanceIdentity & { id: string }>;
+  botById: ReadonlyMap<string, BotAppearanceIdentity>;
   color: string;
 }) {
   const portrait = ids.slice(0, 4);
@@ -129,7 +156,7 @@ export function MobileGroupPortrait({ ids, bots, color }: {
         [portrait.slice(0, 2), portrait.slice(2)].filter(row => row.length).map(row => (
           <View key={row[0]} style={styles.portraitRow}>
             {row.map(id => {
-              const bot = bots.find(member => member.id === id);
+              const bot = botById.get(id);
               return <MobileAvatar key={id} {...bot} id={id} name={bot?.name ?? "群成员"}
                 size={portrait.length === 1 ? 38 : 20} />;
             })}
@@ -137,7 +164,7 @@ export function MobileGroupPortrait({ ids, bots, color }: {
         ))}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   avatar: { borderRadius: 100, alignItems: "center", justifyContent: "center", flexShrink: 0 },

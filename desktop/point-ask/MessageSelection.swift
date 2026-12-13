@@ -48,8 +48,8 @@ struct MessageText {
     }
 }
 
-// Only explicit message containers can combine multiple labels. A row,
-// arbitrary web group or an editor may contain unrelated text.
+// A chat message needs an explicit container. A row, arbitrary web group
+// or an editor may contain unrelated text.
 private func isBubble(_ node:PointNode, bundle:String) -> Bool {
     guard node.role == "AXGroup" else { return false }
     let classes = node.classes
@@ -126,6 +126,112 @@ func messageTarget(_ path: [PointNode], bundle: String, app: String, point: CGPo
     return Target(frame:frame,app:app,quote:quote,secure:false,source:.message)
 }
 
+// Listing selection inspects structure before reading any static text.
+// A photo's description, link label or group value may include hidden content.
+protocol ListingNode {
+    var role:String { get }
+    var subrole:String { get }
+    var frame:CGRect { get }
+    var listingBlocked:Bool { get }
+    var listingText:String? { get }
+    func listingChildren(limit:Int, deadline:TimeInterval) -> [Self]?
+}
+
+extension PointNode: ListingNode {
+    var listingBlocked:Bool {
+        protectedField(element) || attribute(element,"AXHidden") as? Bool == true ||
+            attribute(element,"AXVisible") as? Bool == false || attribute(element,"AXEditable") as? Bool == true ||
+            (role == "AXGroup" && classes.contains { $0 == "message-bubble" || $0 == "chat-bubble" })
+    }
+    var listingText:String? {
+        guard attribute(element,kAXRoleAttribute) as? String == "AXStaticText",
+              boundsOf(element) == frame, !listingBlocked else { return nil }
+        return attribute(element,kAXValueAttribute) as? String
+    }
+    func listingChildren(limit:Int, deadline:TimeInterval) -> [PointNode]? {
+        guard let children = boundedChildren(element,limit:limit) else { return nil }
+        var nodes = [PointNode]()
+        for child in children {
+            guard ProcessInfo.processInfo.systemUptime < deadline,
+                  let role = attribute(child,kAXRoleAttribute) as? String, let frame = boundsOf(child) else { return nil }
+            nodes.append(PointNode(element:child,role:role,frame:frame))
+        }
+        return nodes
+    }
+}
+
+private let listingPrice = try! NSRegularExpression(pattern:#"\p{Sc}\s*\d[\d.,]*(?:\s*元)?|\d\s*元"#)
+
+// Only a large photo or a whole-card link can expand the hit. Never climb
+// through the first list item to a parent containing neighbouring offers.
+func listingTarget<Node:ListingNode>(_ path:[Node], bundle:String, app:String, point:CGPoint,
+                                     viewport:CGRect, deadline:TimeInterval) -> Target? {
+    guard let hit = path.first, hit.frame.contains(point), hit.role == "AXImage" || hit.role == "AXLink",
+          ProcessInfo.processInfo.systemUptime < deadline,
+          !["com.yzj.cloudhub.mac","com.tencent.xinwechat","com.kingsoft.wpsoffice.mac","com.microsoft.excel",
+            "com.microsoft.powerpoint"].contains(bundle.lowercased()) else { return nil }
+    func item(_ node:Node) -> Bool {
+        node.role == "AXListItem" || (node.role == "AXGroup" && node.subrole == "AXListItem")
+    }
+    var root:Node?
+    for node in path.prefix(while:{ $0.role != "AXWebArea" }) {
+        guard ProcessInfo.processInfo.systemUptime < deadline,
+              ["AXImage","AXGroup","AXList","AXListItem","AXLink","AXHeading"].contains(node.role),
+              node.subrole != "AXApplicationLog", !node.listingBlocked else { return nil }
+        guard root == nil else { continue }
+        if item(node) { root = node }
+        else if node.role == "AXLink" {
+            if hit.role == "AXLink" || node.frame.height > hit.frame.height+20 || node.frame.width > hit.frame.width+32 {
+                root = node
+            }
+        } else if !["AXImage","AXGroup"].contains(node.role) { return nil }
+    }
+    guard let root, root.frame.contains(point), viewport.contains(root.frame),
+          (128...760).contains(root.frame.width), (100...640).contains(root.frame.height),
+          root.frame.width * root.frame.height < viewport.width * viewport.height * 0.55 else { return nil }
+    var remaining = 48
+    var photo:CGRect?
+    var links = 0
+    var labels = [Node]()
+    func visit(_ node:Node, depth:Int) -> Bool {
+        guard remaining > 0, depth < 9, ProcessInfo.processInfo.systemUptime < deadline,
+              root.frame.insetBy(dx:-2,dy:-2).contains(node.frame), !node.listingBlocked,
+              node.subrole != "AXApplicationLog", depth == 0 || !item(node) else { return false }
+        remaining -= 1
+        switch node.role {
+        case "AXImage":
+            if node.frame.width <= 32 && node.frame.height <= 32 { return !node.frame.contains(point) }
+            guard photo == nil, node.frame.width >= 84, node.frame.height >= 64,
+                  node.frame.width * node.frame.height >= root.frame.width * root.frame.height * 0.16,
+                  hit.role == "AXLink" || node.frame == hit.frame else { return false }
+            photo = node.frame
+        case "AXStaticText":
+            guard !node.frame.contains(point), labels.count < 16 else { return false }
+            labels.append(node)
+        case "AXLink","AXGroup","AXHeading","AXListItem":
+            if node.role == "AXLink" { links += 1 }
+            guard links <= 1, let children = node.listingChildren(limit:remaining,deadline:deadline) else { return false }
+            for child in children where !visit(child,depth:depth+1) { return false }
+        default: return false
+        }
+        return true
+    }
+    guard visit(root,depth:0), let photo, labels.count >= 2 else { return nil }
+    var text = MessageText()
+    var title = false
+    for label in labels {
+        guard ProcessInfo.processInfo.systemUptime < deadline,
+              let value = label.listingText, value.utf16.count <= 180 else { return nil }
+        text.append(value,at:label.frame)
+        if !photo.contains(label.frame), value.range(of:#"\p{L}{2,}"#,options:.regularExpression) != nil,
+           listingPrice.firstMatch(in:value,range:NSRange(location:0,length:value.utf16.count)) == nil { title = true }
+    }
+    let quote = text.quote
+    guard title, quote.utf16.count <= 800, ProcessInfo.processInfo.systemUptime < deadline,
+          listingPrice.numberOfMatches(in:quote,range:NSRange(location:0,length:quote.utf16.count)) == 1 else { return nil }
+    return Target(frame:root.frame,app:app,quote:quote,secure:false,isCard:true)
+}
+
 // A transparent host view can win the point hit even when its sibling exposes
 // a complete web tree. Search only the branch under this point in this window.
 func webTarget(in root:AXUIElement, point:CGPoint, app:String, bundle:String,
@@ -144,6 +250,9 @@ func webTarget(in root:AXUIElement, point:CGPoint, app:String, bundle:String,
         if inside, ancestors.first?.subrole == "AXApplicationLog" || isBubble(here,bundle:bundle),
            let target = messageTarget(path,bundle:bundle,app:app,point:point,viewport:viewport,deadline:deadline) {
             return target
+        }
+        if inside && !chatOnly, let card = listingTarget(path,bundle:bundle,app:app,point:point,viewport:viewport,deadline:deadline) {
+            return card
         }
         if inside && !chatOnly && ["AXStaticText","AXButton","AXLink","AXCell","AXHeading"].contains(role),
            let label = labelOf(element,role:role) {

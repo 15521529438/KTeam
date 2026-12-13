@@ -10,31 +10,43 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Current version: 0.11.3.** Installers: [GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest). Supports macOS Apple silicon (arm64), Windows x64, and Windows ARM64. Mac and Windows installers support auto-update; portable builds update manually. See [What's new in 0.11.3](#whats-new-in-0113) below. Earlier releases are summarized under [Earlier versions (brief)](#earlier-versions-brief).
+**Current version 0.12.0** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.12.0](#whats-new-in-0120) or [Earlier versions (brief)](#earlier-versions-brief).
 
 ---
 
-## What's new in 0.11.3
+## What's new in 0.12.0
 
-### Ask about anything on your Mac
+### Follow handoffs and pick up recurring work
 
-Checking a date in a calendar or a number in a table? Press <kbd>⇧ Shift</kbd> + <kbd>⌘ Command</kbd> + <kbd>Space</kbd> and click what you want to ask about. In the floating panel, preview the selection, choose a team member, and send your question. Drag the panel by its top edge to keep the original in view as you ask follow-ups.
+- Open **Team Command Room** on desktop and select a conversation on the collaboration map. Switch between **Flow** and **Star** to see who assigned a task and who reported back. Scrub the handoff timeline to review earlier activity. Refresh the work snapshot manually and handle approvals in the inbox.
+- Under **Conversation details → Routines**, schedule an AI task daily or at an interval. Each recurring task keeps its own thread and past results. Pending work and approvals stay with the run that created them. One-off tasks and public searches start fresh each time.
+- If a run is active, choose **Wait for the current result** to follow it. To start over, choose **Stop and rerun** and confirm. Completed actions remain in effect. KTeam holds the next run if it cannot confirm the previous one stopped safely.
+- When long conversations are summarized repeatedly, KTeam tracks the current step, unfinished work and quotes checked against their sources. Missing details are marked unknown. Earlier notes remain available for review. If the model writes a tool request into its closing answer, KTeam can retry the summary once within budget without running any tools again.
+- Desktop conversations refresh when data changes, reducing idle polling and repeat reads when switching chats. Phone updates send fewer duplicate message identifiers.
+
+### Work with files in Space and review outgoing messages
+
+- Choose a root folder in **Settings → General → KTeam Space**. Built-in bots working there can read and write ordinary files in the root and its subfolders by default, including files shared by other members. Routine file operations with verifiable targets can proceed without repeated prompts. Changing the root leaves existing workspaces in place.
+- Sign in to Messages on your Mac, then open **Settings → Connectors → App connectors → iMessage**. Connect and select one authorized direct chat. Its member can read recent conversations and messages. Review the recipient and full text before approving each send to an existing recipient. Reading requires Full Disk Access. Sending requires Automation permission for KTeam to control Messages.
+- Mail approval cards on desktop and mobile show recipients, subject and body. Expand long messages to read the full text.
+
+[Full 0.12.0 release notes](release-notes/0.12.0.md)
+
+## Ask about anything on your Mac
+
+Checking a date in a calendar or comparing prices? Press <kbd>⇧ Shift</kbd> + <kbd>⌘ Command</kbd> + <kbd>Space</kbd> and click what you want to ask about. Type next to the selection. Once you send, the panel expands in place for follow-ups. You can also type directly into the bar near the bottom of the screen without selecting anything. Drag the top edge to move the panel.
 
 [![Watch the demo. The KTeam pointer highlights a launch date in a project plan.](media/kteam-point-ask.png)](media/kteam-point-ask.mp4)
 
 [Watch the 36-second demo](media/kteam-point-ask.mp4) · [Download the MP4](media/kteam-point-ask.mp4?raw=1)
 
 - **Click** to quote text, a button label or a cell value. In supported chats, click any line in a bubble to quote the whole message. **Drag** to attach a screenshot of a region. Press Space to ask without a selection or Esc to exit.
+- On web pages that expose separate listings, click a product photo to quote the visible name, price and other text from that listing. A checkmark appears on the card. The input bar stays in place when possible as you Command-click more items. Click the circular icons in the bar to review or remove individual selections. Only regions you drag to capture are sent as images.
 - When a spreadsheet, slide or WeChat bubble exposes no readable text, the cursor shows “本机识别”. Only after you click, KTeam reads a small area of that window on your Mac. The image is never saved or uploaded. Review or edit the recognized text before sending it as a quote.
-- In the macOS menu bar, open **KTeam → 随处问快捷键** to switch to <kbd>⌥ Option</kbd> + <kbd>Space</kbd> or disable the global shortcut. Quoting text requires Accessibility access. On-device recognition and region capture also require Screen Recording permission.
-
-### Voice and member settings
-
-- **Dictation and calls.** Configure a speech service, then use the microphone to dictate a draft for review. The phone button starts a one-on-one call. In real-time mode the speech provider receives the member instructions and up to 12 recent direct messages. Calls in this mode do not use tools or write to the chat.
-- **Member setup.** Connect Lingee CLI from Connectors or when creating a member. Set the model and reasoning effort separately for each local Codex member.
-- **Fewer interruptions.** Expand or dismiss model errors. On macOS with isolation available, supported read-only queries on a single workspace JSON file can run without confirmation. Access to internal session records outside the workspace still needs approval. The card shows the target file when identifiable.
-
-[Full 0.11.3 release notes](release-notes/0.11.3.md)
+- Before sending, click another item to replace the selection without losing your draft. The panel follows you when you select ordinary text. Hold <kbd>⌘ Command</kbd> while clicking or dragging to add another selection. Command-click a selected area to remove it. Include up to six selections, with at most four screenshots. Click **+** to select new material for a follow-up.
+- Questions go to your existing **小K** assistant conversation by default, even after you close and reopen the panel. Click **K** in the panel to choose another member.
+- Open **设置 → 通用设置 → 随处问快捷键** in Settings or **KTeam → 随处问快捷键** in the macOS menu bar to switch to <kbd>⌥ Option</kbd> + <kbd>Space</kbd> or disable the global shortcut.
+- Check permissions below the shortcut. Quoting text requires Accessibility access. On-device recognition and region capture also require Screen Recording permission. Click **去设置**, drag **KTeam** from the floating card into the permission list and turn it on. If KTeam is already listed, just turn on its switch. If the list does not accept drops, click **+** to add KTeam.
 
 ---
 
@@ -48,7 +60,7 @@ Most multi-agent tools treat collaboration as either rigid function calls or fre
 - **Commitments are explicit; humans decide.** Accept, deliver, and accept-done need explicit events; people outrank agents on priority, interrupt, and veto; execution rights come only from expirable, revocable capability tokens.
 - **No new transport.** AIMP complements MCP (tools) and A2A (calls) on existing channels.
 
-Reference: **[AIMP Design Specification v3.2](spec/aimp/aimp-design-spec-v3.2.md)** (Chinese original). **KTeam does not yet claim full AIMP v3.2 compliance or Core-L2 certification.** Production identity root, receipt activation, and complete state transitions remain unfinished. Standard session negotiation, Templates, and FastJoin are unavailable.
+Production uses **[AIMP Design Specification v3.2](spec/aimp/aimp-design-spec-v3.2.md)** with 3.1 compatibility. The envelope keeps `aimp` at `1.0`. The [v3.3 design document](spec/aimp/v3.3/aimp-design-spec-v3.3.md) is available for reference. **KTeam does not yet claim full AIMP v3.2 compliance or Core-L2 certification.** Production identity root, receipt activation, and complete state transitions remain unfinished. Standard session negotiation, Templates, and FastJoin are unavailable.
 
 ---
 
@@ -60,23 +72,29 @@ Boundaries in three buckets: **shipped / limited / explicitly out**. Undelivered
 
 | Category | Contents |
 |---|---|
-| Collaboration | Multi-bot group chat / DMs, AIMP discussion and approval cards, dispatch and delivery, desktop drafts, status board (manual refresh), phone pairing for shared session/approval flows |
+| Collaboration | Multi-bot group chat / DMs, AIMP discussion and approval cards, dispatch and delivery, desktop drafts, Team Command Room (collaboration map, handoff timeline and manual refresh), routines, phone pairing for shared session/approval flows |
 | Local agents | Built-in, xiaok CLI, Codex, Kimi, ZCode, Antigravity, Grok Build, CodeBuddy, Lingee CLI (discover → bind only after login and a real call succeed) |
-| Connectors | Mail: Gmail, Outlook, QQ, NetEase 163, other IMAP/SMTP; enterprise IM: Yunzhijia, WeCom, DingTalk, Feishu; Telegram Bot; Obsidian vault; Mac calendar / reminders / places (Apple silicon) |
+| Connectors | Mail: Gmail, Outlook, QQ, NetEase 163, other IMAP/SMTP; enterprise IM: Yunzhijia, WeCom, DingTalk, Feishu; Telegram Bot; Obsidian vault; local iMessage (Mac only); Mac calendar / reminders / places (Apple silicon) |
 | Tools | Web search and read, skills, plugins, MCP |
 | CUA (computer use) | After the computer-use driver is installed, operate the local UI inside authorized windows; tools page shows driver version and updates; task-scoped grants or long-lived member grants after signature checks (revocable) |
 
+### Voice and member settings
+
+- **Dictation and calls.** Configure a speech service, then use the microphone to dictate a draft for review. The phone button starts a one-on-one call. In real-time mode the speech provider receives the member instructions and up to 12 recent direct messages. Calls in this mode do not use tools or write to the chat.
+- **Member setup.** Connect Lingee CLI from Connectors or when creating a member. Set the model and reasoning effort separately for each local Codex member.
+- **Fewer interruptions.** Expand or dismiss model errors. On macOS with isolation available, supported read-only queries on a single workspace JSON file can run without confirmation. Access to internal session records outside the workspace still needs approval. The card shows the target file when identifiable.
+
 ### Limited
 
-- **Approval boundary:** Outbound, dangerous writes, and out-of-scope paths still need approval and cannot be bypassed by voice or any other channel; ordinary files inside the default KTeamSpace can skip repeat confirms.
+- **Approval rules.** Your confirmation rules and disabled tools still apply inside Space. Existing permissions govern outbound actions, risky operations and access outside Space, including requests made by voice. iMessage can send only to recipients in existing conversations on this Mac. If the result is uncertain, check Messages. KTeam will not resend automatically.
 - **GitHub Connect:** Unavailable until the official Client ID is configured; if Outlook has no preconfigured official Client ID, enter your own app Client ID.
 - **Local agents:** Depend on each CLI’s protocol and login state; Windows discovery uses native executables and npm shim paths.
-- **Pilots and status board:** Staged-delivery pilot is room-gated; status board has no scheduled refresh, unattended commands, separate mobile home, or “ready for your review” queue.
+- **Team Command Room.** New handoffs light up in the selected group while the room is open. Work snapshots need a manual refresh. Staged delivery is available in pilot rooms.
 - **Platforms:** macOS is Apple silicon only; Windows packages are unsigned for now.
 
 ### Explicitly out (this release and near term)
 
-Cloud desktops, a public skill marketplace, scheduled shell jobs, unofficial WhatsApp / iMessage, full local Mail / Notes connectors, and a chart library.
+Cloud desktops, a public skill marketplace, scheduled shell jobs, unofficial WhatsApp, full local Mail / Notes connectors, and a chart library.
 
 ---
 
@@ -155,6 +173,7 @@ Official releases publish automatically after GitHub Actions passes Mac/Windows 
 
 Details live under [release-notes](release-notes/). One-line summaries only:
 
+- **0.11.3** — [Ask from any app, dictation and voice calls](release-notes/0.11.3.md)
 - **0.11.2** — [Desktop handoff receipts, mobile sync and mail drafts](release-notes/0.11.2.md)
 - **0.11.1** — [Continuous inbox delivery, group mentions and collaboration reviews](release-notes/0.11.1.md)
 - **0.11.0** — [Member setup and default workspace permissions](release-notes/0.11.0.md)
