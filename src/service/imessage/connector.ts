@@ -4,8 +4,8 @@ import {join} from 'node:path';
 import {z} from 'zod';
 import {KTeamError} from '../../errors.js';
 import {
-  connectionSchema, controlSchema, sendCommandSchema,
-  type Connection, type IMessageBridge, type IMessageCommand, type IMessageView, type Scope,
+  commandSchema, connectionSchema, controlSchema, sendCommandSchema,
+  type Connection, type IMessageBridge, type IMessageCommand, type IMessagePermissions, type IMessageView, type Scope,
 } from './contract.js';
 const storedReceipt = z.object({
   requestId: z.string().uuid(),
@@ -78,6 +78,7 @@ export class IMessageStore {
 
 const hashOf = (recipient: string, text: string) =>
   createHash('sha256').update(JSON.stringify([recipient, text])).digest('hex');
+const noPermissions = () => ({read: false, send: false});
 
 export class IMessageConnector {
   readonly supported: boolean;
@@ -97,13 +98,14 @@ export class IMessageConnector {
   cancel() {this.active?.abort();}
   view(): IMessageView {
     const availability = this.bridge.availability;
-    if (!availability.supported) return {supported: false, reason: availability.reason, phase: 'unsupported', revision: null, scope: null};
+    if (!availability.supported) return {supported: false, reason: availability.reason, phase: 'unsupported', revision: null, scope: null, permissions: noPermissions()};
     const connection = this.store.loadConnection();
     return {
       supported: true,
       phase: connection ? 'connected' : 'disconnected',
       revision: connection?.revision ?? null,
       scope: connection?.scope ?? null,
+      permissions: connection?.permissions ?? noPermissions(),
     };
   }
   private current(revision: string) {
@@ -111,59 +113,74 @@ export class IMessageConnector {
     if (!connection || connection.revision !== revision) throw new KTeamError('imessage_changed');
     return connection;
   }
+  private async probe(local: AbortSignal, revision?: string) {
+    const signal = AbortSignal.any([local, AbortSignal.timeout(30000)]);
+    const verify = () => {
+      if (revision) this.current(revision);
+      else if (this.store.loadConnection()) throw new KTeamError('imessage_changed');
+      if (signal.aborted) throw new KTeamError('imessage_unavailable');
+    };
+    verify();
+    let stop!: () => void;
+    const interrupted = new Promise<never>((_, reject) => {
+      stop = () => reject(new KTeamError('imessage_unavailable'));
+      signal.addEventListener('abort', stop, {once: true});
+    });
+    try {
+      const account = await Promise.race([this.bridge.account(signal), interrupted]);
+      verify();
+      if (account !== 'signed-in') throw new KTeamError('imessage_not_signed_in');
+      await Promise.race([this.bridge.conversations(1, signal), interrupted]);
+      verify();
+    } finally {signal.removeEventListener('abort', stop);}
+  }
   async control(raw: unknown, source: 'user' | 'agent') {
     this.requireSupported();
     if (source !== 'user') throw new KTeamError('imessage_denied');
     const parsed = controlSchema.safeParse(raw);
     if (!parsed.success) throw new KTeamError('imessage_invalid');
     const input = parsed.data;
-    if (input.action === 'connect') {
-      if (this.store.loadConnection()) throw new KTeamError('imessage_busy');
+    if (input.action === 'connect' || input.action === 'check') {
+      if (input.action === 'connect' && this.store.loadConnection()) throw new KTeamError('imessage_busy');
       return this.operation(async signal => {
-        const account = await this.bridge.account(signal);
-        signal.throwIfAborted();
-        if (account !== 'signed-in') throw new KTeamError('imessage_not_signed_in');
-        await this.bridge.conversations(1, signal);
-        signal.throwIfAborted();
-        if (this.store.loadConnection()) throw new KTeamError('imessage_changed');
-        this.store.saveConnection({version: 1, revision: randomUUID(), scope: null});
+        await this.probe(signal, input.action === 'check' ? input.revision : undefined);
+        if (input.action === 'connect') {
+          if (signal.aborted || this.store.loadConnection()) throw new KTeamError('imessage_changed');
+          this.store.saveConnection({version: 2, revision: randomUUID(), scope: null, permissions: noPermissions()});
+        } else this.current(input.revision);
         return this.view();
       });
     }
-    if (input.action === 'disconnect') {
-      this.current(input.revision);
-      this.cancel();
-      this.store.saveConnection(undefined);
-      return this.view();
-    }
-    if (input.action === 'scope') {
-      const connection = this.current(input.revision);
-      this.store.saveConnection({...connection, scope: input.scope, revision: randomUUID()});
-      return this.view();
-    }
-    return this.operation(async signal => {
-      this.current(input.revision);
-      if (input.action === 'conversations') return {conversations: await this.bridge.conversations(40, signal)};
-      return {messages: await this.bridge.messages(input.chatId, 50, signal)};
+    const connection = this.current(input.revision);
+    this.cancel();
+    this.store.saveConnection(input.action === 'disconnect' ? undefined : {
+      ...connection, revision: randomUUID(), scope: input.scope,
+      permissions: input.scope ? input.permissions : noPermissions(),
     });
+    return this.view();
   }
-  private scoped(scope: Scope, revision: string) {
+  private scoped(scope: Scope, revision: string, permission: keyof IMessagePermissions) {
     const connection = this.store.loadConnection();
     if (!connection || connection.revision !== revision || connection.scope?.botId !== scope.botId ||
       connection.scope.roomId !== scope.roomId) throw new KTeamError('imessage_disconnected');
+    if (!connection.permissions[permission]) throw new KTeamError('imessage_denied');
     return connection;
   }
   async readForMember(scope: Scope, revision: string, command: IMessageCommand, signal: AbortSignal) {
     this.requireSupported();
-    if (command.action === 'send') throw new KTeamError('imessage_denied');
+    const parsed = commandSchema.safeParse(command);
+    if (!parsed.success) throw new KTeamError('imessage_invalid');
+    const input = parsed.data;
+    if (input.action === 'send') throw new KTeamError('imessage_denied');
     return this.operation(async local => {
       const combined = AbortSignal.any([local, signal]);
-      this.scoped(scope, revision);
+      this.scoped(scope, revision, 'read');
       combined.throwIfAborted();
-      const value = command.action === 'conversations'
+      const value = input.action === 'conversations'
         ? await this.bridge.conversations(40, combined)
-        : await this.bridge.messages(command.chatId, 50, combined);
-      this.scoped(scope, revision);
+        : await this.bridge.messages(input.chatId, 50, combined);
+      this.scoped(scope, revision, 'read');
+      combined.throwIfAborted();
       return value;
     });
   }
@@ -175,10 +192,12 @@ export class IMessageConnector {
     const hash = hashOf(input.recipient, input.text);
     return this.operation(async local => {
       const combined = AbortSignal.any([local, signal]);
-      this.scoped(scope, revision);
+      this.scoped(scope, revision, 'send');
       combined.throwIfAborted();
-      if (!await this.bridge.recipient(input.recipient, combined)) throw new KTeamError('imessage_unknown_recipient');
-      this.scoped(scope, revision);
+      const found = await this.bridge.recipient(input.recipient, combined);
+      this.scoped(scope, revision, 'send');
+      combined.throwIfAborted();
+      if (!found) throw new KTeamError('imessage_unknown_recipient');
       const receipts = this.store.loadReceipts();
       const same = receipts.find(receipt => receipt.requestId === input.requestId);
       if (same && same.hash !== hash) throw new KTeamError('imessage_changed');

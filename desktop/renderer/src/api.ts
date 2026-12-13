@@ -3,7 +3,7 @@ import type {CodexModelView} from '../../../src/service/codex-model-settings';
 import type {TeamRolesState} from '../../../src/service/team-roles';
 import type {GitHubCommand, GitHubReadResult, GitHubView, GitHubWriteReceipt} from '../../../src/service/github/contract';
 import {macPersonalErrors} from '../../../src/service/mac-personal-contract';
-import {imessageErrors, type ChatMessage, type Conversation, type IMessageView} from '../../../src/service/imessage/contract';
+import {imessageErrors, type IMessageView} from '../../../src/service/imessage/contract';
 import type {SpaceSettings} from '../../../src/service/kteam-space';
 import type {MacPersonalView} from './mac-personal-settings';
 import type {DailyPresetSelection} from '../../../src/protocol/assistant-daily-types';
@@ -24,7 +24,7 @@ export interface KTeamAPI {
  openPointAskPermission(input:{permission:PointPermission}):Promise<{ok:true}>;
  onPointAskSettingsChanged?:(listener:()=>void)=>()=>void;
  macPersonalSettings():Promise<MacPersonalView>;controlMacPersonal(input:unknown):Promise<MacPersonalView>;
- imessageSettings():Promise<IMessageView>;controlIMessage(input:unknown):Promise<IMessageView|{conversations:Conversation[]}|{messages:ChatMessage[]}>;
+ imessageSettings():Promise<IMessageView & {icon?:string}>;controlIMessage(input:unknown):Promise<IMessageView>;
  sharedGroupSettings():Promise<any>;changeSharedGroupSettings(input:unknown):Promise<any>;sharedGroupClient(input:unknown):Promise<any>;
  mobileSettings():Promise<any>;changeMobileSettings(input:any):Promise<any>;
  teamWorkspace(roomId:string):Promise<any>;saveTeamWorkspace(input:any):Promise<any>;

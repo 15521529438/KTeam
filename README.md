@@ -27,7 +27,7 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 ### Work with files in Space and review outgoing messages
 
 - Choose a root folder in **Settings → General → KTeam Space**. Built-in bots working there can read and write ordinary files in the root and its subfolders by default, including files shared by other members. Routine file operations with verifiable targets can proceed without repeated prompts. Changing the root leaves existing workspaces in place.
-- Sign in to Messages on your Mac, then go to **Settings → Connectors → App connectors → iMessage**. Open Full Disk Access to let KTeam read conversations, or Automation to let it check your account and send messages. Reopen KTeam if macOS asks, then connect again. Only the member of the direct chat you choose can read recent messages. Review the recipient and full text before approving each send to an existing recipient.
+- Sign in to iMessage in Messages on your Mac. Under **Settings → Connectors → App connectors → Messages**, choose **Connect iMessage**. If prompted, open Full Disk Access or Automation from there. Reopen KTeam if macOS asks, then retry. Choose a member, enable reading or sending separately, and open the direct chat. Review the recipient and full text before approving each send.
 - Mail approval cards on desktop and mobile show recipients, subject and body. Expand long messages to read the full text.
 
 [Full 0.12.0 release notes](release-notes/0.12.0.md)
