@@ -27,6 +27,7 @@ import {join} from 'node:path';
 import {windowsCertificate,windowsEndpointPath,publishWindowsEndpoint,windowsPipe} from './windows-transport.js';
 import {ToolOutput} from './tool-output.js';
 import {originalSequences} from './room-reads.js';
+import {DesktopChanges} from './desktop-changes.js';
 import {ConversationUpdates} from './conversation-updates.js';
 import {MemberWorkspace} from './member-workspace.js';
 import {BotMemory} from './bot-memory.js';
@@ -117,9 +118,11 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
   const certificate=windows?windowsCertificate():undefined;
   const tokens = CLIENTS.map(id => ({ id, token: clientToken(options.root, id) }));
   if (tokens.some(v => v.token.length < 32) || new Set(tokens.map(v => v.token)).size !== tokens.length) throw new KTeamError('client_credentials_invalid');
-  const upstream = new Upstreams(options.upstream);
+  const instanceId = randomUUID();
+  const changes:DesktopChanges=new DesktopChanges(instanceId,()=>teamStore.viewRevision());
+  const upstream = new Upstreams(options.upstream,changes.upstreamWrite);
   const owner = acquireOwner(options.root);
-  const teamStore = new TeamStore(options.root);
+  const teamStore = new TeamStore(options.root,changes.notify);
   const collaboration = new CollaborationService(upstream,teamStore);
   initializeSpace(teamStore);
   const localAgents=new LocalAgents(options.root,teamStore,upstream);
@@ -243,7 +246,6 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
   approvals.setMailAuthority(id=>mailConnectors.sendAuthority(id));
   const mobileFacade=new MobileFacade({coordinator,collaboration,sidebar,upstream,conversations,conversationUpdates,peerExchanges,workRecovery,automation,approvals,composerAttachments,artifactReview,mailConnectors,inboxSource,inboxState,statusBoard,sendHumanMessage,epoch:owner.epoch},teamStore,mobileDevices);
   const mobileGateway=new MobileGateway(mobileDevices,(p,method,input)=>mobileFacade.call(p,method,input));
-  const instanceId = randomUUID();
   const directoryMembers=new Map<string,{revision:number;at:number;ids:string[]}>();
   const sourceChanges=new Set<string>();
   const changeSource=async<T>(botId:string,action:()=>Promise<T>,preserveRoomSettings=false)=>{if(sourceChanges.has(botId))throw new KTeamError('source_change_pending',409);sourceChanges.add(botId);teamStore.setState('source-changing:'+botId,{instanceId});try{await automation.quiesceBot(botId,preserveRoomSettings);return await action();}finally{teamStore.setState('source-changing:'+botId,null);sourceChanges.delete(botId);}};
@@ -368,6 +370,17 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
         if(client.id!=='kteam-main')throw new KTeamError('conversation_view_forbidden',403);
         if(req.method!=='POST')throw new KTeamError('route_not_found',404);
         const input=await body(req,96*1024);
+        if(url.pathname==='/v1/conversation-view/watch'){
+          const controller=new AbortController();
+          const cancel=()=>controller.abort();
+          res.once('close',cancel);
+          try{
+            if(res.destroyed)return;
+            const result=await changes.wait(input,controller.signal);
+            if(!res.destroyed)send(res,200,result);
+            return;
+          }finally{res.off('close',cancel);}
+        }
         if(url.pathname==='/v1/conversation-view/updates')return send(res,200,await conversationUpdates.read(input));
         if(url.pathname==='/v1/conversation-view/history')return send(res,200,await conversationUpdates.history(input));
         if(url.pathname==='/v1/conversation-view/records')return send(res,200,await conversationUpdates.records(input));
@@ -762,7 +775,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
   const host={ epoch: owner.epoch, instanceId, path,
     close() {
       if (!closePromise) closePromise = (async () => {
-        hostClosing=true;
+        hostClosing=true;changes.close();
         await sharedListenerTail;
         await mobileGateway.close();
         await sharedListener?.close();

@@ -151,6 +151,7 @@ import {
   mobileRoomReadCursor,
   type MobileRoomView,
 } from "../src/protocol/mobile-sync";
+import { readMobileRoomWindow, type MobileRoomWindow } from "../src/protocol/mobile-room-window";
 import { latestMobileInbox } from "../src/protocol/mobile-inbox";
 import { mobileApprovalCard } from "../src/protocol/mobile-approval-card";
 import { approvalChangeText,approvalReceiptSummary,applicationApprovalLabel,fileOperationLabel,mixedInspectionWarning,toolApprovalSummary } from "../src/protocol/tool-approval-summary";
@@ -609,6 +610,7 @@ function AppBody() {
     roomRef = useRef<any>(undefined),
     messagesRef = useRef<any[]>([]),
     roomView = useRef<MobileRoomView>({ messages: [] }),
+    roomWindow = useRef<MobileRoomWindow | undefined>(undefined),
     roomLoaded = useRef<Promise<void>>(Promise.resolve()),
     overview = useRef<MobileOverview>({}),
     groupRosters = useRef<GroupPortraits>({}),
@@ -772,6 +774,7 @@ function AppBody() {
           overview.current = {};
           inboxRef.current = undefined;
           roomView.current = { messages: [] };
+          roomWindow.current = undefined;
           messagesRef.current = [];
           lastOverviewRead.current = 0;
           nextSync.current = 0;
@@ -1044,19 +1047,21 @@ function AppBody() {
       const dailyCardIds = recent.filter(message => message.assistantDailyCard).map(message => message.messageId);
       let v;
       try {
-        v = await call("conversations.updates", {
+        const result = await readMobileRoomWindow({
           roomId: r.roomId,
           ...(cursor ? { cursor } : {}),
           messageIds: recent.map(m => m.messageId),
           ...(dailyCardIds.length ? { dailyCardIds } : {}),
-        }, 12000);
+        }, roomWindow.current, input => call("conversations.updates", input, 12000), () => current() && transport.isReady);
+        if (!current()) return;
+        roomWindow.current = result.window;
+        v = result.update;
       } catch (error) {
         if (!current() || !transport.isReady) throw error;
         if (!readTranscript && !await syncTranscript().catch(() => false)) throw error;
         if (current()) setStaleWork(true);
         return;
       }
-      if (!current()) return;
       if (v.reset || !roomHistoryChecked.current && !previous.messages.length) updateEarlier(mobileHistoryBefore(v.messages));
       const observed = v.messages.toSequence ?? 0;
       transcriptThrough.current = v.reset ? observed : Math.max(transcriptThrough.current, observed);
@@ -1179,6 +1184,7 @@ function AppBody() {
     blockedAssetRooms.current.clear();
     filesRequest.current++;
     roomView.current = { messages: [] };
+    roomWindow.current = undefined;
     overview.current = {};
     groupRosters.current = {};
     setGroupPortraits({});
@@ -1232,6 +1238,7 @@ function AppBody() {
       (code) => {
         if (connection.current !== transport) return;
         connectionCycle.current++;
+        roomWindow.current = undefined;
         refreshing.current = undefined;
         overviewRefreshing.current = undefined;
         refreshRoster.current = true;
@@ -1317,6 +1324,7 @@ function AppBody() {
   useEffect(() => {
     const g = ++generation.current;
     roomView.current = { messages: [] };
+    roomWindow.current = undefined;
     lastRoomCached.current = 0;
     nextSync.current = 0;
     roomLoaded.current = Promise.resolve();

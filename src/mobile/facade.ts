@@ -13,6 +13,7 @@ import { BotCapabilities } from "../service/bot-capabilities.js";
 import { mobileApprovalOperationId } from "../protocol/mobile-approval-operation.js";
 import { projectInbox } from "../service/inbox.js";
 import { routineExecutionMode } from "../protocol/routine-execution.js";
+import type { MobileRoomWindow } from "../protocol/mobile-room-window.js";
 import { mobileOverviewSections, type MobileOverview } from "../protocol/mobile-sync.js";
 import { publishedDailyReply, setAssistantDailyAttention } from "../service/assistant-daily-card-receipts.js";
 
@@ -22,6 +23,8 @@ const scopedWorkWrites=new Set(["artifacts.peerReview","artifacts.reviewDecision
 
 export class MobileFacade {
   private inboxSequence = 0;
+  // A gateway authenticates a fresh principal object for each socket, even on the same device.
+  private windows = new WeakMap<MobilePrincipal, MobileRoomWindow>();
   constructor(
     private deps: any,
     private store: TeamStore,
@@ -304,8 +307,28 @@ export class MobileFacade {
         return previewMessageReference(d.upstream,i);
       case "messages.page":
         return d.conversationUpdates.history(i);
-      case "conversations.updates":
-        return d.conversationUpdates.read(i);
+      case "conversations.updates": {
+        let input = i;
+        if (i.windowRef !== undefined) {
+          fields(i, ["roomId", "windowRef"]);
+          const previous = this.windows.get(p);
+          if (!previous || previous.roomId !== i.roomId || previous.windowRef !== i.windowRef)
+            throw new KTeamError("mobile_window_expired", 409);
+          const { roomId, cursor, messageIds, dailyCardIds } = previous;
+          input = { roomId, cursor, messageIds, dailyCardIds };
+        }
+        // Always revalidate membership, cursor and receipts. No response data is cached.
+        const update = await d.conversationUpdates.read(input);
+        const { roomId, messageIds, dailyCardIds } = input;
+        if (!messageIds || messageIds.length > 100 || dailyCardIds?.length > 100) return update;
+        const windowRef = randomUUID();
+        this.windows.set(p, { roomId, cursor: update.cursor, messageIds, dailyCardIds, windowRef });
+        if (i.windowRef === undefined) return { ...update, windowRef };
+        // The caller has the signed cursor bound to this exact reference.
+        const unchanged = !update.reset && update.cursor === input.cursor;
+        return { ...update, windowRef, previousCursor: undefined,
+          cursor: unchanged ? undefined : update.cursor, cursorUnchanged: unchanged || undefined };
+      }
       case "peerExchanges.list":
       case "peerExchanges.messages": {
         const roomId = text(i.roomId, "room_id");
