@@ -170,8 +170,8 @@
 .imessage p,.imessage-footer{margin:0;color:var(--text-secondary);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .imessage>p{font-size:14px;margin:12px 0 0}
 .imessage-heading,.imessage-heading p,.imessage-row,.imessage-footer,.imessage-footer button{display:flex;align-items:center;gap:12px}
-.imessage-heading img,.imessage-heading>span{height:64px;width:64px;margin:-4px;flex:none}
-.imessage-heading>span{display:grid;place-items:center;background:#21b956;color:white;border-radius:14px;width:54px;height:54px;margin:1px}
+.imessage-icon{flex:none;display:grid;place-items:center;width:56px;height:56px;border-radius:14px;color:white;background:linear-gradient(#54ea70,#18bc41);box-shadow:inset 0 1px 1px #ffffff66}
+.imessage-icon svg{transform:scaleX(1.08);filter:drop-shadow(0 1px 1px #0c873650)}
 .imessage-heading h2{font-size:17px;margin:0 0 3px}
 .imessage-heading p{gap:7px;font-size:13px}
 .imessage h3{color:var(--text-secondary);font-weight:500;font-size:12px;margin:23px 14px 6px}
@@ -186,7 +186,7 @@
 .imessage button.imessage-pill:hover,.imessage .imessage-picker select:hover{background:var(--imessage-stroke)}
 .imessage button.imessage-pill[aria-expanded=true] svg{transform:rotate(180deg)}
 .imessage .imessage-picker{position:relative;max-width:67%;min-width:0}
-.imessage .imessage-picker select{appearance:none;max-width:100%;padding-right:32px;text-overflow:ellipsis;cursor:pointer}
+.imessage .imessage-picker select{appearance:none;field-sizing:content;max-width:100%;padding-right:32px;text-overflow:ellipsis;cursor:pointer}
 .imessage-picker svg{position:absolute;top:50%;transform:translateY(-50%);right:11px;pointer-events:none}
 .imessage .imessage-actions,.imessage-confirm{justify-content:flex-start;gap:8px}
 .imessage .imessage-warning{padding:12px 0;color:var(--danger)}

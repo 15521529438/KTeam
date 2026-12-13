@@ -71,6 +71,8 @@ test('iMessage 读取与发送分别授权，只有原成员和会话都匹配�
 
   const initial = render();
   checkSwitches(initial, false, false);
+  assert.match(initial, /class="imessage-icon" aria-hidden="true"><svg/);
+  assert.doesNotMatch(initial, /<img\b/);
   assert.match(initial, /<option[^>]*selected[^>]*>第一位助手<\/option>/);
   assert.match(initial, /开启后，只有第一位助手/);
   assert.doesNotMatch(initial, /去对话|取消授权|role="alert"/);

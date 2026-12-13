@@ -593,7 +593,7 @@ test('settings and the desktop bridge are wired without a second send confirmati
   const settings = readFileSync('desktop/renderer/src/settings.tsx', 'utf8');
   assert.match(settings, /<IMessageSettings onOpenConversation=\{onOpenConversation\}\/>/);
   const main = readFileSync('desktop/main.ts', 'utf8');
-  assert.match(main, /imessageSettings:async\(\)=>\(\{\.\.\.imessage\.view\(\),icon:await messagesIcon\}\),controlIMessage:input=>imessage\.control\(input,'user'\)/);
+  assert.match(main, /imessageSettings:async\(\)=>imessage\.view\(\),controlIMessage:input=>imessage\.control\(input,'user'\)/);
   assert.match(main, /\/v1\/app\/imessage\/bridge/);
   assert.match(readFileSync('src/service/server.ts', 'utf8'), /\/v1\/app\/imessage\/bridge/);
   assert.match(readFileSync('src/service/automation.ts', 'utf8'), /imessageTools/);

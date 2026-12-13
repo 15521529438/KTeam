@@ -24,7 +24,7 @@ export interface KTeamAPI {
  openPointAskPermission(input:{permission:PointPermission}):Promise<{ok:true}>;
  onPointAskSettingsChanged?:(listener:()=>void)=>()=>void;
  macPersonalSettings():Promise<MacPersonalView>;controlMacPersonal(input:unknown):Promise<MacPersonalView>;
- imessageSettings():Promise<IMessageView & {icon?:string}>;controlIMessage(input:unknown):Promise<IMessageView>;
+ imessageSettings():Promise<IMessageView>;controlIMessage(input:unknown):Promise<IMessageView>;
  sharedGroupSettings():Promise<any>;changeSharedGroupSettings(input:unknown):Promise<any>;sharedGroupClient(input:unknown):Promise<any>;
  mobileSettings():Promise<any>;changeMobileSettings(input:any):Promise<any>;
  teamWorkspace(roomId:string):Promise<any>;saveTeamWorkspace(input:any):Promise<any>;

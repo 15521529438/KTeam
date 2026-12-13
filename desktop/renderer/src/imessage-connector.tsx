@@ -32,7 +32,7 @@ export function imessageMembers(rooms: Room[], bots: Bot[]): Member[] {
 }
 
 export function IMessagePanel({view, members, busy, error, onControl, onOpenPane, onOpenConversation}: {
-  view: IMessageView & {icon?: string}; members: Member[]; busy: boolean; error: string;
+  view: IMessageView; members: Member[]; busy: boolean; error: string;
   onControl: (input: Control) => Promise<boolean>; onOpenPane: (pane: Pane) => Promise<boolean>; onOpenConversation: OpenChat;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -80,7 +80,7 @@ export function IMessagePanel({view, members, busy, error, onControl, onOpenPane
   };
   return <section className="settings-block imessage" aria-label="iMessage">
     <div className="imessage-heading">
-      {view.icon ? <img src={view.icon} alt=""/> : <span><MessageCircle size={32} fill="currentColor" aria-hidden="true"/></span>}
+      <span className="imessage-icon" aria-hidden="true"><MessageCircle size={44} strokeWidth={1} fill="currentColor"/></span>
       <div><h2>信息</h2><p role="status"><Laptop size={15} aria-hidden="true"/>{view.supported ? '这台 Mac · ' : ''}{status}</p></div>
     </div>
     <p>读取和发送 iMessage</p>
@@ -147,7 +147,7 @@ export function IMessagePanel({view, members, busy, error, onControl, onOpenPane
 }
 
 export function IMessageSettings({onOpenConversation}: {onOpenConversation: OpenChat}) {
-  const [view, setView] = useState<IMessageView & {icon?: string}>();
+  const [view, setView] = useState<IMessageView>();
   const [members, setMembers] = useState<Member[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -181,7 +181,7 @@ export function IMessageSettings({onOpenConversation}: {onOpenConversation: Open
         try {await load();} catch { /* Preserve the actionable connection error. */ }
         throw reason;
       });
-    setView({...next, icon: view?.icon});
+    setView(next);
     if (input.action !== 'scope' || (error !== 'imessage_permission_required' && error !== 'imessage_automation_required')) setError('');
     if (input.action === 'connect' || input.action === 'check') await load();
   });
