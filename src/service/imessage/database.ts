@@ -1,5 +1,5 @@
 import {DatabaseSync} from 'node:sqlite';
-import {lstatSync, realpathSync} from 'node:fs';
+import {closeSync, constants, lstatSync, openSync, realpathSync} from 'node:fs';
 import {basename, dirname, join} from 'node:path';
 import {KTeamError} from '../../errors.js';
 import {messageTextFromAttributedBody} from './attributed-body.js';
@@ -7,12 +7,17 @@ import {appleDateToIso, type ChatMessage, type Conversation} from './contract.js
 
 const textLimit = 4000;
 
-function openError(error: unknown): KTeamError {
-  const message = error instanceof Error ? error.message : '';
-  const code = (error as NodeJS.ErrnoException).code;
-  if (code === 'ENOENT') return new KTeamError('imessage_not_signed_in');
-  if (code === 'EACCES' || code === 'EPERM' || /authori[sz]ation|operation not permitted|unable to open database/i.test(message))
-    return new KTeamError('imessage_permission_required');
+function openError(error: unknown, database?: string): KTeamError {
+  const {code, errcode} = error as NodeJS.ErrnoException & {errcode?: number};
+  if (code === 'ENOENT') return new KTeamError('imessage_database_missing');
+  if (code === 'EACCES' || code === 'EPERM') return new KTeamError('imessage_permission_required');
+  // SQLITE_CANTOPEN can also mean a missing sidecar or an I/O issue. Check the
+  // file itself without reading messages before directing someone to grant access.
+  if (database && typeof errcode === 'number' && (errcode & 255) === 14) {
+    try {
+      closeSync(openSync(database, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK));
+    } catch (cause) {return openError(cause);}
+  }
   return new KTeamError('imessage_unavailable');
 }
 
@@ -30,9 +35,10 @@ export function openMessagesDatabase(path: string): DatabaseSync {
   if (resolvedFile !== join(resolvedParent, basename(path))) throw new KTeamError('imessage_unavailable');
   try {
     const db = new DatabaseSync(path, {readOnly: true});
-    db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 2000');
+    try {db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 2000');}
+    catch (error) {db.close(); throw error;}
     return db;
-  } catch (error) {throw openError(error);}
+  } catch (error) {throw openError(error, path);}
 }
 
 function textCell(value: unknown): string | null {
@@ -130,7 +136,7 @@ function read<T>(path: string, query: (db: DatabaseSync) => T): T {
   const db = openMessagesDatabase(path);
   try {return query(db);} catch (error) {
     if (error instanceof KTeamError) throw error;
-    throw openError(error);
+    throw openError(error, path);
   } finally {db.close();}
 }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {createHash, randomUUID} from 'node:crypto';
-import {mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync} from 'node:fs';
+import {chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
@@ -12,7 +12,7 @@ import {messageTextFromAttributedBody} from '../src/service/imessage/attributed-
 import {IMessageConnector, IMessageStore} from '../src/service/imessage/connector.js';
 import {appleDateToIso, imessageAvailability, type IMessageBridge, type Scope, type SendOutcome} from '../src/service/imessage/contract.js';
 import {openMessagesDatabase, readChatMessages, readConversations, recipientExists} from '../src/service/imessage/database.js';
-import {createMacosIMessageBridge, type ScriptResult} from '../src/service/imessage/macos.js';
+import {classifyAccount, classifyResolve, classifySend, createMacosIMessageBridge, type ScriptResult} from '../src/service/imessage/macos.js';
 import {IMessageMember} from '../src/service/imessage/member.js';
 import {persistentToolEligible} from '../src/service/tool-permissions.js';
 
@@ -132,8 +132,22 @@ test('a local database read keeps iMessage text, attributed bodies and hides oth
   const linkedDir = join(root, 'via-link');
   symlinkSync(root, linkedDir);
   assert.equal(readConversations(join(linkedDir, 'chat.db'), 40)[0]?.chatId, 'iMessage;-;+15551212');
-  assert.throws(() => openMessagesDatabase(join(root, 'missing.db')), /imessage_not_signed_in/);
+  assert.throws(() => openMessagesDatabase(join(root, 'missing.db')), /imessage_database_missing/);
+  const invalid = join(root, 'invalid.db');
+  writeFileSync(invalid, 'This is not a SQLite database.');
+  assert.throws(() => readConversations(invalid, 1), /imessage_unavailable/);
 });
+
+test('denied file access guides to disk privacy settings and a restored file is readable without a new database',
+  {skip: process.platform === 'win32' || process.getuid?.() === 0}, t => {
+    const path = join(temp(t), 'chat.db');
+    seed(path);
+    chmodSync(path, 0);
+    try {
+      assert.throws(() => readConversations(path, 1), /imessage_permission_required/);
+    } finally {chmodSync(path, 0o600);}
+    assert.equal(readConversations(path, 1).length, 1);
+  });
 
 test('connect requires a signed-in local Messages account and disconnects only the current revision', async t => {
   const windows = bridge(t, {supported: false, reason: 'windows'});
@@ -242,6 +256,32 @@ test('member tools read only the selected private chat and stop after an unknown
   host.close();
 });
 
+test('Messages distinguishes a signed-out account from unavailable scripts and Apple Events permissions', () => {
+  const disabled = {code: 0, stdout: 'false\n', stderr: '', killed: false};
+  assert.equal(classifyAccount(disabled), 'signed-out');
+  assert.deepEqual(classifyResolve(disabled), {status: 'rejected', code: 'imessage_not_signed_in'});
+  assert.deepEqual(classifyResolve({...disabled, code: 1, stdout: '', stderr: 'imessage_signed_out (-2700)'}), {status: 'rejected', code: 'imessage_not_signed_in'});
+  for (const code of ['-1743', '-1744']) {
+    const denied = {code: 1, stdout: '', stderr: `Apple event error (${code})`, killed: false};
+    assert.throws(() => classifyAccount(denied), /imessage_automation_required/);
+    assert.deepEqual(classifyResolve(denied), {status: 'rejected', code: 'imessage_automation_required'});
+    assert.deepEqual(classifySend(denied), {status: 'unknown'});
+    assert.equal(classifyResolve({...disabled, stdout: `buddy${code}`}), 'ready');
+  }
+  for (const failed of [
+    {...disabled, stdout: 'missing value'},
+    {...disabled, code: 1, stderr: 'execution error (-17430)'},
+    {...disabled, code: 1, stderr: 'execution error (-1728)'},
+  ]) assert.throws(() => classifyAccount(failed), /imessage_unavailable/);
+  for (const interrupted of [
+    {...disabled, code: null, stdout: ''},
+    {...disabled, code: 1, killed: true, stderr: '(-1743)'},
+  ]) {
+    assert.throws(() => classifyAccount(interrupted), /imessage_unavailable/);
+    assert.deepEqual(classifyResolve(interrupted), {status: 'rejected', code: 'imessage_unavailable'});
+  }
+});
+
 test('Messages automation receives the recipient and text as arguments and does not send after a denied resolve', async t => {
   const root = temp(t);
   const path = join(root, 'Library', 'Messages');
@@ -259,7 +299,7 @@ test('Messages automation receives the recipient and text as arguments and does 
     platform: 'darwin', home: root, exists,
     run: async (script, args) => {
       calls.push({script, args});
-      if (script.startsWith('tell application "Messages" to get enabled')) return {code: 0, stdout: 'true\n', stderr: '', killed: false};
+      if (!args.length) return {code: 0, stdout: 'true\n', stderr: '', killed: false};
       if (script.includes('return "sent"')) {
         assert.equal(script.includes(secret), false);
         assert.deepEqual(args, [recipient, secret]);

@@ -1,4 +1,5 @@
 import {useEffect, useRef, useState} from 'react';
+import {ArrowUpRight} from 'lucide-react';
 import {
   imessageErrors, type ChatMessage, type Conversation, type IMessageView, type Scope,
 } from '../../../src/service/imessage/contract';
@@ -10,6 +11,51 @@ const unavailable: Record<NonNullable<IMessageView['reason']>, string> = {
   other: imessageErrors.imessage_unsupported,
 };
 
+const privacyPanes = {
+  'full-disk-access': {label: '完全磁盘访问权限', description: '读取本机「信息」中的会话和消息'},
+  automation: {label: '自动化', description: '检查登录状态，并在你批准后通过「信息」发送'},
+};
+type PrivacyPane = keyof typeof privacyPanes;
+
+export function IMessagePermissions({required, busy}: {required?: PrivacyPane; busy: boolean}) {
+  const [opening, setOpening] = useState<PrivacyPane>();
+  const [failed, setFailed] = useState<PrivacyPane>();
+  const pending = useRef(false);
+  const open = async (permission: PrivacyPane) => {
+    if (pending.current || busy) return;
+    pending.current = true;
+    setOpening(permission);
+    setFailed(undefined);
+    try {await api.openComputerPermissionSettings({permission});}
+    catch {setFailed(permission);}
+    finally {pending.current = false; setOpening(undefined);}
+  };
+  const link = (pane: PrivacyPane) => {
+    const label = privacyPanes[pane].label;
+    return <button type="button" className={required ? 'secondary' : 'text-link'}
+      aria-label={'打开' + label} disabled={busy || !!opening} onClick={() => void open(pane)}>
+      {opening === pane ? '打开中…' : required ? '打开' + label : label}<ArrowUpRight size={14} aria-hidden="true"/>
+    </button>;
+  };
+  return <div className="imessage-permissions">
+    {required ? <div className="settings-error" role="alert">
+      {required === 'full-disk-access' ? <>
+        <strong>无法读取本机「信息」</strong>
+        <p>在权限列表中开启 KTeam。若列表中没有 KTeam，点「＋」从「应用程序」添加。按系统提示重新打开 KTeam 后重试。</p>
+      </> : <>
+        <strong>需要允许 KTeam 控制「信息」</strong>
+        <p>在「自动化」中展开 KTeam，开启「信息」后重试。若列表中没有 KTeam，请重新连接并在系统提示中点「允许」。</p>
+      </>}
+      {link(required)}
+    </div> : <div className="imessage-links">
+      {(['full-disk-access', 'automation'] as const).map(pane => <div key={pane}>
+        {link(pane)}<span>{privacyPanes[pane].description}</span>
+      </div>)}
+    </div>}
+    {failed && <p role="alert" className="settings-error">无法打开系统设置。请在「系统设置」中搜索「{privacyPanes[failed].label}」。</p>}
+  </div>;
+}
+
 export function IMessageSettings() {
   const [view, setView] = useState<IMessageView>();
   const [rooms, setRooms] = useState<Room[]>([]);
@@ -17,84 +63,95 @@ export function IMessageSettings() {
   const [messages, setMessages] = useState<ChatMessage[]>();
   const [chatId, setChatId] = useState<string>();
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<'action' | 'refresh'>();
+  const busy = !!operation;
   const working = useRef(false);
-  const failure = (reason: unknown) => {
-    const code = (reason as Error).message;
-    setError(Object.hasOwn(imessageErrors, code) ? imessageErrors[code as keyof typeof imessageErrors] : explain(reason));
+  const required = error === 'imessage_permission_required' ? 'full-disk-access'
+    : error === 'imessage_automation_required' ? 'automation' : undefined;
+  const clearPreview = () => {setMessages(undefined); setChatId(undefined);};
+  const run = async (work: () => Promise<void>, foreground = true) => {
+    if (working.current) return;
+    working.current = true;
+    setOperation(foreground ? 'action' : 'refresh');
+    try {await work();}
+    catch (reason) {
+      if (foreground) {
+        try {setView(await api.imessageSettings());} catch { /* Keep the original error. */ }
+      }
+      setConversations(undefined);
+      clearPreview();
+      const code = reason instanceof Error ? reason.message : '';
+      setError(code || 'imessage_unavailable');
+    } finally {
+      working.current = false;
+      setOperation(undefined);
+    }
   };
   const load = async () => {
     const next = await api.imessageSettings();
     setView(next);
-    if (!next.supported) return next;
+    if (!next.supported || next.phase !== 'connected' || !next.revision) {
+      setConversations(undefined);
+      clearPreview();
+      // No permission was checked. Keep the guidance until the user retries.
+      return;
+    }
     const result = await api.teams();
     setRooms(result.rooms.filter(room => (room.kind === 'direct' || room.kind === 'assistant') && room.botId));
-    if (next.phase === 'connected' && next.revision) {
-      const listed = await api.controlIMessage({action: 'conversations', revision: next.revision});
-      if ('conversations' in listed) setConversations(listed.conversations);
-    } else setConversations(undefined);
-    return next;
-  };
-  useEffect(() => {
-    let alive = true;
-    const refresh = () => {
-      if (working.current) return;
-      void load().catch(reason => {if (alive && !working.current) failure(reason);});
-    };
-    refresh();
-    window.addEventListener('focus', refresh);
-    return () => {alive = false; window.removeEventListener('focus', refresh);};
-  }, []);
-  const change = async (input: {action: 'connect'} | {action: 'disconnect'} | {action: 'scope'; scope: Scope | null}) => {
-    if (working.current || !view?.supported || (input.action !== 'connect' && !view.revision)) return;
-    working.current = true;
-    setBusy(true);
-    setError('');
-    try {
-      const next = await api.controlIMessage(input.action === 'connect' ? input : {...input, revision: view.revision});
-      if ('phase' in next) setView(next);
-      setMessages(undefined);
-      setChatId(undefined);
-      working.current = false;
-      await load();
-    } catch (reason) {
-      try {setView(await api.imessageSettings());} catch {}
-      failure(reason);
-    } finally {
-      working.current = false;
-      setBusy(false);
+    const listed = await api.controlIMessage({action: 'conversations', revision: next.revision});
+    if ('conversations' in listed) {
+      setConversations(listed.conversations);
+      setError('');
     }
   };
-  const openChat = async (id: string) => {
-    if (!view?.revision || working.current) return;
-    working.current = true;
-    setBusy(true);
-    setError('');
-    try {
+  useEffect(() => {
+    // Returning from System Settings may refresh an existing connection, never
+    // initiate a new one, grant a member access or replay a send.
+    const refresh = () => {void run(load, false);};
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, []);
+  const change = (input: {action: 'connect'} | {action: 'disconnect'} | {action: 'scope'; scope: Scope | null}) => {
+    if (!view?.supported || (input.action !== 'connect' && !view.revision)) return;
+    return run(async () => {
+      const next = await api.controlIMessage(input.action === 'connect' ? input : {...input, revision: view.revision});
+      if ('phase' in next) setView(next);
+      clearPreview();
+      setError('');
+      await load();
+    });
+  };
+  const openChat = (id: string) => {
+    if (!view?.revision) return;
+    return run(async () => {
       const result = await api.controlIMessage({action: 'messages', revision: view.revision, chatId: id});
-      if ('messages' in result) {setChatId(id); setMessages(result.messages);}
-    } catch (reason) {failure(reason);}
-    finally {working.current = false; setBusy(false);}
+      if ('messages' in result) {setChatId(id); setMessages(result.messages); setError('');}
+    });
   };
   const selected = conversations?.find(conversation => conversation.chatId === chatId);
   return <section className="settings-block">
     <h2>iMessage</h2>
-    <p className="settings-description">连接这台 Mac 上已登录的「信息」。连接后，选定的私聊成员可以读取最近的 iMessage 会话和消息。发送时，审批卡正面会显示收件人和完整正文，每次都要单独批准。</p>
-    <p className="settings-description">真机第一次使用要在系统设置 → 隐私与安全性中允许两项权限：完全磁盘访问权限用于读取会话，自动化用于让 KTeam 控制「信息」。自动化测试不会弹出这两次系统确认。</p>
-    {error && <p className="settings-error" role="alert">{error}</p>}
+    <p className="settings-description">连接后，你指定的私聊成员可以读取最近的 iMessage 会话和消息。每次发送前，你都需要确认收件人和完整正文。</p>
+    {error && !required && <p className="settings-error" role="alert">{explain(error)}</p>}
     {view?.supported === false && <p role="status">{unavailable[view.reason ?? 'other']}</p>}
     {!view && !error && <p role="status">正在查看 iMessage 连接状态…</p>}
     {view?.supported && <>
-      <div className="settings-row">
-        <div><strong>{view.phase === 'connected' ? '已连接' : '未连接'}</strong>
+      <IMessagePermissions key={required ?? 'links'} required={required} busy={busy}/>
+      <div className="settings-row imessage-connection">
+        <div><strong>{view.phase !== 'connected' ? '未连接' : required ? '需要授权' : '已连接'}</strong>
           <p className="settings-description">{view.phase === 'connected'
-            ? '本机「信息」已登录。选择一个私聊后，该成员可以读取最近会话。'
-            : '连接前请确认「信息」已登录 iMessage。'}</p>
+            ? error ? '暂时无法读取最近会话。' : '选择一个私聊后，该成员可以读取最近会话。'
+            : required ? '设置完成后，点击「重新连接」。' : '请先在这台 Mac 的「信息」中登录 iMessage。'}</p>
         </div>
-        <button className="secondary" disabled={busy} onClick={() => void change(view.phase === 'connected'
-          ? {action: 'disconnect'} : {action: 'connect'})}>{view.phase === 'connected' ? '断开连接' : '连接 iMessage'}</button>
+        <div className="imessage-buttons">
+          {view.phase === 'connected' && error &&
+            <button type="button" className="secondary" disabled={busy} onClick={() => void run(load)}>重新读取</button>}
+          <button type="button" className="secondary" disabled={busy} onClick={() => void change(view.phase === 'connected'
+            ? {action: 'disconnect'} : {action: 'connect'})}>{view.phase === 'connected' ? '断开连接' : required ? '重新连接' : '连接 iMessage'}</button>
+        </div>
       </div>
-      {view.phase === 'connected' && <>
+      {view.phase === 'connected' && conversations && <>
         <label>允许读取的会话
           <select aria-label="允许读取 iMessage 的会话" disabled={busy || !view.revision} value={view.scope?.roomId ?? ''} onChange={event => {
             const room = rooms.find(room => room.roomId === event.target.value);
@@ -107,8 +164,8 @@ export function IMessageSettings() {
           </select>
         </label>
         <h3>最近会话</h3>
-        {!conversations?.length && <p className="settings-description">还没有可读取的 iMessage 会话。</p>}
-        {conversations?.map(conversation => <button type="button" key={conversation.chatId} className="settings-member" disabled={busy}
+        {conversations.length === 0 && <p className="settings-description">还没有可读取的 iMessage 会话。</p>}
+        {conversations.map(conversation => <button type="button" key={conversation.chatId} className="settings-member" disabled={busy}
           aria-pressed={conversation.chatId === chatId} onClick={() => void openChat(conversation.chatId)}>
           <span><strong>{conversation.title}</strong><small>{conversation.handles.join('、') || 'iMessage'}</small></span>
         </button>)}
@@ -121,7 +178,7 @@ export function IMessageSettings() {
           </div>)}
         </article>}
       </>}
-      {busy && <p role="status">正在处理 iMessage…</p>}
+      {operation === 'action' && <p role="status">正在处理 iMessage…</p>}
     </>}
   </section>;
 }

@@ -165,3 +165,14 @@
 .call-captions strong{display:block;font-size:12px;color:var(--text-secondary)}
 .voice-call .call-actions{margin-top:12px}
 .voice-call .call-actions .hangup{background:var(--danger,#b23b32);color:#fff}
+
+.imessage-permissions button{display:inline-flex;align-items:center;gap:4px}
+.imessage-permissions .settings-error p{margin:5px 0 0;max-width:65ch}
+.imessage-links{display:grid;gap:10px;font-size:12px;color:var(--text-secondary)}
+.imessage-links>div,.imessage-connection{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px}
+.imessage-links .text-link{min-width:122px;font-size:12px}
+.imessage-connection>div:first-child{flex:1 1 200px}
+.imessage-buttons{display:flex;flex-wrap:wrap;gap:8px}
+:root[data-app-theme=dark] .imessage-links .text-link{color:#81dfc5}
+.imessage-connection .settings-description{margin:5px 0 0}
+.imessage-connection{row-gap:12px}

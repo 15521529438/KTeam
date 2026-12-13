@@ -7,8 +7,9 @@ export const isIMessageTool = (name: unknown) =>
 export const imessageErrors = {
   imessage_unsupported: '此连接器只在可使用本机「信息」的 Mac 上可用。Windows 以及无法使用本机「信息」的 Mac 不能连接。',
   imessage_not_signed_in: '请先在 Mac 的「信息」中登录 iMessage，然后再连接。',
-  imessage_permission_required: '系统尚未允许 KTeam 读取本机「信息」。请在系统设置 → 隐私与安全性 → 完全磁盘访问权限中允许 KTeam，然后重新连接。',
-  imessage_automation_required: '系统尚未允许 KTeam 控制「信息」。请在系统设置 → 隐私与安全性 → 自动化中允许 KTeam 控制「信息」，再重新发起这一次发送。KTeam 不会自动重发。',
+  imessage_database_missing: '找不到这台 Mac 的「信息」记录。请打开「信息」，确认 iMessage 已登录，等待同步后重试。',
+  imessage_permission_required: '无法读取本机「信息」。请在「完全磁盘访问权限」中开启 KTeam，按系统提示重新打开应用后重试。',
+  imessage_automation_required: '请在「自动化」中允许 KTeam 控制「信息」后重试。KTeam 不会自动重发消息。',
   imessage_disconnected: 'iMessage 尚未连接，或当前私聊的授权已失效。',
   imessage_busy: '已有一项 iMessage 操作正在处理。',
   imessage_changed: '连接或会话已变化，请重新读取后再提交。',

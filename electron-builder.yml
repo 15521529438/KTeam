@@ -69,6 +69,7 @@ mac:
   entitlements: desktop/assets/entitlements.mac.plist
   entitlementsInherit: desktop/assets/entitlements.mac.inherit.plist
   extendInfo:
+    NSAppleEventsUsageDescription: KTeam 通过「信息」检查 iMessage 账户状态，并仅在你逐条批准后向指定收件人发送消息。
     NSCalendarsUsageDescription: KTeam 按你的授权读取日历，创建或修改事件前逐次请求批准。
     NSCalendarsFullAccessUsageDescription: KTeam 按你的授权读取日历，创建或修改事件前逐次请求批准。
     NSRemindersUsageDescription: KTeam 按你的授权读取提醒事项，创建或修改前逐次请求批准。
