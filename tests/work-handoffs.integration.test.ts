@@ -58,6 +58,49 @@ test('a failed child returns a read-only outcome to the parent instead of being 
  }finally{await automation?.close();await f.end();}
 });
 
+test('a read-only handoff identifies only a confirmed tool request in the final summary',async()=>{
+ const f=await setup();let automation:TeamAutomation|undefined,childCalls=0,resumes=0;
+ try{
+  const [,source,review]=f.bots;
+  const reason='model_response_protocol_invalid';
+  automation=new TeamAutomation(f.upstream,f.store,1,async input=>{
+   await input.onRequest?.();
+   const prompt=JSON.parse(input.prompt);
+   if(prompt.sourceConversation){
+    childCalls++;
+    const summary=input.system.includes('你是 KTeam 的长期成员 '+source!.name+'。');
+    throw new KTeamError(reason,502,summary?{causeCode:'final_answer_tool_markup',command:'PRIVATE_ARGUMENT'}:undefined);
+   }
+   if(prompt.handoff){
+    resumes++;
+    assert.equal(prompt.handoff.readonly,true);
+    assert.equal(input.tools?.length,0);
+    const results=prompt.handoff.results;
+    assert.equal(results.length,2);
+    const summary=results.find((result:any)=>result.botId===source!.id);
+    assert.match(summary.explanation,/总结.*工具请求文本.*未执行/);
+    assert.deepEqual(summary,{botId:source!.id,state:'blocked',reason,explanation:summary.explanation});
+    assert.deepEqual(results.find((result:any)=>result.botId===review!.id),{botId:review!.id,state:'blocked',reason});
+    assert.doesNotMatch(input.prompt,/PRIVATE_ARGUMENT/);
+    return {text:'成员均未交付，先核对原工作记录。',model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};
+   }
+   await input.tools!.find(tool=>tool.definition.name==='delegate_work')!.execute({
+    requests:f.bots.slice(1).map(bot=>({botId:bot.id,message:'核对各自的资料。'})),doneWhen:'返回核对结果。',
+   },{});
+   await input.onRequest?.();throw Error('yield');
+  },f.coordinator);
+  await automation.tick();
+  await until(()=>f.store.jobs().filter(job=>job.trigger==='peer'&&job.state==='blocked').length===2);
+  await automation.tick();
+  const parent=f.store.job('handoff-root');
+  assert.equal(parent.state,'delivered',JSON.stringify(parent));
+  assert.equal(parent.needsReview,true);
+  await automation.tick();
+  assert.equal(childCalls,2);
+  assert.equal(resumes,1);
+ }finally{await automation?.close();await f.end();}
+});
+
 test('a known native installation change before dispatch keeps the healthy private peer and returns a partial result',async()=>{
  const f=await setup(),hold=gate();let automation:TeamAutomation|undefined;
  try{

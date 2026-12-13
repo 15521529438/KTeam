@@ -76,6 +76,11 @@ export interface AgentRuntimeOptions {
   maxIterations?: number;
   /** Reserve the last model iteration for a response using completed work. */
   finalAnswerInstruction?: string;
+  /** Validate a tool-free closing answer before publishing or checkpointing it. */
+  finalAnswerRecovery?: {
+    instruction: string;
+    errorForText: (text: string) => Error | undefined;
+  };
   contextLimit?: number;
   compactThreshold?: number;
   compactPlaceholder?: string;
@@ -112,6 +117,7 @@ export class AgentRuntime {
   private systemPrompt: string;
   private readonly maxIterations?: number;
   private readonly finalAnswerInstruction?: string;
+  private readonly finalAnswerRecovery?: AgentRuntimeOptions['finalAnswerRecovery'];
   private readonly contextLimitOverride?: number;
   private readonly compactThresholdOverride?: number;
   private contextLimit: number;
@@ -150,6 +156,7 @@ export class AgentRuntime {
     this.promptSnapshot = options.promptSnapshot;
     this.maxIterations = options.maxIterations;
     this.finalAnswerInstruction = options.finalAnswerInstruction;
+    this.finalAnswerRecovery = options.finalAnswerRecovery;
     this.contextLimitOverride = options.contextLimit;
     this.compactThresholdOverride = options.compactThreshold;
     this.contextLimit = 200_000;
@@ -414,108 +421,130 @@ export class AgentRuntime {
         const streamProviderConversation = this.providerSurfaceKind === 'cli-subagent'
           ? streamCliSubagentProviderConversation
           : streamCliChatTaskProviderConversation;
-        let recoveryAttempt = 0;
-        let receivedDone = false;
         await this.checkpoint?.();
-        onEvent({ type: 'model_request_started', runId: run.runId });
-        for await (const chunk of recoverModelStream({
-          physicalRun,
-          signal: mergedSignal,
-          onRetry: (notice) => {
-            const partial = currentAssistantBlocks.filter((block): block is Extract<MessageBlock, { type: 'text' }> => block.type === 'text').map(block => block.text).join('').slice(-12000);
-            currentAssistantBlocks = [];
-            if (finalAnswer) onEvent({ type: 'final_answer_started', runId: run.runId });
-            if (partial) this.session.appendUserText('The previous model response was interrupted by a connection failure. This is synthesized partial visible output, not a completed answer or executed tool call. Continue from the completed tool results; do not repeat completed operations.\n' + JSON.stringify({ partialOutput: partial }));
-            recoveryAttempt = notice.attempt;
-            this.reportActivity({ phase: 'model' });
-            onEvent({ type: 'model_recovery', runId: run.runId, ...notice });
-          },
-          open: (requestSignal) => {
-            const runtime = this;
-            return (async function* () {
-              const logicalInvocationId = `${run.runId}:${iteration}:recovery-${recoveryAttempt}`;
-              toolProviderInvocationId = logicalInvocationId;
-              const tools = finalAnswer ? [] : runtime.registry.getModelToolDefinitions();
-              const systemPrompt = finalAnswer ? `${runtime.systemPrompt}\n\n${finalAnswer}` : runtime.systemPrompt;
-              const view=prepareCompoundRootIntentStageView(runtime.session,logicalInvocationId);
-              try {
-              // The owned SessionStore stays canonical. Each durable K3 request uses a
-              // fresh public view, never a recursively synthesized history or raw private replay.
-              const messages=k3PublicResume&&view.messages.some(message=>message.role==='assistant')?k3PublicMessages():view.messages;
-              const invocationOptions = runtime.buildInvocationOptions(requestSignal, invocationContext, messages, tools, finalAnswer);
-              const options = finalAnswer ? { ...invocationOptions, requireCompleteResponse: true } : invocationOptions;
-              const prepared = runtime.observationOwner?.prepareRequest
-                ? await runtime.observationOwner.prepareRequest({ logicalInvocationId, messages, tools,
-                    systemPrompt: runtime.systemPrompt, options,
-                    requestPreview: runtime.adapter.getObservationRequestPreview?.bind(runtime.adapter) })
-                : undefined;
-              requestSignal.throwIfAborted();view.assertCurrent();
-              yield* streamProviderConversation({ adapter: runtime.adapter as CapabilityAwareAdapter,
-                messages: prepared?.messages ?? messages, tools, systemPrompt,
-                options: prepared?.providerDisclosure ? { ...options, providerDisclosure: prepared.providerDisclosure } : options,
-                invocationId: logicalInvocationId });
-              } finally {view.dispose();}
-            })();
-          },
-        })) {
-          this.reportActivity({ phase: chunk.type === 'thinking' ? 'thinking' : 'model' });
-          if (chunk.type === 'usage') {
-            const usage = this.session.updateUsage(chunk.usage);
-            onEvent({ type: 'usage_updated', runId: run.runId, usage,providerUsage:chunk.usage,providerInvocationId:toolProviderInvocationId });
-            continue;
-          }
+        let receivedDone = false;
+        let correcting = false;
+        for (;;) {
+          // Keep a closing draft out of the session, including the interrupted-output path.
+          const blocks: MessageBlock[] = finalAnswer ? [] : currentAssistantBlocks;
+          let recoveryAttempt = 0;
+          receivedDone = false;
+          onEvent({ type: 'model_request_started', runId: run.runId });
+          for await (const chunk of recoverModelStream({
+            physicalRun,
+            signal: mergedSignal,
+            onRetry: (notice) => {
+              const partial = blocks.filter((block): block is Extract<MessageBlock, { type: 'text' }> => block.type === 'text').map(block => block.text).join('').slice(-12000);
+              blocks.length = 0;
+              if (finalAnswer) onEvent({ type: 'final_answer_started', runId: run.runId });
+              else if (partial) this.session.appendUserText('The previous model response was interrupted by a connection failure. This is synthesized partial visible output, not a completed answer or executed tool call. Continue from the completed tool results; do not repeat completed operations.\n' + JSON.stringify({ partialOutput: partial }));
+              recoveryAttempt = notice.attempt;
+              this.reportActivity({ phase: 'model' });
+              onEvent({ type: 'model_recovery', runId: run.runId, ...notice });
+            },
+            open: (requestSignal) => {
+              const runtime = this;
+              return (async function* () {
+                const logicalInvocationId = `${run.runId}:${iteration}:recovery-${recoveryAttempt}${correcting ? ':format' : ''}`;
+                toolProviderInvocationId = logicalInvocationId;
+                const tools = finalAnswer ? [] : runtime.registry.getModelToolDefinitions();
+                const systemPrompt = finalAnswer ? `${runtime.systemPrompt}\n\n${finalAnswer}` : runtime.systemPrompt;
+                const view=prepareCompoundRootIntentStageView(runtime.session,logicalInvocationId);
+                try {
+                // The owned SessionStore stays canonical. Each durable K3 request uses a
+                // fresh public view, never a recursively synthesized history or raw private replay.
+                const messages=k3PublicResume&&view.messages.some(message=>message.role==='assistant')?k3PublicMessages():view.messages;
+                const invocationOptions = runtime.buildInvocationOptions(requestSignal, invocationContext, messages, tools, finalAnswer);
+                const options = finalAnswer ? { ...invocationOptions, requireCompleteResponse: true } : invocationOptions;
+                const prepared = runtime.observationOwner?.prepareRequest
+                  ? await runtime.observationOwner.prepareRequest({ logicalInvocationId, messages, tools,
+                      systemPrompt: runtime.systemPrompt, options,
+                      requestPreview: runtime.adapter.getObservationRequestPreview?.bind(runtime.adapter) })
+                  : undefined;
+                requestSignal.throwIfAborted();view.assertCurrent();
+                yield* streamProviderConversation({ adapter: runtime.adapter as CapabilityAwareAdapter,
+                  messages: prepared?.messages ?? messages, tools, systemPrompt,
+                  options: prepared?.providerDisclosure ? { ...options, providerDisclosure: prepared.providerDisclosure } : options,
+                  invocationId: logicalInvocationId });
+                } finally {view.dispose();}
+              })();
+            },
+          })) {
+            this.reportActivity({ phase: chunk.type === 'thinking' ? 'thinking' : 'model' });
+            if (chunk.type === 'usage') {
+              const usage = this.session.updateUsage(chunk.usage);
+              onEvent({ type: 'usage_updated', runId: run.runId, usage,providerUsage:chunk.usage,providerInvocationId:toolProviderInvocationId });
+              continue;
+            }
 
+            mergedSignal.throwIfAborted();
+            if (chunk.type === 'text') {
+              // Merge consecutive text blocks to avoid fragmented storage
+              const lastBlock = blocks[blocks.length - 1];
+              if (lastBlock?.type === 'text') {
+                lastBlock.text += chunk.delta;
+              } else {
+                blocks.push({ type: 'text', text: chunk.delta });
+              }
+              if (!finalAnswer) onEvent({ type: 'assistant_text', runId: run.runId, delta: chunk.delta });
+              continue;
+            }
+
+            if (chunk.type === 'thinking') {
+              const lastBlock = blocks[blocks.length - 1];
+              const reasoningSource = chunk.reasoningProvenance?.source ?? chunk.signature;
+              if (
+                lastBlock?.type === 'thinking'
+                && lastBlock.reasoningSource === reasoningSource
+                && JSON.stringify(lastBlock.reasoningProvenance)
+                  === JSON.stringify(chunk.reasoningProvenance)
+              ) {
+                lastBlock.thinking += chunk.delta;
+              } else {
+                blocks.push({
+                  type: 'thinking',
+                  thinking: chunk.delta,
+                  ...(reasoningSource ? { reasoningSource } : {}),
+                  ...(chunk.reasoningProvenance
+                    ? { reasoningProvenance: chunk.reasoningProvenance }
+                    : {}),
+                });
+              }
+              continue;
+            }
+
+            if (chunk.type === 'tool_use') {
+              if (finalAnswer) {
+                emitIterationLimit(iteration + 1, iteration + 1);
+                return;
+              }
+              blocks.push(chunk);
+              continue;
+            }
+
+            if (chunk.type === 'done') {
+              receivedDone = true;
+              break;
+            }
+          }
           mergedSignal.throwIfAborted();
-          if (chunk.type === 'text') {
-            // Merge consecutive text blocks to avoid fragmented storage
-            const lastBlock = currentAssistantBlocks[currentAssistantBlocks.length - 1];
-            if (lastBlock?.type === 'text') {
-              lastBlock.text += chunk.delta;
-            } else {
-              currentAssistantBlocks.push({ type: 'text', text: chunk.delta });
-            }
-            onEvent({ type: 'assistant_text', runId: run.runId, delta: chunk.delta });
+          if (!finalAnswer || !receivedDone) break;
+          const answer = blocks.filter(block => block.type === 'text').map(block => block.text).join('');
+          const recovery = this.finalAnswerRecovery;
+          const error = recovery?.errorForText(answer);
+          if (recovery && error) {
+            if (correcting) throw error;
+            // Re-read only the model at the same tool-free boundary. No new input,
+            // compaction, tool batch or previous draft enters the correction request.
+            correcting = true;
+            finalAnswer += '\n' + recovery.instruction;
+            onEvent({ type: 'final_answer_started', runId: run.runId });
             continue;
           }
-
-          if (chunk.type === 'thinking') {
-            const lastBlock = currentAssistantBlocks[currentAssistantBlocks.length - 1];
-            const reasoningSource = chunk.reasoningProvenance?.source ?? chunk.signature;
-            if (
-              lastBlock?.type === 'thinking'
-              && lastBlock.reasoningSource === reasoningSource
-              && JSON.stringify(lastBlock.reasoningProvenance)
-                === JSON.stringify(chunk.reasoningProvenance)
-            ) {
-              lastBlock.thinking += chunk.delta;
-            } else {
-              currentAssistantBlocks.push({
-                type: 'thinking',
-                thinking: chunk.delta,
-                ...(reasoningSource ? { reasoningSource } : {}),
-                ...(chunk.reasoningProvenance
-                  ? { reasoningProvenance: chunk.reasoningProvenance }
-                  : {}),
-              });
-            }
-            continue;
-          }
-
-          if (chunk.type === 'tool_use') {
-            if (finalAnswer) {
-              emitIterationLimit(iteration + 1, iteration + 1);
-              return;
-            }
-            currentAssistantBlocks.push(chunk);
-            continue;
-          }
-
-          if (chunk.type === 'done') {
-            receivedDone = true;
-            break;
-          }
+          currentAssistantBlocks = blocks;
+          if (answer.trim()) onEvent({ type: 'assistant_text', runId: run.runId, delta: answer });
+          break;
         }
-        mergedSignal.throwIfAborted();
 
         const hasVisibleOutput = finalAnswer
           ? receivedDone && currentAssistantBlocks.some((block) => block.type === 'text' && block.text.trim())

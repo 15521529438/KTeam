@@ -1,10 +1,13 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
-import {rmSync,writeFileSync} from 'node:fs';
+import {mkdirSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {privateTempDir} from './helpers/private-temp.js';
+import {createHarness} from '../src/runtime/harness.js';
+import {harnessLocation} from '../src/runtime/harness-storage.js';
+import {KTeamError} from '../src/errors.js';
 import {nativeTurn,sharedRuntime} from '../src/runtime/native.js';
 
 const finalAnswer = '已有查证结果，剩余部分待核实。';
@@ -65,8 +68,7 @@ for(const scenario of ['answer','tool','empty','truncated','denied','early-answe
    else await assert.rejects(turn,/iteration_budget_exhausted/);
 
    assert.equal(executions,scenario==='early-answer'?0:1);
-   if(scenario==='denied')assert(admissions>=2);
-   else assert.equal(admissions,scenario==='early-answer'?1:2);
+   assert.equal(admissions,scenario==='early-answer'?1:2);
    assert.equal(requests.length,['early-answer','denied'].includes(scenario)?1:2);
    assert(requests[0].tools.some((entry:any)=>entry.function?.name==='read_fixture'));
    if(requests[1]){
@@ -80,6 +82,94 @@ for(const scenario of ['answer','tool','empty','truncated','denied','early-answe
    await new Promise<void>(closed=>provider.close(()=>closed()));
    if(previousConfig===undefined)delete process.env.KTEAM_MODEL_CONFIG_DIR;
    else process.env.KTEAM_MODEL_CONFIG_DIR=previousConfig;
+   rmSync(root,{recursive:true,force:true});
+  }
+ });
+}
+
+for(const scenario of ['recovered','repeated','budget-denied','cancelled','structured-call'] as const){
+ test('tool-free closing answer rejects streamed tool markup before persistence: '+scenario,async()=>{
+  const root=privateTempDir(join(tmpdir(),'kteam-closing-')),workspace=join(root,'workspace');
+  const previous={KTEAM_MODEL_CONFIG_DIR:process.env.KTEAM_MODEL_CONFIG_DIR,KTEAM_DISABLE_GLOBAL_PLUGINS:process.env.KTEAM_DISABLE_GLOBAL_PLUGINS};
+  process.env.KTEAM_MODEL_CONFIG_DIR=root;
+  process.env.KTEAM_DISABLE_GLOBAL_PLUGINS='1';
+  mkdirSync(workspace);
+  writeFileSync(join(workspace,'proof.txt'),'RECEIPT_ONCE');
+  const scope={root:join(root,'host'),roomId:'room',botId:'member',profileRevision:1,bindingRevision:1,fingerprint:'fixture'};
+  const requests:any[]=[],events:any[]=[],witnesses:any[]=[],previews:string[]=[];
+  const stop=new AbortController();
+  const signal=AbortSignal.any([stop.signal,AbortSignal.timeout(20000)]);
+  const provider=createServer(async(req,res)=>{
+   let raw='';
+   for await(const chunk of req)raw+=chunk;
+   requests.push(JSON.parse(raw));
+   const first=requests.length===1,repair=requests.length===3;
+   const tool=first||repair&&scenario==='structured-call';
+   res.writeHead(200,{'content-type':'text/event-stream'});
+   const send=(delta:unknown,finish_reason:string|null=null)=>res.write('data: '+JSON.stringify({
+    id:'response-'+requests.length,choices:[{index:0,delta,finish_reason}],
+    ...(finish_reason?{usage:{prompt_tokens:10,completion_tokens:2}}:{}),
+   })+'\n\n');
+   if(tool)send({role:'assistant',tool_calls:[{index:0,id:'read-'+requests.length,type:'function',
+    function:{name:'read',arguments:JSON.stringify({file_path:join(workspace,'proof.txt')})}}]});
+   else if(repair&&scenario==='recovered')send({role:'assistant',content:finalAnswer});
+   else{
+    send({role:'assistant',content:'DISCARDED_DRAFT<｜｜DS'});
+    send({content:'ML｜｜ calls>\n<｜｜DSML｜｜ invoke name="bash">PRIVATE_ARGUMENT</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'});
+    if(repair&&scenario==='cancelled'){
+     setTimeout(()=>stop.abort(Error('fixture_cancelled')),40);
+     return;
+    }
+   }
+   send({},tool?'tool_calls':'stop');
+   res.end('data: [DONE]\n\n');
+  });
+  await new Promise<void>(ready=>provider.listen(0,'127.0.0.1',ready));
+  try{
+   const address=provider.address();
+   assert(address&&typeof address!=='string');
+   const core=await sharedRuntime(),config=await core.loadConfig();
+   config.providers.openai={protocol:'openai_legacy',apiKey:'fixture',baseUrl:'http://127.0.0.1:'+address.port+'/v1'};
+   config.models.fixture={provider:'openai',model:'fixture'};
+   config.defaultModelId='fixture';
+   writeFileSync(join(root,'config.json'),JSON.stringify(config));
+   const harness=await createHarness({scope,workspace,signal,assertCurrent:async()=>{},onTool:event=>events.push(event)});
+   let admissions=0;
+   const turn=nativeTurn({modelId:'fixture',prepareRuntime:harness.prepare,system:'根据工具回执回答。',prompt:'读一次并交付查证结果。',
+    signal,maxIterations:2,finalAnswerOnLimit:true,onText:text=>previews.push(text),
+    onRequestWitness:witness=>{witnesses.push(witness);},onRequest:()=>{
+     if(++admissions>2&&scenario==='budget-denied')throw new KTeamError('team_budget_exhausted',409);
+    }});
+   if(scenario==='recovered'){
+    const result=await turn;
+    assert.equal(result.text,finalAnswer);
+    assert.deepEqual(result.usage,{inputTokens:30,outputTokens:6});
+   }else if(scenario==='repeated'){
+    await assert.rejects(turn,(error:any)=>error.code==='model_response_protocol_invalid'&&error.details?.causeCode==='final_answer_tool_markup');
+   }else if(scenario==='budget-denied')await assert.rejects(turn,(error:any)=>error.code==='team_budget_exhausted');
+   else if(scenario==='cancelled')await assert.rejects(turn,/fixture_cancelled/);
+   else await assert.rejects(turn,/iteration_budget_exhausted/);
+   const sent=scenario==='budget-denied'?2:3;
+   assert.equal(admissions,3);
+   assert.equal(requests.length,sent);
+   assert.equal(new Set(witnesses.filter(w=>w.phase==='responded').map(w=>w.attemptId)).size,sent);
+   assert.equal(events.filter(e=>e.type==='tool_started').length,1);
+   assert.equal(events.filter(e=>e.type==='run_completed').length,Number(scenario==='recovered'||scenario==='structured-call'));
+   for(const request of requests.slice(1)){
+    assert.equal(request.tools?.length??0,0);
+    assert.equal(request.messages.filter((m:any)=>m.role==='tool'&&m.content.includes('RECEIPT_ONCE')).length,1);
+   }
+   if(requests[2])assert.match(JSON.stringify(requests[2].messages),/上一份总结含有未执行的工具请求/);
+   const {directory,identity}=harnessLocation(scope,workspace);
+   const snapshot=await new core.FileSessionStore(join(directory,'sessions')).load('kteam_'+identity);
+   const history=JSON.stringify(snapshot.messages);
+   assert.equal(history.split('RECEIPT_ONCE').length-1,1);
+   assert.equal(history.includes(finalAnswer),scenario==='recovered');
+   assert.doesNotMatch(JSON.stringify({previews,requests,history}),/DISCARDED_DRAFT|PRIVATE_ARGUMENT/);
+  }finally{
+   provider.closeAllConnections();
+   await new Promise<void>(closed=>provider.close(()=>closed()));
+   for(const [name,value] of Object.entries(previous))if(value===undefined)delete process.env[name];else process.env[name]=value;
    rmSync(root,{recursive:true,force:true});
   }
  });
