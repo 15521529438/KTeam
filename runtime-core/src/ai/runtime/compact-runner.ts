@@ -8,11 +8,14 @@ import {
 import { randomUUID } from 'node:crypto';
 import { streamCliCompactionProviderConversation } from './provider-conversation-authorization.js';
 import { collectCompactionResponse } from './compaction-response.js';
+import { checkpointInstruction } from './compaction-checkpoint.js';
 
 const NO_TOOLS_PREAMBLE = `CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. Do NOT use any tool_use blocks.
 Your task is to summarize the conversation below into a compact form that preserves all important context.
 Include: key user requests, decisions made, files modified, tool results that matter, and current state.
 Write in past tense. Be concise but complete.`;
+
+const SUMMARY_SYSTEM_PROMPT = `${NO_TOOLS_PREAMBLE}\n\n${checkpointInstruction()}`;
 
 export class CompactRunner {
   constructor(private readonly adapter: ModelAdapter) {}
@@ -35,7 +38,7 @@ export class CompactRunner {
           }],
         }]
       : messages;
-    return { messages: [...structuredClone(providerMessages), summaryRequest], systemPrompt: NO_TOOLS_PREAMBLE };
+    return { messages: [...structuredClone(providerMessages), summaryRequest], systemPrompt: SUMMARY_SYSTEM_PROMPT };
   }
 
   async run(messages: Message[], streamOptions?: StreamOptions, onProgress?: () => void): Promise<string> {

@@ -1,3 +1,4 @@
+import type {RoutineSessionScope} from '../protocol/routine-execution.js';
 import {discussionToolAllowed} from './discussion-tools.js';
 import {MailConnectors} from '../service/mail-connectors.js';
 import {runtimeOutputPage} from './runtime-output.js';
@@ -7,7 +8,7 @@ import {join} from 'node:path';
 import {mailTools} from './mail-connector.js';
 import {KTeamError} from '../errors.js';
 
-export interface HarnessSessionScope {root:string;botId:string;roomId:string;bindingRevision:number;fingerprint:string;profileRevision:number;managedWorkspace?:boolean}
+export interface HarnessSessionScope {root:string;botId:string;roomId:string;bindingRevision:number;fingerprint:string;profileRevision:number;managedWorkspace?:boolean;routine?:RoutineSessionScope}
 export interface HarnessRuntimeOwner {toolApprovalPort?:any;registry:any;session:any;memoryStore:any;promptSnapshot:any;system:string;persist:()=>Promise<void>;close:()=>Promise<void>;onEvent:(event:any)=>void;runOwned:<T>(work:()=>T)=>T;settleChildren:()=>Promise<any[]>;distill:(text:string)=>Promise<void>;spillDir:string}
 const key=(input:unknown)=>createHash('sha256').update(JSON.stringify(input)).digest('hex');
 // One host owner opens each scope once. Runtime history is private model state,
@@ -44,7 +45,12 @@ export async function openHarnessSession(input:{core:any;attachmentFirst?:boolea
   const sessionId='kteam_'+identity;
   const previous=await store.load(sessionId);
   session=new core.AgentSessionState();
-  session.restoreSnapshot(previous??{...session.exportSnapshot(),sessionId,cwd,lineage:[sessionId]});
+  const restored=previous??{...session.exportSnapshot(),sessionId,cwd,lineage:[sessionId]};
+  // Recoveries retain the original occurrence. Never strip access restrictions
+  // or pending tool receipts when starting the next one.
+  const originId=scope.routine?.originId;
+  const nextOccurrence=originId!==undefined&&previous?.routineOriginId!==originId;
+  session.restoreSnapshot(nextOccurrence?{...restored,approvalRefs:[],backgroundJobRefs:[],routineOriginId:originId}:restored);
   const pendingBatch=session.getToolBatch();
   if(pendingBatch&&(!input.toolApprovalPort||pendingBatch.ownerId!==input.toolApprovalPort.ownerId)){
    if(pendingBatch.state!=='waiting_approval'){

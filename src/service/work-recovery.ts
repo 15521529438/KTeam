@@ -1,3 +1,4 @@
+import {routineSessionScope} from '../protocol/routine-execution.js';
 import {unexecutedModelToolOutput} from '../protocol/model-tool-output.js';
 import {processBirth,sameProcessBirth} from '../runtime/platform-process.js';
 import {Routines,routineWork} from './routines.js';
@@ -143,7 +144,7 @@ export class WorkRecovery {
     const binding=this.store.binding(approval.botId);if(!binding||binding.kind!=='xiaok-hosted'||binding.revision!==approval.bindingRevision||binding.fingerprint!==approval.modelFingerprint)continue;
     let bot:any,cwd:string;try{bot=((await this.upstream.listBots()).agents as any[]).find(bot=>bot.id===approval.botId);cwd=bot?resumeWorkspace(this.store,approval.botId,approval.roomId,profile(bot).workspace,approval.sessionCwd??approval.cwd):'';}catch{continue;}
     if(!bot||profile(bot).revision!==approval.profileRevision||cwd!==(approval.sessionCwd??approval.cwd))continue;
-    const scope={root:this.store.root,roomId,botId:approval.botId,bindingRevision:binding.revision,profileRevision:approval.profileRevision,fingerprint:binding.fingerprint,cwd};
+    const scope={routine:routineSessionScope(job),root:this.store.root,roomId,botId:approval.botId,bindingRevision:binding.revision,profileRevision:approval.profileRevision,fingerprint:binding.fingerprint,cwd};
     let release:(()=>void)|undefined;
     try{
      const {identity,directory}=harnessLocation(scope,cwd);release=acquireHarnessStorage(directory);
@@ -280,7 +281,7 @@ export class WorkRecovery {
   try{
    const bot=((await this.upstream.listBots()).agents as any[]).find(bot=>bot.id===job.activeBotId&&!bot.archivedAt);if(!bot||resumeWorkspace(this.store,job.activeBotId,job.roomId,profile(bot).workspace,job.harness.cwd)!==job.harness.cwd)return false;
    if(approvals.some(row=>row.durable&&row.profileRevision!==profile(bot).revision))return false;
-   const {identity,directory}=harnessLocation({root:this.store.root,roomId:job.roomId,botId:job.activeBotId,bindingRevision:binding.revision,fingerprint:binding.fingerprint},job.harness.cwd);
+   const {identity,directory}=harnessLocation({routine:routineSessionScope(job),root:this.store.root,roomId:job.roomId,botId:job.activeBotId,bindingRevision:binding.revision,fingerprint:binding.fingerprint},job.harness.cwd);
    release=acquireHarnessStorage(directory);const core=await sharedRuntime(),snapshot=await new core.FileSessionStore(join(directory,'sessions')).load('kteam_'+identity);
    if(!snapshot||snapshot.cwd!==job.harness.cwd||snapshot.toolBatch||!JSON.stringify(snapshot.messages).includes(job.originId))return false;
    const calls=new Set<string>(),results=new Set<string>();for(const message of snapshot.messages??[])for(const block of message.content??[]){if(block.type==='tool_use'){if(!block.id||calls.has(block.id))return false;calls.add(block.id);}else if(block.type==='tool_result'){if(!block.tool_use_id||results.has(block.tool_use_id))return false;results.add(block.tool_use_id);}}
@@ -306,7 +307,7 @@ export class WorkRecovery {
   try{
    const bot=((await this.upstream.listBots()).agents as any[]).find(bot=>bot.id===botId&&!bot.archivedAt);if(!bot)return false;
    const cwd=resumeWorkspace(this.store,botId,roomId,profile(bot).workspace,job.harness?.cwd);if(job.harness?.cwd!==cwd)return false;
-   const {identity,directory}=harnessLocation({root:this.store.root,roomId,botId,bindingRevision:binding.revision,fingerprint:binding.fingerprint},cwd);release=acquireHarnessStorage(directory);
+   const {identity,directory}=harnessLocation({routine:routineSessionScope(job),root:this.store.root,roomId,botId,bindingRevision:binding.revision,fingerprint:binding.fingerprint},cwd);release=acquireHarnessStorage(directory);
    const core=await sharedRuntime(),sessions=new core.FileSessionStore(join(directory,'sessions')),snapshot=await sessions.load('kteam_'+identity);if(!snapshot)return false;
    // Prove the checkpoint store accepts its saved state. This never executes a pending tool batch.
    await sessions.save(snapshot);
@@ -341,7 +342,7 @@ export class WorkRecovery {
    let release:(()=>void)|undefined;
    try{
     const bot=((await this.upstream.listBots()).agents as any[]).find(bot=>bot.id===botId&&!bot.archivedAt);if(!bot)continue;
-    const cwd=resumeWorkspace(this.store,botId,roomId,profile(bot).workspace,job.harness?.cwd),{identity,directory}=harnessLocation({root:this.store.root,roomId,botId,bindingRevision:binding.revision,fingerprint:binding.fingerprint},cwd);
+    const cwd=resumeWorkspace(this.store,botId,roomId,profile(bot).workspace,job.harness?.cwd),{identity,directory}=harnessLocation({routine:routineSessionScope(job),root:this.store.root,roomId,botId,bindingRevision:binding.revision,fingerprint:binding.fingerprint},cwd);
     release=acquireHarnessStorage(directory);const core=await sharedRuntime(),snapshot=await new core.FileSessionStore(join(directory,'sessions')).load('kteam_'+identity),batch=snapshot?.toolBatch;
     if(!batch||!['executing','preparing'].includes(batch.state))continue;
     let owner=job;const seen=new Set<string>();while(owner&&owner.id!==batch.ownerId&&!seen.has(owner.id)){seen.add(owner.id);owner=this.store.job(owner.recoveryOf);}

@@ -6,7 +6,12 @@ import {homedir} from 'node:os';
 import {KTeamError} from '../errors.js';
 import type {HarnessSessionScope} from './harness-session.js';
 const reviews=new Map<string,Set<string>>();
-export function harnessLocation(scope:Pick<HarnessSessionScope,'root'|'botId'|'roomId'|'bindingRevision'|'fingerprint'>,cwd:string){const identity=createHash('sha256').update(JSON.stringify([scope.botId,scope.roomId,scope.bindingRevision,scope.fingerprint,cwd])).digest('hex');return {identity,directory:join(scope.root,'harness',identity)};}
+export function harnessLocation(scope:Pick<HarnessSessionScope,'root'|'botId'|'roomId'|'bindingRevision'|'fingerprint'|'routine'>,cwd:string){
+ // Room conversations and routine runs never share one model session. The routine
+ // part is appended only when present so existing session identities stay stable.
+ const parts:unknown[]=[scope.botId,scope.roomId,scope.bindingRevision,scope.fingerprint,cwd];
+ if(scope.routine)parts.push(scope.routine.threadId);
+ const identity=createHash('sha256').update(JSON.stringify(parts)).digest('hex');return {identity,directory:join(scope.root,'harness',identity)};}
 export function harnessMemoryDirectory(scope:Parameters<typeof harnessLocation>[0],cwd:string,managed?:boolean){
  const current=harnessLocation(scope,cwd).directory;
  if(!managed)return current;

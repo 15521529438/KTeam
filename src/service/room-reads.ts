@@ -36,7 +36,7 @@ export async function recentContext(upstream:Upstreams,roomId:string,limit=60){
   for(const message of [...messages].reverse()){
    const original=String(message.text??'');
    const text=message.sender?.kind==='agent'&&unexecutedModelToolOutput(original)?'此回复包含未执行的工具请求。':original;
-   const view={messageId:message.messageId,roomId:message.roomId,roomSequence:message.roomSequence,sender:message.sender,text:text.slice(0,6000),replyToMessageId:message.replyToMessageId,createdAt:message.createdAt,...(message.sourceRef?.kind==='aimp_event'?{internal:true}:{})};
+   const view={messageId:message.messageId,roomId:message.roomId,threadId:message.threadId,roomSequence:message.roomSequence,sender:message.sender,text:text.slice(0,6000),replyToMessageId:message.replyToMessageId,createdAt:message.createdAt,...(message.sourceRef?.kind==='aimp_event'?{internal:true}:{})};
    const size=Buffer.byteLength(JSON.stringify(view));
    if(bytes+size>192*1024)return {messages:selected.reverse(),limited:true,limit,bytes};
    selected.push(view);bytes+=size;if(text.length>6000)limited=true;
