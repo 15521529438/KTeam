@@ -34,7 +34,7 @@ function matchesTool(action:ApprovalAction,name:string,target:string){
  case 'terminal':return name==='bash';
  case 'file':return name==='write'||name==='edit';
  case 'computer':return name===computerUseTool;
- case 'message':return name==='send_mail'||name==='send_connected_mail';
+ case 'message':return name==='send_mail'||name==='send_connected_mail'||name==='send_imessage';
  case 'tool':return name===target;
  }
 }
@@ -59,7 +59,7 @@ export function matchApprovalRule(settings:ApprovalSettings,name:string,args:Rec
     if(rule.decision==='allow')return anchor===target&&physical===path&&insideDirectory(target,path);
     return insideDirectory(target,path)||!!physical&&!!anchor&&insideDirectory(anchor,physical);
    }
-   case 'message':return typeof args.to==='string'&&args.to.trim().toLowerCase()===target.toLowerCase();
+   case 'message':{const address=typeof args.recipient==='string'?args.recipient:typeof args.to==='string'?args.to:undefined;return typeof address==='string'&&address.trim().toLowerCase()===target.toLowerCase();}
    case 'computer':{
     const window=computerWindowTarget(args,cwd),application=window&&computerWindowApplication(window.pid);
     const expected=target.toLowerCase();

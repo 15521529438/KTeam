@@ -3,6 +3,7 @@ import type {CodexModelView} from '../../../src/service/codex-model-settings';
 import type {TeamRolesState} from '../../../src/service/team-roles';
 import type {GitHubCommand, GitHubReadResult, GitHubView, GitHubWriteReceipt} from '../../../src/service/github/contract';
 import {macPersonalErrors} from '../../../src/service/mac-personal-contract';
+import {imessageErrors, type ChatMessage, type Conversation, type IMessageView} from '../../../src/service/imessage/contract';
 import type {SpaceSettings} from '../../../src/service/kteam-space';
 import type {MacPersonalView} from './mac-personal-settings';
 import type {DailyPresetSelection} from '../../../src/protocol/assistant-daily-types';
@@ -23,6 +24,7 @@ export interface KTeamAPI {
  openPointAskPermission(input:{permission:PointPermission}):Promise<{ok:true}>;
  onPointAskSettingsChanged?:(listener:()=>void)=>()=>void;
  macPersonalSettings():Promise<MacPersonalView>;controlMacPersonal(input:unknown):Promise<MacPersonalView>;
+ imessageSettings():Promise<IMessageView>;controlIMessage(input:unknown):Promise<IMessageView|{conversations:Conversation[]}|{messages:ChatMessage[]}>;
  sharedGroupSettings():Promise<any>;changeSharedGroupSettings(input:unknown):Promise<any>;sharedGroupClient(input:unknown):Promise<any>;
  mobileSettings():Promise<any>;changeMobileSettings(input:any):Promise<any>;
  teamWorkspace(roomId:string):Promise<any>;saveTeamWorkspace(input:any):Promise<any>;
@@ -168,6 +170,7 @@ const reasons:Record<string,string>={
  obsidian_write_unknown:'写入结果待核对。请先检查仓库中的文件，再决定是否重新提交。',
  obsidian_read_unavailable:'本机 Obsidian 笔记暂时无法读取。',
  ...macPersonalErrors,
+ ...imessageErrors,
  plugin_manifest_version:'此插件需要受支持的清单版本。',
  plugin_preview_changed:'清单内容已变化，请重新预览。',
  plugin_changed:'插件状态已变化，请刷新后重试。',

@@ -1,3 +1,4 @@
+import {imessageApprovalFront, imessageSendTool} from './imessage-approval.js';
 /** Presentation only. Never used to grant permission or classify a command as safe. */
 export interface ApprovalSummary {summary:string;target?:string}
 export const mixedInspectionWarning = '这条命令包含检查和删除。允许本次将执行完整命令，请先核对命令及删除目标。';
@@ -114,6 +115,10 @@ export function toolApprovalSummary(toolName:string,display:string):ApprovalSumm
  if(Object.hasOwn(files,toolName))return {summary:files[toolName]!,target:name(input.file_path??input.path)};
  if(toolName==='web_fetch'){let target:string|undefined;try{const url=new URL(String(input.url));target=url.hostname;}catch{}return {summary:'读取网页内容',target};}
  if(toolName==='web_search')return {summary:'搜索网络资料'};
+ if(toolName===imessageSendTool){
+  const front=imessageApprovalFront(toolName, display);
+  return {summary:'发送 iMessage', ...(front?{target:front.recipient}:{})};
+ }
  return {summary:'执行一项需要你确认的操作'};
 }
 
