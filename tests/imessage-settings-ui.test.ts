@@ -74,6 +74,8 @@ test('iMessage 读取与发送分别授权，只有原成员和会话都匹配�
   assert.match(initial, /class="imessage-icon" aria-hidden="true"><svg/);
   assert.doesNotMatch(initial, /<img\b/);
   assert.match(initial, /<option[^>]*selected[^>]*>第一位助手<\/option>/);
+  assert.match(initial, /系统权限.*KTeam 访问「信息」.*连接时已获系统授权.*成员权限.*使用成员/);
+  assert.doesNotMatch(disconnected, /已获系统授权|成员权限/);
   assert.match(initial, /开启后，只有第一位助手/);
   assert.doesNotMatch(initial, /去对话|取消授权|role="alert"/);
   checkSwitches(render(view, {busy: true}), false, false, true);
@@ -91,6 +93,7 @@ test('iMessage 读取与发送分别授权，只有原成员和会话都匹配�
   assert.match(busy, /<button[^>]*disabled[^>]*>去对话/);
   for (const stale of [{...scope, roomId: 'old-room'}, {...scope, botId: 'old-bot'}]) {
     const unavailable = render({...view, scope: stale, permissions: {read: true, send: false}});
+    assert.match(unavailable, /已保留原授权/);
     assert.match(unavailable, /<button[^>]*>取消授权/);
     checkSwitches(unavailable, true, false, true);
     assert.doesNotMatch(unavailable, /去对话|<option[^>]*selected[^>]*>第[一二]位助手/);
@@ -103,6 +106,7 @@ test('iMessage 读取与发送分别授权，只有原成员和会话都匹配�
   for (const denied of [disk, automation]) {
     checkSwitches(denied, false, false, true);
     assert.match(denied, /重新检查/);
+    assert.doesNotMatch(denied, /已获系统授权/);
   }
   const visible = (disconnected + initial + disk + automation).replace(/<[^>]*>/g, '');
   assert.doesNotMatch(visible, /最近会话|消息预览|\d{7,}|真机第一次使用|自动化测试/);

@@ -27,7 +27,7 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 ### Work with files in Space and review outgoing messages
 
 - Choose a root folder in **Settings → General → KTeam Space**. Built-in bots working there can read and write ordinary files in the root and its subfolders by default, including files shared by other members. Routine file operations with verifiable targets can proceed without repeated prompts. Changing the root leaves existing workspaces in place.
-- Sign in to iMessage in Messages on your Mac. Under **Settings → Connectors → App connectors → Messages**, choose **Connect iMessage**. If prompted, open Full Disk Access or Automation from there. Reopen KTeam if macOS asks, then retry. Choose a member, enable reading or sending separately, and open the direct chat. Review the recipient and full text before approving each send.
+- Sign in to iMessage in Messages on your Mac. Under **Settings → Connectors → App connectors → Messages**, choose **Connect iMessage**. If prompted, open Full Disk Access or Automation from there. Reopen KTeam if macOS asks, then retry. After macOS grants access, choose a member and enable reading or sending separately under **Member permissions**. Open the direct chat to use the selected tools. Review the recipient and full text before approving each send.
 - Mail approval cards on desktop and mobile show recipients, subject and body. Expand long messages to read the full text.
 
 [Full 0.12.0 release notes](release-notes/0.12.0.md)
@@ -81,7 +81,7 @@ Boundaries in three buckets: **shipped / limited / explicitly out**. Undelivered
 ### Voice and member settings
 
 - **Dictation and calls.** Configure a speech service, then use the microphone to dictate a draft for review. The phone button starts a one-on-one call. In real-time mode the speech provider receives the member instructions and up to 12 recent direct messages. Calls in this mode do not use tools or write to the chat.
-- **Member setup.** Connect Lingee CLI from Connectors or when creating a member. Set the model and reasoning effort separately for each local Codex member.
+- **Member setup.** Connect Lingee CLI under **Settings → Connectors → Enterprise connectors** or when creating a member. Set the model and reasoning effort separately for each local Codex member.
 - **Fewer interruptions.** Expand or dismiss model errors. On macOS with isolation available, supported read-only queries on a single workspace JSON file can run without confirmation. Access to internal session records outside the workspace still needs approval. The card shows the target file when identifiable.
 
 ### Limited

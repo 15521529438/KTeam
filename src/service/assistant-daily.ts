@@ -781,7 +781,7 @@ export class AssistantDaily {
     const current=await this.sources.checkYzjSources?.(plan.config.sources,plan.changedAt,signal);
     if(current?.login!=='required')throw new KTeamError('daily_source_changed',409);
     guard();
-   },body:'**云之家需要重新登录**\n\n小 K 暂时读不到你选择的云之家来源。请在 **设置 → 连接器 → 企业应用 → 云之家** 使用原账号登录。连接恢复后，小 K 会继续检查这些来源。'});
+   },body:'**云之家需要重新登录**\n\n小 K 暂时读不到你选择的云之家来源。请在 **设置 → 连接器 → 企业连接器 → 云之家** 使用原账号登录。连接恢复后，小 K 会继续检查这些来源。'});
    this.store.setState(yzjLoginNoticeKey,{...attempt,status:'sent',messageId});
   }catch{this.store.setState(yzjLoginNoticeKey,{...attempt,status:'unconfirmed'});}
  }

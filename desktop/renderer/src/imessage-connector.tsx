@@ -85,10 +85,12 @@ export function IMessagePanel({view, members, busy, error, onControl, onOpenPane
     </div>
     <p>读取和发送 iMessage</p>
     {!view.supported ? <p>{unavailable[view.reason ?? 'other']}</p> : <>
-      <h3>访问权限</h3>
+      <h3>系统权限</h3>
       <div className="imessage-group">
         <div className="imessage-row">
-          <div>这台 Mac{!connected && !error && <p>请先在「信息」中登录 iMessage</p>}</div>
+          <div>KTeam 访问「信息」
+            {!error && <p>{connected ? checked ? '已获系统授权' : '连接时已获系统授权' : '请先在这台 Mac 的「信息」中登录 iMessage'}</p>}
+          </div>
           {connected && !error
             ? <button type="button" className="imessage-pill" aria-expanded={expanded} disabled={busy}
               onClick={() => {setExpanded(!expanded); setFailedPane(undefined);}}>权限设置<ChevronDown size={14} aria-hidden="true"/></button>
@@ -114,10 +116,10 @@ export function IMessagePanel({view, members, busy, error, onControl, onOpenPane
         </div>}
       </div>
       {connected && <>
-        <h3>工具</h3>
+        <h3>成员权限</h3>
         <div className="imessage-group">
           {view.scope && !member ? <div className="imessage-row">
-            <span>原成员已不可用</span><button type="button" className="imessage-pill" disabled={busy} onClick={() => void revoke()}>取消授权</button>
+            <span>{busy ? '正在核对已授权成员…' : '已保留原授权，当前找不到对应的私聊。'}</span><button type="button" className="imessage-pill" disabled={busy} onClick={() => void revoke()}>取消授权</button>
           </div> : members.length ? <label className="imessage-row">使用成员
             <span className="imessage-picker">
               <select value={member?.roomId ?? ''} disabled={locked} onChange={event => pick(event.target.value)}>

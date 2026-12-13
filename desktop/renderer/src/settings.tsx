@@ -16,7 +16,7 @@ import {NotificationSettings} from './notification-settings';
 import {PointAskSettings} from './point-ask-settings';
 import {settingsAutosave} from './autosave-api';
 import React,{useEffect,useRef,useState} from 'react';
-import {ArrowLeft,ArrowRight,Check,ChevronDown,Cpu,FolderOpen,Info,Link,LoaderCircle,Palette,RefreshCw,Search,Server,Settings,Shield,SlidersHorizontal,Smartphone,Users} from 'lucide-react';
+import {ArrowLeft,ArrowRight,Check,ChevronDown,Cpu,FolderOpen,Info,LoaderCircle,Palette,RefreshCw,Search,Server,Settings,Shield,SlidersHorizontal,Smartphone,Users} from 'lucide-react';
 import {api,explain,type Bot} from './api';
 import type {AppPreferences} from '../../../src/service/app-preferences';
 import {ensureBuiltinAgent,ensureLocalAgent} from './local-agents';
@@ -72,7 +72,16 @@ function ConnectorSettings({initialConnector,bots,onBot,onCreate,onOpenConversat
   ]}/></Section>
   {tab==='agents'
    ?<div role="tabpanel" aria-label="本机 Agent"><AgentsPanel bots={bots} onBot={onBot} onCreate={onCreate}/></div>
-   :<div role="tabpanel" aria-label="应用连接器"><LingeeConnectorSettings onOpenConversation={onOpenConversation}/><div ref={mail} tabIndex={-1}><MailConnectorSettings/><TelegramConnectorSettings/><MailSettings/></div><GitHubConnectorSettings bots={bots}/><ObsidianConnectorSettings bots={bots}/><MacPersonalSettings/><IMessageSettings onOpenConversation={onOpenConversation}/><div ref={enterprise} tabIndex={-1}><EnterpriseConnectorSettings/></div></div>}
+   :<div role="tabpanel" aria-label="应用连接器">
+     <div ref={enterprise} tabIndex={-1}>
+      <EnterpriseConnectorSettings>
+       <LingeeConnectorSettings onOpenConversation={onOpenConversation}/>
+      </EnterpriseConnectorSettings>
+     </div>
+     <div ref={mail} tabIndex={-1}><MailConnectorSettings/><TelegramConnectorSettings/><MailSettings/></div>
+     <GitHubConnectorSettings bots={bots}/><ObsidianConnectorSettings bots={bots}/>
+     <MacPersonalSettings/><IMessageSettings onOpenConversation={onOpenConversation}/>
+    </div>}
  </>;
 }
 
@@ -81,7 +90,11 @@ function LingeeConnectorSettings({onOpenConversation}:{onOpenConversation:(roomI
  const [dialog,setDialog]=useState<{id?:string}>();
  const connections=resource.data?.connections.filter(connection=>connection.driver===LINGEE_SESSION_AGENT&&
   ['issued','candidate','confirming','connected'].includes(connection.status))??[];
- return <Section title="Lingee CLI（灵基）" description="在本机终端运行 KTeam 生成的接入命令，核对确认码后连接灵基会话。">
+ return <>
+  <div className="settings-row">
+   <span><strong>Lingee CLI（灵基）</strong><small style={{display:'block',marginTop:5}}>在本机终端接入灵基会话，核对确认码后连接。</small></span>
+   <button className="secondary" aria-label="连接 Lingee CLI" onClick={()=>setDialog({})}>连接</button>
+  </div>
   {resource.loading?<Loading/>:resource.error?<Failure error={resource.error} retry={resource.reload}/>:connections.map(connection=>{
    const connected=connection.status==='connected';
    const action=connected?'查看接收方式':'继续接入';
@@ -90,9 +103,8 @@ function LingeeConnectorSettings({onOpenConversation}:{onOpenConversation:(roomI
     <button className="secondary" aria-label={action+' '+connection.name} onClick={()=>setDialog({id:connection.id})}>{action}</button>
    </div>;
   })}
-  <button className="secondary" onClick={()=>setDialog({})}><Link size={15}/>连接 Lingee CLI</button>
   {dialog&&<AgentConnect fixedDriver={LINGEE_SESSION_AGENT} initial={dialog.id} onClose={()=>{setDialog(undefined);resource.reload();}} onDone={onOpenConversation}/>}
- </Section>;
+ </>;
 }
 
 function PreferencesPanel({kind,preferences,onSaved}:{kind:'general'|'appearance';preferences?:AppPreferences;onSaved:(value:AppPreferences)=>void}){
