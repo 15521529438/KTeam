@@ -18,8 +18,8 @@ precondition(PointPermission.owner(identifier:id,app:URL(string:"https://example
 precondition(PointPermission.request(["type":"permission","permission":"automation"]) == nil)
 precondition(PointPermission.request(["type":"permission","permission":"accessibility","path":app.path]) == nil)
 precondition(PointPermission.request(["type":"ask","permission":"accessibility"]) == nil)
-precondition(PointPermission.accessibility.pane.query == "Privacy_Accessibility")
-precondition(PointPermission.screenRecording.pane.query == "Privacy_ScreenCapture")
+precondition(PointPermission.accessibility.pane.absoluteString == "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+precondition(PointPermission.screenRecording.pane.absoluteString == "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
 
 for permission in [PointPermission.accessibility,.screenRecording] {
     precondition(PointPermission.request(["type":"permission","permission":permission.rawValue]) == permission)
