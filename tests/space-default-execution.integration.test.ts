@@ -30,6 +30,7 @@ test('Space runs local work once in allocated and selected folders and preserves
    ...(posix?[
     {name:'bash',args:{command:'mkdir -p work && ls -l work'}},
     {name:'bash',args:{command:'echo hello > hello.txt && cat hello.txt'}},
+    {name:'bash',args:{command:'cd reports && echo "rows=$(grep -c ok summary.log)"; grep ok summary.log | tr a-z A-Z'}},
    ]:[]),
   ],
   outside:[{name:'write',args:{file_path:outside,content:'forbidden'}}],
@@ -125,6 +126,7 @@ test('Space runs local work once in allocated and selected folders and preserves
   host=await startHost({root,upstream});
   await api.saveSpaceSettings({path:custom,expectedRevision:0});
   mkdirSync(project);mkdirSync(join(custom,'shared'));writeFileSync(shared,'seed');
+  if(posix){mkdirSync(join(project,'reports'));writeFileSync(join(project,'reports','summary.log'),'ok\nskip\n');}
   await api.saveBot({botId,expectedRevision:0,description:'空间测试',instructions:'仅使用测试文件',participation:'auto',workspace:project,followup:false});
   const selected=(await api.memberWorkspace({roomId,botId})).workspace;
   assert.equal(selected.path,project);
@@ -135,6 +137,7 @@ test('Space runs local work once in allocated and selected folders and preserves
    assert.ok(statSync(join(project,'work')).isDirectory());
    assert.equal(readFileSync(join(project,'hello.txt'),'utf8').trim(),'hello');
    assert.equal(results.get('custom-2')?.trim(),'hello');
+   assert.equal(results.get('custom-3')?.trim(),'rows=1\nOK');
   }
   const {messages}=await api.conversationHistory({roomId,tail:true});
   assert.equal(messages.filter((m:any)=>m.sender.kind==='agent'&&m.text==='验收完成 inside').length,1);
