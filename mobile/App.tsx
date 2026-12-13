@@ -153,6 +153,7 @@ import {
 } from "../src/protocol/mobile-sync";
 import { readMobileRoomWindow, type MobileRoomWindow } from "../src/protocol/mobile-room-window";
 import { latestMobileInbox } from "../src/protocol/mobile-inbox";
+import { MailApprovalFront } from "./src/mail-approval-front";
 import { mobileApprovalCard } from "../src/protocol/mobile-approval-card";
 import { imessageApprovalFront } from "../src/protocol/imessage-approval";
 import { approvalChangeText,approvalReceiptSummary,applicationApprovalLabel,fileOperationLabel,mixedInspectionWarning,toolApprovalSummary } from "../src/protocol/tool-approval-summary";
@@ -3011,6 +3012,7 @@ function AppBody() {
               </Text>
               {target && <Text style={{color:colors.muted}}>{target}</Text>}
               {change && <Text style={{ color: colors.text, marginBottom: 8 }}>{change}</Text>}
+              <MailApprovalFront toolName={card.toolName} display={card.parameters} colors={colors}/>
               {card.reason ? (
                 <Text style={{ color: colors.text, marginBottom: 8 }}>{card.reason}</Text>
               ) : null}

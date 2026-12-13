@@ -45,6 +45,12 @@ test('notification previews explain the approved operation without exposing shel
  assert.equal(approvalNotificationPreview({toolName:'kteam_computer_use',display:JSON.stringify({action:'set_value',app:'Browser',value:'PRIVATE_VALUE'})}),'请求修改窗口字段（Browser），待你批准');
  assert.equal(approvalNotificationPreview({toolName:'toString',display:'{}'}),'有一项工具操作需要你批准');
  assert.equal(approvalNotificationPreview({toolName:'bash',display:'invalid'}),'有一项工具操作需要你批准');
+ const mail='机密主题与正文不应出现在通知里';
+ assert.equal(toolApprovalSummary('send_connected_mail',JSON.stringify({to:['a@example.test'],subject:mail,text:mail})).summary,'发送邮件');
+ assert.equal(toolApprovalSummary('send_mail',JSON.stringify({to:'a@example.test',subject:mail,body:mail})).summary,'发送邮件');
+ assert.equal(approvalNotificationPreview({toolName:'send_connected_mail',display:JSON.stringify({to:['a@example.test'],subject:mail,text:mail}),change:{kind:'mail'},windowAppName:mail}),'请求发送邮件，待你批准');
+ assert.equal(approvalNotificationPreview({toolName:'send_mail',display:JSON.stringify({to:'a@example.test',subject:mail,body:mail}),windowAppName:mail}),'请求发送邮件，待你批准');
+ assert.equal(JSON.stringify(approvalNotificationPreview({toolName:'send_mail',display:JSON.stringify({body:mail})})).includes(mail),false);
 });
 
 test('enterprise approval notices describe the business action without showing document identifiers',()=>{

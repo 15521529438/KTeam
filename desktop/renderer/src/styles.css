@@ -277,6 +277,14 @@
 .approval-actions{justify-content:flex-end;margin-inline-start:auto}
 .approval-footer>.approval-manage{width:auto;min-height:34px;margin:0;text-align:start;padding:4px 0}
 .approval-card .approval-grants p{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;margin:4px 0}
+.tool-approval .approval-mail{display:grid;justify-content:stretch;gap:0;margin-top:10px;text-align:start}
+.approval-mail-label{margin:8px 0 0;color:var(--text-secondary);font-size:12px}
+.approval-mail ul{list-style:none;margin:2px 0 0;padding:0}
+.approval-mail li{font-size:13px;line-height:1.5}
+.approval-mail li+li{margin-top:2px}
+.approval-mail-subject,.approval-mail-body{margin:2px 0 0;color:var(--text-primary);font-size:13px;line-height:1.6;overflow-wrap:anywhere}
+.approval-mail-body{white-space:pre-wrap}
+.approval-mail .text-button{width:auto;min-height:28px;margin-top:4px;padding:3px 0}
 
 .upcoming-work{margin-top:24px}.upcoming-list{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--surface-panel)}.upcoming-row{display:flex;align-items:flex-start;gap:12px;padding:16px 14px;border-bottom:1px solid var(--line)}.upcoming-row:last-child{border-bottom:0}.upcoming-row>svg{flex-shrink:0;margin-top:3px;color:var(--text-secondary)}.upcoming-description{min-width:0;flex:1}.upcoming-description strong{display:block;font-size:13px;font-weight:500;line-height:1.65;overflow-wrap:anywhere}.upcoming-description small{display:block;margin-top:3px;color:var(--text-secondary);font-size:12px;line-height:1.6}.upcoming-controls{display:flex;flex-direction:column;align-items:center;gap:8px;padding-top:3px}.schedule-switch{width:34px;height:20px;padding:2px;border:1px solid var(--line);border-radius:20px;background:var(--surface-panel);flex-shrink:0}.schedule-switch span{display:block;width:14px;height:14px;border-radius:50%;background:var(--text-secondary)}.schedule-switch[aria-checked=true]{background:var(--text-primary)}.schedule-switch[aria-checked=true] span{transform:translateX(14px);background:var(--surface-panel)}.schedule-switch:disabled{opacity:.5;cursor:default}.upcoming-controls .text-button{font-size:11px;padding:0}.upcoming-expand{display:flex;align-items:center;justify-content:center;gap:8px;padding:12px;width:100%;font-size:12px;color:var(--text-secondary)}
 /* Conversation summaries and deliberate sidebar actions. */
