@@ -1,5 +1,6 @@
 import {DatabaseSync} from 'node:sqlite';
 import {lstatSync, realpathSync} from 'node:fs';
+import {basename, dirname, join} from 'node:path';
 import {KTeamError} from '../../errors.js';
 import {messageTextFromAttributedBody} from './attributed-body.js';
 import {appleDateToIso, type ChatMessage, type Conversation} from './contract.js';
@@ -19,9 +20,14 @@ export function openMessagesDatabase(path: string): DatabaseSync {
   let stat;
   try {stat = lstatSync(path);} catch (error) {throw openError(error);}
   if (!stat.isFile() || stat.isSymbolicLink()) throw new KTeamError('imessage_unavailable');
-  let resolved: string;
-  try {resolved = realpathSync(path);} catch (error) {throw openError(error);}
-  if (resolved !== path) throw new KTeamError('imessage_unavailable');
+  let resolvedFile: string;
+  let resolvedParent: string;
+  try {
+    resolvedFile = realpathSync(path);
+    resolvedParent = realpathSync(dirname(path));
+  } catch (error) {throw openError(error);}
+  // Parent directories may be symlinks (macOS /var). The database file itself may not.
+  if (resolvedFile !== join(resolvedParent, basename(path))) throw new KTeamError('imessage_unavailable');
   try {
     const db = new DatabaseSync(path, {readOnly: true});
     db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 2000');

@@ -129,6 +129,9 @@ test('a local database read keeps iMessage text, attributed bodies and hides oth
   const link = join(root, 'linked.db');
   symlinkSync(path, link);
   assert.throws(() => openMessagesDatabase(link), /imessage_unavailable/);
+  const linkedDir = join(root, 'via-link');
+  symlinkSync(root, linkedDir);
+  assert.equal(readConversations(join(linkedDir, 'chat.db'), 40)[0]?.chatId, 'iMessage;-;+15551212');
   assert.throws(() => openMessagesDatabase(join(root, 'missing.db')), /imessage_not_signed_in/);
 });
 
