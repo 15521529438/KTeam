@@ -19,6 +19,9 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var overlays: [KeyPanel] = []
     private let order = PointPickOrder()
     private var monitor: Any?
+    private var guide:PermissionGuide?
+    private var permissionOnly = false
+    private var resumeTarget:NSRunningApplication?
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     private func stopPicking() {
@@ -47,6 +50,8 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func dismiss() {
         guard !closing else { return }
         closing = true
+        guide?.stop()
+        guide = nil
         motion.stop()
         stopPicking()
         guard !reduceMotion, let panel, panel.isVisible else {
@@ -63,6 +68,7 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         monitor = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { [weak self] event in
             if self?.closing == true { return nil }
             if event.keyCode == 53 && (event.window?.firstResponder as? NSTextView)?.hasMarkedText() != true {
+                if self?.guide != nil { self?.finishPermission(false); return nil }
                 self?.cancelSelection(); return nil
             }
             if event.keyCode == 49, let self, event.window === self.panel, !self.overlays.isEmpty,
@@ -79,15 +85,94 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.referencesChanged = { [weak self] in self?.refreshMarks() }
         model.dismiss = { [weak self] in self?.dismiss() }
         model.reselect = { [weak self] in self?.select() }
-        select()
-        emit(["type":"list"])
+        model.requestPermission = { [weak self] permission in self?.openPermission(permission) }
+        let args = CommandLine.arguments
+        if args.count == 1 {
+            select()
+            emit(["type":"list"])
+        } else {
+            guard args.count == 3, args[1] == "--permission", let permission = PointPermission(rawValue:args[2]) else { exit(1) }
+            permissionOnly = true
+            openPermission(permission,fromSettings:true)
+        }
         DispatchQueue.global().async { [weak self] in
             while let line = readLine() {
                 guard let event = try? JSONSerialization.jsonObject(with:Data(line.utf8)) as? [String:Any] else { continue }
-                DispatchQueue.main.async { [weak self] in self?.model.receive(event) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.closing else { return }
+                    if let permission = PointPermission.request(event) {
+                        self.openPermission(permission,fromSettings:true)
+                    } else if event["type"] as? String == "dismiss" {
+                        self.dismiss()
+                    } else if !self.permissionOnly { self.model.receive(event) }
+                }
             }
             DispatchQueue.main.async { NSApp.terminate(nil) }
         }
+    }
+
+    private func openPermission(_ permission:PointPermission, fromSettings:Bool = false) {
+        guard !closing else { return }
+        if let guide, guide.permission == permission {
+            if !guide.open() { permissionError(permission) }
+            return
+        }
+        if guide == nil {
+            resumeTarget = !fromSettings && !overlays.isEmpty ? NSWorkspace.shared.frontmostApplication : nil
+            if let panel { motion.finish(panel); panel.orderOut(nil) }
+            // The full-screen picker must release the mouse before the user
+            // can drag into System Settings. Discard any outstanding lookups.
+            stopPicking()
+        }
+        guide?.stop()
+        guard let app = PointPermission.runningApp else {
+            if permissionOnly { exit(1) }
+            permissionError(permission)
+            return
+        }
+        let next = PermissionGuide(app:app,permission:permission) { [weak self] granted in
+            self?.finishPermission(granted)
+        }
+        guide = next
+        if permission.granted { finishPermission(true) }
+        else if !next.open() { permissionError(permission) }
+    }
+
+    private func permissionError(_ permission:PointPermission) {
+        guide?.stop()
+        let alert = NSAlert()
+        alert.messageText = "无法打开授权引导"
+        alert.informativeText = "请在系统设置的「隐私与安全性」中打开「" + permission.title + "」，允许 KTeam 访问。"
+        alert.runModal()
+        finishPermission(false)
+    }
+
+    private func finishPermission(_ granted:Bool) {
+        let permission = guide?.permission
+        guide?.stop()
+        guide = nil
+        guard !closing else { return }
+        if permissionOnly { dismiss(); return }
+        emit(["type":"permissionChanged"])
+        if granted, let permission { model.permissionGranted(permission) }
+        let target = resumeTarget
+        resumeTarget = nil
+        let front = NSWorkspace.shared.frontmostApplication
+        if granted, let target, !target.isTerminated, model.canReselect,
+           front == target || (front?.bundleIdentifier == "com.apple.systempreferences" &&
+                               target.activate(options:[.activateIgnoringOtherApps])) {
+            // Rebuild pickers to recheck trust. Never repeat the old click or
+            // take a screenshot automatically after a permission change.
+            select()
+            if let panel { showComposer(panel); refreshMarks() }
+            return
+        }
+        if let panel {
+            model.sourceDetached = !model.references.isEmpty
+            showComposer(panel)
+        } else if let screen = NSScreen.main {
+            chat(Selection(),.zero,screen,adding:false,launching:true)
+        } else { dismiss() }
     }
 
     private func focus(_ card:KeyPanel) {
@@ -127,7 +212,7 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func select() {
-        guard model.canReselect, !closing, !order.pending else { return }
+        guard model.canReselect, !closing, guide == nil, !permissionOnly, !order.pending else { return }
         if let panel {
             motion.finish(panel)
             panel.orderOut(nil)
@@ -141,6 +226,7 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let picker = Picker(frame:CGRect(origin:.zero,size:screen.frame.size))
             picker.order = order
             picker.cancel = { [weak self] in self?.cancelSelection() }
+            picker.requestPermission = model.requestPermission
             picker.allowsPick = { [weak self] in self?.model.canReselect == true && self?.closing == false }
             picker.composer = { [weak self] in
                 guard let panel = self?.panel, panel.isVisible else { return nil }
@@ -203,7 +289,7 @@ final class PointApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !closing, model.canReselect else { return }
         let accepted = model.pick(selection,area:area,adding:adding)
         let visible = screen.visibleFrame.insetBy(dx:10,dy:10)
-        if !launching && !selection.hasContent && !selection.needsAccessibility && selection.warning.isEmpty {
+        if !launching && !selection.hasContent && selection.requiredPermission == nil && selection.warning.isEmpty {
             stopPicking()
             model.sourceDetached = !model.references.isEmpty
         }

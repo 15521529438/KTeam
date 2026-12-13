@@ -41,6 +41,7 @@ export function createDesktopAPI(call:Call,options:{agentLauncher?:string[];agen
  return {
  pointAskSettings:()=>options.nativeActions?.pointAskSettings?.()??Promise.resolve({supported:false,shortcut:'off',revision:0}),
  savePointAskSettings:(input:unknown)=>options.nativeActions?.savePointAskSettings?.(input)??Promise.reject(Error('point_settings_unavailable')),
+ openPointAskPermission:(input:unknown)=>options.nativeActions?.openPointAskPermission?.(input)??Promise.reject(Error('point_settings_unavailable')),
  macPersonalSettings:()=>options.nativeActions?.macPersonalSettings?.()??Promise.reject(Error('mac_personal_unavailable')),
  controlMacPersonal:(input:unknown)=>options.nativeActions?.controlMacPersonal?.(input)??Promise.reject(Error('mac_personal_unavailable')),
  sharedGroupSettings:()=>call('/v1/shared-groups/settings'),

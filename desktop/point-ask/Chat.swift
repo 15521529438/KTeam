@@ -93,6 +93,7 @@ final class Conversation: ObservableObject {
     @Published var inspecting = false
     @Published var correcting = false
     var reselect: (() -> Void)?
+    var requestPermission: ((PointPermission) -> Void)?
     var dismiss: (() -> Void)?
     @Published var sourceDetached = false
     @Published private(set) var pending: Bubble?
@@ -103,6 +104,10 @@ final class Conversation: ObservableObject {
     var canReselect: Bool { !busy && !uncertain && !correcting }
     var correctionLimit: Int {
         12000 - references.filter { $0.id != previewID }.reduce(0) { $0 + $1.selection.quote.utf16.count }
+    }
+
+    func permissionGranted(_ permission:PointPermission) {
+        if selectionNotice.requiredPermission == permission { selectionNotice = Selection() }
     }
 
     @discardableResult
@@ -440,7 +445,7 @@ struct Chat: View {
     }
     private var showsReference: Bool {
         model.pending == nil && (model.inspecting || model.correcting ||
-            model.selectionNotice.needsAccessibility || !model.selectionNotice.warning.isEmpty || !model.selectionError.isEmpty)
+            model.selectionNotice.requiredPermission != nil || !model.selectionNotice.warning.isEmpty || !model.selectionError.isEmpty)
     }
     private var recognition: PointReference? {
         guard model.pending == nil, !model.inspecting else { return nil }
@@ -612,24 +617,16 @@ struct Chat: View {
         let context = model.selectionNotice
         if !model.selectionError.isEmpty {
             Text(model.selectionError).font(.system(size:12)).foregroundColor(.secondary)
-        } else if context.needsAccessibility {
+        } else if let permission = context.requiredPermission {
             VStack(alignment:.leading,spacing:7) {
-                Text("开启辅助功能后，就能点击引用文字、按钮和单元格。")
-                Button("开启辅助功能",action:requestTextSelection).buttonStyle(.borderedProminent).tint(accent)
+                Text(permission == .accessibility ? "开启辅助功能后，就能点击引用文字、按钮和单元格。" : context.warning)
+                    .fixedSize(horizontal:false,vertical:true)
+                Button("设置" + permission.title) { model.requestPermission?(permission) }
+                    .buttonStyle(.borderedProminent).tint(accent)
             }.font(.system(size:12))
         } else if !context.warning.isEmpty {
-            VStack(alignment:.leading,spacing:7) {
-                Text(context.warning).fixedSize(horizontal:false,vertical:true)
-                if !CGPreflightScreenCaptureAccess() {
-                    HStack(spacing:8) {
-                        Button("开启屏幕录制") {
-                            CGRequestScreenCaptureAccess()
-                            NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
-                            NSApp.terminate(nil)
-                        }.buttonStyle(.borderedProminent).tint(accent)
-                    }
-                }
-            }.font(.system(size:12)).foregroundColor(.secondary)
+            Text(context.warning).fixedSize(horizontal:false,vertical:true)
+                .font(.system(size:12)).foregroundColor(.secondary)
         }
     }
     private func answer(_ text: String) -> AttributedString {

@@ -1,4 +1,6 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
+import {ArrowUpRight, Check, MousePointer2, Scan} from 'lucide-react';
+import type {PointPermission, PointPermissions} from '../../point-shortcut';
 import {api} from './api';
 import {clientPlatform} from './platform';
 
@@ -9,6 +11,7 @@ export function PointAskSettings() {
   const available = !!window.kteam?.pointAskSettings && clientPlatform() === 'mac';
   const [settings, setSettings] = useState<Settings>();
   const [busy, setBusy] = useState(false);
+  const [opening, setOpening] = useState<PointPermission>();
   const [error, setError] = useState('');
   const readId = useRef(0);
   const saving = useRef(false);
@@ -77,8 +80,55 @@ export function PointAskSettings() {
     }
   }
 
+  async function openPermission(permission: PointPermission) {
+    if (opening || busy || !settings?.supported) return;
+    setError('');
+    setOpening(permission);
+    try {
+      await api.openPointAskPermission({permission});
+    } catch {
+      setError('未能打开权限引导，请重试。');
+    } finally {
+      setOpening(undefined);
+    }
+  }
+
   if (!available) return null;
-  return <PointAskShortcutField settings={settings} busy={busy} error={error} onSave={save} retry={() => void refresh()}/>;
+  return <>
+    <PointAskShortcutField settings={settings} busy={busy || !!opening} error={error} onSave={save} retry={() => void refresh()}/>
+    {settings?.supported && settings.permissions && <PointAskPermissions permissions={settings.permissions}
+      busy={busy} opening={opening} onOpen={openPermission}/>}
+  </>;
+}
+
+const permissionRows = [
+  ['accessibility', MousePointer2, '辅助功能', '点选文字或整条消息'],
+  ['screen-recording', Scan, '屏幕录制', '框选截图与本机文字识别'],
+] as const;
+
+export function PointAskPermissions({permissions, busy, opening, onOpen}: {
+  permissions: PointPermissions; busy: boolean; opening?: PointPermission; onOpen: (permission: PointPermission) => void;
+}) {
+  return <div className="point-permissions" role="group" aria-label="随处问权限">
+    {permissionRows.map(([permission, Icon, label, purpose]) => {
+      const status = permissions[permission];
+      const granted = status === 'granted';
+      const restricted = status === 'restricted';
+      return <div className="point-permission" key={permission}>
+        <Icon size={15} aria-hidden="true"/>
+        <span>{label}</span>
+        <small>{purpose}</small>
+        <span className="point-permission-status" data-granted={granted} role="status">
+          {granted && <Check size={14} aria-hidden="true"/>}
+          {granted ? '已允许' : restricted ? '系统限制' : status === 'unknown' ? '状态未知' : '未允许'}
+        </span>
+        {!granted && !restricted && <button type="button" className="text-link"
+          aria-label={'设置随处问的' + label + '权限'} disabled={busy || !!opening} onClick={() => onOpen(permission)}>
+          {opening === permission ? '打开中…' : '去设置'}<ArrowUpRight size={13} aria-hidden="true"/>
+        </button>}
+      </div>;
+    })}
+  </div>;
 }
 
 export function PointAskShortcutField({settings, busy, error, onSave, retry}: {

@@ -7,7 +7,9 @@ export const pointShortcuts = [
  ['off','关闭全局快捷键'],
 ] as const;
 export type PointShortcut = typeof pointShortcuts[number][0];
-export type PointAskSettings = {supported:boolean;shortcut:PointShortcut;revision:number;conflict?:boolean};
+export type PointPermission = 'accessibility'|'screen-recording';
+export type PointPermissions = Record<PointPermission,'granted'|'denied'|'not-determined'|'restricted'|'unknown'>;
+export type PointAskSettings = {supported:boolean;shortcut:PointShortcut;revision:number;conflict?:boolean;permissions?:PointPermissions};
 type Registry = {register(key:string,action:()=>void):boolean;unregister(key:string):void};
 const isShortcut=(key:unknown):key is PointShortcut=>pointShortcuts.some(([value])=>key===value);
 function fail(code:string):never {throw Object.assign(Error(code),{code});}

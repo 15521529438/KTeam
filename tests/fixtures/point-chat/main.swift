@@ -256,9 +256,21 @@ precondition(picked.landingCenter == CGPoint(x:57,y:27))
 
 let limits = Conversation()
 precondition(limits.pick(Selection(),area:nearEdge,adding:false) && limits.references.isEmpty)
-precondition(limits.pick(Selection(needsAccessibility:true),area:nearEdge,adding:false))
-precondition(limits.selectionNotice.needsAccessibility && limits.references.isEmpty)
+precondition(limits.pick(Selection(requiredPermission:.accessibility),area:nearEdge,adding:false))
+precondition(limits.selectionNotice.requiredPermission == .accessibility && limits.references.isEmpty)
+limits.permissionGranted(.screenRecording)
+precondition(limits.selectionNotice.requiredPermission == .accessibility)
 precondition(measure(limits).height > bar.height)
+limits.permissionGranted(.accessibility)
+precondition(limits.selectionNotice.requiredPermission == nil && measure(limits).height == bar.height)
+let recovery = Conversation()
+recovery.draft = "比较这两处"
+precondition(recovery.pick(date,area:nearEdge,adding:false))
+let saved = recovery.previewID
+precondition(!recovery.pick(Selection(requiredPermission:.screenRecording,warning:"请授权"),area:secondArea,adding:true))
+recovery.permissionGranted(.screenRecording)
+precondition(recovery.draft == "比较这两处" && recovery.previewID == saved && recovery.references.count == 1)
+precondition(recovery.selectionNotice.requiredPermission == nil && recovery.selectionNotice.warning.isEmpty)
 for index in 0..<6 {
     precondition(limits.pick(date,area:nearEdge.offsetBy(dx:CGFloat(index*160),dy:0),adding:true))
     precondition(limits.stackWidth == [24,40,56,72,72,72][index])

@@ -1,4 +1,4 @@
-import type {PointAskSettings,PointShortcut} from '../../point-shortcut';
+import type {PointAskSettings,PointPermission,PointShortcut} from '../../point-shortcut';
 import type {CodexModelView} from '../../../src/service/codex-model-settings';
 import type {TeamRolesState} from '../../../src/service/team-roles';
 import type {GitHubCommand, GitHubReadResult, GitHubView, GitHubWriteReceipt} from '../../../src/service/github/contract';
@@ -20,6 +20,7 @@ export interface Message {introductionSuggestions?:string[];inlineCard?:InlineCo
 export interface KTeamAPI {
  pointAskSettings():Promise<PointAskSettings>;
  savePointAskSettings(input:{shortcut:PointShortcut;expectedRevision:number}):Promise<PointAskSettings>;
+ openPointAskPermission(input:{permission:PointPermission}):Promise<{ok:true}>;
  onPointAskSettingsChanged?:(listener:()=>void)=>()=>void;
  macPersonalSettings():Promise<MacPersonalView>;controlMacPersonal(input:unknown):Promise<MacPersonalView>;
  sharedGroupSettings():Promise<any>;changeSharedGroupSettings(input:unknown):Promise<any>;sharedGroupClient(input:unknown):Promise<any>;

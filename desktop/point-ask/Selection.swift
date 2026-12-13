@@ -10,7 +10,7 @@ struct Selection {
     var quote = ""
     var source: QuoteSource = .text
     var png: Data?
-    var needsAccessibility = false
+    var requiredPermission: PointPermission?
     var warning = ""
     var appIcon: NSImage?
     var isCard = false
@@ -527,6 +527,7 @@ final class PointPickOrder {
 final class Picker: NSView {
     var order = PointPickOrder()
     var choose: ((Selection, CGRect, Bool, CGPoint) -> Void)?
+    var requestPermission: ((PointPermission) -> Void)?
     var unpick: ((CGPoint) -> Bool)?
     var composer: (() -> CGRect?)?
     var allowsPick: (() -> Bool)?
@@ -814,7 +815,8 @@ final class Picker: NSView {
                         return
                     }
                 case .needsScreen:
-                    self.choose?(Selection(warning:"本机文字识别需要屏幕录制权限。识别的画面不会保存或上传。"),area,adding,point)
+                    self.choose?(Selection(requiredPermission:.screenRecording,
+                        warning:"本机文字识别需要屏幕录制权限。识别的画面不会保存或上传。"),area,adding,point)
                     return
                 default: break
                 }
@@ -828,7 +830,7 @@ final class Picker: NSView {
         } else if removing {
             complete(.empty)
         } else if !trusted {
-            complete(.empty,selection:Selection(needsAccessibility:true))
+            complete(.empty,selection:Selection(requiredPermission:.accessibility))
         } else {
             // Recheck the exact click. Hover never supplies the quoted text.
             updateCursor()
@@ -837,7 +839,7 @@ final class Picker: NSView {
     }
     private func captureDrag(_ area: CGRect, below window:NSWindow) -> Selection {
         guard CGPreflightScreenCaptureAccess() else {
-            return Selection(warning:"框选需要屏幕录制权限，授权后重新唤起随处问。")
+            return Selection(requiredPermission:.screenRecording,warning:"框选截图需要屏幕录制权限。只会发送你框选的区域。")
         }
         // The composer is above this window. All marks are its subviews.
         guard let image = CGWindowListCreateImage(flipped(area),.optionOnScreenBelowWindow,CGWindowID(window.windowNumber),[.bestResolution]),
@@ -850,16 +852,9 @@ final class Picker: NSView {
     override func keyDown(with event:NSEvent) {
         if event.keyCode == 53 { cancel?(); return }
         if event.keyCode == 49 && !order.pending { choose?(Selection(),CGRect(origin:NSEvent.mouseLocation,size:.zero),false,NSEvent.mouseLocation) }
-        if event.keyCode == 0 && !trusted {
-            requestTextSelection()
+        if event.keyCode == 0 && !trusted && !event.isARepeat && !order.pending {
+            requestPermission?(.accessibility)
         }
     }
     deinit { timer?.invalidate() }
-}
-
-
-func requestTextSelection() {
-    AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary)
-    NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
-    NSApp.terminate(nil)
 }

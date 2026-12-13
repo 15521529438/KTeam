@@ -8,11 +8,14 @@ test('随处问快捷键紧跟通用设置中的发送消息，按实际快捷�
   const page = readFileSync('desktop/renderer/src/settings.tsx', 'utf8');
   assert.match(page, /kind==='general'\?<>\s*<label[^>]*><span>发送消息[^\n]*<\/label>\s*<PointAskSettings\s*\/>/);
   const output = await build({
-    stdin: {contents: "export {PointAskShortcutField} from './desktop/renderer/src/point-ask-settings';", resolveDir: process.cwd(), loader: 'tsx'},
+    stdin: {contents: "export {PointAskShortcutField, PointAskPermissions} from './desktop/renderer/src/point-ask-settings';", resolveDir: process.cwd(), loader: 'tsx'},
     bundle: true, platform: 'browser', format: 'esm', write: false, jsx: 'automatic', define: {window: '{}'},
+    plugins: [{name: 'shared-react', setup(builder) {
+      builder.onResolve({filter: /^react($|\/)/}, args => ({path: import.meta.resolve(args.path), external: true}));
+    }}],
   });
   const source = Buffer.from(output.outputFiles[0]!.contents).toString('base64');
-  const {PointAskShortcutField} = await import('data:text/javascript;base64,' + source);
+  const {PointAskShortcutField, PointAskPermissions} = await import('data:text/javascript;base64,' + source);
   const render = (settings?: object, busy = false, error = '') => renderToStaticMarkup(PointAskShortcutField({settings, busy, error}));
   const settings = {supported: true, shortcut: 'Alt+Space', revision: 4};
   assert.equal(render({...settings, supported: false}), '');
@@ -28,4 +31,15 @@ test('随处问快捷键紧跟通用设置中的发送消息，按实际快捷�
   assert.match(render(undefined, true), /disabled.*正在读取/);
   assert.match(render(undefined, false, '读取失败'), /role="alert".*读取失败.*重新读取/);
   assert.match(render(settings, false, '保存失败'), /value="Alt\+Space" selected="".*role="alert".*保存失败/);
+  const permissionRows = (accessibility: string, screen: string, opening?: string) => renderToStaticMarkup(
+    PointAskPermissions({permissions: {accessibility, 'screen-recording': screen}, opening}));
+  const first = permissionRows('denied', 'not-determined');
+  assert.match(first, /辅助功能.*点选文字.*未允许.*设置随处问的辅助功能权限/);
+  assert.match(first, /屏幕录制.*框选截图与本机文字识别.*设置随处问的屏幕录制权限/);
+  const pending = permissionRows('granted', 'unknown', 'screen-recording');
+  assert.doesNotMatch(pending, /设置随处问的辅助功能权限/);
+  assert.match(pending, /已允许.*状态未知.*disabled.*打开中/);
+  const locked = permissionRows('restricted', 'granted');
+  assert.match(locked, /系统限制.*已允许/);
+  assert.doesNotMatch(locked, /<button/);
 });
