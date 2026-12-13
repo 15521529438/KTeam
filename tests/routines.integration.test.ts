@@ -218,6 +218,12 @@ test('interrupted routine recovers from its scheduler receipt, delivers once and
   const changed=f.store.operation(run.id);f.store.saveOperation({...run},changed.revision);
   const resumed=await recovery.continue(original.roomId,{jobId:original.id,requestId:'continue'});assert.equal((await recovery.continue(original.roomId,{jobId:original.id,requestId:'double-click'})).jobId,resumed.jobId);
   const next=f.store.job(resumed.jobId);assert.deepEqual(next.routine,original.routine);assert.equal(next.originId,original.originId);
+  const active=(await automation.routines.list(original.roomId)).items[0]!;
+  assert.equal(active.activeJobId,next.id);
+  assert.equal(active.canReplace,false);
+  const trial={id:active.id,roomId:original.roomId,expectedRevision:active.revision};
+  await assert.rejects(automation.routines.trial({...trial,requestId:'cannot-reset',onActive:'cancel',cancelJobId:next.id}),/routine_result_needs_review/);
+  assert.equal((await automation.routines.trial({...trial,requestId:'observe',onActive:'wait',waitJobId:next.id})).jobId,next.id);
   await automation.tick();assert.equal(f.store.job(next.id).state,'delivered',JSON.stringify(f.store.job(next.id)));assert.equal(turns,2);await automation.tick();assert.equal(turns,2);
   const listing=(await automation.routines.list(original.roomId)).items.find(item=>item.id===saved.routine.id)!;assert.equal(listing.needsReview,false);assert.equal(listing.runs[0]!.jobId,next.id);assert.equal(listing.runCount,1);
   now=f.store.operation(saved.routine.id).nextAt+1;await automation.tick();assert.equal(turns,3);assert.equal(f.store.operation(saved.routine.id).runCount,2);
@@ -496,5 +502,29 @@ test('legacy routine saves and trials retry against their original receipts with
   await restarted.guard(job);
   assert.equal(f.store.job(first.jobId).routine.threadId,undefined);
   assert.equal(f.store.jobs().length,1);
+ }finally{await f.end();}
+});
+
+test('replacing a read-only trial preserves its tool restrictions and an older editor cannot silently drop review mode',async()=>{
+ const f=await setup(),now=Date.now(),routines=new Routines(f.upstream,f.store,()=>now);
+ try{
+  const definition=input(f,now),{routine}=await routines.save({...definition,conversationReview:true});
+  const edit={...definition,id:routine.id,requestId:'legacy-edit',expectedRevision:routine.revision};
+  const edited=(await routines.save(edit)).routine;
+  assert.equal(edited.conversationReview,true);
+  assert.equal((await routines.save(edit)).reused,true);
+  const request={roomId:routine.roomId,id:routine.id,expectedRevision:edited.revision,requestId:'check-only'};
+  const {jobId}=await routines.trial({...request,mode:'read-only'});
+  const cancel={...request,requestId:'replace-check',onActive:'cancel',cancelJobId:jobId};
+  const second=await routines.trial(cancel),next=f.store.job(second.jobId);
+  assert.equal(next.routine.mode,'read-only');
+  assert.equal(f.store.operation(next.originId).mode,'read-only');
+  await routines.guard(next);
+  const restarted=new Routines(f.upstream,f.store,()=>now);
+  assert.deepEqual(await restarted.trial(cancel),{...second,reused:true});
+  assert.equal(f.store.operationsWithPrefix('routine-run:').length,2);
+  const saved=f.store.operation(routine.id);
+  const optOut=await restarted.save({...edit,requestId:'explicit-disable',expectedRevision:saved.revision,conversationReview:false});
+  assert.equal(optOut.routine.conversationReview,false);
  }finally{await f.end();}
 });

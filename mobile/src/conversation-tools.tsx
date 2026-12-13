@@ -236,14 +236,14 @@ export function ArtifactReviewActions({colors,mutate,disabled,roomId,toolCallId,
  </View>;
 }
 
-type Routine={id:string;activeJobId?:string|null;continuation?:RoutineContinuation;conversationReview?:boolean;revision:number;name:string;botId:string;prompt:string;schedule:RoutineSchedule;timeZone:string;maxRuns:number;runCount:number;endAt:number|null;enabled:boolean;nextAt:number|null;needsReview:boolean;reason?:string;lastError?:string;runs:{id:string;jobId?:string|null;trial:boolean;state:string;scheduledAt:number;observedAt?:number;resultMessageIds:string[]}[]};
-type Draft={id?:string;revision:number;name:string;botId:string;prompt:string;kind:RoutineSchedule["kind"];at:string;time:string;weekdays:number[];minutes:string;maxRuns:string;timeZone:string;end:string;enabled:boolean};
+type Routine={id:string;activeJobId?:string|null;canReplace?:boolean;continuation?:RoutineContinuation;conversationReview?:boolean;revision:number;name:string;botId:string;prompt:string;schedule:RoutineSchedule;timeZone:string;maxRuns:number;runCount:number;endAt:number|null;enabled:boolean;nextAt:number|null;needsReview:boolean;reason?:string;lastError?:string;runs:{id:string;jobId?:string|null;trial:boolean;state:string;scheduledAt:number;observedAt?:number;resultMessageIds:string[]}[]};
+type Draft={id?:string;revision:number;conversationReview:boolean;name:string;botId:string;prompt:string;kind:RoutineSchedule["kind"];at:string;time:string;weekdays:number[];minutes:string;maxRuns:string;timeZone:string;end:string;enabled:boolean};
 function toDraft(row:Routine|undefined,botId:string):Draft{
  const schedule=row?.schedule;
  const ended=schedule?.kind==="once"&&!!row?.runCount;
  const at=!ended&&(schedule?.kind==="once"?schedule.at:schedule?.kind==="interval"?schedule.startAt:0);
  return {
-  id:ended?undefined:row?.id,revision:ended?0:row?.revision??0,name:row?.name??"",botId:row?.botId??botId,prompt:row?.prompt??"",
+  conversationReview:row?.conversationReview===true,id:ended?undefined:row?.id,revision:ended?0:row?.revision??0,name:row?.name??"",botId:row?.botId??botId,prompt:row?.prompt??"",
   kind:schedule?.kind??"daily",at:localInput(at||Date.now()+3600000),time:schedule?.kind==="daily"?schedule.time:"09:00",
   weekdays:schedule?.kind==="daily"?schedule.weekdays:[1,2,3,4,5],minutes:String(schedule?.kind==="interval"?schedule.minutes:60),
   maxRuns:String(row?.maxRuns??30),timeZone:row?.timeZone??zone,end:row?.endAt&&!ended?localInput(row.endAt):"",enabled:ended||row?.enabled!==false,
@@ -276,7 +276,7 @@ export function RoutinesPanel({colors,call,mutate,disabled,roomId,onResult,onDai
   const endAt=value.end?new Date(value.end).getTime():null;
   if(endAt!==null&&!Number.isFinite(endAt))throw Error("结束时间格式无效");
   return {id:value.id,expectedRevision:value.revision,name:value.name,prompt:value.prompt,botId:value.botId,
-   schedule,timeZone,endAt,maxRuns:value.kind==="once"?1:Number(value.maxRuns),enabled:value.enabled,overlap:"skip"};
+   schedule,timeZone,endAt,conversationReview:value.conversationReview,maxRuns:value.kind==="once"?1:Number(value.maxRuns),enabled:value.enabled,overlap:"skip"};
  }
  let next:number|null=null;
  if(draft){try{const value=payload(draft);next=nextRoutineAt(value.schedule,value.timeZone,Date.now(),value.endAt??undefined);}catch{/* incomplete draft */}}
@@ -297,7 +297,8 @@ export function RoutinesPanel({colors,call,mutate,disabled,roomId,onResult,onDai
   {draft&&<Card colors={colors}>
    <Field colors={colors} title="任务名称" value={draft.name} onChange={name=>patch({name})}/>
    <Body colors={colors}>交给谁 · {candidates.find(person=>person.id===draft.botId)?.name??"请选择成员"}</Body>
-   <View style={styles.actions}>{candidates.map(person=><ToolButton key={person.id} colors={colors} disabled={stop} onPress={()=>patch({botId:person.id})}>{person.name}</ToolButton>)}</View>
+   {draft.conversationReview&&<Body colors={colors}>复盘近 24 小时的会话，结果仅回到原私聊。</Body>}
+   <View style={styles.actions}>{candidates.map(person=><ToolButton key={person.id} colors={colors} disabled={stop||draft.conversationReview} onPress={()=>patch({botId:person.id})}>{person.name}</ToolButton>)}</View>
    {candidates.find(person=>person.id===draft.botId)?.executionMode==="public-search"&&<Body colors={colors}>本机 Grok 可检索公开资料，结果回到当前会话。</Body>}
    <Field colors={colors} title="每次要做什么" value={draft.prompt} onChange={prompt=>patch({prompt})} maxLength={8192} multiline/>
    <View style={styles.actions}>{([["daily","每周指定日"],["once","只执行一次"],["interval","固定间隔"]] as const).map(([kind,title])=><ToolButton key={kind} colors={colors} disabled={stop||draft.kind===kind} onPress={()=>patch({kind})}>{title}</ToolButton>)}</View>
@@ -327,7 +328,7 @@ export function RoutinesPanel({colors,call,mutate,disabled,roomId,onResult,onDai
    <View style={styles.actions}>
     <ToolButton colors={colors} disabled={stop||row.needsReview} onPress={()=>runNow(row)}>{row.activeJobId?"等待当前结果":"立即运行"}</ToolButton>
     {row.activeJobId?
-     <ToolButton colors={colors} disabled={stop||row.needsReview} onPress={()=>Alert.alert("停止当前运行后再试一次？","已执行的操作不会撤销。如果结果不明，新任务不会启动。",[
+     row.canReplace&&<ToolButton colors={colors} disabled={stop||row.needsReview} onPress={()=>Alert.alert("停止当前运行后再试一次？","已执行的操作不会撤销。如果结果不明，新任务不会启动。",[
       {text:"保留当前运行",style:"cancel"},{text:"确认停止并重新运行",style:"destructive",onPress:()=>runNow(row,"cancel")},
      ])}>停止后重新运行…</ToolButton>:
      <ToolButton colors={colors} disabled={stop||row.needsReview} onPress={()=>runNow(row,"read-only")}>只读试运行（汇总本会话状态）</ToolButton>}

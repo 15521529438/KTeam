@@ -75,7 +75,7 @@ export class Routines {
   return {ok:true,items:this.store.operationsWithPrefix('routine:').filter(row=>row.roomId===roomId&&!row.deletedAt).slice(0,100).map(row=>{
    const records=this.runs(row.id).map(run=>({run,job:this.runJob(run)}));
    const active=records.find(({job})=>job&&activeStates.includes(job.state))?.job;
-   return {...this.projection(row),activeJobId:active?.id??null,
+   return {...this.projection(row),activeJobId:active?.id??null,canReplace:!!active&&active.trigger==='routine'&&active.state!=='stopping'&&!active.stopResultUnknown,
     needsReview:records.some(({job})=>job&&requiresReview(row,job)),
     runs:records.slice(0,20).map(({run,job})=>({id:run.id,scheduledAt:run.scheduledAt,trial:run.trial===true,observedAt:run.observedAt??null,jobId:job?.id??null,threadId:run.threadId??null,state:job?.needsReview?'needs_review':job?.state??run.outcome,reason:job?.reason??run.reason??null,resultMessageIds:(job?.results??[]).map((result:any)=>result.messageId)}))};
   })};
@@ -88,7 +88,11 @@ export class Routines {
   const nextAt=nextRoutineAt(schedule,timeZone,now,Number(endAt)||undefined);
   const id=input.id===undefined?'routine:'+hash([roomId,requestId]).slice(0,32):text(input.id,'routine_id');if(!/^routine:[a-f0-9]{32}$/.test(id))throw new KTeamError('routine_not_found',404);
   if(input.conversationReview!==undefined&&typeof input.conversationReview!=='boolean')throw new KTeamError('routine_input_invalid');
-  const review=input.conversationReview===true?{conversationReview:true}:{};
+  // Older editors omit this field. A schedule-only edit must not switch a
+  // private review into a general tool-enabled run.
+  const prior=input.id===undefined?undefined:this.store.operation(id);
+  const keepReview=prior?.roomId===roomId&&prior.conversationReview===true;
+  const review=(input.conversationReview??keepReview)?{conversationReview:true}:{};
   const captured=await this.scope(roomId,botId);
   // Task kind and continuation are recorded with the routine itself, so a later
   // run cannot be reinterpreted as the other kind or silently change thread scope.
@@ -173,15 +177,16 @@ export class Routines {
     this.store.saveOperation({...row,reviewedJobIds:[...new Set([...(row.reviewedJobIds??[]),previous.id])]},row.revision);
    }
    const scheduledAt=this.now(),jobId='job-'+hash(runId).slice(0,32),execution=this.runScope(row,jobId);
-   this.store.enqueueFollowup({id:jobId,roomId,originId:runId,trigger:'routine',routine:{id,botId:row.botId,name:row.name,prompt:row.prompt,scheduledAt,configVersion:row.configVersion,...execution,...(row.conversationReview?{conversationReview:true}:{}),trial:true,mode}});
-   this.store.saveOperation({id:runId,...request,scheduledAt,jobId,...execution,outcome:'enqueued',trial:true},0);
+   const runMode=previous?.routine.mode??mode;
+   this.store.enqueueFollowup({id:jobId,roomId,originId:runId,trigger:'routine',routine:{id,botId:row.botId,name:row.name,prompt:row.prompt,scheduledAt,configVersion:row.configVersion,...execution,...(row.conversationReview?{conversationReview:true}:{}),trial:true,mode:runMode}});
+   this.store.saveOperation({id:runId,...request,mode:runMode,scheduledAt,jobId,...execution,outcome:'enqueued',trial:true},0);
    return {ok:true,jobId,reused:false};
   };
   const initial=this.store.transaction<TrialResult|{join:Promise<TrialResult>}|undefined>(()=>{
    assertCurrent();
    const prior=this.store.operation(runId)??this.store.operation(actionId);
    if(prior){
-    if(prior.routineRevision!==input.expectedRevision||prior.mode!==mode||(prior.onActive??'reject')!==onActive||prior.cancelJobId!==cancelJobId||prior.waitJobId!==waitJobId)
+    if(prior.routineRevision!==input.expectedRevision||(onActive!=='cancel'&&prior.mode!==mode)||(prior.onActive??'reject')!==onActive||prior.cancelJobId!==cancelJobId||prior.waitJobId!==waitJobId)
      throw new KTeamError('routine_request_conflict',409);
     if(prior.outcome==='stopping'){
      const active=this.cancelling.get(id);
@@ -202,6 +207,8 @@ export class Routines {
    if(!cancelJobId)return enqueue(row);
    const target=active[0];
    if(!target||target.id!==cancelJobId||target.roomId!==roomId||target.routine?.id!==id||target.routine.botId!==row.botId)throw new KTeamError('routine_run_not_active',409);
+   // Recovery must reconcile its original effects before a fresh run can start.
+   if(target.trigger==='recovery')throw new KTeamError('routine_result_needs_review',409);
    if(target.routine.configVersion!==row.configVersion)throw new KTeamError('routine_scope_changed',409);
    this.recordedRun(target);
    if(target.state==='stopping'||target.stopResultUnknown)throw new KTeamError('routine_run_active',409);
