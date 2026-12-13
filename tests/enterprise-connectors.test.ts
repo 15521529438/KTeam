@@ -182,6 +182,42 @@ test('updater verifies native candidates, rejects duplicate owners, preserves wo
  }finally{await rm(root,{recursive:true,force:true,maxRetries:5});}
 });
 
+test('Windows updater keeps ownership during a temporary staging lock and installs exactly once',{skip:process.platform!=='win32'},async()=>{
+ const {createRequire}=await import('node:module');
+ const {copyFileSync,existsSync}=await import('node:fs');
+ const {holdFileWithoutDeleteSharing}=await import('./helpers/windows-sharing.js');
+ const {updateCli}=createRequire(import.meta.url)('../../desktop/yzj-cli/runner.cjs');
+ const root=privateTempDir(join(tmpdir(),'kteam-cli-cleanup-'));
+ let reader:Awaited<ReturnType<typeof holdFileWithoutDeleteSharing>>|undefined;
+ try{
+  const cli=ensureBundledYzjCli({configDir:root});
+  const lock=join(cli.binDir,'.update-lock');
+  let stagePath='',installs=0,ownedDuringCleanup=false;
+  await updateCli({binaryPath:cli.binaryPath,force:true},{
+   fetchMetadata:async()=>({version:bundledVersion}),
+   install:async({destination,stage}:{destination:string;stage:string})=>{
+    installs++;stagePath=stage;
+    copyFileSync(cli.binaryPath,destination);
+    const marker=join(stage,'installer.log');
+    writeFileSync(marker,'staging');
+    reader=await holdFileWithoutDeleteSharing(marker);
+    assert.throws(()=>unlinkSync(marker),(error:NodeJS.ErrnoException)=>['EPERM','EACCES','EBUSY'].includes(error.code??''));
+   },
+   log:()=>{
+    if(reader)void delay(350).then(async()=>{
+     ownedDuringCleanup=existsSync(lock);
+     await reader?.release();
+    });
+   },
+  });
+  assert.equal(installs,1);
+  assert.equal(ownedDuringCleanup,true);
+  assert.equal(existsSync(stagePath),false);
+  assert.equal(existsSync(lock),false);
+  assert.equal((await connectorCommand(cli.binaryPath,['--version'])).stdout.trim(),'yzj-cli '+bundledVersion);
+ }finally{await reader?.release();await rm(root,{recursive:true,force:true,maxRetries:5});}
+});
+
 test('desktop CommonJS bundle launches the packaged runner with Electron-compatible Node arguments',async()=>{
  const {build}=await import('esbuild');const {createRequire}=await import('node:module');const {dirname,resolve}=await import('node:path');const root=privateTempDir(join(tmpdir(),'kteam-cli-cjs-'));
  try{
