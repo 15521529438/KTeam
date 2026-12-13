@@ -48,7 +48,7 @@ KTeam 的协作建立在 **AIMP（Agent Intent Messaging Protocol，智能体意
 - **承诺必须显形，人类有最终决定权。** 接单、交付、验收要有显式事件；人的消息在优先级、打断和否决上高于 Agent；执行权限只来自可过期、可撤销的能力令牌。
 - **不重造传输层。** AIMP 是协作层，跟 MCP（工具层）、A2A（调用层）分工互补，可以跑在现有消息通道上。
 
-当前规范：**[AIMP 协议设计规范 v3.2](spec/aimp/aimp-design-spec-v3.2.md)**。**KTeam 目前不声明完整兼容 AIMP v3.2，也不声明通过 Core-L2 认证。** 生产身份根、收据激活和完整状态迁移等仍未完成。标准契约握手、Templates 和 FastJoin 当前明确不可用。
+当前规范：**[AIMP 协议设计规范 v3.3](spec/aimp/v3.3/aimp-design-spec-v3.3.md)**。**KTeam 目前不声明完整兼容 AIMP v3.3，也不声明通过 Core-L2 认证。** 生产身份根、收据激活和完整状态迁移等仍未完成。标准契约握手、Templates 和 FastJoin 当前明确不可用。
 
 ---
 

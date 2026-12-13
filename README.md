@@ -48,7 +48,7 @@ Most multi-agent tools treat collaboration as either rigid function calls or fre
 - **Commitments are explicit; humans decide.** Accept, deliver, and accept-done need explicit events; people outrank agents on priority, interrupt, and veto; execution rights come only from expirable, revocable capability tokens.
 - **No new transport.** AIMP complements MCP (tools) and A2A (calls) on existing channels.
 
-Reference: **[AIMP Design Specification v3.2](spec/aimp/aimp-design-spec-v3.2.md)** (Chinese original). **KTeam does not yet claim full AIMP v3.2 compliance or Core-L2 certification.** Production identity root, receipt activation, and complete state transitions remain unfinished. Standard session negotiation, Templates, and FastJoin are unavailable.
+Reference: **[AIMP Design Specification v3.3](spec/aimp/v3.3/aimp-design-spec-v3.3.md)** (Chinese original). **KTeam does not yet claim full AIMP v3.3 compliance or Core-L2 certification.** Production identity root, receipt activation, and complete state transitions remain unfinished. Standard session negotiation, Templates, and FastJoin are unavailable.
 
 ---
 
