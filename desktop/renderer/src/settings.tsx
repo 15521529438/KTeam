@@ -1,4 +1,5 @@
 import {MacPersonalSettings} from './mac-personal-settings';
+import {IMessageSettings} from './imessage-connector';
 import {SettingsTabs} from './settings-shared';
 import {buildDetails,buildTooltip} from './build-info';
 import {SharedGroupsSettings} from './shared-groups';
@@ -70,7 +71,7 @@ function ConnectorSettings({initialConnector,bots,onBot,onCreate,onOpenConversat
   ]}/></Section>
   {tab==='agents'
    ?<div role="tabpanel" aria-label="本机 Agent"><AgentsPanel bots={bots} onBot={onBot} onCreate={onCreate}/></div>
-   :<div role="tabpanel" aria-label="应用连接器"><LingeeConnectorSettings onOpenConversation={onOpenConversation}/><div ref={mail} tabIndex={-1}><MailConnectorSettings/><TelegramConnectorSettings/><MailSettings/></div><GitHubConnectorSettings bots={bots}/><ObsidianConnectorSettings bots={bots}/><MacPersonalSettings/><div ref={enterprise} tabIndex={-1}><EnterpriseConnectorSettings/></div></div>}
+   :<div role="tabpanel" aria-label="应用连接器"><LingeeConnectorSettings onOpenConversation={onOpenConversation}/><div ref={mail} tabIndex={-1}><MailConnectorSettings/><TelegramConnectorSettings/><MailSettings/></div><GitHubConnectorSettings bots={bots}/><ObsidianConnectorSettings bots={bots}/><MacPersonalSettings/><IMessageSettings/><div ref={enterprise} tabIndex={-1}><EnterpriseConnectorSettings/></div></div>}
  </>;
 }
 

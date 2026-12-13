@@ -41,6 +41,8 @@ export function createDesktopAPI(call:Call,options:{agentLauncher?:string[];agen
  return {
  macPersonalSettings:()=>options.nativeActions?.macPersonalSettings?.()??Promise.reject(Error('mac_personal_unavailable')),
  controlMacPersonal:(input:unknown)=>options.nativeActions?.controlMacPersonal?.(input)??Promise.reject(Error('mac_personal_unavailable')),
+ imessageSettings:()=>options.nativeActions?.imessageSettings?.()??Promise.reject(Error('imessage_unavailable')),
+ controlIMessage:(input:unknown)=>options.nativeActions?.controlIMessage?.(input)??Promise.reject(Error('imessage_unavailable')),
  sharedGroupSettings:()=>call('/v1/shared-groups/settings'),
  changeSharedGroupSettings:(input:unknown)=>call('/v1/shared-groups/settings',input),
  sharedGroupClient:(input:unknown)=>call('/v1/shared-groups/client',input),

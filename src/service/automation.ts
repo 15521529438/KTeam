@@ -8,6 +8,7 @@ import {assignedManagedWorkspace,configuredWorkspace,defaultWorkspaceRoot,resume
 import {GitHubMemberReads} from './github/member-reads.js';
 import {ObsidianMemberReads} from './obsidian-member-reads.js';
 import {MacPersonalMember} from './mac-personal-member.js';
+import {IMessageMember} from './imessage/member.js';
 import type {AssistantDaily} from './assistant-daily.js';
 import {assertCodexBinding,codexDirectory,codexWriteGrant,currentCodexWriteRoot,directoryContains} from './codex-write-grants.js';
 import {checkpointCodexWorkspace,prepareCodexWorkspace} from './codex-workspace.js';
@@ -97,6 +98,7 @@ function allowPrivateDeviceDiagnostics(team:TeamSettings|null,job:any,origin:any
 export class TeamAutomation {
  readonly githubReads = new GitHubMemberReads();
  readonly macPersonal = new MacPersonalMember();
+ readonly imessage = new IMessageMember();
  dailyWork?:AssistantDaily;
  private fleetStop?:Promise<{ok:true;paused:true}>;
  private active=new Map<string,{job:any;controller:AbortController;completion:Promise<void>}>();
@@ -710,7 +712,10 @@ export class TeamAutomation {
     const macTools=harness&&(team.kind==='direct'||team.kind==='assistant')&&origin.sender?.kind==='user'&&!job.trigger&&
      !sourceConversation&&!continuation?.readonly&&!silenceRequested&&toolScope.network==='inherit'
      ?this.macPersonal.tools({botId,roomId:job.roomId},childSignal,assertBotCurrent):[];
-    const tools=attachmentFallback?materialTools:research?readTools:job.groupResponse||continuation?.readonly?[]:[...(harness?[mailIntent.statusTool()]:[]),...(harness?harness.wrapTools(handoffTools):handoffTools),...readTools,...assistantTools,...dailyTools,...scopedPrivateTools,...(harness?harness.wrapTools([...(githubRead?[githubRead]:[]),...(obsidianRead?[obsidianRead]:[]),...macTools,...evidenceTools,...backupTools,...stateTools,...learningTools,...materialTools,...teamTools,...followupTools,...sharedTools]):[...stateTools,...teamTools,...followupTools,...sharedTools])];
+    const imessageTools=harness&&(team.kind==='direct'||team.kind==='assistant')&&origin.sender?.kind==='user'&&!job.trigger&&
+     !sourceConversation&&!continuation?.readonly&&!silenceRequested
+     ?this.imessage.tools({botId,roomId:job.roomId},childSignal,assertBotCurrent):[];
+    const tools=attachmentFallback?materialTools:research?readTools:job.groupResponse||continuation?.readonly?[]:[...(harness?[mailIntent.statusTool()]:[]),...(harness?harness.wrapTools(handoffTools):handoffTools),...readTools,...assistantTools,...dailyTools,...scopedPrivateTools,...(harness?harness.wrapTools([...(githubRead?[githubRead]:[]),...(obsidianRead?[obsidianRead]:[]),...macTools,...imessageTools,...evidenceTools,...backupTools,...stateTools,...learningTools,...materialTools,...teamTools,...followupTools,...sharedTools]):[...stateTools,...teamTools,...followupTools,...sharedTools])];
     const canShowCard=!attachmentFallback&&!readonlyRoutine&&!peerReview&&!silenceRequested&&!continuation?.readonly&&!researchSummary&&!closure&&
      !['followup','regenerate','assistant-notice','recovery'].includes(job.trigger)&&!job.groupResponse?.planningBlocked;
     const inlineCardTask=job.id+'-'+botId;

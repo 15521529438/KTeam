@@ -151,6 +151,7 @@ import {
 } from "../src/protocol/mobile-sync";
 import { latestMobileInbox } from "../src/protocol/mobile-inbox";
 import { mobileApprovalCard } from "../src/protocol/mobile-approval-card";
+import { imessageApprovalFront } from "../src/protocol/imessage-approval";
 import { approvalChangeText,approvalReceiptSummary,applicationApprovalLabel,fileOperationLabel,mixedInspectionWarning,toolApprovalSummary } from "../src/protocol/tool-approval-summary";
 import { mobileRecoveryNotice } from "../src/protocol/work-recovery-view";
 import { currentModelFailure, modelFailureMessage } from "../src/protocol/model-failure-notice";
@@ -2976,6 +2977,7 @@ function AppBody() {
             const card = mobileApprovalCard(a);
             const allowDecision=card.decisions.find(decision=>decision!=="deny");
             const description=toolApprovalSummary(card.toolName,card.parameters),change=approvalChangeText(a.change);
+            const imessage=imessageApprovalFront(card.toolName,card.parameters);
             const target=a.fileMutation?.path??(a.canAllowWindow===true?a.windowAppName:description.target);
             return (
             <View
@@ -3009,6 +3011,12 @@ function AppBody() {
                   涉及目录 {directory}
                 </Text>
               ))}
+              {imessage && <>
+                <Text style={{ color: colors.text, marginTop: 8 }}>收件人</Text>
+                <Text selectable style={{ color: colors.text }}>{imessage.recipient}</Text>
+                <Text style={{ color: colors.text, marginTop: 8 }}>完整正文</Text>
+                <Text selectable style={{ color: colors.text }}>{imessage.text}</Text>
+              </>}
               {button(openApprovalDetails===a.id?"收起技术详情":"技术详情",
                 ()=>setOpenApprovalDetails(current=>current===a.id?undefined:a.id))}
               {openApprovalDetails===a.id && <Text
