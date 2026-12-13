@@ -30,6 +30,7 @@ export interface KTeamAPI {
  ensureAssistant():Promise<any>;
  pasteAttachments(input:{roomId:string;allowFiles?:boolean}):Promise<{ok:boolean;count:number;directories?:string[];duplicates?:string[]}>;
  toolOutput(input:{roomId:string;jobId:string;eventId:string;offset?:number}):Promise<any>;
+ watchDesktopChanges(input:{cursor?:string}):Promise<{cursor:string;changed:boolean;upstreamChanged:boolean}>;
  conversationUpdates(input:{roomId:string;cursor?:string;resumeAfter?:number;tail?:boolean;messageIds?:string[];dailyCardIds?:string[];sequences?:number[];force?:boolean}):Promise<any>;conversationHistory(input:{roomId:string;after?:number;before?:number;tail?:boolean}):Promise<any>;workRecords(input:{roomId:string;before?:number}):Promise<any>;workRecord(input:{roomId:string;jobId?:string;messageId?:string;eventId?:string;part?:'summary'|'draft'|'cards'}):Promise<any>;
  memberWorkspace(input:{botId:string;roomId:string}):Promise<any>;memberLibrary(input:{botId:string;roomId:string}):Promise<any>;checkMemberWorkspace(input:{botId:string;roomId:string}):Promise<any>;recoverMemberWorkspace(input:{botId:string;roomId:string;expectedProfileRevision:number}):Promise<any>;openMemberWorkspace(input:{botId:string;roomId:string;expectedProfileRevision:number}):Promise<any>;
  botMemory(input:any):Promise<any>;botMemoryDetail(input:any):Promise<any>;previewBotMemory(input:any):Promise<any>;changeBotMemory(input:any):Promise<any>;undoBotMemory(input:any):Promise<any>;

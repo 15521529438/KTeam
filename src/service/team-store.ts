@@ -12,7 +12,7 @@ export interface TeamSettings {roomId:string;goal:string;mode:'auto'|'mentions';
 export class TeamStore {
  private db:DatabaseSync;private transactionDepth=0;
  transaction<T>(fn:()=>T):T{if(this.transactionDepth)return fn();this.db.exec('BEGIN IMMEDIATE');this.transactionDepth++;try{const result=fn();this.db.exec('COMMIT');return result;}catch(error){this.db.exec('ROLLBACK');throw error;}finally{this.transactionDepth--;}}
- constructor(readonly root:string){
+ constructor(readonly root:string,onViewChange?:()=>void){
   this.db=new DatabaseSync(join(root,'team-extensions.sqlite'));
   this.db.exec('PRAGMA busy_timeout=3000');
   this.db.exec(`CREATE TABLE IF NOT EXISTS bot_bindings(bot_id TEXT PRIMARY KEY,value_json TEXT NOT NULL);
@@ -37,6 +37,12 @@ export class TeamStore {
   if(!this.state('harness-budget-v1')){this.db.prepare("UPDATE team_settings SET value_json=json_set(value_json,'$.maxRuns',128,'$.dailyCalls',1000,'$.revision',coalesce(json_extract(value_json,'$.revision'),0)+1) WHERE json_extract(value_json,'$.maxRuns')=6 AND json_extract(value_json,'$.dailyCalls')=20").run();this.setState('harness-budget-v1',true);}
   this.db.prepare("UPDATE team_jobs SET state='noop',value_json=json_set(value_json,'$.state','noop','$.reason','legacy_goal_gate_retired') WHERE state='awaiting_goal'").run();
   installViewRevisions(this.db);
+  if(onViewChange){
+   // Only this owner's connection has the callback. No persisted dependency on it.
+   this.db.function('notify_view_change',()=>{onViewChange();return 0;});
+   for(const event of ['INSERT','UPDATE'])this.db.exec(`CREATE TEMP TRIGGER wake_view_${event} AFTER ${event} ON main.view_revisions
+     WHEN NEW.scope='global' BEGIN SELECT notify_view_change(); END`);
+  }
  }
  stateEntries(prefix:string){return this.db.prepare('SELECT key,value_json FROM product_state WHERE substr(key,1,?)=?').all(prefix.length,prefix).map(r=>({key:String(r.key),value:JSON.parse(String(r.value_json))}));}
  resetSourceGates(){this.db.prepare("UPDATE product_state SET value_json='null' WHERE substr(key,1,16)='source-changing:'").run();}

@@ -1,3 +1,4 @@
+import {startDesktopSync} from './desktop-sync';
 import {VoiceCall} from './voice-call';
 import {voiceShortcut} from './voice-input';
 import {botMentionMembers} from '../../../src/protocol/mentions';
@@ -14,6 +15,7 @@ import {memberPresets,processReviewPreset,type MemberPresetId,type MemberPresetS
 import {CodexDispatchDialog,CodexWorkBlocked,CodexWorkspaceApproval,CodexWorkspaceCard,isCodexMember,type CodexContinuation} from './codex-task';
 import {ModelFailureNotice,useModelFailureNotice} from './execution-failure';
 import {ConversationScroll} from './conversation-scroll';
+import {applySidebarRead,canResumeRoom,enterConversation,mergeRoomProjection,needsSidebarRead,sameRoomView,type RefreshOutcome,type RefreshRequest,type RoomProjection} from './conversation-resume';
 import {StagedWork} from './staged-work';
 import {stagedControlLabel} from './work-control-symbol';
 import {ArtifactViewer,showGeneratedFile} from './artifact-viewer';
@@ -82,7 +84,8 @@ function App(){
  const [onboarding,setOnboarding]=useState<any>(),[editingBot,setEditingBot]=useState<Bot>(),[inviteId,setInviteId]=useState<string>();
  const[answerReceipts,setAnswerReceipts]=useState<{answerMessageId:string;sourceRoomId:string;jobId:string;status:string}[]>([]);
  const[botQuestions,setBotQuestions]=useState<any[]>([]);
- const roomCache=useRef(new Map<string,ConversationWindow<Message>&{settings?:any;members:string[]}>());
+ type RoomCache=ConversationWindow<Message>&{settings?:any;members:string[];projection?:RoomProjection};
+ const roomCache=useRef(new Map<string,RoomCache>());
  const [hasNewer,setHasNewer]=useState(false),[newerCount,setNewerCount]=useState(0),[viewErrors,setViewErrors]=useState<any[]>([]);const latestAfterSend=useRef(false);
  const [commandRevision,setCommandRevision]=useState(0);
  const [peerExchanges,setPeerExchanges]=useState<PeerExchange[]>([]),[peerView,setPeerView]=useState<{exchange:PeerExchange;botId:string;roomId:string;title:string;focusMessageId?:string}>(),[workingBotIds,setWorkingBotIds]=useState<string[]>([]);
@@ -99,7 +102,7 @@ function App(){
  const [bots,setBots]=useState<Bot[]>([]),[rooms,setRooms]=useState<Room[]>([]),[roomId,setRoomId]=useState<string>();
  const [messages,setMessages]=useState<Message[]>([]),[settings,setSettings]=useState<any>(),[jobs,setJobs]=useState<any[]>([]),[tasks,setTasks]=useState<any[]>([]),[proposals,setProposals]=useState<any[]>([]),[inbox,setInbox]=useState<any>({proposals:[],jobs:[],creations:[]});
  const [inboxLoaded,setInboxLoaded]=useState(false),[inboxError,setInboxError]=useState('');const inboxGeneration=useRef(0);
- const loadInbox=useCallback(async()=>{const generation=++inboxGeneration.current;try{const value=await api.inbox();if(generation===inboxGeneration.current){setInbox(value);setInboxLoaded(true);setInboxError('');}}catch(error){if(generation===inboxGeneration.current)setInboxError(explain(error));}},[]);
+ const loadInbox=useCallback(async()=>{const generation=++inboxGeneration.current;try{const value=await api.inbox();if(generation===inboxGeneration.current){setInbox(value);setInboxLoaded(true);setInboxError('');}}catch(error){if(generation===inboxGeneration.current)setInboxError(explain(error));return false;}return true;},[]);
  const changeInbox:ChangeInbox=async(action,items,collection='needs')=>{inboxGeneration.current++;try{await api.changeInbox({action,items,collection});}finally{await loadInbox();}};
  const readInbox=async(item:any)=>{if(item.inbox&&!item.inbox.read)await changeInbox('read',[item.inbox]);};
  const [stagedInputReceipts,setStagedInputReceipts]=useState<{messageId:string;roomId:string;status:string}[]>([]);
@@ -121,7 +124,7 @@ function App(){
  const scroll=useRef<HTMLDivElement>(null),follow=useRef(true),lastSnapshot=useRef('');
  const readingRecords=useRef(new Set<string>());const readRecord=useCallback((id:string,open:boolean)=>{if(open){readingRecords.current.add(id);follow.current=false;}else readingRecords.current.delete(id);},[]);
  const initialized=useRef(false),mounted=useRef(true),recheckEpoch=useRef(0);
- const navigation=useRef(0),activeRoom=useRef(roomId),refreshing=useRef<{roomId:string;generation:number}|undefined>(undefined);activeRoom.current=roomId;
+ const navigation=useRef(0),activeRoom=useRef(roomId),refreshing=useRef<{roomId:string;generation:number;forceQueued:boolean}|undefined>(undefined);activeRoom.current=roomId;
  const rememberDailyUpdate=useCallback((room:string,update:DailyCardUpdates)=>{
   const cache=roomCache.current.get(room);
   if(!cache)return;
@@ -137,33 +140,89 @@ function App(){
   const [b,r]=await Promise.all([api.bots(),api.teams()]);if(generation!==listGeneration.current)return r.rooms;setError(previous=>recoveredConnectionError(previous,{broker:{available:true},kswarm:{available:true}},explain)?'':previous);setBots(previous=>JSON.stringify(previous)===JSON.stringify(b.bots)?previous:b.bots);const sorted=[...r.rooms].sort((a,b)=>Number(b.kind==='assistant')-Number(a.kind==='assistant'));setRooms(previous=>JSON.stringify(previous)===JSON.stringify(sorted)?previous:sorted);return sorted;
  },[]);
  const checkConnection=useCallback(()=>{if(connectionCheck.current)return connectionCheck.current;const request=(async()=>{try{const result=await api.status();setStatus(result);setReconnecting(!result.upstream.ready);setError(previous=>recoveredConnectionError(previous,result.upstream,explain)?'':previous);return result;}catch(error){setReconnecting(true);throw error;}})().finally(()=>{connectionCheck.current=undefined;});connectionCheck.current=request;return request;},[]);
- const initialize=useCallback(async()=>{setStarting(true);setError('');try{const connection=await checkConnection();if(!connection.upstream.ready)throw Error('managed_services_start_timeout');let initial=await api.onboarding();const configured=await api.models();setModels(configured.models);if(initial.onboarding.assistantConfigured||configured.models.length){try{initial=await api.ensureAssistant();}catch(error){setError(explain(error));}}setOnboarding(initial.onboarding);const listed=await load();setNeedsModel(configured.models.length===0);setRoomId(current=>listed.some(r=>r.roomId===current)?current:listed.find(r=>r.roomId===rememberedRoom())?.roomId??listed.find(r=>r.roomId===initial.onboarding.roomId)?.roomId??listed[0]?.roomId);if(!initial.onboarding.assistantConfigured&&initial.onboarding.status!=='done'&&(configured.models.length===0||initial.state==='needs_selection')){let resumeConnection=initial.onboarding.step==='connect'&&!!initial.onboarding.inviteId;if(resumeConnection&&initial.onboarding.inviteId){const previous=await api.agentInvitation(initial.onboarding.inviteId).catch(()=>undefined);resumeConnection=isSessionAgentSource(previous?.connection?.driver);}setInviteId(resumeConnection?initial.onboarding.inviteId:undefined);setModal(resumeConnection?'connect':'welcome');}void checkConnection().catch(()=>{});void loadInbox();initialized.current=true;}catch(error){setError(explain(error));}finally{setStarting(false);}},[load,checkConnection,loadInbox]);
+ const initializing=useRef<Promise<void>|undefined>(undefined);
+ const initialize=useCallback(()=>{
+  if(initializing.current)return initializing.current;
+  const request=(async()=>{
+   setStarting(true);setError('');
+   try{
+    const connection=await checkConnection();
+    if(!connection.upstream.ready)throw Error('managed_services_start_timeout');
+    const [onboardingResult,configured]=await Promise.all([api.onboarding(),api.models()]);
+    let initial=onboardingResult;
+    setModels(configured.models);
+    if(initial.onboarding.assistantConfigured||configured.models.length){
+     try{initial=await api.ensureAssistant();}catch(error){setError(explain(error));}
+    }
+    setOnboarding(initial.onboarding);
+    const listed=await load();
+    setNeedsModel(configured.models.length===0);
+    setRoomId(current=>listed.some(r=>r.roomId===current)?current:
+     listed.find(r=>r.roomId===rememberedRoom())?.roomId??listed.find(r=>r.roomId===initial.onboarding.roomId)?.roomId??listed[0]?.roomId);
+    if(!initial.onboarding.assistantConfigured&&initial.onboarding.status!=='done'&&(configured.models.length===0||initial.state==='needs_selection')){
+     let resumeConnection=initial.onboarding.step==='connect'&&!!initial.onboarding.inviteId;
+     if(resumeConnection&&initial.onboarding.inviteId){
+      const previous=await api.agentInvitation(initial.onboarding.inviteId).catch(()=>undefined);
+      resumeConnection=isSessionAgentSource(previous?.connection?.driver);
+     }
+     setInviteId(resumeConnection?initial.onboarding.inviteId:undefined);
+     setModal(resumeConnection?'connect':'welcome');
+    }
+    void loadInbox();initialized.current=true;
+   }catch(error){setError(explain(error));}finally{setStarting(false);}
+  })().finally(()=>{initializing.current=undefined;});
+  initializing.current=request;return request;
+ },[load,checkConnection,loadInbox]);
  useEffect(()=>{void initialize();},[initialize]);
  useEffect(()=>{void api.legacySharedNotice().then(view=>setLegacyNotice(view?.show===true)).catch(()=>{});},[]);
- useEffect(()=>{const key=(e:KeyboardEvent)=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'&&!e.isComposing&&!e.repeat&&!modal&&!(e.target instanceof Element&&e.target.closest('[role=dialog]'))){e.preventDefault();setModal('quick-jump');void loadInbox();}};const focus=()=>{void load().catch(()=>{});void checkConnection().catch(()=>{});};window.addEventListener('keydown',key);window.addEventListener('focus',focus);return()=>{window.removeEventListener('keydown',key);window.removeEventListener('focus',focus);};},[load,checkConnection,modal,loadInbox]);
- useEffect(()=>{let running=false;const check=async()=>{if(running||document.visibilityState!=='visible')return;running=true;try{const current=await checkConnection();if(current.upstream.ready&&!initialized.current)await initialize();else if(current.upstream.ready){const listed=await load();if(!activeRoom.current)setRoomId(id=>id??listed[0]?.roomId);}}catch{}finally{running=false;}};const timer=setInterval(()=>void check(),5000);return()=>clearInterval(timer);},[checkConnection,load,initialize]);
+ useEffect(()=>{const key=(e:KeyboardEvent)=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'&&!e.isComposing&&!e.repeat&&!modal&&!(e.target instanceof Element&&e.target.closest('[role=dialog]'))){e.preventDefault();setModal('quick-jump');void loadInbox();}};window.addEventListener('keydown',key);return()=>{window.removeEventListener('keydown',key);};},[modal,loadInbox]);
  const [groupRoleSnapshot,setGroupRoleSnapshot]=useState<{roomId:string;roles:TeamRolesState|null}>();
  const groupRoles=groupRoleSnapshot?.roomId===roomId?groupRoleSnapshot?.roles:undefined;
  const applyGroupRoles=useCallback((target:string,roles:TeamRolesState|null)=>{
   if(activeRoom.current!==target)return;
+  const view=roomCache.current.get(target)?.projection;
+  if(view&&(!view.roles||!roles||view.roles.revision<=roles.revision))view.roles=roles;
   setGroupRoleSnapshot(previous=>previous?.roomId===target&&previous.roles&&previous.roles.revision>(roles?.revision??0)?previous:{roomId:target,roles});
  },[]);
- const refresh=useCallback(async(options?:{latest?:boolean;force?:boolean})=>{
-  if(!roomId)return;const generation=navigation.current;
-  if(refreshing.current?.roomId===roomId&&refreshing.current.generation===generation){if(options?.latest)latestAfterSend.current=true;return;}
-  const request={roomId,generation};refreshing.current=request;
+ const session=useRef<string|undefined>(undefined);
+ session.current=!reconnecting&&status?.upstream?.ready?status.instanceId:undefined;
+ const applyWork=useCallback((target:string,w?:Record<string,any>,restored=false)=>{
+  setRoomConnection(w?{roomId:target,connection:w.connection}:undefined);
+  if(w&&!restored)setWorkingBotIds(previous=>JSON.stringify(previous)===JSON.stringify(w.workingBotIds??[])?previous:w.workingBotIds??[]);
+  setPending(w?.pendingSubmissions?.length??0);setWorkRecovery(w?.recovery);
+  setStagedInputReceipts(w?.stagedInputReceipts??[]);setInputReceipts(w?.inputReceipts??[]);setInputCapabilities(w?.inputCapabilities??[]);
+  setJobs(w?.jobs??[]);setTasks(w?.tasks??[]);setToolApprovals(w?.approvals??[]);setRecentApprovals(w?.recentApprovals??[]);
+  setBotQuestions(w?.questions??[]);setAnswerReceipts(w?.answerReceipts??[]);
+ },[]);
+ const refresh=useCallback(async function readRoom(options?:RefreshRequest):Promise<void>{
+  if(!roomId||activeRoom.current!==roomId)return;const generation=navigation.current;
+  if(refreshing.current?.roomId===roomId&&refreshing.current.generation===generation){
+   if(options?.latest)latestAfterSend.current=true;
+   // The sync scheduler retries busy reads itself. Keep one manual refresh too.
+   if(options?.force&&!options.onResult)refreshing.current.forceQueued=true;
+   options?.onResult?.('busy');return;
+  }
+  const request={roomId,generation,forceQueued:false};refreshing.current=request;
   const current=()=>activeRoom.current===roomId&&navigation.current===generation;
-  let cache=roomCache.current.get(roomId)??{...conversationWindow<Message>(roomId),members:[] as string[]};
+  const cache:RoomCache=roomCache.current.get(roomId)??{...conversationWindow<Message>(roomId),members:[]};
   roomCache.current.delete(roomId);roomCache.current.set(roomId,cache);
   while(roomCache.current.size>6){const oldest=roomCache.current.keys().next().value!;roomCache.current.delete(oldest);peerCache.current.delete(oldest);for(const key of peerRequests.current.latest.keys())if(key.startsWith(oldest+'\0'))peerRequests.current.latest.delete(key);}
   const latest=options?.latest||latestAfterSend.current;latestAfterSend.current=false;
   if(latest){readingRecords.current.clear();cache.feedCursor=undefined;cache.generation++;follow.current=true;}
   const windowGeneration=cache.generation,requestedCursor=cache.feedCursor,after=cache.cursor;
   const startedAt=Date.now(),focusEpoch=activityEpoch.current;
+  const target=roomsRef.current.find(candidate=>candidate.roomId===roomId),instance=session.current;
+  const same=sameRoomView(cache.projection,target,instance);
+  const warm=!!options?.enter&&!!requestedCursor&&same;
+  const force=options?.force||!!requestedCursor&&!same;
   try{
    const dailyCardIds=cache.messages.filter(message=>message.assistantDailyCard).map(message=>message.messageId);
-   const result=await api.conversationUpdates({roomId,cursor:requestedCursor,resumeAfter:cache.cursor,...(dailyCardIds.length?{dailyCardIds}:{}),tail:latest===true,messageIds:cache.messages.map(message=>message.messageId),sequences:cache.messages.map(message=>message.roomSequence),force:options?.force});
-   if(!current()||cache.generation!==windowGeneration||!acceptsConversationUpdate(cache,result))return;
+   const result=await api.conversationUpdates({roomId,cursor:requestedCursor,resumeAfter:cache.cursor,...(dailyCardIds.length?{dailyCardIds}:{}),tail:latest===true,messageIds:cache.messages.map(message=>message.messageId),sequences:cache.messages.map(message=>message.roomSequence),force});
+   if(!current()||cache.generation!==windowGeneration)return;
+   if(!acceptsConversationUpdate(cache,result)){
+    cache.feedCursor=undefined;cache.projection=undefined;
+    options?.onResult?.('error');return;
+   }
    if(result.globalChanged)setCommandRevision(value=>value+1);
    const merged=mergeConversationWindow(cache,result.messages,latest?'latest':'updates',follow.current);
    const projected=applyDailyCardUpdates(merged.messages,result);
@@ -171,12 +230,19 @@ function App(){
    cursor.current=cache.cursor;setHasOlder(cache.hasOlder);setHasNewer(cache.hasNewer);setNewerCount(cache.newerCount);setViewErrors(result.errors??[]);
    if(result.messages.messages.length||projected!==merged.messages||!cache.messages.length)setMessages(cache.messages);
    if(result.settings){cache.settings=result.settings.settings;cache.members=(result.settings.members??[]).filter((member:any)=>member.status==='active'&&member.subject.kind==='agent').map((member:any)=>member.subject.logicalAgentId);setSettings(cache.settings);setMemberIds(cache.members);}
-   if(result.work){const w=result.work;setRoomConnection({roomId,connection:w.connection});setWorkingBotIds(previous=>JSON.stringify(previous)===JSON.stringify(w.workingBotIds??[])?previous:w.workingBotIds??[]);setPending(w.pendingSubmissions?.length??0);setWorkRecovery(w.recovery);setStagedInputReceipts(w.stagedInputReceipts??[]);setInputReceipts(w.inputReceipts??[]);setInputCapabilities(w.inputCapabilities??[]);setJobs(w.jobs??[]);setTasks(w.tasks??[]);setToolApprovals(w.approvals??[]);setRecentApprovals(w.recentApprovals??[]);setBotQuestions(w.questions??[]);setAnswerReceipts(w.answerReceipts??[]);}
-   if(result.roles!==undefined)applyGroupRoles(roomId,result.roles);if(result.proposals!==undefined)setProposals(result.proposals);
-   if(result.shared)setConversationData((previous:any)=>({...previous,...result.shared}));
+   const projection=mergeRoomProjection(cache.projection,result,target,instance);
+   const failed=!!result.errors?.length;
+   cache.projection=failed?undefined:projection;
+   // Only restore a previously omitted section after the scoped delta was accepted.
+   const restore=warm&&!failed&&!result.reset&&instance===session.current;
+   const work=result.work??(restore?projection.work:undefined);
+   if(work)applyWork(roomId,work,!result.work);
+   if(projection.roles!==undefined&&(result.roles!==undefined||restore))applyGroupRoles(roomId,projection.roles);
+   if(projection.proposals&&(result.proposals!==undefined||restore))setProposals(projection.proposals);
+   if(result.shared||restore)setConversationData(projection.shared);
    setError(previous=>clearAfterConversationRead(previous,explain));
    const group=roomsRef.current.find(candidate=>candidate.roomId===roomId)?.kind==='group';
-   const live=group&&updateActivity({roomId,generation,members:cache.members,after,work:result.work,
+   const live=group&&updateActivity({roomId,generation,members:cache.members,after,work,
     messages:result.messages.messages,reset:result.reset||!requestedCursor,history:!!latest||result.messages.hasMoreAfter===true,
     workFailed:result.errors?.some((error:{section:string})=>error.section==='work')===true,startedAt,focusEpoch});
    if(result.messages.messages.length||result.work){
@@ -184,25 +250,98 @@ function App(){
     void loadPeers(roomId,origins,{live,epoch:focusEpoch,at:startedAt}).catch(()=>{});
    }
    if(follow.current&&!readingRecords.current.size&&!cache.hasNewer&&!peerReturn.current)requestAnimationFrame(()=>{if(current()&&follow.current&&!peerReturn.current)scroll.current?.scrollTo({top:scroll.current.scrollHeight});});
+   options?.onResult?.(failed?'error':'read',restore&&canResumeRoom(projection,group));
   }catch(error){
    if(!current())return;const code=error instanceof Error?error.message:String(error);
-   const revoked=['team_scope_changed','conversation_not_managed','room_not_found','room_actor_forbidden','conversation_identity_changed'].includes(code);
+   cache.projection=undefined;
+   const revoked=['team_scope_changed','conversation_not_managed','room_not_found','room_actor_forbidden','conversation_identity_changed','conversation_cursor_scope'].includes(code);
    failActivity(roomId,generation,revoked);
-   if(revoked){navigation.current++;peerCache.current.delete(roomId);setPeerView(undefined);setPeerExchanges([]);roomCache.current.delete(roomId);setMessages([]);setJobs([]);setTasks([]);setToolApprovals([]);setRecentApprovals([]);setBotQuestions([]);setAnswerReceipts([]);setGroupRoleSnapshot(undefined);setConversationData(undefined);setPanel(undefined);setModal(current=>current==='team-coordinator'?undefined:current);setRaw(undefined);setMemberProfile(undefined);}
-   setError(previous=>preserveActionError(previous,['team_scope_changed','conversation_not_managed','room_not_found','room_actor_forbidden','conversation_identity_changed'].includes(code)?conversationScopeNotice:upstreamRejectionMessage(error,'read')??explain(error),explain));
-  }finally{if(refreshing.current===request)refreshing.current=undefined;}
- },[roomId,loadPeers,applyGroupRoles,updateActivity,failActivity,activityEpoch]);
+   if(revoked){navigation.current++;peerCache.current.delete(roomId);setPeerView(undefined);setPeerExchanges([]);roomCache.current.delete(roomId);setMessages([]);applyWork(roomId);setProposals([]);setMemberIds([]);setSettings(undefined);setGroupRoleSnapshot(undefined);setConversationData(undefined);setPanel(undefined);setModal(current=>current==='team-coordinator'?undefined:current);setRaw(undefined);setMemberProfile(undefined);}
+   setError(previous=>preserveActionError(previous,revoked?conversationScopeNotice:upstreamRejectionMessage(error,'read')??explain(error),explain));
+   options?.onResult?.(revoked?'revoked':isConnectionError(explain(error),explain)?'offline':'error');
+  }finally{
+   if(refreshing.current===request){
+    refreshing.current=undefined;
+    if(request.forceQueued&&current())void readRoom({force:true});
+   }
+  }
+ },[roomId,loadPeers,applyGroupRoles,updateActivity,failActivity,activityEpoch,applyWork]);
  useEffect(()=>{if(reconnecting)suspendActivity();},[reconnecting,suspendActivity]);
  useEffect(()=>{setSharedSource(undefined);},[roomId]);
- useEffect(()=>{cancelRecheck();peerReturn.current=undefined;detailReturn.current=undefined;readingRecords.current.clear();setPeerView(undefined);setPeerExchanges(roomId?[...(peerCache.current.get(roomId)?.values()??[])]:[]);follow.current=true;const cache=roomId?roomCache.current.get(roomId):undefined;if(cache)cache.feedCursor=undefined;setHasNewer(cache?.hasNewer??false);setNewerCount(cache?.newerCount??0);setViewErrors([]);setConversationData(undefined);cursor.current=cache?.cursor??0;setHasOlder(cache?.hasOlder??false);setPending(0);setMessages(cache?.messages??[]);setMemberIds(cache?.members??[]);setSettings(cache?.settings);setJobs([]);setInputReceipts([]);setWorkRecovery(undefined);setTasks([]);setToolApprovals([]);setRecentApprovals([]);setBotQuestions([]);setAnswerReceipts([]);setProposals([]);void refresh();const timer=setInterval(()=>{if(document.visibilityState==='visible'){void refresh();void loadInbox();}},2000);return()=>clearInterval(timer);},[refresh,loadInbox]);
- useEffect(()=>{if(!roomId)return;try{localStorage.setItem('kteam.ui.activeRoom.v1',roomId);}catch{}let live=true;setReconnecting(true);void (async()=>{try{await api.reconnectServices();const status=await checkConnection();if(!live||!status.upstream.ready)return;await api.reconcile(roomId);if(live&&room?.kind==='group')await api.ensureTeamRoles({roomId});if(live)await refresh();}catch(e){if(live)setError(previous=>preserveActionError(previous,explain(e),explain));}})();return()=>{live=false;};},[roomId,room?.kind,checkConnection,refresh]);
+ useLayoutEffect(()=>{
+  const cache=roomId?roomCache.current.get(roomId):undefined;
+  setPeerView(undefined);setPeerExchanges(roomId?[...(peerCache.current.get(roomId)?.values()??[])]:[]);
+  follow.current=true;latestAfterSend.current=false;
+  setHasNewer(cache?.hasNewer??false);setNewerCount(cache?.newerCount??0);setHasOlder(cache?.hasOlder??false);
+  setViewErrors([]);setConversationData(undefined);cursor.current=cache?.cursor??0;
+  setMessages(cache?.messages??[]);setMemberIds(cache?.members??[]);setSettings(cache?.settings);
+  applyWork(roomId??'');setProposals([]);setGroupRoleSnapshot(undefined);
+ },[roomId,applyWork]);
+ useEffect(()=>{cancelRecheck();peerReturn.current=undefined;detailReturn.current=undefined;readingRecords.current.clear();},[roomId]);
+ useEffect(()=>{
+  if(!roomId)return;
+  try{localStorage.setItem('kteam.ui.activeRoom.v1',roomId);}catch{}
+  let live=true;
+  const generation=navigation.current,current=()=>live&&navigation.current===generation&&activeRoom.current===roomId;
+  void enterConversation({
+   current,ready:!!session.current,group:room?.kind==='group',refresh,
+   connect:async()=>{setReconnecting(true);await api.reconnectServices();return current()&&(await checkConnection()).upstream.ready;},
+   reconcile:()=>api.reconcile(roomId),
+   ensureRoles:()=>api.ensureTeamRoles({roomId}),
+  }).catch(e=>{if(current())setError(previous=>preserveActionError(previous,explain(e),explain));});
+  return()=>{live=false;};
+ },[roomId,room?.kind,checkConnection,refresh]);
+ const syncView=useRef({refresh,active:false});
+ syncView.current={refresh,active:sending||!!pending||workingBotIds.length>0||jobs.some(job=>['queued','routing','running','stopping'].includes(job.state))};
+ useEffect(()=>{
+  const visible=()=>document.visibilityState==='visible';
+  const sync=startDesktopSync({
+   visible,watch:cursor=>api.watchDesktopChanges({cursor}),
+   ready:()=>initialized.current&&!!session.current,
+   active:()=>syncView.current.active,
+   connection:async()=>{
+    if(initialized.current)return (await checkConnection()).upstream.ready;
+    await initialize();return initialized.current;
+   },
+   directory:async()=>{
+    if(!initialized.current)return;
+    const listed=await load();
+    if(!activeRoom.current)setRoomId(id=>id??listed[0]?.roomId);
+   },
+   inbox:loadInbox,
+   room:async force=>{
+    let outcome:RefreshOutcome|undefined;
+    if(initialized.current)await syncView.current.refresh({force,onResult:value=>{outcome=value;}});
+    return outcome;
+   },
+  });
+  const visibility=()=>visible()?sync.resume():sync.pause();
+  document.addEventListener('visibilitychange',visibility);
+  window.addEventListener('focus',sync.resume);
+  return()=>{sync.stop();window.removeEventListener('focus',sync.resume);document.removeEventListener('visibilitychange',visibility);};
+ },[checkConnection,initialize,load,loadInbox]);
  const loadConversation=useCallback(async()=>{await refresh({force:true});},[refresh]);
- useEffect(()=>{setReply(undefined);void api.stopSpeech().catch(()=>{});setSpeakingId(undefined);},[roomId]);
+ const speechGeneration=useRef(0);
+ useEffect(()=>{
+  setReply(undefined);
+  if(!speechGeneration.current||speakingId)void api.stopSpeech().catch(()=>{});
+  speechGeneration.current++;setSpeakingId(undefined);
+ },[roomId]);
  useEffect(()=>{if(!notice)return;const timer=setTimeout(()=>setNotice(''),4000);return()=>clearTimeout(timer);},[notice]);
  useEffect(()=>{if(!speakingId)return;let live=true;const timer=setInterval(()=>void api.speechStatus().then(v=>{if(live)setSpeakingId(v.speakingId??undefined);}).catch(e=>{if(live){setSpeakingId(undefined);setError(explain(e));}}),800);return()=>{live=false;clearInterval(timer);};},[speakingId]);
  useEffect(()=>{const key=(e:KeyboardEvent)=>{if((e.metaKey||e.ctrlKey)&&e.key==='f'){e.preventDefault();setPanel('search');}};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);},[]);
- const markRead=useCallback((id:string,throughSequence?:number)=>{const target=roomsRef.current.find(r=>r.roomId===id);if(!target)return;void api.conversationAction({roomId:id,action:'read',expectedRevision:target.sidebarRevision??0,throughSequence:throughSequence??target.lastMessage?.roomSequence??0}).then(()=>load()).catch(()=>{});},[load]);
- const readSequence=messages.at(-1)?.roomSequence;
+ const readingSidebar=useRef(new Map<string,number>());
+ const markRead=useCallback((id:string,throughSequence?:number)=>{
+  const target=roomsRef.current.find(r=>r.roomId===id);if(!target)return;
+  const through=throughSequence??target.lastMessage?.roomSequence??0;
+  if(!needsSidebarRead(target,through)||(readingSidebar.current.get(id)??-1)>=through)return;
+  readingSidebar.current.set(id,through);
+  void api.conversationAction({roomId:id,action:'read',expectedRevision:target.sidebarRevision??0,throughSequence:through})
+   .then(receipt=>setRooms(rows=>applySidebarRead(rows,id,receipt))).catch(()=>{}).finally(()=>{
+    if(readingSidebar.current.get(id)===through)readingSidebar.current.delete(id);
+   });
+ },[]);
+ const tail=messages.at(-1),readSequence=tail?.roomId===roomId?tail?.roomSequence:undefined;
  useEffect(()=>{if(roomId&&readSequence!==undefined&&document.visibilityState==='visible'&&document.hasFocus())markRead(roomId,readSequence);},[roomId,readSequence,markRead]);
  const [grokBotDraft,setGrokBotDraft]=useState<{roomId:string;text:string}>();
  const [notificationJob,setNotificationJob]=useState<string>(),[notificationFocus,setNotificationFocus]=useState<{roomId:string;id:string}>();
@@ -237,7 +376,7 @@ function App(){
   });
   requestAnimationFrame(()=>{if(activeRoom.current===target)document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus();});
   return;
- }if(action==='assistant-daily'){setModal('assistant-today');return;}if(action==='source'){const id=(message.sourceRef?.kind==='bot_private_message'||message.sourceRef?.kind==='assistant_relay')?message.sourceRef.originRoomId:undefined;if(typeof id==='string')select(id);return;}if(action==='shared'){setSharedSource(message);setPanel('shared');return;}if(action==='reply'){setReply(message);document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus();return;}if(action==='raw'){setRaw(message);return;}if(action==='quoted'){if(message.replyToMessageId)await showWorkOrigin(message.replyToMessageId);return;}if(action==='copy'||action==='copyId'){await navigator.clipboard.writeText(action==='copy'?messageDisplayText(message):message.messageId);setNotice(action==='copy'?'消息已复制':'消息 ID 已复制');return;}if(action==='speak'){const v=await api.readAloud({roomId:target,messageId:message.messageId});if(activeRoom.current===target)setSpeakingId(v.speakingId);return;}if(action==='stopSpeech'){await api.stopSpeech();setSpeakingId(undefined);return;}if(action==='pin'||action==='react'){const state=dataRef.current?.messageState?.find((v:any)=>v.messageId===message.messageId);await api.messageState({roomId:target,messageId:message.messageId,action:action==='pin'?'pin':'react',value:action==='pin'?!state?.pinned:!state?.reactions?.includes(emoji),...(emoji?{emoji}:{}),requestId:crypto.randomUUID()});await loadConversation();return;}if(action==='regenerate'){const key=target+':'+message.messageId,requestId=regenerateIntents.current.get(key)??crypto.randomUUID();regenerateIntents.current.set(key,requestId);await api.regenerate({roomId:target,messageId:message.messageId,requestId});regenerateIntents.current.delete(key);setNotice('正在重新生成，将保留原回复');await refresh();}})().catch(e=>setError(explain(e)));},[loadConversation,refresh,select,showWorkOrigin]);
+ }if(action==='assistant-daily'){setModal('assistant-today');return;}if(action==='source'){const id=(message.sourceRef?.kind==='bot_private_message'||message.sourceRef?.kind==='assistant_relay')?message.sourceRef.originRoomId:undefined;if(typeof id==='string')select(id);return;}if(action==='shared'){setSharedSource(message);setPanel('shared');return;}if(action==='reply'){setReply(message);document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus();return;}if(action==='raw'){setRaw(message);return;}if(action==='quoted'){if(message.replyToMessageId)await showWorkOrigin(message.replyToMessageId);return;}if(action==='copy'||action==='copyId'){await navigator.clipboard.writeText(action==='copy'?messageDisplayText(message):message.messageId);setNotice(action==='copy'?'消息已复制':'消息 ID 已复制');return;}if(action==='speak'){const generation=speechGeneration.current;const v=await api.readAloud({roomId:target,messageId:message.messageId});if(activeRoom.current===target&&speechGeneration.current===generation)setSpeakingId(v.speakingId);else await api.stopSpeech();return;}if(action==='stopSpeech'){await api.stopSpeech();setSpeakingId(undefined);return;}if(action==='pin'||action==='react'){const state=dataRef.current?.messageState?.find((v:any)=>v.messageId===message.messageId);await api.messageState({roomId:target,messageId:message.messageId,action:action==='pin'?'pin':'react',value:action==='pin'?!state?.pinned:!state?.reactions?.includes(emoji),...(emoji?{emoji}:{}),requestId:crypto.randomUUID()});await loadConversation();return;}if(action==='regenerate'){const key=target+':'+message.messageId,requestId=regenerateIntents.current.get(key)??crypto.randomUUID();regenerateIntents.current.set(key,requestId);await api.regenerate({roomId:target,messageId:message.messageId,requestId});regenerateIntents.current.delete(key);setNotice('正在重新生成，将保留原回复');await refresh();}})().catch(e=>setError(explain(e)));},[loadConversation,refresh,select,showWorkOrigin]);
  const conversationAction=async(target:Room,action:'rename'|'delete'|'unread',input?:{title?:string;requestId?:string})=>{
   try{await api.conversationAction({roomId:target.roomId,action,expectedRevision:target.sidebarRevision??0,...(action==='rename'||action==='delete'?{expectedRoomRevision:target.revision,requestId:input?.requestId,...(input?.title!==undefined?{title:input.title}:{})}:{})});}catch(e){await load().catch(()=>{});throw e;}
   if(action==='delete'){roomCache.current.delete(target.roomId);if(activeRoom.current===target.roomId){navigation.current++;const next=roomsRef.current.find(r=>r.roomId!==target.roomId&&r.kind!=='peer')?.roomId;activeRoom.current=next;setRoomId(next);setPanel(undefined);setModal(undefined);setRaw(undefined);}setDrafts(previous=>{const next={...previous};delete next[target.roomId];return next;});}

@@ -11,7 +11,7 @@ export function SidebarUpdate(){
  useEffect(()=>{alive.current=true;return()=>{alive.current=false;};},[]);
  useEffect(()=>{
   const read=async()=>{if(pending.current||document.visibilityState==='hidden')return;pending.current=true;const revision=generation.current;try{const next=await api.updateStatus();if(alive.current&&revision===generation.current)setSnapshot(next);}catch{/* Transient background reads do not interrupt the user's work. */}finally{pending.current=false;}};
-  void read();const timer=window.setInterval(()=>void read(),inFlight?750:10000);const visible=()=>void read();document.addEventListener('visibilitychange',visible);
+  void read();const timer=window.setInterval(()=>void read(),inFlight?750:30000);const visible=()=>void read();document.addEventListener('visibilitychange',visible);
   return()=>{window.clearInterval(timer);document.removeEventListener('visibilitychange',visible);};
  },[inFlight]);
  if(!snapshot)return null;

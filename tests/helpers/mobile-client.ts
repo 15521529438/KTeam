@@ -11,7 +11,12 @@ export async function mobileClient(
   url: string,
   invite: { credentialId: string; secret: string; publicKey: string },
   key: MobileKeypair = newMobileKeypair(),
-  options: { ackRevoke?: boolean; onClose?: (code: number) => void } = {},
+  options: {
+    ackRevoke?: boolean;
+    onClose?: (code: number) => void;
+    onRequestBytes?: (bytes: number) => void;
+    onResponseBytes?: (bytes: number) => void;
+  } = {},
 ) {
   const socket = new WebSocket(url,{headers:{Origin:"kteam://mobile"}}),
     noise = new MobileHandshake(
@@ -69,6 +74,7 @@ export async function mobileClient(
           frames = new MobileFrames(noise);
           return;
         }
+        if (pending.size) options.onResponseBytes?.(Buffer.byteLength(data.toString()));
         const value = frames.receive(message.packet);
         if (!value) return;
         if (value.type === "device-revoked") {
@@ -105,8 +111,11 @@ export async function mobileClient(
       new Promise<any>((resolve, reject) => {
         const id = randomUUID();
         pending.set(id, { resolve, reject });
-        for (const packet of frames!.encode({ id, method, input }))
-          socket.send(JSON.stringify({ type: "record", packet }));
+        for (const packet of frames!.encode({ id, method, input })) {
+          const record = JSON.stringify({ type: "record", packet });
+          options.onRequestBytes?.(Buffer.byteLength(record));
+          socket.send(record);
+        }
       }),
     close: () => socket.terminate(),
   };
