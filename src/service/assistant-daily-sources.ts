@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import {KTeamError} from '../errors.js';
 import {sharedRuntime} from '../runtime/native.js';
 import {calendarWindow} from '../runtime/calendar.js';
-import {dailySource, type DailyItem, type DailySource} from '../protocol/assistant-daily.js';
+import {dailySource,dailySourceKey,type DailyItem,type DailySource} from '../protocol/assistant-daily.js';
 import {readIntegrations, runtimeIntegrationRevision} from './integration-settings.js';
 import {isYzjRecentGroups,isDailyDirectChats,recentDirectChatsId,yzjRecentGroupsId,recentGroupsLimit} from '../protocol/assistant-daily-types.js';
 import type {EnterpriseConnectors} from './enterprise-connectors.js';
@@ -12,8 +12,10 @@ import type {DailyReplyAddress} from '../protocol/assistant-daily-card.js';
 import {peerKey,suggestedContactAddress} from './assistant-contact-address.js';
 import type {MessageOrigin} from './assistant-daily-card-receipts.js';
 import {replyIdValid} from './assistant-daily-replies.js';
-import {directMessageItems,messageAttention,messageText} from './assistant-message-attention.js';
+import {directMessageItems,messageAttention,messageText,transcriptExcerpt} from './assistant-message-attention.js';
+import {evidenceExcerpt} from './assistant-evidence-links.js';
 import {AssistantDailyEnterprise} from './assistant-daily-enterprise.js';
+import {calendarOverlap,yzjCalendarEntries,yzjTimestamp as when} from './assistant-calendar-source.js';
 
 const digest = (value:unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function object(value:unknown):Record<string,unknown> {
@@ -35,12 +37,6 @@ function rows(value:unknown,...keys:string[]) {
  }
  throw new KTeamError('daily_source_response_unknown',502);
 }
-function when(value:unknown) {
- if(typeof value==='number'&&Number.isFinite(value))return value<1e11?value*1000:value;
- if(typeof value==='string'&&/^(?:\d{10}|\d{13})$/.test(value))return when(Number(value));
- if(typeof value==='string'&&/(?:Z|[+-]\d{2}:?\d{2})$/.test(value))return Date.parse(value);
- return NaN;
-}
 function urlFor(value:string,domains?:string[]) {
  try {
   const u=new URL(value);
@@ -49,10 +45,10 @@ function urlFor(value:string,domains?:string[]) {
 }
 const yzjDomains=['yunzhijia.com','yunzhijia.cn','kdweibo.com','kdweibo.cn'];
 
-type RecentCursor={lastId:string;itemId?:string;itemIds?:string[];triageVersion?:number};
+type RecentCursor={lastId:string;itemId?:string;itemIds?:string[];contextIds?:string[];triageVersion?:number};
 export type RecentGroupCursors=Record<string,RecentCursor>;
-type RecentSnapshot={items:DailyItem[];cursors:RecentGroupCursors};
-export type DailySourceScan={items:DailyItem[];partial:boolean;recentCursors?:RecentGroupCursors;addresses?:{peerId:string;nickname:string}[]};
+type RecentSnapshot={items:DailyItem[];context?:DailyItem[];cursors:RecentGroupCursors};
+export type DailySourceScan={items:DailyItem[];context?:DailyItem[];partial:boolean;cancelled?:{id:string;start:number}[];recentCursors?:RecentGroupCursors;addresses?:{peerId:string;nickname:string}[]};
 const messageRows=(value:unknown)=>rows(value,'list','messages','items').map(row=>row.message&&typeof row.message==='object'?object(row.message):row);
 const recentGroupFields='{success:.success,data:{more:.data.more,list:[.data.list[]|{groupId,groupType,groupName,name,lastMsgId,lastMsgSendTime}]}}';
 const recentMessageFields='{success:.success,data:{group:(.data | if type=="object" then (.group//{} | {groupId,groupName,name,groupType}) else {} end),list:[(.data | if type=="array" then . else (.list//.messages//.items) end)[]|(.message//.)|{msgId,messageId,id,replyMsgId,fromOpenId,senderOpenId,openId,sendTime,createTime,timestamp,atOpenIds,mentionOpenIds,notifyToOpenIds,content:((.content//.text) | if type=="string" then .[:300] elif type=="object" then (.content//.text) | if type=="string" then .[:300] else null end else null end)}]}}';
@@ -159,7 +155,8 @@ export class AssistantDailySources {
  async newsSource(topic:string):Promise<DailySource> {
   return dailySource.parse({kind:'news',id:topic,label:topic,account:'public',revision:await runtimeIntegrationRevision()});
  }
- async scan(source:DailySource,from:number,now:number,timeZone:string,signal:AbortSignal,recent?:RecentSnapshot,calendarDate?:string):Promise<DailySourceScan> {
+ async scan(source:DailySource,from:number,now:number,timeZone:string,signal:AbortSignal,recent?:RecentSnapshot,calendarDate?:string,
+  priorCalendar?:DailyItem[],priorCancelled?:DailySourceScan['cancelled']):Promise<DailySourceScan> {
   const item=(id:string,title:string,detail:string,observedAt:number,more:Partial<DailyItem>={}):DailyItem=>({
    id:digest([source.kind,source.account,source.id,id]),source,title,detail,observedAt,urgent:false,...more,
   });
@@ -217,48 +214,41 @@ export class AssistantDailySources {
   const today=calendarDate??calendarWindow(new Date(now),timeZone).today;
   const value=await this.enterprise.dailyYzj(['calendar','event','list','--start',today,'--end',today],signal);
   const entries=rows(value,'list','events','items');
-  const meetings=entries.flatMap(entry=>{
-   const start=when(entry.startTime??entry.startDate??entry.start),end=when(entry.endTime??entry.endDate??entry.end);
-   const id=field(entry,'id','eventId'),title=field(entry,'title','summary');
-   if(entry.cancelled===true||when(entry.cancelDate)>0||
-    ['cancelled','canceled','declined'].some(status=>status===field(entry,'status')||status===field(entry,'responseStatus')))return [];
-   if(!id||!title||!Number.isFinite(start)||!Number.isFinite(end)||end<=start)return [];
-   if(end<now)return [];
-   return [{entry,start,end,id,title}];
-  }).sort((a,b)=>a.start-b.start);
+  const previous=(priorCalendar??[]).flatMap(item=>item.calendarBusy&&item.originalId&&item.deadline&&item.calendarEnd&&
+   item.source.provider===source.provider&&item.source.revision===source.revision&&dailySourceKey(item.source)===dailySourceKey(source)
+   ?[{id:item.originalId,start:item.deadline,end:item.calendarEnd}]:[]);
+  const due=[...previous,...priorCancelled??[]].filter(ref=>ref.start>now&&ref.start<=now+15*60000&&
+   calendarWindow(new Date(ref.start),timeZone).today===today);
+  const {meetings,cancelled}=await yzjCalendarEntries(entries,now,signal,async(id,budget)=>
+   object(await this.enterprise.dailyYzj(['calendar','event','get','--id',id],budget)),due);
   // A complete response from this CLI command only covers its visible event feed.
   const participants=new Map<string,Promise<string>>();
   let activeIdentity:ReturnType<AssistantDailySources['yzjIdentity']>|undefined;
-  const busy=(e:Record<string,unknown>)=>e.allDay!==true&&e.isAllDay!==true&&e.transparency!=='transparent';
+  const formatter=new Intl.DateTimeFormat('zh-CN',{timeZone,month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
   const items:DailyItem[]=[];
   for(const meeting of meetings){
-   const conflicts=busy(meeting.entry)?meetings.filter(other=>other.id!==meeting.id&&busy(other.entry)&&other.start<meeting.end&&meeting.start<other.end):[];
-   const formatter=new Intl.DateTimeFormat('zh-CN',{timeZone,month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
+   const uncertain=meeting.state==='uncertain';
+   const conflicts=meeting.busy&&!uncertain?meetings.filter(other=>calendarOverlap(meeting,other)):[];
    const range=formatter.formatRange(meeting.start,meeting.end);
    let replyTarget:DailyItem['replyTarget'];
    if(conflicts.length&&meeting.start>now){
-    const organizer=await this.meetingOrganizer(meeting.id,meeting.entry,participants,signal);
+    const organizer=await this.meetingOrganizer(meeting.organizers,participants,signal);
     if(organizer){
      activeIdentity??=this.yzjIdentity(signal);
      const identity=await activeIdentity.catch(()=>undefined);
      if(identity?.account===source.account&&identity.revision===source.revision&&identity.user!==organizer.id)replyTarget=organizer;
     }
    }
-   items.push(item(meeting.id,meeting.title,conflicts.length?range+' · 冲突 '+conflicts.map(other=>other.title).join('、'):range,now,{
+   const detail=uncertain?range+' · 会议状态待核实':conflicts.length?range+' · 冲突 '+conflicts.map(other=>other.title).join('、'):range;
+   items.push(item(JSON.stringify([meeting.id,meeting.start]),meeting.title,detail,now,{
+    ...(uncertain?{calendarUncertain:true}:{}),
     urgent:conflicts.length>0&&meeting.start<=now+2*3600000,
-    ...(replyTarget?{replyTarget}:{}),deadline:meeting.start,calendarEnd:meeting.end,calendarBusy:busy(meeting.entry), originalId:meeting.id, url:urlFor(field(meeting.entry,'webUrl','url'),yzjDomains),
+    ...(replyTarget?{replyTarget}:{}),deadline:meeting.start,calendarEnd:meeting.end,calendarBusy:meeting.busy, originalId:meeting.id, url:urlFor(field(meeting.entry,'webUrl','url'),yzjDomains),
    }));
   }
-  return {items,partial:true};
+  return {items,partial:true,...(cancelled.length?{cancelled}:{})};
  }
- private async meetingOrganizer(eventId:string,entry:Record<string,unknown>,contacts:Map<string,Promise<string>>,signal:AbortSignal):Promise<DailyItem['replyTarget']>{
-  let hosts=entry.meetOrganizers;
-  if(hosts===undefined&&replyIdValid(eventId)){
-   try{
-    const detail=object(await this.enterprise.dailyYzj(['calendar','event','get','--id',eventId],signal));
-    if(field(detail,'id','eventId')===eventId)hosts=detail.meetOrganizers;
-   }catch{return;}
-  }
+ private async meetingOrganizer(hosts:unknown,contacts:Map<string,Promise<string>>,signal:AbortSignal):Promise<DailyItem['replyTarget']>{
   if(!Array.isArray(hosts)||hosts.length!==1)return;
   const host=object(hosts[0]),id=typeof hosts[0]==='string'?hosts[0]:field(host,'openid','openId');
   if(!replyIdValid(id))return;
@@ -282,7 +272,7 @@ export class AssistantDailySources {
  private async recentChats(source:DailySource,user:string,from:number,now:number,signal:AbortSignal,previous?:RecentSnapshot):Promise<DailySourceScan>{
   const core=await sharedRuntime();
   const direct=isDailyDirectChats(source);
-  const triageVersion=direct?10:6;
+  const triageVersion=direct?11:8;
   const groups=new Map<string,{lastId:string;lastAt:number;name:string}>();
   for(let page=1;page<=5&&groups.size<recentGroupsLimit;page++){
    signal.throwIfAborted();
@@ -299,8 +289,13 @@ export class AssistantDailySources {
   const cut=Math.max(from,now-86400000);
   const cursors:RecentGroupCursors={};
   const addresses:NonNullable<DailySourceScan['addresses']>=[];
-  const items:DailyItem[]=[];
-  const known=new Map(previous?.items.map(item=>[item.id,item]));
+  const items:DailyItem[]=[],context:DailyItem[]=[];
+  const reusable=(item:DailyItem)=>{
+   const stamp=item.messageAttention?.at??item.observedAt;
+   return stamp>=cut&&stamp<=now&&item.source.provider===source.provider&&item.source.revision===source.revision&&dailySourceKey(item.source)===dailySourceKey(source);
+  };
+  const known=new Map(previous?.items.filter(reusable).map(item=>[item.id,item]));
+  const priorContext=new Map(previous?.context?.filter(reusable).map(item=>[item.id,item]));
   const targets=[...groups];
   let checkedCount=0;
   for(let index=0;index<targets.length;index+=4){
@@ -311,18 +306,36 @@ export class AssistantDailySources {
     if(Number.isFinite(lastAt)&&lastAt<cut)return {key,lastId,items:[]};
     if(lastId&&cursor?.lastId===lastId&&cursor.triageVersion===triageVersion){
      const ids=cursor.itemIds??(cursor.itemId?[cursor.itemId]:[]);
-     return {key,lastId,items:ids.flatMap(id=>{
-      const prior=known.get(id);
-      if(!prior)return [];
-      const observedAt=direct?prior.messageAttention?.at??prior.observedAt:prior.observedAt;
-      return observedAt>=cut?[prior]:[];
-     })};
+     const context=(cursor.contextIds??[]).slice(0,3).flatMap(id=>{
+      const item=priorContext.get(id);
+      return item?.originalId&&!item.replyTarget&&!item.urgent&&id===digest([key,'context',item.originalId])?[item]:[];
+     });
+     return {key,lastId,items:ids.flatMap(id=>known.get(id)??[]),context};
     }
     const response=await this.messagePage(groupId,signal,true);
     const group=object(object(response).group);
     if(field(group,'groupId')&&field(group,'groupId')!==groupId||group.groupType!=null&&Number(group.groupType)!==(direct?1:2))
      throw new KTeamError('daily_source_changed',409);
     const page=messageRows(response);
+    // Keep evidence separate from the inbox, including a change that was already acknowledged.
+    const contextFor=(visible:Set<string>)=>{
+     const redact=(text:string)=>core.redactSecrets(text).text;
+     const label=direct?'单聊':transcriptExcerpt(name,redact,70)??'群聊';
+     const hints:DailyItem[]=[];
+     for(const message of page){
+      const id=field(message,'msgId','messageId','id'),author=messageAuthor(message),at=messageTime(message);
+      if(!id||!author||author===user||visible.has(id)||!(at>=cut&&at<=now))continue;
+      const content=message.content??message.text,addressed=mentionsUser(message,user);
+      if(!addressed&&(mentionsSomeone(message)||/@(?!all\b|所有人|全体成员)[\p{L}\p{N}]/iu.test(messageText(content))))continue;
+      const schedule=messageAttention({content,group:label,stamp:at,addressed,direct},redact)?.kind==='schedule';
+      const hint=evidenceExcerpt(content,redact,schedule);
+      if(!hint)continue;
+      hints.push({id:digest([key,'context',id]),source,title:hint.schedule?label:hint.text,detail:'',observedAt:at,
+       originalId:id,urgent:false,...(hint.schedule?{messageAttention:{group:label,kind:'schedule' as const,text:hint.text,at}}:{})});
+     }
+     hints.sort((a,b)=>b.observedAt-a.observedAt);
+     return [...hints.filter(item=>item.messageAttention).slice(0,2),...hints.filter(item=>!item.messageAttention).slice(0,1)];
+    };
     if(direct){
      const messages=page.flatMap(message=>{
       const id=field(message,'msgId','messageId','id'),author=messageAuthor(message),stamp=messageTime(message);
@@ -333,7 +346,8 @@ export class AssistantDailySources {
      const contact=directContact(page,user,name);
      const address=contact?.suggestedAddress&&name?{peerId:contact.peerId,nickname:contact.suggestedAddress}:undefined;
      const byItem=new Map(messages.map(m=>[digest([key,m.id]),m]));
-     return {key,lastId,address,items:items.map(item=>{
+     const context=contextFor(new Set(items.flatMap(item=>item.originalId??[])));
+     return {key,lastId,address,context,items:items.map(item=>{
       const m=byItem.get(item.id);
       return {...item,...(m?originalFor(groupId,m.id,m.content):{}),
        ...(name&&item.originalId?{replyTarget:{kind:'direct' as const,id:groupId,name,...contact}}:{})};
@@ -347,14 +361,16 @@ export class AssistantDailySources {
     });
     const latest=messages.sort((a,b)=>messageTime(b)-messageTime(a))[0];
     const latestId=latest&&field(latest,'msgId','messageId','id');
-    const actionable=messages.flatMap(message=>{
+    const candidates=messages.flatMap(message=>{
      const attention=messageAttention({
       content:message.content??message.text,group:name||'云之家群聊',
       stamp:messageTime(message),addressed:mentionsUser(message,user),mentionPresent:mentionsSomeone(message),
      },text=>core.redactSecrets(text).text);
      const id=field(message,'msgId','messageId','id');
-     return attention&&id&&!replied.has(id)?[{attention,id,...originalFor(groupId,id,message.content??message.text)}]:[];
-    })[0];
+     return attention&&id?[{attention,id,...originalFor(groupId,id,message.content??message.text)}]:[];
+    });
+    const actionable=candidates.find(candidate=>!replied.has(candidate.id));
+    const context=contextFor(new Set(actionable?[actionable.id]:[]));
     const item:DailyItem|undefined=latestId?{
      id:digest([key,latestId]),source,title:actionable?.attention.group??'一个近期群有消息待查看',
      detail:actionable?.attention.text??'本次可见 '+messages.length+' 条其他成员的消息。',
@@ -363,20 +379,21 @@ export class AssistantDailySources {
      observedAt:messageTime(latest),messageAttention:actionable?.attention,
      urgent:messages.some(message=>mentionsUser(message,user)),
     }:undefined;
-    return {key,lastId,items:item?[item]:[]};
+    return {key,lastId,items:item?[item]:[],context};
    }));
    signal.throwIfAborted();
    for(const result of checked)if(result.status==='fulfilled'){
     checkedCount++;
     if(result.value.address)addresses.push(result.value.address);
-    const {key,lastId,items:found}=result.value;
-    if(lastId)cursors[key]=direct?{lastId,itemIds:found.map(item=>item.id),triageVersion}
-     :{lastId,itemId:found[0]?.id,triageVersion};
+    const {key,lastId,items:found,context:extra=[]}=result.value;
+    if(lastId)cursors[key]={lastId,triageVersion,...(direct?{itemIds:found.map(item=>item.id)}:{itemId:found[0]?.id}),
+     ...(extra.length?{contextIds:extra.map(item=>item.id)}:{})};
     items.push(...found);
+    context.push(...extra);
    }
   }
   if(targets.length&&!checkedCount)throw new KTeamError('daily_source_unavailable',503);
-  return {items,partial:true,recentCursors:cursors,...(addresses.length?{addresses}:{})};
+  return {items,partial:true,recentCursors:cursors,...(context.length?{context}:{}),...(addresses.length?{addresses}:{})};
  }
  async legacyDirectPeer(address:DailyReplyAddress,signal:AbortSignal){
   const result=await this.enterprise.dailyYzj(['contact','user','search','--keyword',address.name],signal);
@@ -394,7 +411,9 @@ export class AssistantDailySources {
    if(target.id===identity.user||!item.deadline||now>=item.deadline)throw stale();
    const day=calendarWindow(new Date(item.deadline),timeZone).today;
    const scan=await this.scan(item.source,now,now,timeZone,signal,undefined,day);
-   const current=scan.items.find(row=>row.id===item.id);
+   const legacy=digest([item.source.kind,item.source.account,item.source.id,item.originalId]);
+   const current=scan.items.find(row=>(row.id===item.id||item.id===legacy)&&
+    row.originalId===item.originalId&&row.deadline===item.deadline&&!row.calendarUncertain);
    if(current?.replyTarget?.id!==target.id||current.replyTarget.name!==target.name||
     current.title!==item.title||current.deadline!==item.deadline||current.calendarEnd!==item.calendarEnd||current.detail!==item.detail)throw stale();
    return;
