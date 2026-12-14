@@ -1,8 +1,7 @@
 import {useEffect, useRef, useState} from 'react';
-import {api, explain, type Bot, type CodexGrantView} from './api';
+import {api, explain, isCodexMember, type Bot, type CodexGrantView} from './api';
 import {Modal} from './components';
 
-export const isCodexMember = (bot: Bot) => bot.binding?.kind==='local-native'&&bot.binding.modelId==='local-agent:codex';
 const label = (bot: Bot) => bot.name.replace(/ · KTeam .+$/, '');
 
 export function CodexWriteSettings({botId}:{botId:string}) {

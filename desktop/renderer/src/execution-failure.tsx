@@ -1,9 +1,8 @@
 import {useState} from 'react';
 import {ChevronDown,CircleAlert,X} from 'lucide-react';
 import {currentModelFailure,modelFailureMessage} from '../../../src/protocol/model-failure-notice';
-import {isCodexMember} from './codex-task';
 import {executionDiagnostic,executionFailure,unsupportedCodexModel} from '../../../src/protocol/execution-failure';
-import {explain,type Bot} from './api';
+import {explain,isCodexMember,type Bot} from './api';
 const phases={routing:'选择处理成员',preparing:'准备执行环境',model:'请求模型',tool:'执行工具',delivery:'提交回复与交付',unknown:'未记录'};
 export function ExecutionFailureDetails({job,bots}:{job:any;bots:Bot[]}){
  const [copyState,setCopyState]=useState<{payload:string;message:string}>();
