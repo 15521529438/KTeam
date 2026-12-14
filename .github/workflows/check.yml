@@ -24,8 +24,11 @@ jobs:
           - {os: ubuntu-latest, arch: x64, node: '24.16.0', shard: '1/1'}
           - {os: windows-2022, arch: x64, node: '22.22.0', shard: '1/2'}
           - {os: windows-2022, arch: x64, node: '22.22.0', shard: '2/2'}
-          - {os: windows-2022, arch: x64, node: '24.16.0', shard: '1/2'}
-          - {os: windows-2022, arch: x64, node: '24.16.0', shard: '2/2'}
+          # Bound per-runner test duration on Windows x64 while retaining the full inventory.
+          - {os: windows-2022, arch: x64, node: '24.16.0', shard: '1/4'}
+          - {os: windows-2022, arch: x64, node: '24.16.0', shard: '2/4'}
+          - {os: windows-2022, arch: x64, node: '24.16.0', shard: '3/4'}
+          - {os: windows-2022, arch: x64, node: '24.16.0', shard: '4/4'}
           - {os: windows-11-arm, arch: arm64, node: '24.16.0', shard: '1/2'}
           - {os: windows-11-arm, arch: arm64, node: '24.16.0', shard: '2/2'}
 
