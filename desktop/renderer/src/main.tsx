@@ -13,6 +13,7 @@ import {QuickJump,type JumpTarget} from './quick-jump';
 import {MemberPresetFields} from './member-preset-fields';
 import {memberPresets,processReviewPreset,type MemberPresetId,type MemberPresetSetup} from '../../../src/protocol/member-presets';
 import {CodexDispatchDialog,CodexWorkBlocked,CodexWorkspaceApproval,CodexWorkspaceCard,isCodexMember,type CodexContinuation} from './codex-task';
+import {GroupReplyStatus,type Pickup} from './group-reply-status';
 import {ModelFailureNotice,useModelFailureNotice} from './execution-failure';
 import {ConversationScroll} from './conversation-scroll';
 import {applySidebarRead,canResumeRoom,enterConversation,mergeRoomProjection,needsSidebarRead,sameRoomView,type RefreshOutcome,type RefreshRequest,type RoomProjection} from './conversation-resume';
@@ -66,7 +67,7 @@ const rememberedRoom=()=>{try{return localStorage.getItem('kteam.ui.activeRoom.v
 
 function App(){
  const [reconnecting,setReconnecting]=useState(true),[workRecovery,setWorkRecovery]=useState<any>();
- const [roomConnection,setRoomConnection]=useState<{roomId:string;connection:any}>();
+ const [roomConnection,setRoomConnection]=useState<{roomId:string;connection:any;pickups?:Pickup[]}>();
  const connectionCheck=useRef<Promise<any>|undefined>(undefined);
  const [preferences,setPreferences]=useState<AppPreferences>();
  useEffect(()=>{void api.appPreferences().then(r=>setPreferences(previous=>!previous||r.preferences.revision>=previous.revision?r.preferences:previous)).catch(()=>{});},[]);
@@ -187,7 +188,7 @@ function App(){
  const session=useRef<string|undefined>(undefined);
  session.current=!reconnecting&&status?.upstream?.ready?status.instanceId:undefined;
  const applyWork=useCallback((target:string,w?:Record<string,any>,restored=false)=>{
-  setRoomConnection(w?{roomId:target,connection:w.connection}:undefined);
+  setRoomConnection(w?{roomId:target,connection:w.connection,pickups:w.groupPickups}:undefined);
   if(w&&!restored)setWorkingBotIds(previous=>JSON.stringify(previous)===JSON.stringify(w.workingBotIds??[])?previous:w.workingBotIds??[]);
   setPending(w?.pendingSubmissions?.length??0);setWorkRecovery(w?.recovery);
   setStagedInputReceipts(w?.stagedInputReceipts??[]);setInputReceipts(w?.inputReceipts??[]);setInputCapabilities(w?.inputCapabilities??[]);
@@ -684,6 +685,9 @@ function App(){
  <div className="conversation-center"><ConversationScroll key={room.roomId} scrollRef={scroll} hasOlder={hasOlder} hasNewer={hasNewer} newerCount={newerCount} loadingOlder={loadingOlder} historyKey={roomId&&roomId+'\0'+roomCache.current.get(roomId)?.olderBefore} onOlder={older} onPosition={atBottom=>{if(!peerReturn.current&&!readingRecords.current.size)follow.current=atBottom;}} onLatest={async()=>{follow.current=true;readingRecords.current.clear();if(hasNewer)await refresh({latest:true});requestAnimationFrame(()=>scroll.current?.scrollTo({top:scroll.current.scrollHeight}));}}> {!messages.length&&!hasOlder&&room.kind!=='assistant'&&<div className="conversation-intro"><p>{room.kind==='group'?'发一条消息，说说这个群想推进什么。':'发一条消息，开始和成员交流。'}</p></div>}
  {messageItems.map(({message,controlLabel,job,anchors,cards,staged})=><React.Fragment key={message.messageId}>{message.sender.kind==='user'&&anchors.map((anchor,index)=><button key={index} className="text-button reference-source" onClick={()=>openReference(anchor)}>打开引用原消息</button>)}<ConversationMessage onDailyUpdate={rememberDailyUpdate} roomKind={room.kind} controlLabel={controlLabel} onReading={readRecord} attachedFiles={attachedFiles.get(message.messageId)} job={job} readable={!modal&&!raw&&!peerView} sourceTitle={(message.sourceRef?.kind==='bot_private_message'||message.sourceRef?.kind==='assistant_relay')?rooms.find(r=>r.roomId===message.sourceRef.originRoomId)?.title:undefined} message={message} bots={bots} onAction={messageAction} state={messageStates.get(message.messageId)} cards={cards} speakingId={speakingId===message.messageId?speakingId:undefined} replyMessage={message.replyToMessageId?messageMap.get(message.replyToMessageId):undefined}/>
  {message.sender.kind==='user'&&answerReceipts.filter(receipt=>receipt.answerMessageId===message.messageId).map(receipt=><div key={receipt.jobId} className="external-reply-status" role="status">回答已收到 · {receipt.status}<button className="text-button" onClick={()=>{select(receipt.sourceRoomId);setNotificationJob(receipt.jobId);setPanel('inspector');}}>查看原工作</button></div>)}
+ {room.kind==='group'&&message.sender.kind==='user'&&roomConnection?.roomId===room.roomId&&roomConnection.pickups&&
+  <GroupReplyStatus message={message} messages={messages} bots={roomBots} pickups={roomConnection.pickups} paused={!!settings?.paused||!!status?.workPaused}
+   onConnect={id=>{setEditingBot(undefined);setInviteId(id);setModal('connect');}}/>}
  {room.kind==='direct'&&message.sender.kind==='user'&&message.messageId===directConnection?.pendingOriginId&&
   isSessionAgentSource(directConnection.driver)&&message.createdAt&&Date.parse(message.createdAt)>=directConnection.connectedAt&&
   <div className="external-reply-status" role="status">{directConnection.pendingPickedUp?'收件端已取件，等待回复':'消息已发送，等待取件'}{!directConnection.pendingPickedUp&&!directConnection.receiving&&<button className="text-button" onClick={()=>{setEditingBot(undefined);setInviteId(directConnection.id);setModal('connect');}}>查看接收方式</button>}</div>}

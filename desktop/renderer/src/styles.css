@@ -669,3 +669,6 @@ button.artifact-review-number[aria-disabled="false"]:hover{text-decoration:under
 .message-work-record .message-record-other>summary{cursor:pointer}
 
 .member-role{margin-inline-start:6px;font-size:11px;font-weight:400;color:var(--text-secondary)}
+.group-reply-notice{margin:4px 0 8px auto;max-width:420px;width:fit-content}
+.group-reply-notice summary{display:flex;align-items:center;cursor:pointer;list-style:none}
+.group-reply-notice summary::-webkit-details-marker{display:none}
