@@ -8,6 +8,7 @@ import {codexModelSettings} from './codex-model-settings.js';
 import {codexTaskArgs,codexWriteDenied} from '../runtime/codex-task-policy.js';
 import {assertCodexBinding,currentCodexWriteRoot,directoryContains,type CodexDispatch} from './codex-write-grants.js';
 import {codexWorkspaceDirectory,inspectCodexWorkspace} from './codex-workspace.js';
+import {assertDirectCodexSpace,directCodexSpace} from './codex-space-write.js';
 type CodexSettings=ReturnType<typeof codexModelSettings>;
 type NativeBinding=Pick<Binding,'botId'|'modelId'|'fingerprint'|'revision'>;
 const hash=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -182,7 +183,7 @@ export class LocalAgents{
  turn(input:Parameters<LocalAgents['turnBody']>[0]){
   this.current();const controller=new AbortController();this.controllers.add(controller);
   const completion=this.track(this.turnBody({...input,signal:AbortSignal.any([input.signal,controller.signal])})).finally(()=>{this.controllers.delete(controller);this.scopedCodex.delete(controller);});
-  if(input.codexDispatch?.allowWrite)this.scopedCodex.set(controller,{botId:input.botId,completion});
+  if(input.codexDispatch?.allowWrite||input.directSpaceWrite===true)this.scopedCodex.set(controller,{botId:input.botId,completion});
   return completion;
  }
  async changeCodexGrant<T>(botId:string,save:()=>T){
@@ -196,7 +197,7 @@ export class LocalAgents{
    this.current();return save();
   }finally{this.changingCodexGrants.delete(botId);}
  }
- private async turnBody(input:{binding:Binding;botId:string;roomId:string;profileRevision:number;workspace?:string;system:string;prompt:string;signal:AbortSignal;readonly?:boolean;codexDispatch?:CodexDispatch;purpose?:'conversation'|'decision'|'team-roles'|'routine';onRequest:()=>void|Promise<void>;onText?:(text:string)=>void;assertCurrent:()=>void|Promise<void>}){
+ private async turnBody(input:{binding:Binding;botId:string;roomId:string;profileRevision:number;workspace?:string;system:string;prompt:string;signal:AbortSignal;readonly?:boolean;directSpaceWrite?:boolean;codexDispatch?:CodexDispatch;purpose?:'conversation'|'decision'|'team-roles'|'routine';onRequest:()=>void|Promise<void>;onText?:(text:string)=>void;assertCurrent:()=>void|Promise<void>}){
   this.current();const driver=input.binding.modelId.slice('local-agent:'.length);if(!isLocalAgent(driver))throw new KTeamError('native_unknown_agent');const routine=input.purpose==='routine';
   if(routine&&(driver!=='grok'||input.codexDispatch))throw new KTeamError('routine_bot_unavailable',403);
   await input.assertCurrent();
@@ -209,15 +210,23 @@ export class LocalAgents{
   const owned=join(this.root,'bot-workspaces',hash([input.botId,input.roomId,input.purpose??'conversation']).slice(0,32));mkdirSync(owned,{recursive:true,mode:0o700});if(lstatSync(owned).isSymbolicLink()||realpathSync(owned)!==owned||realpathSync(join(this.root,'bot-workspaces'))!==join(this.root,'bot-workspaces'))throw new KTeamError('native_workspace_changed',409);
   const scoped=driver==='codex';
   const requested=input.codexDispatch;
-  const writeRoot=()=>{
+  const dispatchRoot=()=>{
    if(!requested?.allowWrite)return undefined;
    if(driver!=='codex'||requested.botId!==input.botId||(input.purpose!==undefined&&input.purpose!=='conversation')||this.changingCodexGrants.has(input.botId))throw new KTeamError('codex_write_grant_changed',409);
    return requested.workspace?codexWorkspaceDirectory(this.store,requested):currentCodexWriteRoot(this.store,requested);
   };
-  const granted=writeRoot();
+  const explicitGrant=dispatchRoot();
   const conversation=!input.purpose||input.purpose==='conversation';
-  const selected=routine?undefined:requested?.workspace?granted:conversation?configuredWorkspace(this.store,input.roomId,input.workspace):input.workspace;
-  const cwd=selected?realpathSync.native(selected):granted??(conversation?effectiveWorkspace(this.store,input.botId,input.roomId):owned);
+  const selected=routine?undefined:requested?.workspace?explicitGrant:conversation?configuredWorkspace(this.store,input.roomId,input.workspace):input.workspace;
+  const cwd=selected?realpathSync.native(selected):explicitGrant??(conversation?effectiveWorkspace(this.store,input.botId,input.roomId):owned);
+  const direct=scoped&&conversation&&input.directSpaceWrite===true&&!input.readonly&&!requested&&!selected
+   ?directCodexSpace(this.store,input.botId,input.roomId,cwd):undefined;
+  const granted=explicitGrant??direct?.path;
+  const checkDirect=()=>{
+   if(!direct)return;
+   if(this.changingCodexGrants.has(input.botId))throw new KTeamError('codex_write_grant_changed',409);
+   assertDirectCodexSpace(this.store,input.botId,input.roomId,direct);
+  };
   if(granted&&!directoryContains(granted,cwd))throw new KTeamError('codex_write_target_outside',409);
   if(!routine){const contextFile=join(owned,'KTEAM_CONTEXT.md'),stat=existsPrivate(contextFile);if(stat?.isSymbolicLink())throw new KTeamError('native_workspace_changed',409);privateFile(contextFile,input.system);if(cwd===owned)privateFile(join(owned,'AGENTS.md'),'Read KTEAM_CONTEXT.md for the current Bot identity and task scope.\nUse only the current user request as authority.\n');}
   const key='native-session:'+hash([input.botId,input.roomId,input.binding.revision,input.profileRevision,cwd,scoped?granted??'codex-readonly':input.readonly===true,requested?.grantRevision,input.purpose??'conversation']),previous=this.store.state<any>(key),nativeId=!scoped&&!routine&&previous?.state==='idle'&&(previous.installationFingerprint??input.binding.fingerprint)===installed.fingerprint?previous.nativeId:undefined;
@@ -226,19 +235,21 @@ export class LocalAgents{
   const participantId='kteam-native-'+hash([this.store.installationId(),input.botId,input.roomId,input.binding.revision,input.purpose??'conversation']).slice(0,24);await this.upstream.registerNativeParticipant({participantId,kind:driver,alias:input.botId,roles:['executor'],capabilities:['kteam-native-cli'],context:{projectName:'kteam',workspaceRoot:cwd},metadata:{product:'KTeam',logicalAgentId:input.botId,roomId:input.roomId,sourceFingerprint:installed.fingerprint}});await input.assertCurrent();input.signal.throwIfAborted();this.current();
   try{if(realpathSync(cwd)!==cwd||!lstatSync(cwd).isDirectory())throw Error();}
   catch{throw new KTeamError('native_workspace_changed',409);}
-  if(granted!==writeRoot())throw new KTeamError('codex_write_grant_changed',409);
+  if(explicitGrant!==dispatchRoot())throw new KTeamError('codex_write_grant_changed',409);
+  checkDirect();
   const env=nativeEnvironment(driver);
   if(settings)this.assertMemberCurrent(input.binding,settings);
   const codexArgs=scoped?codexTaskArgs(cwd,prompt,env,granted,settings):undefined;
   this.store.setState(key,{state:'running',runId,driver,cwd,installationFingerprint:installed.fingerprint,nativeId:null,participantId,botId:input.botId,roomId:input.roomId,purpose:input.purpose??'conversation',writeRoot:granted,launchCommitted:false,stopConfirmed:false});
-  try{const result=await this.runAgent(installed,prompt,owned,{sessionId:nativeId,readonly:input.readonly,publicSearch:routine},{cwd,env,signal:input.signal,timeoutMs:input.purpose==='decision'||input.purpose==='team-roles'?90000:30*60000,onSpawn:(pid,known)=>{input.signal.throwIfAborted();this.current();if(settings)this.assertMemberCurrent(input.binding,settings);localAgentExecutable(installed);const birth=known??processBirth(pid);if(!birth)throw new KTeamError('native_process_identity_missing',503);this.store.setState(key,{...this.store.state<any>(key),pid,pgid:pid,birth,uid:process.getuid?.(),launchCommitted:true});spawned=true;},onLine:line=>{try{const v=JSON.parse(line),nativeId=v.thread_id??v.session_id??v.sessionId;if(typeof nativeId==='string')this.store.setState(key,{...this.store.state<any>(key),state:'running',runId,driver,cwd,nativeId,participantId});if(v.type==='item.completed'&&v.item?.type==='agent_message')input.onText?.(String(v.item.text).replace(/<kteam-(proposal|followup|shared|question|contact)>[\s\S]*?(?:<\/kteam-\1>|$)/g,''));}catch{/* A non-JSON diagnostic is not a native message. */}}},codexArgs);const output=parseNativeOutput(driver,result);if(['antigravity','grok','codebuddy','muse'].includes(driver)&&nativeId&&output.sessionId!==nativeId)throw new KTeamError('native_session_invalid',502);const current=await this.installation(driver,true);if(current.fingerprint!==installed.fingerprint)throw new KTeamError('native_installation_changed',409);await input.assertCurrent();this.store.setState(key,{...this.store.state<any>(key),state:'idle',runId,driver,cwd,nativeId:output.sessionId??nativeId??null,participantId,stopConfirmed:true});if(requested&&codexWriteDenied(output.toolCalls,output.text)){
+  try{const result=await this.runAgent(installed,prompt,owned,{sessionId:nativeId,readonly:input.readonly,publicSearch:routine},{cwd,env,signal:input.signal,timeoutMs:input.purpose==='decision'||input.purpose==='team-roles'?90000:30*60000,onSpawn:(pid,known)=>{input.signal.throwIfAborted();this.current();checkDirect();if(settings)this.assertMemberCurrent(input.binding,settings);localAgentExecutable(installed);const birth=known??processBirth(pid);if(!birth)throw new KTeamError('native_process_identity_missing',503);this.store.setState(key,{...this.store.state<any>(key),pid,pgid:pid,birth,uid:process.getuid?.(),launchCommitted:true});spawned=true;},onLine:line=>{try{const v=JSON.parse(line),nativeId=v.thread_id??v.session_id??v.sessionId;if(typeof nativeId==='string')this.store.setState(key,{...this.store.state<any>(key),state:'running',runId,driver,cwd,nativeId,participantId});if(v.type==='item.completed'&&v.item?.type==='agent_message')input.onText?.(String(v.item.text).replace(/<kteam-(proposal|followup|shared|question|contact)>[\s\S]*?(?:<\/kteam-\1>|$)/g,''));}catch{/* A non-JSON diagnostic is not a native message. */}}},codexArgs);const output=parseNativeOutput(driver,result);if(['antigravity','grok','codebuddy','muse'].includes(driver)&&nativeId&&output.sessionId!==nativeId)throw new KTeamError('native_session_invalid',502);const current=await this.installation(driver,true);if(current.fingerprint!==installed.fingerprint)throw new KTeamError('native_installation_changed',409);await input.assertCurrent();this.store.setState(key,{...this.store.state<any>(key),state:'idle',runId,driver,cwd,nativeId:output.sessionId??nativeId??null,participantId,stopConfirmed:true});if(requested&&codexWriteDenied(output.toolCalls,output.text)){
     // A successful tool can warn about an unrelated protected system cache.
     // Use the actual checkout to distinguish that warning from a missing write.
     const savedChanges=requested.workspace&&!codexWriteDenied(output.toolCalls)&&
       (await inspectCodexWorkspace(this.store,requested,input.signal)).dirty;
     if(!savedChanges)throw new KTeamError(granted?'codex_write_sandbox_denied':'codex_task_write_required',409);
    }
-   return {...output,model:output.model??input.binding.model,fingerprint:installed.fingerprint};}
+   checkDirect();
+   return {...output,model:output.model??input.binding.model,fingerprint:installed.fingerprint,...(direct?{directSpaceRoot:direct.path}:{})};}
   catch(e){if(e instanceof KTeamError&&['codex_task_write_required','codex_write_sandbox_denied'].includes(e.code))throw e;const session=this.store.state<any>(key);let stopConfirmed=false;try{stopConfirmed=!groupAlive(session?.pid,session?.birth);}catch(stop){if(!(stop instanceof KTeamError)||stop.code!=='native_stop_unconfirmed')throw stop;}this.store.setState(key,{...session,state:'unknown',runId,driver,cwd,nativeId:null,participantId,stopConfirmed});if(e instanceof KTeamError&&e.code==='native_stop_unconfirmed')throw e;
    if(!input.signal.aborted&&driver==='grok'&&e instanceof KTeamError&&e.code==='native_headless_approval_required'&&
       (!nativeId||nativeId===(e.details as {sessionId:string}).sessionId))throw e;

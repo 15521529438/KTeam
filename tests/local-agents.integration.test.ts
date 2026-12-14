@@ -1,6 +1,13 @@
 import {privateTempDir as mkdtempSync} from './helpers/private-temp.js';
 import {execFileSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
+import {createDesktopAPI} from '../desktop/semantic-api.js';
+import {artifactDownloadRoute} from '../src/protocol/artifact-download.js';
+import {saveBotProfile} from '../src/service/bot-profile.js';
+import {hostArtifactDownload,hostRequest} from '../src/service/client.js';
+import {initConfig} from '../src/service/config.js';
+import {effectiveWorkspace} from '../src/service/kteam-space.js';
+import {startHost} from '../src/service/server.js';
 import{test}from'node:test';import assert from'node:assert/strict';import{resolve,join}from'node:path';import{existsSync,readFileSync,writeFileSync,symlinkSync,unlinkSync,linkSync,lstatSync,realpathSync,readdirSync}from'node:fs';import{TeamStore}from'../src/service/team-store.js';import{TeamCoordinator}from'../src/service/coordination.js';import{LocalAgents}from'../src/service/local-agents.js';import{TeamAutomation}from'../src/service/automation.js';import{CollaborationService,LOCAL_HUMAN}from'../src/service/collaboration.js';import{realUpstreams}from'./helpers/real-upstreams.js';import{runLocal}from'../src/runtime/local-process.js';import{KTeamError}from'../src/errors.js';import{randomBytes}from'node:crypto';
 function isFixtureProcessAlive(pid:number){
  if(process.platform==='win32'){try{process.kill(pid,0);return true;}catch(error){if((error as NodeJS.ErrnoException).code==='ESRCH')return false;throw error;}}
@@ -9,6 +16,92 @@ function isFixtureProcessAlive(pid:number){
 async function setup(launcher?:{path:string;target:string},afterProbe?:(fingerprint:string)=>string){const f=await realUpstreams(),store=new TeamStore(f.root),calls:any[]=[];let mode='normal',fingerprint='installed-fixture',version='codex-cli 1.0.0',path=launcher?.path??resolve('tests/fixtures/local-native-fixture.mjs');const local=new LocalAgents(f.root,store,f.upstream,async id=>({id,label:id,path,target:launcher?.target,fingerprint,version,machine:'fixture'}),async(command,args,input)=>{calls.push({command,args,cwd:input.cwd,mode,stdin:input.stdin});const result=await runLocal(command,args,{...input,env:{...input.env,KTEAM_FIXTURE_MODE:mode,KTEAM_FIXTURE_DRIVER:args.includes('exec')?'codex':args.includes('--input-format')?'antigravity':args.includes('--prompt-file')?'grok':args.includes('--print')?'codebuddy':args.includes('--output-format')?'kimi':'xiaok-cli'}});if(args.includes('--no-session-persistence')&&afterProbe)fingerprint=afterProbe(fingerprint);return result;});const c=new TeamCoordinator(f.upstream,store,1,{catalog:async()=>({defaultModelId:'fixture'}),identity:id=>id.startsWith('local-agent:')?local.identity(id):Promise.resolve({model:'fixture',fingerprint:'fixture'}),boundIdentity:b=>b.modelId.startsWith('local-agent:')?local.boundIdentity(b):Promise.resolve({model:'fixture',fingerprint:'fixture'})});return {...f,store,local,c,calls,setMode:(value:string)=>{mode=value;},changeInstallation:()=>{fingerprint='changed-fixture';},upgrade:()=>{fingerprint='upgraded-fixture';version='codex-cli 1.1.0';},changeLauncher:()=>{path=resolve('synthetic-different-launcher');fingerprint='changed-fixture';},async close(){await local.close();store.close();await f.close();}};}
 async function ready(f:Awaited<ReturnType<typeof setup>>,driver='codex'){await f.local.startProbe({driver});for(let n=0;n<(process.platform==='win32'?2000:200);n++){const value=f.local.probeView(driver as any);if(value.state!=='running'){assert.equal(value.state,'ready',JSON.stringify(value));return value;}await new Promise(r=>setTimeout(r,5));}throw Error('probe did not finish');}
 async function say(f:any,roomId:string,text='请处理当前合成材料'){return new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+randomBytes(16).toString('hex'),room_id:roomId,thread_id:'thread-'+roomId,from:LOCAL_HUMAN,to:[],mentions:[],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:text});}
+test('a local direct Codex reply delivers only the HTML actually created in this member’s managed Space',{skip:process.platform!=='darwin'},async()=>{
+ const f=await setup();
+ let automation:TeamAutomation|undefined,host:Awaited<ReturnType<typeof startHost>>|undefined;
+ try{
+  await ready(f);
+  const {bot,roomId}=await f.local.create({name:'网页制作者',driver:'codex',requestId:'native-page'},f.c);
+  const other=await f.local.create({name:'另一个成员',driver:'codex',requestId:'native-page-other'},f.c);
+  const cwd=effectiveWorkspace(f.store,bot.id,roomId);
+  assert.equal(cwd,join(f.root+'-space','bots',bot.id));
+  const report=join(cwd,'report.html'),stale=join(cwd,'stale.html'),outside=join(cwd,'..','outside.html');
+  for(const file of [stale,outside])writeFileSync(file,'<!doctype html><title>历史文件</title>');
+  f.setMode('direct-html');
+  automation=new TeamAutomation(f.upstream,f.store,1,async()=>{throw Error('SDK substitution forbidden');},f.c,f.local);
+  const origin=await say(f,roomId,'请生成可打开的 report.html');
+  const id='native-create-report';
+  f.store.enqueue(id,roomId,String(origin.messageId));
+  await automation.tick();
+  const job=f.store.job(id);
+  assert.equal(job.state,'delivered',JSON.stringify(job));
+  const turn=f.calls.at(-1);
+  assert.equal(turn.cwd,cwd);
+  const policy=turn.args.find((arg:string)=>arg.startsWith('permissions.kteam-scoped.filesystem='));
+  assert.ok(policy.includes(JSON.stringify(cwd)+'="write"'));
+  assert.equal(policy.match(/="write"/g)?.length,1);
+  assert.ok(turn.args.includes('permissions.kteam-scoped.network.enabled=false'));
+  assert.ok(turn.args.includes('approval_policy="never"'));
+  const html='<!doctype html><html><body>本轮报告</body></html>';
+  assert.equal(readFileSync(report,'utf8'),html);
+  const files=f.store.workPage(roomId).jobs.find(row=>row.id===id)!.generatedFiles;
+  assert.equal(files.length,1);
+  assert.equal(files[0].file.name,'report.html');
+  assert.ok(!JSON.stringify(files).includes(cwd));
+  const source={roomId,toolCallId:files[0]!.id};
+  await automation.tick();
+  assert.equal(f.calls.filter(call=>call.mode==='direct-html').length,1);
+  await automation.close();automation=undefined;
+  f.store.setState('assistant-proactivity',{enabled:false});
+  initConfig(f.root,{version:1,brokerUrl:f.upstream.options.brokerUrl,kswarmUrl:f.upstream.options.kswarmUrl});
+  host=await startHost({root:f.root,upstream:f.upstream.options});
+  const api=createDesktopAPI((route,value)=>hostRequest(f.root,'kteam-main',route,value));
+  const page=await api.generatedFiles({roomId});
+  assert.equal(page.items.length,1);
+  assert.equal(page.items[0].toolCallId,source.toolCallId);
+  const messageId=job.results[0].messageId;
+  assert.equal(page.items[0].resultMessageId,messageId);
+  const reply=await api.conversationMessage({roomId,messageId});
+  assert.equal(reply.message.sender.logicalAgentId,bot.id);
+  assert.ok(!JSON.stringify([reply,page]).includes(cwd));
+  assert.equal((await api.previewGeneratedFile(source)).content,html);
+  assert.deepEqual(await hostArtifactDownload(f.root,source),Buffer.from(html));
+  await assert.rejects(hostArtifactDownload(f.root,{...source,roomId:other.roomId}),/generated_file_not_found/);
+  await assert.rejects(hostRequest(f.root,'kteam-companion',artifactDownloadRoute,source),/artifact_download_forbidden/);
+  writeFileSync(report,'已被替换');
+  await assert.rejects(hostArtifactDownload(f.root,source),/generated_file_changed/);
+ }finally{await host?.close();await automation?.close();await f.close();}
+});
+
+test('a direct Codex conversation cannot inherit write access to another member or a custom location',{skip:process.platform!=='darwin'},async()=>{
+ const {rmSync}=await import('node:fs');
+ const f=await setup();
+ const custom=mkdtempSync(join(tmpdir(),'kteam-custom-space-'));
+ let automation:TeamAutomation|undefined;
+ try{
+  await ready(f);
+  const {bot,roomId}=await f.local.create({name:'目录使用者',driver:'codex',requestId:'native-path'},f.c);
+  const other=await f.local.create({name:'目录所有者',driver:'codex',requestId:'native-path-owner'},f.c);
+  const sibling=effectiveWorkspace(f.store,other.bot.id,other.roomId);
+  automation=new TeamAutomation(f.upstream,f.store,1,undefined,f.c,f.local);
+  let revision=0;
+  for(const workspace of [sibling,custom]){
+   const saved=await saveBotProfile(f.upstream,f.store,{botId:bot.id,expectedRevision:revision,description:'',instructions:'',participation:'auto',workspace,followup:false});
+   revision=saved.profile.revision;
+   const origin=await say(f,roomId,'请生成文件，直接在这个工作区写入。');
+   const id='native-explicit-path-'+revision;
+   f.store.enqueue(id,roomId,String(origin.messageId));
+   await automation.tick();
+   const job=f.store.job(id);
+   assert.equal(job.state,'delivered',JSON.stringify(job));
+   const turn=f.calls.at(-1);
+   assert.equal(turn.cwd,workspace);
+   assert.ok(turn.args.some((arg:string)=>arg.startsWith('permissions.kteam-scoped.filesystem=')&&!arg.includes('="write"')));
+   assert.equal(f.store.generatedFilesForJob(roomId,id).length,0);
+  }
+ }finally{await automation?.close();await f.close();rmSync(custom,{recursive:true,force:true});}
+});
+
 test('a Codex upgrade probes once and delivers queued work without switching the Bot binding or resuming the old CLI session',async()=>{
  const f=await setup();let automation:TeamAutomation|undefined;
  try{

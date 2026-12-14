@@ -26,6 +26,8 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 
 When a member returns a complete HTML document, click **Open page** on its card to interact with it in a separate offline window. Use **Static preview** to inspect the layout without running scripts, or **Download** to save the original HTML. Existing replies are supported too.
 
+In a Mac direct chat, a local Codex member can read and write its own managed KTeam Space folder. New or updated HTML files with verified write results appear in the conversation. Other members’ folders and custom directories stay outside this grant. Opening a link in chat does not give the member network access.
+
 ### Check team progress and reminders
 
 - Filter **Team Command Room** by work in progress, delivered results, blocked work or items needing your attention. Queued tasks show when earlier work is blocking them. Flow and Star views follow the app’s light or dark theme.
