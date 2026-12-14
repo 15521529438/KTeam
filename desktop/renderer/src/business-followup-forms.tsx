@@ -86,9 +86,9 @@ export function readChange(kind:Exclude<ChangeKind,'plan'>,data:FormData,allowIm
 function ObstacleSelect({name='obstacle',value}:{name?:string;value:Obstacle}){
  return <label>当前情况<select name={name} defaultValue={value}>{Object.entries(obstacleLabels).map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label>;
 }
-function PlanFields({prefix,plan}:{prefix:string;plan?:FollowupPlan}){
+function PlanFields({prefix,plan,initialTitle}:{prefix:string;plan?:FollowupPlan;initialTitle?:string}){
  return <div className="bf-grid">
-  {plan?<strong>{plan.title}</strong>:<label>目标和验收标准<textarea name={prefix+'title'} maxLength={240} required rows={2} placeholder="例如，财务确认已接收本月报表，期间和版本正确"/></label>}
+  {plan?<strong>{plan.title}</strong>:<label>目标和验收标准<textarea name={prefix+'title'} defaultValue={initialTitle} maxLength={240} required rows={2} placeholder="例如，财务确认已接收本月报表，期间和版本正确"/></label>}
   <div className="bf-pair">
    <label>目标截止时间<input name={prefix+'dueAt'} type="datetime-local" defaultValue={plan?localTime(plan.dueAt):''} required/></label>
    <ObstacleSelect name={prefix+'obstacle'} value={plan?.obstacle??'facts'}/>
@@ -115,7 +115,7 @@ function Footer({label,error,cancel,busy}:{label:string;error:string}&Omit<FormP
   <button className="secondary" type="button" disabled={busy} onClick={cancel}>取消</button>
  </div></>;
 }
-export function PlanForm({save,cancel,busy,existing,index}:FormProps&{existing?:OutcomeView[];index?:number}){
+export function PlanForm({save,cancel,busy,existing,index,initialTitle}:FormProps&{existing?:OutcomeView[];index?:number;initialTitle?:string}){
  const [ids,setIds]=useState([0]),[error,setError]=useState('');
  const row=index===undefined?undefined:existing?.[index];
  const submit=(event:React.FormEvent<HTMLFormElement>)=>{
@@ -137,7 +137,7 @@ export function PlanForm({save,cancel,busy,existing,index}:FormProps&{existing?:
    <legend>{row?'调整安排':'目标 '+((existing?.length??0)+i+1)}
     {ids.length>1&&<button className="icon-button" type="button" aria-label={'移除目标 '+(i+1)} onClick={()=>setIds(ids.filter(n=>n!==id))}><Trash2 size={15}/></button>}
    </legend>
-   <PlanFields prefix={id+'-'} plan={row?{...row.plan,obstacle:row.obstacle}:undefined}/>
+   <PlanFields initialTitle={id===0?initialTitle:undefined} prefix={id+'-'} plan={row?{...row.plan,obstacle:row.obstacle}:undefined}/>
   </fieldset>)}
   {!existing&&ids.length<6&&<button type="button" className="text-button" disabled={busy} onClick={()=>setIds([...ids,Math.max(...ids)+1])}><Plus size={15}/>再加一个目标</button>}
   <Footer label={row?'更新安排':existing?'确认添加':'确认并开始跟进'} error={error} cancel={cancel} busy={busy}/>

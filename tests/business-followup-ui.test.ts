@@ -36,7 +36,8 @@ test('个人跟进按单项目标和当前权限渲染及交互',async t=>{
   stdin:{resolveDir:join(process.cwd(),'desktop/renderer/src'),contents:[
    "export * from './business-followup';",
    "export * from './business-followup-forms';",
-   "export {canFollowMessage} from './components';",
+   "export {resolveFollowupCommand} from './business-followup-command';",
+   "export {canFollowMessage,MessageRow,Composer} from './components';",
    "export {api} from './api';"
   ].join('\n')},platform:'node',bundle:true,format:'esm',write:false,packages:'external',jsx:'automatic',
   loader:{'.css':'empty','.svg':'text'},define:{window:'{"kteam":{}}'}
@@ -47,6 +48,68 @@ test('个人跟进按单项目标和当前权限渲染及交互',async t=>{
  writeFileSync(file,result.outputFiles[0]!.text);
  const ui=await import(pathToFileURL(file).href);
  const render=(component:string,props:Record<string,unknown>)=>renderToStaticMarkup(createElement(ui[component],props));
+
+ const room={roomId:anchor.roomId,kind:'group',lastMessage:{roomSequence:3}};
+ const original={...source,roomSequence:1};
+ const response={...source,messageId:'m2',roomSequence:2,sender:{kind:'agent',logicalAgentId:'bot'},text:'请客户确认报表版本'};
+ const system={...source,messageId:'m3',roomSequence:3,sender:{kind:'system'},text:'已加入会话'};
+ const input={room,messages:[original,response,system],text:'跟进这件事 '};
+ await t.test('会话里的明确请求关联最近一条合规消息，提到目标时预填首项目标',()=>{
+  for(const text of [input.text,'请帮我跟进一下这件事。','这件事，麻烦你跟进一下','能帮我跟进这件事吗？',' 这件事情请持续跟进！','我想跟进这件事']){
+   const result=ui.resolveFollowupCommand({...input,text});
+   assert.equal(result?.messageId,response.messageId,text);
+   assert.equal(result.goal,undefined,text);
+  }
+  for(const [text,goal] of [['客户还没验收，帮我跟进这件事','客户还没验收'],['跟进这件事，周五前确认验收','周五前确认验收'],
+   ['跟进这件事，别发群消息','别发群消息'],
+   ['请跟进这件事，联系 finance@example.com 确认验收','联系 finance@example.com 确认验收'],
+   ['跟进这件事，确认“本月报表”是否已经送到','确认“本月报表”是否已经送到'],
+   ['客户还没验收，帮我跟进这件事，周五 17:30 前核对 1,000 件','客户还没验收，周五 17:30 前核对 1,000 件']] as const){
+   const result=ui.resolveFollowupCommand({...input,text,room:{...room,kind:'direct'}});
+   assert.deepEqual(result,{messageId:response.messageId,goal},text);
+   const html=render('PlanForm',{busy:false,initialTitle:result.goal});
+   assert.equal(html.match(/<textarea[^>]*name="0-title"[^>]*>([^<]*)<\/textarea>/)?.[1],goal);
+  }
+ });
+
+ await t.test('明确引用优先，来源无效或历史窗口未到最新时不擅自改绑',()=>{
+  assert.ok(ui.resolveFollowupCommand({...input,text:'跟进这件事，'+'字'.repeat(241)}).error);
+  const staleRoom={...room,lastMessage:{roomSequence:4}};
+  for(const overrides of [{},{hasNewer:true},{room:staleRoom}]){
+   assert.equal(ui.resolveFollowupCommand({...input,...overrides,reply:original})?.messageId,original.messageId);
+  }
+  for(const overrides of [
+   {messages:[]},{messages:[system]},{reply:system},{reply:{...original,roomId:'other'}},
+   {hasNewer:true},{room:staleRoom}
+  ]){
+   const result=ui.resolveFollowupCommand({...input,...overrides});
+   assert.ok(typeof result?.error==='string'&&result.error.trim(),JSON.stringify(overrides));
+   assert.equal(result.messageId,undefined);
+  }
+ });
+
+ await t.test('否定、转述、询问、指定收件成员、附件与不支持的会话仍走普通发送',()=>{
+  for(const text of ['暂时不要跟进这件事','客户说“跟进这件事”','谁在跟进这件事？','怎么跟进这件事？','@小王 帮我跟进这件事','我来跟进这件事','客户说：跟进这件事','跟进这件事？','跟进这件事吗？','/skill 跟进这件事','不要，跟进这件事','跟进这件事，是什么意思',
+   '跟进这件事，不用再跟进了','跟进这件事，@小王 请确认','客户说“注意，跟进这件事，务必检查”']){
+   assert.equal(ui.resolveFollowupCommand({...input,text}),undefined,text);
+  }
+  for(const overrides of [{attachmentCount:1},{external:true},{room:{...room,kind:'assistant'}},{room:{...room,kind:'peer'}}]){
+   assert.equal(ui.resolveFollowupCommand({...input,...overrides}),undefined,JSON.stringify(overrides));
+  }
+ });
+
+ await t.test('输入框提示本机跟进并保留普通发送，历史请求仅展示按钮',()=>{
+  const props={value:input.text,busy:false,contextKey:room.roomId};
+  const composer=render('Composer',{...props,followup:{hint:'仅自己可见 · 最近消息',open:assert.fail}});
+  assert.match(composer,/仅自己可见 · 最近消息/);
+  assert.match(composer,/作为消息发送/);
+  assert.match(composer,/aria-label="跟进这件事"/);
+  assert.match(render('Composer',props),/aria-label="发送消息"/);
+  const card={roomKind:'group',bots:[],message:{...response,text:input.text},onAction:assert.fail};
+  assert.match(render('MessageRow',card),/bf-shortcut/);
+  assert.doesNotMatch(render('MessageRow',{...card,externalRoom:true}),/bf-shortcut/);
+  assert.doesNotMatch(render('MessageRow',{...card,message:{...response,text:'不要跟进这件事'}}),/bf-shortcut/);
+ });
 
  await t.test('只允许本人普通消息和内部成员回复，来源失效后不重建旧跟进',async()=>{
   assert.ok(ui.canFollowMessage('group',source));

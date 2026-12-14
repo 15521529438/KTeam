@@ -3,7 +3,8 @@ import {ArrowLeft,Copy,Plus,RefreshCw,Sparkles} from 'lucide-react';
 import {noteSources,obstacleLabels,type FollowupAction,type FollowupChange,type FollowupList,type FollowupView,type OutcomeView} from '../../../src/protocol/business-followup';
 import {messagePreviewText} from '../../../src/protocol/message-attachments';
 import {api,type Message} from './api';
-import {isFollowupSource,Modal} from './components';
+import {Modal} from './components';
+import {isFollowupSource} from './business-followup-command';
 import {PlanForm,ChangeForm,changeLabels,choices,type ChangeKind} from './business-followup-forms';
 
 const errors:Record<string,string>={
@@ -193,11 +194,17 @@ export async function readSnapshot({roomId,messageId}:Target,allowCreate:boolean
  return {list,checkedAt,source:messagePreviewText(source).slice(0,600)};
 }
 
-export function BusinessFollowupDialog({roomId,messageId,onClose,allowCreate=false}:Target&{onClose:()=>void;allowCreate?:boolean}){
+export type FollowupDraft={initialTitle?:string;onConsumed?:()=>void};
+export function BusinessFollowupDialog({roomId,messageId,onClose,allowCreate=false,initialTitle,onConsumed}:Target&FollowupDraft&{onClose:()=>void;allowCreate?:boolean}){
  const [selected,setSelected]=useState(messageId),[index,setIndex]=useState<number>();
  const [data,setData]=useState<Snapshot>(),[error,setError]=useState(''),[busy,setBusy]=useState(false);
  const generation=useRef(0),writing=useRef(false),canCreate=useRef(Boolean(messageId&&allowCreate));
  const item=data?.list.items.find(i=>i.messageId===selected);
+ // Consume only a resolved request. Cancelling a new plan or losing access keeps the original draft.
+ const [consumed,setConsumed]=useState(false);
+ useEffect(()=>{
+  if(!consumed&&item&&item.messageId===messageId&&!initialTitle&&onConsumed){setConsumed(true);onConsumed();}
+ },[consumed,item,messageId,initialTitle,onConsumed]);
  const load=useCallback(async()=>{
   if(writing.current)return;
   const token=++generation.current;
@@ -247,7 +254,10 @@ export function BusinessFollowupDialog({roomId,messageId,onClose,allowCreate=fal
    if(updated.roomId!==roomId||updated.messageId!==selected)throw Error('followup_scope_denied');
    canCreate.current=false;
    setData({...data,checkedAt,list:{...data.list,items:[updated,...data.list.items.filter(i=>i.messageId!==selected)]}});
-   if(action.kind==='create')setIndex(firstOpen(updated));
+   if(action.kind==='create'){
+    setIndex(firstOpen(updated));
+    if(selected===messageId&&onConsumed){setConsumed(true);onConsumed();}
+   }
    if(action.kind==='add')setIndex(updated.outcomes.length-1);
    if(action.kind==='update')setIndex(action.index);
   }catch(e){
@@ -272,9 +282,10 @@ export function BusinessFollowupDialog({roomId,messageId,onClose,allowCreate=fal
    {!data&&!error&&<p role="status">正在核对原消息和跟进记录…</p>}
    {data?.list.limited&&data.list.items.length>0&&<p role="status">有些来源暂时无法核实，仅显示可读取的跟进。</p>}
    {data?.source&&<details className="bf-source"><summary>原消息 · {data.source.slice(0,50)}</summary><div>{data.source}</div></details>}
+   {item&&initialTitle&&!consumed&&selected===messageId&&<p role="status">原消息已有跟进。新内容已留在输入框，现有目标未修改。</p>}
    {data&&(!selected?<FollowupListView list={data.list} select={navigate}/>:item?
     <Detail key={JSON.stringify([item.id,item.revision,item.signal,current])} item={item} index={current} select={setIndex} busy={busy} save={save}/>:
-    <PlanForm save={save} busy={busy} cancel={onClose}/>)}
+    <PlanForm save={save} busy={busy} initialTitle={initialTitle} cancel={onClose}/>)}
   </div>
  </Modal>;
 }
