@@ -61,6 +61,9 @@ test('个人跟进按单项目标和当前权限渲染及交互',async t=>{
    assert.equal(result.goal,undefined,text);
   }
   for(const [text,goal] of [['客户还没验收，帮我跟进这件事','客户还没验收'],['跟进这件事，周五前确认验收','周五前确认验收'],
+   ['跟进这件事，别发群消息','别发群消息'],
+   ['请跟进这件事，联系 finance@example.com 确认验收','联系 finance@example.com 确认验收'],
+   ['跟进这件事，确认“本月报表”是否已经送到','确认“本月报表”是否已经送到'],
    ['客户还没验收，帮我跟进这件事，周五 17:30 前核对 1,000 件','客户还没验收，周五 17:30 前核对 1,000 件']] as const){
    const result=ui.resolveFollowupCommand({...input,text,room:{...room,kind:'direct'}});
    assert.deepEqual(result,{messageId:response.messageId,goal},text);
@@ -86,7 +89,8 @@ test('个人跟进按单项目标和当前权限渲染及交互',async t=>{
  });
 
  await t.test('否定、转述、询问、指定收件成员、附件与不支持的会话仍走普通发送',()=>{
-  for(const text of ['暂时不要跟进这件事','客户说“跟进这件事”','谁在跟进这件事？','怎么跟进这件事？','@小王 帮我跟进这件事','我来跟进这件事','客户说：跟进这件事','跟进这件事？','跟进这件事吗？','/skill 跟进这件事','不要，跟进这件事','跟进这件事，是什么意思']){
+  for(const text of ['暂时不要跟进这件事','客户说“跟进这件事”','谁在跟进这件事？','怎么跟进这件事？','@小王 帮我跟进这件事','我来跟进这件事','客户说：跟进这件事','跟进这件事？','跟进这件事吗？','/skill 跟进这件事','不要，跟进这件事','跟进这件事，是什么意思',
+   '跟进这件事，不用再跟进了','跟进这件事，@小王 请确认','客户说“注意，跟进这件事，务必检查”']){
    assert.equal(ui.resolveFollowupCommand({...input,text}),undefined,text);
   }
   for(const overrides of [{attachmentCount:1},{external:true},{room:{...room,kind:'assistant'}},{room:{...room,kind:'peer'}}]){

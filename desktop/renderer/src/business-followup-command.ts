@@ -20,7 +20,7 @@ function isRequest(clause:string){
 export function followupRequest(text:string):{goal?:string}|undefined{
  if(!text.includes('跟进'))return;
  const value=text.trim().replace(/[。！!.]+$/u,'');
- if(value.startsWith('/')||/[@＠`“”"「」>]/u.test(value))return;
+ if(value.startsWith('/')||/(?:^|[\s,，。！？：:、;；（(「『【\[])[@＠]/u.test(value))return;
  if(isRequest(value))return {};
  // Keep times, amounts and other punctuation in the user's goal intact.
  const matches=[...value.matchAll(/[^，,。；;！!：:\n]+/gu)].filter(match=>isRequest(match[0]));
@@ -28,8 +28,9 @@ export function followupRequest(text:string):{goal?:string}|undefined{
  const clause=matches[0];
  const before=value.slice(0,clause.index).replace(/[，,。；;！!：:\s]+$/u,'');
  const after=value.slice(clause.index+clause[0].length).replace(/^[，,。；;！!：:\s]+/u,'');
- if(/[？?]|(?:说|写着|举例|例如|比如|意思是|指令|命令|不要|不用|无需|不必|别)$/u.test(before)||
-    /[？?]|^(?:不要|不用|无需|不必|别|取消|暂停|停止|是什么|是什么意思|怎么|为什么)/u.test(after))return;
+ // A restriction on sending is part of the private goal, not a cancellation of follow-up.
+ if(/[`“"「>？?]|(?:说|写着|举例|例如|比如|意思是|指令|命令|不要|不用|无需|不必|别)$/u.test(before)||
+    /^(?:不要|不用|无需|不必|别|取消|暂停|停止)(?:再?跟进|了|$)|^(?:是什么|什么意思|怎么|为什么|指什么)/u.test(after))return;
  const goal=[before,after].filter(Boolean).join('，');
  return goal?{goal}:{};
 }

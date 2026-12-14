@@ -148,7 +148,7 @@ export function Composer({followup,mentionMembers=[],onPasteFiles,onAddFiles,onO
  const mentions=selectedMentions(value,tokens,mentionMembers);
  const local=!dictating&&!composing&&!mentions.length?followup:undefined;
  const submit=()=>local?local.open():onSend(mentions);
- const picker=useRef<HTMLInputElement>(null),pickerContext=useRef<string|undefined>(undefined);const canSend=!dictating&&!!(value.trim()||attachmentCount)&&!busy&&!attachmentsBusy;
+ const picker=useRef<HTMLInputElement>(null),pickerContext=useRef<string|undefined>(undefined);const canSend=!dictating&&!composing&&!!(value.trim()||attachmentCount)&&!busy&&!attachmentsBusy;
  return <><div className="composer-reply" hidden={!reply}><Reply size={14}/><span>回复：{messageDisplayText(reply).slice(0,120)}</span><button className="icon-button" type="button" aria-label="取消回复" onClick={onCancelReply}><X size={15}/></button></div>
  {local&&<div className="composer-reply bf-command">
   <Radar size={14} aria-hidden="true"/><span role="status" title={local.hint}>{local.hint}</span>
