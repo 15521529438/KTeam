@@ -3481,7 +3481,7 @@ function AppBody() {
             {button("关闭",()=>setToolPanel(undefined))}
           </View>
           {toolPanel?.kind==="statusBoard" && !writesLocked && <MobileStatusBoard
-            key={computer?.credentialId} colors={colors} call={call} button={button} offline={offline}
+            key={computer?.credentialId} colors={colors} dark={dark} call={call} button={button} offline={offline}
             motion={allowMotion && !offline} directory={rooms} bots={bots}
             onOpenRoom={id=>{setToolPanel(undefined);openInboxRoom(id);}}
             onInbox={()=>{

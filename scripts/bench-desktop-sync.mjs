@@ -167,6 +167,42 @@ try{
   }
   return {intervalsMs:intervals,...latencies(samples)};
  });
+ // Exercise theme changes after all timing samples. Reduced motion makes
+ // stale canvas pixels observable even when there is no animation loop.
+ allowed.add('statusBoard');
+ allowed.add('refreshStatusBoard');
+ const surfaces=async mode=>{
+  await page.emulateMedia({colorScheme:mode,reducedMotion:'reduce'});
+  await page.waitForFunction(theme=>document.documentElement.dataset.appTheme===theme,mode);
+  return page.locator('.sidebar').evaluate(el=>getComputedStyle(el).backgroundColor);
+ };
+ const rail={dark:await surfaces('dark'),light:await surfaces('light')};
+ assert.notEqual(rail.dark,rail.light);
+ await page.getByRole('button',{name:'团队指挥室',exact:true}).click();
+ await page.getByRole('button',{name:'手动刷新',exact:true}).click();
+ await page.locator('canvas.cr-light').waitFor();
+ for(const mode of ['流转','星图']){
+  await page.getByRole('button',{name:mode,exact:true}).click();
+  const frames=[];
+  for(const theme of ['light','dark','light']){
+   assert.equal(await surfaces(theme),rail[theme]);
+   await page.waitForFunction(()=>document.querySelector('canvas.cr-light')?.clientWidth>0);
+   const result=await page.locator('.status-board-page').evaluate(async el=>{
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    const tones=Array.from(el.querySelectorAll('.cr-metrics [data-tone] svg'),icon=>getComputedStyle(icon).color);
+    const canvas=el.querySelector('canvas.cr-light');
+    return {surface:getComputedStyle(el).backgroundColor,colors:new Set(tones).size,frame:canvas.toDataURL()};
+   });
+   assert.equal(result.surface,rail[theme]);
+   assert.equal(result.colors,5);
+   frames.push(result.frame);
+  }
+  assert.ok(frames[0]!==frames[1]&&frames[1]!==frames[2],mode+' did not repaint after a theme change');
+ }
+ await page.getByRole('button',{name:'关闭团队指挥室'}).click();
+ assert.equal(await surfaces('light'),rail.light);
+ assert.deepEqual(errors,[]);
+ console.log('commandTheme',JSON.stringify({flow:true,sky:true,rail}));
 }finally{
  try{await browser?.close();}
  finally{try{await host?.close();}finally{try{store?.close();}finally{await fixture.close();}}}

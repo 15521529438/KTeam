@@ -1,7 +1,7 @@
 import {useEffect,useMemo,useRef,useState} from 'react';
-import {Activity,ArrowRight,ArrowUpRight,CircleAlert,Expand,Inbox,Layers,Orbit,Waypoints,Minimize2,Network,Pause,Play,Radar,RefreshCw,UsersRound,X} from 'lucide-react';
+import {Activity,ArrowRight,ArrowUpRight,ChevronLeft,ChevronRight,CircleCheck,CirclePause,CircleAlert,Expand,Inbox,Layers,Orbit,Waypoints,Minimize2,Network,Pause,Play,Radar,RefreshCw,UsersRound,X} from 'lucide-react';
 import type {StatusBoardSnapshot} from '../../../src/protocol/status-board';
-import {commandRooms,stationsFor,type CommandKind,type CommandRoute,type CommandEntry} from '../../../src/protocol/command-map';
+import {commandKinds,commandRooms,orderedWork,entryTime,stationsFor,type CommandKind,type CommandRoute,type CommandEntry} from '../../../src/protocol/command-map';
 import {api,type Bot,type Room} from './api';
 import {Avatar} from './avatar';
 import {CommandChart,category,type Sector} from './command-chart';
@@ -16,12 +16,14 @@ interface Context {
  onOpenRoom:(roomId:string)=>void;
  onInbox:()=>void;
 }
-const metrics = [
- ['inProgress',Activity],['blocked',CircleAlert],['needsYou',Inbox],['workingMembers',UsersRound],['teams',Layers],
-] as const;
-const labels = {...category,workingMembers:'工作中成员',teams:'团队'};
-const tones = ['inProgress','blocked','needsYou'] as const;
-
+const metricIcons = {inProgress:Activity,completed:CircleCheck,blocked:CircleAlert,needsYou:Inbox,inactive:CirclePause};
+const timeFormat=new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
+function workDate(entry:CommandEntry) {
+ const value=entryTime(entry);
+ if(!value||!Number.isFinite(Date.parse(value)))return null;
+ const date=new Date(value);
+ return <time dateTime={value} title={date.toLocaleString('zh-CN')}>{timeFormat.format(date)}</time>;
+}
 
 function sectorsFor(snapshot:StatusBoardSnapshot|undefined, rooms:Room[], filter?:CommandKind):Sector[] {
  const visible = new Map(rooms.filter(room=>room.kind!=='peer').map(room=>[room.roomId,room]));
@@ -40,34 +42,38 @@ function sectorsFor(snapshot:StatusBoardSnapshot|undefined, rooms:Room[], filter
 
 function Metrics({snapshot,filter,choose}:{snapshot?:StatusBoardSnapshot;filter?:CommandKind;choose:(kind?:CommandKind)=>void}) {
  const counts=snapshot?.numbers;
- const total=counts?counts.blocked+counts.inProgress+counts.needsYou:0;
+ const total=commandKinds.reduce((sum,key)=>sum+(counts?.[key]??0),0);
  return <div className="cr-metrics" role="group" aria-label="关键数字">
-  {metrics.map(([key,Icon])=>{
-   const kind=tones.find(tone=>tone===key);
-   const count=counts?.[key];
-   const contents=<><span><Icon size={15}/>{labels[key]}</span><strong>{count??'—'}</strong>
-    {kind&&total>0&&<i style={{width:((count??0)/total)*100+'%'}}/>}</>;
-   return kind?<button key={key} disabled={!counts} data-tone={kind} aria-pressed={filter===kind}
-     onClick={()=>choose(filter===kind?undefined:kind)}>{contents}</button>:<div key={key}>{contents}</div>;
+  <button aria-pressed={!filter} onClick={()=>choose()}><span><Layers size={15}/>全部工作</span><strong>{counts?total:'—'}</strong></button>
+  {commandKinds.map(kind=>{
+   const Icon=metricIcons[kind],count=counts?.[kind];
+   return <button key={kind} disabled={count===undefined} data-tone={kind} aria-pressed={filter===kind}
+     onClick={()=>choose(filter===kind?undefined:kind)}>
+     <span><Icon size={15}/>{category[kind]}</span><strong>{count??'—'}</strong>
+     {total>0&&<i style={{width:((count??0)/total)*100+'%'}}/>}
+   </button>;
   })}
  </div>;
 }
 
-function Queue({sectors,selected,choose,filter,onReset,onPreview}:{onPreview:(sector?:Sector,entry?:CommandEntry)=>void;sectors:Sector[];selected?:string;choose:(entry:CommandEntry,sector:Sector)=>void;filter?:CommandKind;onReset:()=>void}) {
- const entries=sectors.flatMap(sector=>sector.entries.map(entry=>({entry,sector})));
+function Queue({sectors,selected,choose,filter,onReset,onPreview,limited,unavailable}:{
+ limited?:boolean;unavailable?:boolean;
+ onPreview:(sector?:Sector,entry?:CommandEntry)=>void;sectors:Sector[];selected?:string;choose:(entry:CommandEntry,sector:Sector)=>void;filter?:CommandKind;onReset:()=>void}) {
+ const entries=useMemo(()=>orderedWork(sectors),[sectors]);
  return <section className="cr-queue">
-  <header><h2>{filter?category[filter]:'工作队列'} <small>{entries.length}</small></h2>
-   {filter&&<button onClick={onReset}>全部工作 <X size={13}/></button>}
+  <header><h2>{filter?category[filter]:'近期工作'} <small>{entries.length}</small></h2>
+   {limited&&<small className="cr-limit">按近期记录统计，每类最多展示 50 条</small>}
+   {filter&&<button onClick={onReset}>清除筛选 <X size={13}/></button>}
   </header>
-  <div className="cr-scroll">
-   {!entries.length?<p className="cr-note">快照中没有{filter?category[filter]+'的':'待跟进的'}工作。</p>:
+  <div className="cr-scroll" key={filter??"all"}>
+   {!entries.length?<p className="cr-note">{unavailable?'部分来源无法核对，请刷新后查看工作明细。':filter?'快照中没有'+category[filter]+'的工作。':'快照中暂无工作。'}</p>:
     entries.map(({entry,sector})=><button className="cr-row" key={entry.key} data-tone={entry.kind} aria-pressed={selected===entry.key}
       onPointerEnter={()=>onPreview(sector,entry)} onPointerLeave={()=>onPreview()} onClick={()=>choose(entry,sector)}>
      <span><i/>{category[entry.kind]}</span>
-     <strong>{entry.item.memberName||'—'}</strong>
+     <strong>{entry.item.memberName||'未关联成员'}</strong>
      <span>{sector.title}</span>
-     <span>{entry.item.label}{'title' in entry.item&&entry.item.title?' · '+entry.item.title:''}</span>
-     <ArrowUpRight size={14}/>
+     <span>{entry.item.activity&&entry.item.activity+' · '}{entry.item.label}{'title' in entry.item&&entry.item.title?' · '+entry.item.title:''}</span>
+     {workDate(entry)??<ArrowUpRight size={14}/>}
     </button>)}
   </div>
  </section>;
@@ -81,6 +87,7 @@ export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,revisi
  const botMap=useMemo(()=>new Map(bots.map(bot=>[bot.id,bot])),[bots]);
  const sector=sectors.find(group=>group.key===target?.sector)
   ??sectors.find(group=>group.roomId===initialRoom&&group.room?.kind==='group'&&group.entries.length)
+  ??sectors.find(group=>group.room?.kind==='group'&&group.entries.some(e=>e.kind==='inProgress'))
   ??sectors.find(group=>group.room?.kind==='group'&&group.entries.length)
   ??sectors.find(group=>group.room?.kind==='group'&&snapshot?.origins?.some(item=>item.roomId===group.roomId))
   ??sectors.find(group=>group.entries.length)??sectors.find(group=>group.roomId===initialRoom)??sectors[0];
@@ -100,7 +107,7 @@ export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,revisi
   });
   let nodes=stationsFor({...sector,entries},botMap);
   // A historical item without an identity is work, not another copy of a member.
-  if(sector.room?.memberAgentIds?.length){
+  if(sector.room?.memberAgentIds?.length||sector.room?.botId){
    const detached=nodes.filter(n=>!n.botId);
    if(detached.length>0){
     nodes=nodes.filter(n=>n.botId);
@@ -116,8 +123,10 @@ export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,revisi
   }
   return nodes;
  },[sector,botMap,allRoutes,jobBots]);
- const focused=sector?.key===target?.sector?stations.find(node=>node.key===target?.station||node.entries.some(e=>e.key===chosen)):undefined;
- const current=focused?.entries.find(entry=>entry.key===chosen)??focused?.entries[0]??(!focused?sector?.entries[0]:undefined);
+ const focused=sector?.key===target?.sector?stations.find(node=>
+  (node.key===target?.station&&(!!node.botId||target?.at===snapshot?.ranAt))||(target?.station!==undefined&&node.entries.some(e=>e.key===chosen))):undefined;
+ const rollup=focused?.entries??sector?.entries??[];
+ const current=rollup.find(entry=>entry.key===chosen)??rollup.find(entry=>entry.kind==='inProgress')??rollup[0];
  const routes=useMemo(()=>focused ? allRoutes.filter(r=>r.from===focused.botId||r.to===focused.botId) : allRoutes,[allRoutes,focused?.key]);
  // Store message IDs, never list offsets. A new receipt can arrive during replay.
  const [playback,setPlayback]=useState<{ids:string[];index:number;mode:'play'|'pause'|'inspect';serial:number}>();
@@ -165,12 +174,16 @@ export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,revisi
  const changeFilter=(kind?:CommandKind)=>{setFilter(kind);setTarget(undefined);stop();};
  const select=(key:string,station?:string,entry?:string)=>{stop();setTarget({sector:key,station,entry,at:snapshot?.ranAt});};
  const open=sector?.room?()=>onOpenRoom(sector.roomId):undefined;
- const inbox=current&&'kind' in current.item&&['approval','question'].includes(current.item.kind);
- const rollup=focused?.entries??sector?.entries??[];
+ const inbox=rollup.some(({item})=>'kind' in item&&['approval','question'].includes(item.kind));
+ const position=rollup.findIndex(entry=>entry.key===current?.key);
+ const browse=(direction:number)=>{
+  const entry=rollup[position+direction];
+  if(sector&&entry)select(sector.key,focused?.key,entry.key);
+ };
  return <>
   {error&&<p className="cr-warning" role="alert">{error}{snapshot&&'，仍显示上次保存的结果。'}</p>}
   {snapshot&&!snapshot.run.ok&&<p className="cr-warning" role="alert">刷新未完成，{snapshot.run.failures.map(failure=>failure.source==='teams'?'团队':'成员').join('、')}读取失败。以下为本次可用结果。</p>}
-  {snapshot?.limited&&<p className="cr-warning">仅读取最近 100 条工作，每组最多展示 50 条。</p>}
+  {snapshot&&commandKinds.some(kind=>!snapshot.blocks[kind]||snapshot.numbers[kind]==null)&&<p className="cr-warning" role="status">这是旧版快照，手动刷新后可查看正常交付和其他状态。</p>}
   <Metrics snapshot={snapshot} filter={filter} choose={changeFilter}/>
   <div className="cr-layout">
    <section className="cr-map">
@@ -185,7 +198,7 @@ export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,revisi
      </select>}
     </header>
     {sector&&stations.length?<CommandChart key={sector.key} sector={sector} stations={stations} bots={botMap}
-      sky={sky} playing={playing} paused={playback?.mode==='pause'} replayId={playback?.serial??0} live={!!live&&!selected} newRoutes={newRoutes}
+      selectedEntry={current?.key} sky={sky} playing={playing} paused={playback?.mode==='pause'} replayId={playback?.serial??0} live={!!live&&!selected} newRoutes={newRoutes}
       onFinish={finish} onPlay={play} onSeek={inspect} preview={preview}
       routes={routes} route={route} focus={focused?.key} onFocus={station=>select(sector.key,station)} onOpen={open}/>:
      <div className="cr-empty"><Radar size={44} strokeWidth={1.1}/>
@@ -199,12 +212,26 @@ export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,revisi
      </div>
      {focused&&sector&&<button aria-label="取消聚焦" onClick={()=>select(sector.key)}><X size={16}/></button>}
     </header>
-    {current&&<section className="cr-card" data-tone={current.kind}>
-     <strong>{current.item.label}</strong>
-     {!focused&&current.item.memberName&&<p>{current.item.memberName}</p>}
+    {rollup.length>1&&<div className="cr-breakdown" aria-label="工作分布">
+     {commandKinds.map(kind=>{
+      const items=rollup.filter(row=>row.kind===kind);
+      return items.length&&sector?<button key={kind} data-tone={kind} aria-pressed={current?.kind===kind}
+       onClick={()=>select(sector.key,focused?.key,items[0]!.key)}>{category[kind]} {items.length}</button>:null;
+     })}
+    </div>}
+    {current?<section className="cr-card" data-tone={current.kind}>
+     <div className="cr-card-head">
+      <strong>{current.item.label}</strong>
+      {rollup.length>1&&<div className="cr-stepper">
+       <button aria-label="上一项工作" disabled={position<=0} onClick={()=>browse(-1)}><ChevronLeft size={14}/></button>
+       <small>{position+1} / {rollup.length}</small>
+       <button aria-label="下一项工作" disabled={position>=rollup.length-1} onClick={()=>browse(1)}><ChevronRight size={14}/></button>
+      </div>}
+     </div>
+     {((!focused&&current.item.memberName)||current.item.activity)&&<p>{[!focused&&current.item.memberName,current.item.activity].filter(Boolean).join(' · ')}</p>}
      {'title' in current.item&&current.item.title&&<p>{current.item.title}</p>}
-     {'createdAt' in current.item&&current.item.createdAt&&<p>创建于 {new Date(current.item.createdAt).toLocaleString('zh-CN')}</p>}
-    </section>}
+     {entryTime(current)&&<p className="cr-time">{current.item.finishedAt?'结束于':'创建于'} {workDate(current)}</p>}
+    </section>:snapshot&&<p className="cr-note cr-no-work">{filter?'此成员暂无该类工作。':'快照中暂无关联工作。'}</p>}
     <div className="cr-actions">
      {inbox&&<button onClick={onInbox}>前往收件箱 <Inbox size={14}/></button>}
      {open&&<button onClick={open}>打开会话 <ArrowUpRight size={14}/></button>}
@@ -223,7 +250,7 @@ export function StatusBoardResults({snapshot,error,rooms,bots,initialRoom,revisi
      </button>)}
     </div>:<p className="cr-note" role="status">{loading?'正在读取交接记录…':failed?'暂时无法核对交接，请手动刷新。':focused?'此节点暂无可核对的交接。':'此会话暂无可核对的交接。'}</p>}
    </aside>
-   <Queue sectors={sectors} selected={current?.key} choose={(entry,group)=>select(group.key,group.key===sector?.key?stationKey(entry):undefined,entry.key)}
+   <Queue sectors={sectors} unavailable={snapshot?.run.ok===false} limited={snapshot?.limited} selected={current?.key} choose={(entry,group)=>select(group.key,stationKey(entry),entry.key)}
     onPreview={(group,entry)=>setPreview(group?.key===sector?.key&&entry?stationKey(entry):undefined)}
     filter={filter} onReset={()=>changeFilter()}/>
   </div>
@@ -261,6 +288,7 @@ export function StatusBoardPage({onClose,...context}:Context & {onClose:()=>void
    onKeyDown={event=>{if(event.key==='Escape'&&expanded)setExpanded(false);}}>
   <header className="cr-top drag">
    <h1><Radar size={21}/>团队指挥室</h1>
+   {snapshot&&<span className="cr-meta">{snapshot.numbers.teams??'—'} 个团队 · {snapshot.numbers.workingMembers} 位成员工作中</span>}
    {snapshot&&<span>快照 <time dateTime={snapshot.ranAt}>{new Date(snapshot.ranAt).toLocaleString('zh-CN')}</time></span>}
    <button disabled={loading||refreshing} onClick={()=>void refresh()}><RefreshCw size={14} className={refreshing?'spinner':''}/>{refreshing?'正在刷新…':'手动刷新'}</button>
    <button aria-label={expanded?'退出全屏地图':'全屏地图'} onClick={()=>setExpanded(!expanded)}>{expanded?<Minimize2 size={16}/>:<Expand size={16}/>}</button>
