@@ -1,5 +1,9 @@
+import {BusinessAdvice} from './business-advice.js';
+import {businessDue} from './business-due.js';
+import {BusinessFollowups} from './business-followup.js';
 import {previewMessageReference} from './message-references.js';
 import {setAssistantDailyAttention} from './assistant-daily-card-receipts.js';
+import {createEvidenceLinker} from './assistant-evidence-links.js';
 import {dailyBriefPublisher} from './assistant-daily-delivery.js';
 import {AssistantDaily} from './assistant-daily.js';
 import {AssistantDailySources} from './assistant-daily-sources.js';
@@ -26,7 +30,8 @@ import {ConversationSidebar} from './sidebar.js';
 import {join} from 'node:path';
 import {windowsCertificate,windowsEndpointPath,publishWindowsEndpoint,windowsPipe} from './windows-transport.js';
 import {ToolOutput} from './tool-output.js';
-import {originalSequences} from './room-reads.js';
+import {originalMessage,originalSequences} from './room-reads.js';
+import {messageHtmlArtifacts} from '../protocol/message-html.js';
 import {DesktopChanges} from './desktop-changes.js';
 import {ConversationUpdates} from './conversation-updates.js';
 import {MemberWorkspace} from './member-workspace.js';
@@ -139,8 +144,10 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
   const voiceDuplex=new VoiceDuplex((roomId,botId)=>loadVoiceContext(upstream,teamStore,coordinator,roomId,botId));
   const groupMembers=new GroupMembers(upstream,teamStore);
   const teamRoles = new TeamRoles(upstream,teamStore,undefined,localAgents);
+  const businessFollowups=new BusinessFollowups(conversations,upstream,teamStore);
   const automation = new TeamAutomation(upstream,teamStore,owner.epoch,undefined,coordinator,localAgents,conversations,approvals,{choose:systemOneChoice,judge:kimJudgment},teamRoles);
-  const dailyWork=new AssistantDaily(teamStore,new AssistantDailySources(mailConnectors,enterpriseConnectors),()=>automation.assistant.identity()?.roomId,Date.now,()=>automation.assistant.verifyDailyScope(),dailyBriefPublisher(upstream,teamStore,coordinator,()=>automation.assistant.identity(),owner.epoch));
+  const businessAdvice=new BusinessAdvice(businessFollowups,teamStore,automation.assistant);
+  const dailyWork=new AssistantDaily(teamStore,new AssistantDailySources(mailConnectors,enterpriseConnectors),()=>automation.assistant.identity()?.roomId,Date.now,()=>automation.assistant.verifyDailyScope(),dailyBriefPublisher(upstream,teamStore,coordinator,()=>automation.assistant.identity(),owner.epoch),createEvidenceLinker(teamStore,()=>automation.assistant.identity(),systemOneChoice));
   automation.dailyWork=dailyWork;
   const composerAttachments=new ComposerAttachments(options.root,upstream,teamStore,conversations,roomId=>automation.reconcileSubmissions(roomId),(roomId,id,messageId)=>automation.automatic!.accept(roomId,id,messageId));
   const workRecovery = new WorkRecovery(upstream,teamStore,coordinator);
@@ -337,6 +344,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
       if(url.pathname===artifactLocationRoute&&req.method==='POST'){
         if(client.id!=='kteam-main')throw new KTeamError('artifact_location_forbidden',403);
         const source=artifactDownloadIdentity(await body(req));
+        if('htmlIndex' in source)throw new KTeamError('artifact_location_forbidden',403);
         if('toolCallId' in source){
           await conversations.scope(source.roomId);
           const path=generatedFilePath(teamStore,source.roomId,source.toolCallId);
@@ -354,12 +362,27 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
           await conversations.scope(source.roomId);
           ({name,data}=generatedFileBytes(teamStore,source.roomId,source.toolCallId));
           await conversations.scope(source.roomId);
+        }else if('htmlIndex' in source){
+          await conversations.scope(source.roomId);
+          const message=await originalMessage(upstream,source.roomId,source.messageId);
+          if(message?.roomId!==source.roomId||message.messageId!==source.messageId)throw new KTeamError('message_html_unavailable',404);
+          const artifact=messageHtmlArtifacts(message)[source.htmlIndex];
+          if(!artifact)throw new KTeamError('message_html_unavailable',404);
+          await conversations.scope(source.roomId);
+          name=artifact.name;
+          data=Buffer.from(artifact.content,'utf8');
         }else{
           const file=await composerAttachments.publishedFile(source);
           name=file.file.name;
           data=file.body;
         }
-        if(url.searchParams.get('metadata')==='1')return send(res,200,{ok:true,name});
+        if(url.searchParams.get('metadata')==='1'){
+          if(url.searchParams.get('preview')==='html'){
+            if(!name.toLowerCase().endsWith('.html'))throw new KTeamError('message_html_unavailable',404);
+            return send(res,200,{ok:true,name,bytes:data.length,sha256:createHash('sha256').update(data).digest('hex')});
+          }
+          return send(res,200,{ok:true,name});
+        }
         res.writeHead(200,{'content-type':'application/octet-stream','content-length':data.length,'cache-control':'no-store','x-content-type-options':'nosniff'});
         res.end(data);
         return;
@@ -437,6 +460,17 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
         if(url.pathname==='/v1/app/resources'&&req.method==='GET')return send(res,200,{ok:true,...await appResources()});
         throw new KTeamError('app_settings_operation_forbidden',403);
       }
+      if(url.pathname.startsWith('/v1/business-followups')){
+        if(client.id!=='kteam-main')throw new KTeamError('user_action_required',403);
+        if(url.pathname==='/v1/business-followups/due'&&req.method==='GET'&&!url.searchParams.size)return send(res,200,await businessDue(businessFollowups));
+        if(url.pathname==='/v1/business-followups/advice'&&req.method==='POST'&&!url.searchParams.size)return send(res,200,await businessAdvice.suggest(await body(req)));
+        if(url.pathname==='/v1/business-followups'&&req.method==='GET'){
+          const after=url.searchParams.get('after')??undefined;
+          if(url.searchParams.size!==(after===undefined?1:2)||!url.searchParams.has('roomId'))throw new KTeamError('followup_invalid');
+          return send(res,200,await businessFollowups.page(text(url.searchParams.get('roomId'),'room_id'),after));
+        }
+        if(url.pathname==='/v1/business-followups/change'&&req.method==='POST'&&!url.searchParams.size)return send(res,200,await businessFollowups.change(await body(req)));
+      }
       if(url.pathname==='/v1/routines'||url.pathname==='/v1/routines/remove'||url.pathname==='/v1/routines/pause'||url.pathname==='/v1/routines/trial'){
         if(client.id!=='kteam-main')throw new KTeamError('user_action_required',403);
         if(url.pathname==='/v1/routines'&&req.method==='GET'){
@@ -458,7 +492,11 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
       if(url.pathname==='/v1/builtin-agent'&&req.method==='GET')return send(res,200,{ok:true,agent:await builtinAgent.status(url.searchParams.get('modelId')??undefined)});
       if(url.pathname==='/v1/builtin-agent/probe'&&req.method==='POST')return send(res,202,{ok:true,agent:await builtinAgent.start(await body(req))});
       if(url.pathname==='/v1/local-agents'&&req.method==='GET')return send(res,200,await localAgents.catalog());
-      if(url.pathname==='/v1/local-agents/probe'&&req.method==='POST')return send(res,202,{ok:true,probe:await localAgents.startProbe(await body(req))});
+      if(url.pathname==='/v1/local-agents/probe'&&req.method==='POST'){
+        const input=record(await body(req)),member=Object.hasOwn(input,'botId');
+        if(member&&client.id!=='kteam-main')throw new KTeamError('user_action_required',403);
+        return send(res,member?200:202,{ok:true,probe:await localAgents.startProbe(input)});
+      }
       const nativeProbe=/^\/v1\/local-agents\/([a-z0-9-]+)\/probe$/.exec(url.pathname)?.[1];if(isLocalAgent(nativeProbe)&&req.method==='GET')return send(res,200,{ok:true,probe:localAgents.probeView(nativeProbe)});
       if(url.pathname==='/v1/local-agents/bind'&&req.method==='POST'){const input=record(await body(req));if(typeof input.botId!=='string')throw new KTeamError('invalid_bot_id');return send(res,200,await changeSource(input.botId,()=>localAgents.bind(input,links)));}
       if(url.pathname==='/v1/local-agents/create'&&req.method==='POST')return send(res,201,await localAgents.create(await body(req),coordinator));
@@ -514,7 +552,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
         }
         throw new KTeamError('route_not_found',404);
       }
-      if(url.pathname==='/v1/assistant/proactivity'&&req.method==='POST'){const input=record(await body(req));if(Object.keys(input).some(k=>k!=='enabled')||typeof input.enabled!=='boolean')throw new KTeamError('invalid_input');return send(res,200,{ok:true,...automation.assistant.setEnabled(input.enabled)});}
+      if(url.pathname==='/v1/assistant/proactivity'&&req.method==='POST'){if(client.id!=='kteam-main')throw new KTeamError('assistant_scope_required',403);const input=record(await body(req));if(Object.keys(input).some(k=>k!=='enabled')||typeof input.enabled!=='boolean')throw new KTeamError('invalid_input');return send(res,200,{ok:true,...automation.assistant.setEnabled(input.enabled)});}
       if(url.pathname.startsWith('/v1/team-recipes/')){if(client.id!=='kteam-main')throw new KTeamError('recipe_client_forbidden',403);const recipes=new TeamRecipes(upstream,teamStore,coordinator,teamRoles);if(req.method==='GET'&&url.pathname==='/v1/team-recipes/imports')return send(res,200,recipes.imports());if(req.method==='GET'&&url.pathname==='/v1/team-recipes/export')return send(res,200,await recipes.export(url.searchParams.get('roomId')??''));if(req.method==='POST'&&url.pathname==='/v1/team-recipes/preview')return send(res,200,await recipes.preview(await body(req,80*1024)));if(req.method==='POST'&&url.pathname==='/v1/team-recipes/import')return send(res,200,await recipes.import(await body(req)));throw new KTeamError('route_not_found',404);}
       if(url.pathname==='/v1/bot-questions/answer'&&req.method==='POST')return send(res,200,await automation.privateChats!.answer(await body(req)));
       if(url.pathname==='/v1/team-workspace'){if(client.id!=='kteam-main')throw new KTeamError('app_settings_forbidden',403);const service=new TeamWorkspace(upstream,teamStore),roomId=url.searchParams.get('roomId')??'';if(req.method==='GET')return send(res,200,await service.view(roomId));if(req.method==='POST')return send(res,200,await service.save(roomId,await body(req)));throw new KTeamError('route_not_found',404);}

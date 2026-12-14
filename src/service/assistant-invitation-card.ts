@@ -40,7 +40,9 @@ export function upgradeInvitationCard(card:AssistantDailyCard,publishedAt:number
   if(header?.text!=='消息里需要关注的事项'||!group||!summary||followUp?.component!=='List'||
    (children.length===6&&(separator?.component!=='Divider'||coverage?.variant!=='body'||!coverage.text)))return;
   const text=summary[2]!;
-  const date=/\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*[日号]/.test(text)?messageCalendarDate(text,publishedAt,'UTC','invitation'):undefined;
+  // Legacy cards store the publication time, not the original message date. Only the
+  // explicit date and weekday are reliable when upgrading them from history.
+  const date=/\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*[日号]/.test(text)?messageCalendarDate(text.replace(/(?:上|本|这|下)(?=周|星期|礼拜)/g,''),publishedAt,'UTC','invitation'):undefined;
   const calendar={date,observation:date?followUp.items?.[0]??invitationCalendarPending:invitationDateQuestion};
   const invitation=invitationCardContent({group,text,source:summary[1]!,calendar});
   const sections:RenderUISection[]=[{kind:'heading',text:invitation.title,level:2},...invitation.sections];

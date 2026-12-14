@@ -1,7 +1,7 @@
 import {z} from 'zod';
 import {KTeamError} from '../src/errors.js';
 import {IMessageConnector, IMessageStore} from '../src/service/imessage/connector.js';
-import {commandSchema, imessageCode, memberScope} from '../src/service/imessage/contract.js';
+import {allowsIMessage, commandSchema, imessageCode, memberScope} from '../src/service/imessage/contract.js';
 import {macosIMessageBridge} from '../src/service/imessage/macos.js';
 
 export function imessageDesktop(root: string) {
@@ -30,13 +30,19 @@ export function startIMessageMemberBridge(
     try {
       const view = available() ? connector.view() : undefined;
       const grant = view?.supported && view.phase === 'connected' && view.revision && view.scope
-        ? {version: 1 as const, revision: view.revision, scope: view.scope}
+        ? {version: 1 as const, revision: view.revision, scope: view.scope, permissions: view.permissions}
         : null;
       if (!grant && !advertised) return;
       advertised = !!grant;
       const reply = await send({action: 'poll', grant});
       if (!reply.request || active || lifecycle.signal.aborted) return;
       const request = requestSchema.parse(reply.request);
+      if (!grant || !available() || grant.revision !== request.revision ||
+        grant.scope.botId !== request.scope.botId || grant.scope.roomId !== request.scope.roomId ||
+        !allowsIMessage(grant.permissions, request.command.action)) {
+        await send({action: 'finish', id: request.id, result: {ok: false, code: 'imessage_denied'}});
+        return;
+      }
       active = true;
       void run(request).finally(() => {active = false;});
     } catch {
@@ -53,6 +59,8 @@ export function startIMessageMemberBridge(
         const value = request.command.action === 'send'
           ? await connector.deliver(request.scope, request.revision, request.command, signal)
           : await connector.readForMember(request.scope, request.revision, request.command, signal);
+        if (request.command.action !== 'send' && (!available() || signal.aborted ||
+          connector.view().revision !== request.revision)) throw new KTeamError('imessage_disconnected');
         result = {ok: true as const, value};
       } catch (error) {
         result = {ok: false as const, code: error instanceof KTeamError ? imessageCode(error) : 'imessage_unavailable' as const};

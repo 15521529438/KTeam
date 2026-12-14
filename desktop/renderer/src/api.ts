@@ -1,9 +1,10 @@
+import type {FollowupList,FollowupWrite,FollowupResponse} from '../../../src/protocol/business-followup';
 import type {PointAskSettings,PointPermission,PointShortcut} from '../../point-shortcut';
 import type {CodexModelView} from '../../../src/service/codex-model-settings';
 import type {TeamRolesState} from '../../../src/service/team-roles';
 import type {GitHubCommand, GitHubReadResult, GitHubView, GitHubWriteReceipt} from '../../../src/service/github/contract';
 import {macPersonalErrors} from '../../../src/service/mac-personal-contract';
-import {imessageErrors, type ChatMessage, type Conversation, type IMessageView} from '../../../src/service/imessage/contract';
+import {imessageErrors, type IMessageView} from '../../../src/service/imessage/contract';
 import type {SpaceSettings} from '../../../src/service/kteam-space';
 import type {MacPersonalView} from './mac-personal-settings';
 import type {DailyPresetSelection} from '../../../src/protocol/assistant-daily-types';
@@ -12,19 +13,24 @@ import type {SplashOpenInput,SplashOpenResult} from '../../splash-input';
 import type {MemberPresetSetup} from '../../../src/protocol/member-presets';
 import type {ArtifactReviewDecision,ArtifactReviewNote,ArtifactReviewView} from '../../../src/protocol/artifact-review';
 export interface Bot {directoryMember?:boolean;isAssistant?:boolean;id:string;name:string;binding?:{modelId:string;model:string;kind:string;revision:number}|null;connection?:any;description?:string;instructions?:string;profile?:any}
-export interface AgentConnectionSummary {id:string;name:string;driver:string;status:string}
+export const isCodexMember = (bot: Bot) => bot.binding?.kind==='local-native'&&bot.binding.modelId==='local-agent:codex';
+export interface AgentConnectionSummary {id:string;name:string;driver:string;status:string;receiving?:boolean}
 export interface CodexGrantView {supported:boolean;grant:{path:string|null;revision:number}}
 export interface Room {revision?:number;sidebarRevision?:number;manualUnread?:boolean;unread?:boolean;lastMessage?:{messageId:string;roomSequence:number;text:string;sender:{kind:string;logicalAgentId?:string};createdAt?:string}|null;pinnedAt?:string|null;memberAgentIds?:string[];botId?:string;roomId:string;title:string;description?:string;kind?:'assistant'|'direct'|'group'|'peer'}
 import type {InlineConversationCard} from '../../../src/protocol/inline-card';
 import type {AssistantDailyCard,DailyAttentionAction,DailyAttentionState,DailyReplyAction,DailyReplyReceipt,DailyAddressAction,DailyQuickReply} from '../../../src/protocol/assistant-daily-card';
-export interface Message {introductionSuggestions?:string[];inlineCard?:InlineConversationCard;assistantDailyCard?:AssistantDailyCard;messageId:string;roomId?:string;sender:{kind:string;logicalAgentId?:string};text?:string;roomSequence:number;createdAt?:string;workRef?:string;workRecordAvailable?:boolean;sourceRef?:any;replyToMessageId?:string;artifactReplyMessageId?:string}
+export interface Message {mentions?:string[];introductionSuggestions?:string[];inlineCard?:InlineConversationCard;assistantDailyCard?:AssistantDailyCard;messageId:string;roomId?:string;sender:{kind:string;userId?:string;logicalAgentId?:string};text?:string;roomSequence:number;createdAt?:string;workRef?:string;workRecordAvailable?:boolean;sourceRef?:any;replyToMessageId?:string;artifactReplyMessageId?:string}
 export interface KTeamAPI {
+ businessFollowupDue():Promise<import('../../../src/protocol/business-followup').FollowupDue>;
+ businessFollowups(input:{roomId:string}):Promise<FollowupList>;
+ changeBusinessFollowup(input:FollowupWrite):Promise<FollowupResponse>;
+ businessFollowupAdvice(input:{roomId:string;messageId:string;expectedRevision:number;index:number}):Promise<{ok:true;advice:{suggestion:string;tradeoff:string;draft:string}}>;
  pointAskSettings():Promise<PointAskSettings>;
  savePointAskSettings(input:{shortcut:PointShortcut;expectedRevision:number}):Promise<PointAskSettings>;
  openPointAskPermission(input:{permission:PointPermission}):Promise<{ok:true}>;
  onPointAskSettingsChanged?:(listener:()=>void)=>()=>void;
  macPersonalSettings():Promise<MacPersonalView>;controlMacPersonal(input:unknown):Promise<MacPersonalView>;
- imessageSettings():Promise<IMessageView>;controlIMessage(input:unknown):Promise<IMessageView|{conversations:Conversation[]}|{messages:ChatMessage[]}>;
+ imessageSettings():Promise<IMessageView>;controlIMessage(input:unknown):Promise<IMessageView>;
  sharedGroupSettings():Promise<any>;changeSharedGroupSettings(input:unknown):Promise<any>;sharedGroupClient(input:unknown):Promise<any>;
  mobileSettings():Promise<any>;changeMobileSettings(input:any):Promise<any>;
  teamWorkspace(roomId:string):Promise<any>;saveTeamWorkspace(input:any):Promise<any>;
@@ -77,6 +83,8 @@ export interface KTeamAPI {
  artifactReview(input:{roomId:string;toolCallId:string}):Promise<ArtifactReviewView>;
  submitArtifactReview(input:{roomId:string;toolCallId:string;expectedSha256:string;action:ArtifactReviewDecision['action'];notes:ArtifactReviewNote[]}):Promise<{ok:true;decision:ArtifactReviewDecision}>;
  previewGeneratedFile(input:{roomId:string;toolCallId:string}):Promise<{ok:true;name:string;bytes:number;kind:string;content:string;mediaType?:string;reason?:string}>;
+ prepareHtmlPreview(input:ArtifactDownloadIdentity):Promise<{ok:true;url:string;name:string;bytes:number}>;
+ openMessageHtml(input:{roomId:string;messageId:string;htmlIndex:number}):Promise<{ok:true}>;
  downloadArtifact(input:ArtifactDownloadIdentity):Promise<{ok:true;cancelled:boolean}>;
  openArtifactFolder(input:ArtifactDownloadIdentity):Promise<{ok:true}>;
  openGeneratedFile(input:{roomId:string;toolCallId:string;target?:'browser'|'system'}):Promise<any>;
@@ -209,6 +217,7 @@ const reasons:Record<string,string>={
  codex_member_required:'请选择已绑定本机 Codex 的成员',
  native_codex_write_sandbox_unavailable:'这台电脑尚不支持受限的 Codex 写入任务',
  native_codex_login_unavailable:'无法安全使用本机 Codex 登录，请检查 Codex 的登录状态',
+ native_model_unsupported:'当前 Codex 账号不支持所选模型，请选择其他模型',
  native_codex_config_unavailable:'无法读取本机 Codex 配置',
  native_codex_provider_unsupported:'本机 Codex 的模型配置无法用于受限任务',
 
@@ -220,6 +229,8 @@ const reasons:Record<string,string>={
  conversation_history_limit:'本次无法读完原记录，结果仍待核对',conversation_view_forbidden:'请在 KTeam 主界面查看会话记录',conversation_projection_too_large:'记录超出单次预览范围，请分段查看',conversation_window_scope:'消息范围无法核对，请重新读取会话',conversation_cursor_invalid:'读取位置已失效，请重新打开会话',conversation_cursor_scope:'请从原会话重新打开记录',work_record_not_found:'原工作记录已不可用，请核对来源',work_event_not_recorded:'原工作未保存这条事件',work_record_changed:'原工作有了新记录，请重新读取',
  memory_review_invalid:'记忆审阅参数无效，请重新打开',memory_review_busy:'成员在当前会话仍有工作或等待，请结束或暂停原工作后再审阅',memory_review_scope_changed:'成员、模型、目录或会话范围已变化，请重新读取记忆',memory_review_client_forbidden:'请在 KTeam 主界面审阅成员记忆',memory_review_external:'此成员使用外接 Agent 的原记忆，请在原 Agent 中管理',memory_review_not_found:'原记忆记录已不存在，请刷新',memory_review_changed:'原记忆已变化，请重新预览修改范围',memory_review_id_conflict:'这次修改已有不同内容的记录，请先核对历史',memory_review_undo_changed:'记忆在修改后又发生了变化，不能覆盖新内容撤销',memory_review_recovery_unknown:'本地记忆写入与原文件无法核对，已停止继续修改',memory_review_storage_invalid:'原记忆文件无法安全核对，请检查存储位置',memory_review_lineage_invalid:'旧记忆的来源链无法核对，已停止修改',memory_review_too_large:'原记忆超出本次有界审阅范围，请先核对原存储',memory_review_sensitive:'纠正内容含疑似凭据，请移除敏感内容再保存',memory_review_unavailable:'原记忆存储暂时不可用，请稍后核对',room_scope_mismatch:'这条消息不属于当前会话，请返回原会话查看',harness_session_busy:'成员会话暂时无法接续，正在核对原工作状态',
  attachment_invalid:'附件信息无效，请重新选择文件',attachment_id_conflict:'这次发送内容已变化，请核对原发送回执后另起消息',attachment_not_found:'这份附件不属于当前会话或已不可用',attachment_changed:'附件内容已变化，请重新选择并发送',attachment_storage_invalid:'附件暂存位置不可用',attachment_read_failed:'无法读取这份文件，请重新选择',attachment_limit:'每条消息最多 4 份附件；未完成的暂存过多时请先处理原发送',attachment_already_used:'附件已属于一条发送，请查看原发送回执',attachment_not_ready:'附件尚未暂存完成，请核对后继续',attachment_duplicate:'同一条消息不能重复添加相同文件',attachment_message_invalid:'附件消息无法保存，请减少文字或附件后重试',attachment_registration_unknown:'资料登记结果待核对，不会重复登记；可停止尚未发出的消息',attachment_delivery_unknown:'消息发送结果待核对，不会自动重发',attachment_send_busy:'原发送正在处理，请稍后核对回执',attachment_send_cancelled:'这条消息已停止发送，请另起消息',attachment_already_sent:'原消息已经送达，请查看原消息',attachment_send_changed:'发送状态已变化，请重新核对',attachment_client_forbidden:'请在 KTeam 主界面添加或查看消息附件',attachment_message_changed:'原消息附件信息无法核对，已停止打开',attachment_owner_required:'当前会话只有资料管理者可以添加附件',attachment_finish_send:'请先核对原发送，或另起一条消息',
+ message_html_unavailable:'原消息中的网页已不可用，请刷新会话后重试。',message_html_busy:'正在打开网页，请稍候。',
+ message_html_too_large:'网页较大，请下载后查看。',message_html_open_failed:'网页未能打开，请重试或下载后查看。',
  generated_file_cursor_invalid:'文件分页位置无效，请重新读取',generated_file_receipt_invalid:'原工具文件回执不完整，不能据此打开文件',generated_file_receipt_changed:'文件回执存在冲突，请核对原工作记录',
  recipe_name_changed:'预览中的成员名已被占用，请重新预览后创建',
  recipe_invalid:'配方格式不正确，请检查成员、职责与例行任务',recipe_version_unsupported:'仅支持 KTeam 团队配方第 1 版',recipe_too_large:'配方最多 64 KiB、5 位成员和 20 项例行任务',recipe_sensitive_content:'配方包含疑似凭据，请删除后重新预览',recipe_preview_changed:'预览已变化或不存在，请重新审阅配方',recipe_preview_expired:'预览已过期，请重新预览后创建',recipe_import_busy:'这次导入正在核对，请稍后刷新回执',recipe_import_conflict:'这次导入编号对应其它预览，请核对已有导入',recipe_scope_changed:'成员或团队范围已变化，已停止导入或导出，请核对来源',recipe_profile_unknown:'成员资料写入结果尚未确认，已保留记录，不会自动重写',recipe_import_unknown:'导入结果待核对，请从最近的导入回执继续',recipe_client_forbidden:'请在 KTeam 主客户端管理团队配方',

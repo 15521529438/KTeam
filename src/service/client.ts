@@ -7,8 +7,9 @@ import {artifactDownloadRoute,maxArtifactDownloadBytes,type ArtifactDownloadIden
 
 /** Shared by KTeam main and the secondary KTeam companion client. Tokens never enter renderer. */
 export async function hostRequest(root: string, client: ClientId, route: string, value?: unknown) {
-  // Main-only image previews and shared-history windows have an explicit larger response budget.
-  const extended=client==='kteam-main'&&['/v1/composer-attachments/preview','/v1/shared-groups/client'].includes(route);
+  // Only explicit main-client previews and bounded history responses use the larger budget.
+  const extended=client==='kteam-main'&&(['/v1/composer-attachments/preview','/v1/shared-groups/client','/v1/business-followups/change'].includes(route)
+    ||route.startsWith('/v1/business-followups?roomId='));
   const maxResponseBytes=extended?6*1024*1024:2*1024*1024;
   const response=await hostResponse(root,client,route,value,maxResponseBytes);
   return hostJson(response.status,response.body,maxResponseBytes);
@@ -49,7 +50,7 @@ function hostResponse(root:string,client:ClientId,route:string,value:unknown,max
     });
     req.on('error', reject);
     // The CUA installer has up to two minutes to run, followed by a readiness probe.
-    const timeout=route==='/v1/app/integrations/cua'?180_000:20_000;
+    const timeout=route==='/v1/app/integrations/cua'?180_000:route==='/v1/local-agents/probe'?130_000:20_000;
     req.setTimeout(timeout, () => req.destroy(new KTeamError(value === undefined ? 'host_timeout' : 'host_operation_unknown', 503)));
     if (value !== undefined) req.write(JSON.stringify(value));
     req.end();

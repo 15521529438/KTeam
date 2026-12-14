@@ -6,7 +6,8 @@ import type {DailyItem} from '../protocol/assistant-daily-types.js';
 const normalized=(text:string)=>text.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu,'').toLowerCase();
 export const watchText=(value:string)=>value.replace(/[\r\n\u0000-\u001f]/g,' ').replace(/[\\`*_{}\[\]<>!#]/g,'\\$&');
 
-export function assessWatchCalendar(input:WatchMeetingReview,entries:DailyItem[],messages:DailyItem[],partial:boolean,timeZone:string){
+export function assessWatchCalendar(input:WatchMeetingReview,entries:DailyItem[],messages:DailyItem[],partial:boolean,timeZone:string,
+ changes:ReadonlyMap<string,'change'|'restore'|'cancel'>=new Map()){
  const time=new Intl.DateTimeFormat('zh-CN',{timeZone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
  const date=new Intl.DateTimeFormat('sv-SE',{timeZone,year:'numeric',month:'2-digit',day:'2-digit'});
  const verified:{title:string;id:string;start:number;end:number}[]=[];
@@ -22,11 +23,20 @@ export function assessWatchCalendar(input:WatchMeetingReview,entries:DailyItem[]
     messageCalendarDate(original,notice.at,timeZone)===input.day;
   });
   const label='- '+watchText(title)+' · ';
-  if(cancellation){
+  const match=matches.length===1?matches[0]:undefined;
+  const change=match&&changes.get(match.id);
+  if(change==='change'){
+   lines.push(label+'日历仍列出原时间，另有改期通知，请核实。');
+   continue;
+  }
+  if(change==='cancel'||cancellation&&change!=='restore'){
    lines.push(label+(matches.length?'日历仍列出，已读到的群通知提到取消，请核对。':'已读到的群通知提到取消，请以原通知为准。'));
    continue;
   }
-  const match=matches.length===1?matches[0]:undefined;
+  if(match?.calendarUncertain){
+   lines.push(label+'会议状态待核实，请核对原会邀。');
+   continue;
+  }
   if(!match||match.deadline===undefined||match.calendarEnd===undefined){
    lines.push(label+(matches.length>1?'匹配到多个日程，请核对。':'未确认日历安排，请核对。'));
    continue;

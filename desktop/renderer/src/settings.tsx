@@ -16,7 +16,7 @@ import {NotificationSettings} from './notification-settings';
 import {PointAskSettings} from './point-ask-settings';
 import {settingsAutosave} from './autosave-api';
 import React,{useEffect,useRef,useState} from 'react';
-import {ArrowLeft,ArrowRight,Check,ChevronDown,Cpu,FolderOpen,Info,Link,LoaderCircle,Palette,RefreshCw,Search,Server,Settings,Shield,SlidersHorizontal,Smartphone,Users} from 'lucide-react';
+import {ArrowLeft,ArrowRight,Check,ChevronDown,Cpu,FolderOpen,Info,LoaderCircle,Palette,RefreshCw,Search,Server,Settings,Shield,SlidersHorizontal,Smartphone,Users} from 'lucide-react';
 import {api,explain,type Bot} from './api';
 import type {AppPreferences} from '../../../src/service/app-preferences';
 import {ensureBuiltinAgent,ensureLocalAgent} from './local-agents';
@@ -28,8 +28,9 @@ import type {SpaceSettings} from '../../../src/service/kteam-space';
 import {UpdateCheckSettings} from './update-check';
 import {AgentConnect} from './flows';
 import {LINGEE_SESSION_AGENT} from '../../../src/session-agent-sources';
+import {LingeeConnectorRow, useLingeeConnections} from './lingee-connector';
 
-function useResource<T=any>(method:'spaceSettings'|'appPreferences'|'status'|'modelSettings'|'appResources'|'localAgents'|'assistantState'|'agentConnections'){
+function useResource<T=any>(method:'spaceSettings'|'appPreferences'|'status'|'modelSettings'|'appResources'|'localAgents'|'assistantState'){
  const [data,setData]=useState<T>(),[error,setError]=useState(''),[loading,setLoading]=useState(true),[generation,setGeneration]=useState(0);
  useEffect(()=>{let current=true;setLoading(true);setError('');void api[method]().then(value=>{if(current)setData(value);}).catch(e=>{if(current)setError(explain(e));}).finally(()=>{if(current)setLoading(false);});return()=>{current=false;};},[method,generation]);
  return {data,setData,error,loading,reload:()=>setGeneration(n=>n+1)};
@@ -72,27 +73,26 @@ function ConnectorSettings({initialConnector,bots,onBot,onCreate,onOpenConversat
   ]}/></Section>
   {tab==='agents'
    ?<div role="tabpanel" aria-label="本机 Agent"><AgentsPanel bots={bots} onBot={onBot} onCreate={onCreate}/></div>
-   :<div role="tabpanel" aria-label="应用连接器"><LingeeConnectorSettings onOpenConversation={onOpenConversation}/><div ref={mail} tabIndex={-1}><MailConnectorSettings/><TelegramConnectorSettings/><MailSettings/></div><GitHubConnectorSettings bots={bots}/><ObsidianConnectorSettings bots={bots}/><MacPersonalSettings/><IMessageSettings/><div ref={enterprise} tabIndex={-1}><EnterpriseConnectorSettings/></div></div>}
+   :<div role="tabpanel" aria-label="应用连接器">
+     <div ref={enterprise} tabIndex={-1}>
+      <EnterpriseConnectorSettings>
+       <LingeeConnectorSettings onOpenConversation={onOpenConversation}/>
+      </EnterpriseConnectorSettings>
+     </div>
+     <div ref={mail} tabIndex={-1}><MailConnectorSettings/><TelegramConnectorSettings/><MailSettings/></div>
+     <GitHubConnectorSettings bots={bots}/><ObsidianConnectorSettings bots={bots}/>
+     <MacPersonalSettings/><IMessageSettings onOpenConversation={onOpenConversation}/>
+    </div>}
  </>;
 }
 
 function LingeeConnectorSettings({onOpenConversation}:{onOpenConversation:(roomId:string)=>Promise<void>}){
- const resource=useResource<Awaited<ReturnType<typeof api.agentConnections>>>('agentConnections');
  const [dialog,setDialog]=useState<{id?:string}>();
- const connections=resource.data?.connections.filter(connection=>connection.driver===LINGEE_SESSION_AGENT&&
-  ['issued','candidate','confirming','connected'].includes(connection.status))??[];
- return <Section title="Lingee CLI（灵基）" description="在本机终端运行 KTeam 生成的接入命令，核对确认码后连接灵基会话。">
-  {resource.loading?<Loading/>:resource.error?<Failure error={resource.error} retry={resource.reload}/>:connections.map(connection=>{
-   const connected=connection.status==='connected';
-   const action=connected?'查看接收方式':'继续接入';
-   return <div className="settings-row" key={connection.id}>
-    <div><strong>{connection.name}</strong><small className="settings-description">{connected?'已接入':connection.status==='issued'?'等待在终端运行命令':'等待确认接入'}</small></div>
-    <button className="secondary" aria-label={action+' '+connection.name} onClick={()=>setDialog({id:connection.id})}>{action}</button>
-   </div>;
-  })}
-  <button className="secondary" onClick={()=>setDialog({})}><Link size={15}/>连接 Lingee CLI</button>
-  {dialog&&<AgentConnect fixedDriver={LINGEE_SESSION_AGENT} initial={dialog.id} onClose={()=>{setDialog(undefined);resource.reload();}} onDone={onOpenConversation}/>}
- </Section>;
+ const state=useLingeeConnections(!!dialog);
+ return <>
+  <LingeeConnectorRow {...state} onOpen={id=>setDialog({id})}/>
+  {dialog&&<AgentConnect fixedDriver={LINGEE_SESSION_AGENT} initial={dialog.id} onClose={()=>setDialog(undefined)} onDone={onOpenConversation}/>}
+ </>;
 }
 
 function PreferencesPanel({kind,preferences,onSaved}:{kind:'general'|'appearance';preferences?:AppPreferences;onSaved:(value:AppPreferences)=>void}){

@@ -1,3 +1,4 @@
+import {htmlPreviews} from '../desktop/html-preview.js';
 import {ConversationSidebar} from '../src/service/sidebar.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
@@ -127,6 +128,24 @@ test('authenticated semantic image preview carries a maximum-size upload beyond 
  await host.close();host=await startHost({root:f.root,upstream:f.upstream.options});assert.equal((await api.previewMessageAttachment(input)).image.base64,value.image.base64);
  }finally{await host?.close();await f.close();}});
 
+test('interactive attachment previews use the complete verified HTML even when text previews truncate',async()=>{
+ const f=await fixture();
+ let host:Awaited<ReturnType<typeof startHost>>|undefined;
+ try{
+  const roomId=f.a.roomId,original='<html><!--'+'x'.repeat(512*1024)+'--><script>document.title="done"</script></html>';
+  const staged=await f.attachments.stage(upload(roomId,'a',{name:'完整文件.html',data:Buffer.from(original).toString('base64')}));
+  const {fileId}=staged.upload!.file,message=await f.attachments.send(send(roomId,[staged.upload!.id],{text:''}));
+  const source={roomId,messageId:message.messageId,fileId};
+  initConfig(f.root,{version:1,brokerUrl:f.upstream.options.brokerUrl,kswarmUrl:f.upstream.options.kswarmUrl});
+  host=await startHost({root:f.root,upstream:f.upstream.options});
+  const preview=await hostRequest(f.root,'kteam-main','/v1/composer-attachments/preview',source);
+  assert.equal(preview.truncated,true);
+  const frames=htmlPreviews(f.root),ticket=await frames.prepare(source);
+  assert.equal(await (await frames.respond(new Request(ticket.url))).text(),original);
+  await assert.rejects(frames.prepare({...source,roomId:f.b.roomId}));
+ }finally{await host?.close();await f.close();}
+});
+
 test('downloading an attachment saves all original bytes to the chosen directory with Room isolation and safe cancellation',async()=>{
  const f=await fixture();
  let host:Awaited<ReturnType<typeof startHost>>|undefined;
@@ -142,6 +161,7 @@ test('downloading an attachment saves all original bytes to the chosen directory
   await assert.rejects(hostRequest(f.root,'kteam-companion',artifactDownloadRoute,source),/artifact_download_forbidden/);
   await assert.rejects(saveArtifact(f.root,{...source,roomId:f.b.roomId},async()=>assert.fail('chooser opened for another Room')));
   await assert.rejects(hostRequest(f.root,'kteam-main',artifactDownloadRoute,{...source,path:name}),/unknown_field/);
+  await assert.rejects(htmlPreviews(f.root).prepare(source),/message_html_unavailable/);
   const path=join(f.conversations.libraryDirectory(roomId),fileId+'.md');
   assert.equal((await hostRequest(f.root,'kteam-main',artifactLocationRoute,source)).path,path);
   await assert.rejects(hostRequest(f.root,'kteam-companion',artifactLocationRoute,source),/artifact_location_forbidden/);

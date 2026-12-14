@@ -1,13 +1,13 @@
-import {useEffect,useLayoutEffect,useRef,useState} from 'react';
+import {useEffect,useLayoutEffect,useRef,useState,useSyncExternalStore} from 'react';
 import {ArrowRight,ChevronLeft,ChevronRight,Layers,Pause,Play,RadioTower} from 'lucide-react';
-import {routeStations,type Station,type CommandKind,type CommandRoom,type CommandRoute} from '../../../src/protocol/command-map';
+import {commandKinds,routeStations,type Station,type CommandKind,type CommandRoom,type CommandRoute} from '../../../src/protocol/command-map';
 import type {Bot,Room} from './api';
 import {CommandTerrain} from './command-terrain';
 import {drawFlow,type Scene,type Point} from './command-flow';
 import {Avatar} from './avatar';
 
 export type Sector = CommandRoom & {room?: Room};
-export const category:Record<CommandKind,string> = {inProgress:'进行中',blocked:'受阻',needsYou:'待处理'};
+export const category:Record<CommandKind,string> = {inProgress:'进行中',blocked:'受阻',needsYou:'待处理',completed:'已交付',inactive:'其他状态'};
 const capacity=6;
 const starPositions=[
  [],[[.73,.46]],[[.2,.35],[.8,.56]],[[.5,.14],[.81,.64],[.19,.64]],
@@ -18,19 +18,28 @@ const starPositions=[
 const place=({x,y}:Point)=>({left:x*100+'%',top:y*100+'%'});
 const duration=1850;
 
+// The shell resolves both saved preferences and system changes. Canvas pixels
+// can't inherit CSS, so observe only that resolved value while the map is open.
+function watchTheme(notify:()=>void) {
+ const observer=new MutationObserver(notify);
+ observer.observe(document.documentElement,{attributes:true,attributeFilter:['data-app-theme']});
+ return ()=>observer.disconnect();
+}
+const lightTheme=()=>document.documentElement.dataset.appTheme!=='dark';
+
 function FlowSurface({scene,flightId,track}:{scene:Scene;flightId:string;track:React.RefObject<HTMLDivElement|null>}) {
  const ref=useRef<HTMLCanvasElement>(null);
  const model=useRef(scene);
- const paint=useRef<()=>void>(undefined);
+ const paint=useRef<(redraw:boolean)=>void>(undefined);
  const clock=useRef({id:flightId,elapsed:0});
  useLayoutEffect(()=>{
   const previous=model.current;
   model.current=scene;
   if(clock.current.id===flightId&&previous.playing===scene.playing&&previous.paused===scene.paused&&
-     previous.highlight===scene.highlight&&previous.sky===scene.sky&&previous.pins.length===scene.pins.length&&
+     previous.light===scene.light&&previous.highlight===scene.highlight&&previous.sky===scene.sky&&previous.pins.length===scene.pins.length&&
      previous.routes===scene.routes&&previous.pins.every((p,i)=>p.key===scene.pins[i].key))return;
   if(clock.current.id!==flightId)clock.current={id:flightId,elapsed:0};
-  paint.current?.();
+  paint.current?.(previous.light!==scene.light);
  });
  useEffect(()=>{
   const canvas=ref.current!;
@@ -71,11 +80,15 @@ function FlowSurface({scene,flightId,track}:{scene:Scene;flightId:string;track:R
    }
    if(!reduced.matches)frame=requestAnimationFrame(render);
   }
-  function update(){
+  function update(){refresh(false);}
+  function refresh(redraw:boolean){
    cancel();
    if(!visible||!w||!h||document.visibilityState!=='visible'||!document.hasFocus()){
-    // Draw once on first layout, even in a background window.
-    if(w&&h&&!time)drawFlow(ctx!,model.current,w,h,time,1,levels,1);
+    // A background window can still be visible. Repaint without advancing playback.
+    if(w&&h&&(redraw||!time)){
+     const progress=reduced.matches?1:Math.min(1,clock.current.elapsed/duration);
+     drawFlow(ctx!,model.current,w,h,time,progress,levels,1);
+    }
     return;
    }
    render(performance.now());
@@ -85,7 +98,7 @@ function FlowSurface({scene,flightId,track}:{scene:Scene;flightId:string;track:R
    const ratio=Math.min(window.devicePixelRatio,2,Math.sqrt(1_800_000/Math.max(1,w*h)));
    canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);
    ctx.setTransform(ratio,0,0,ratio,0,0);
-   update();
+   refresh(true);
   });
   const observer=new IntersectionObserver(([entry])=>{visible=entry.isIntersecting;update();});
   resize.observe(canvas);observer.observe(canvas);
@@ -93,7 +106,7 @@ function FlowSurface({scene,flightId,track}:{scene:Scene;flightId:string;track:R
   window.addEventListener('focus',update);
   window.addEventListener('blur',update);
   document.addEventListener('visibilitychange',update);
-  paint.current=update;
+  paint.current=refresh;
   return ()=>{
    paint.current=undefined;
    cancel();observer.disconnect();resize.disconnect();
@@ -106,19 +119,22 @@ function FlowSurface({scene,flightId,track}:{scene:Scene;flightId:string;track:R
  return <canvas className="cr-light" ref={ref} aria-hidden="true"/>;
 }
 
-function StationNode({station,bot,point,sky,focused,endpoint,dim,onClick,onHover}:{
- station:Station;bot?:Bot;point:Point;sky:boolean;focused:boolean;endpoint?:'from'|'to';dim:boolean;
+function StationNode({station,bot,point,sky,focused,selectedEntry,endpoint,dim,onClick,onHover}:{
+ station:Station;selectedEntry?:string;bot?:Bot;point:Point;sky:boolean;focused:boolean;endpoint?:'from'|'to';dim:boolean;
  onClick:()=>void;onHover:(key?:string)=>void;
 }) {
- const first=station.entries[0],kind=first?.kind;
+ const first=station.entries.find(e=>e.key===selectedEntry)??station.entries.find(e=>e.kind==='inProgress')??station.entries[0];
+ const kind=first?.kind;
+ const kinds=commandKinds.filter(key=>station.entries.some(entry=>entry.kind===key));
+ const summary=kinds.map(key=>category[key]+' '+station.entries.filter(entry=>entry.kind===key).length).join(' · ');
  const state=first?(first.item.memberName?first.item.label:category[first.kind]):'群成员';
- return <button type="button" className="cr-station" data-tone={kind} data-end={endpoint}
+ return <button type="button" className="cr-station" title={summary||undefined} data-tone={kind} data-end={endpoint}
     data-dim={dim} data-side={point.x<.5?'left':'right'} aria-pressed={focused}
     style={place(point)} onClick={onClick} onPointerEnter={()=>onHover(station.key)} onPointerLeave={()=>onHover()}
     onFocus={()=>onHover(station.key)} onBlur={()=>onHover()}>
   <span className="cr-orb">
    {station.botId?<Avatar {...bot} id={station.botId} name={station.name} front/>:<Layers size={18}/>}
-   {kind&&<i/>}
+   {kind&&<span className="cr-signals" aria-hidden="true">{kinds.map(k=><i key={k} data-tone={k}/>)}</span>}
   </span>
   <span className="cr-caption"><strong>{station.name}</strong><small>{state}{station.entries.length>1?' +'+(station.entries.length-1):''}</small></span>
   {!sky&&endpoint&&<ArrowRight size={14}/>}
@@ -135,12 +151,13 @@ function lane(index:number,count:number):Point {
 
 interface Props {
  sector:Sector;stations:Station[];bots:Map<string,Bot>;routes:CommandRoute[];route?:CommandRoute;
- focus?:string;onFocus:(key?:string)=>void;onOpen?:()=>void;sky:boolean;preview?:string;
+ selectedEntry?:string;focus?:string;onFocus:(key?:string)=>void;onOpen?:()=>void;sky:boolean;preview?:string;
  playing:boolean;paused:boolean;live:boolean;newRoutes?:CommandRoute[];replayId:number;onFinish:()=>void;
  onPlay:()=>void;onSeek:(index:number)=>void;
 }
-export function CommandChart({sector,stations,bots,routes,route,focus,onFocus,onOpen,sky,preview,
+export function CommandChart({sector,stations,bots,routes,route,focus,selectedEntry,onFocus,onOpen,sky,preview,
  playing,paused,live,newRoutes,replayId,onFinish,onPlay,onSeek}:Props) {
+ const light=useSyncExternalStore(watchTheme,lightTheme,()=>true);
  const track=useRef<HTMLDivElement>(null);
  const [page,setPage]=useState(0);
  const [hover,setHover]=useState<string>();
@@ -169,11 +186,11 @@ export function CommandChart({sector,stations,bots,routes,route,focus,onFocus,on
  const caption=route?(route.kind==='request'?'派发':'回传'):undefined;
  return <div className="cr-field" data-sky={sky} data-transfer={route?.kind} role="group" aria-label="协作地图">
   <div className="cr-stage">
-   {sky&&<CommandTerrain focusX={pin?.x}/>}
+   {sky&&<CommandTerrain light={light} focusX={pin?.x}/>}
    <div className="cr-plot" data-zoom={!!focus&&!route}
      style={{transformOrigin:place(pins.find(p=>p.key===focus)??hub).left+' 50%'}}>
     <FlowSurface track={track} flightId={JSON.stringify([replayId,route?.messageId,live])}
-      scene={{pins,hub,sky,highlight,routes,route,parallel,paused,playing,onFinish}}/>
+      scene={{pins,hub,sky,light,highlight,routes,route,parallel,paused,playing,onFinish}}/>
     <button className="cr-hub" type="button" style={place(hub)} disabled={!onOpen} onClick={onOpen}
       title={onOpen?'打开会话 · '+sector.title:sector.title}>
      {sky&&<span className="cr-beacon"><RadioTower size={23}/></span>}
@@ -183,7 +200,7 @@ export function CommandChart({sector,stations,bots,routes,route,focus,onFocus,on
      const line=route&&[route,...parallel].find(r=>r.from===station.botId||r.to===station.botId);
      const endpoint=line?(line.from===station.botId?'from':'to'):undefined;
      const dim=route?!endpoint:!!pin&&pin.key!==station.key&&!related.has(station.botId??'');
-     return <StationNode key={station.key} station={station} bot={station.botId?bots.get(station.botId):undefined}
+     return <StationNode selectedEntry={selectedEntry} key={station.key} station={station} bot={station.botId?bots.get(station.botId):undefined}
       point={pins[i]} sky={sky} focused={focus===station.key} endpoint={endpoint} dim={dim} onHover={setHover}
       onClick={()=>{setPage(current);onFocus(focus===station.key?undefined:station.key);}}/>;
     })}

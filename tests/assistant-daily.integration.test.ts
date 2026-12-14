@@ -84,6 +84,8 @@ test('conversation drafts reach the authenticated desktop bridge and persist onl
   const api=createDesktopAPI((route,value)=>hostRequest(root,'kteam-main',route,value));
   const assistant=await api.ensureAssistant();
   assert.ok(assistant.roomId,JSON.stringify(assistant));
+  await assert.rejects(hostRequest(root,'kteam-companion','/v1/assistant/proactivity',{enabled:false}),/assistant_scope_required/);
+  assert.equal((await api.assistantState()).enabled,true);
   const settings=await api.changeMobileSettings({action:'enable'}),invite=await api.changeMobileSettings({action:'invite'});
   const url='ws://127.0.0.1:'+settings.port+'/mobile/connect';
   const {inviteId,secret,publicKey}=invite.payload;

@@ -44,6 +44,13 @@ export class AgentLinks{
  private track<T>(id:string,fn:()=>Promise<T>){const promise=Promise.resolve().then(fn),set=this.active.get(id)??new Set();set.add(promise);this.active.set(id,set);void promise.finally(()=>{set.delete(promise);if(!set.size)this.active.delete(id);}).catch(()=>{});return promise;}
  view(id:string){const row=this.row(id),seen=this.store.state<any>('agent-heartbeat:'+id);return {id:row.linkId,name:row.name,driver:row.driver,status:row.status!=='connected'&&row.expiresAt<=this.now()&&['issued','candidate'].includes(row.status)?'expired':row.status,expiresAt:row.expiresAt,revision:row.revision,...(row.candidate?{candidate:{clientId:row.candidate.clientId,workspace:row.candidate.workspace,confirmationCode:hash([row.candidate.clientId,row.candidate.tokenHash]).slice(0,6).toUpperCase()},approvalHash:this.approval(row)}:{}),...(row.result??{}),receiving:row.status==='connected'&&!!seen&&seen.at>this.now()-15000};}
  forBot(botId:string){const ref=this.store.state<any>('external-bot:'+botId);return ref?this.view(ref.linkId):null;}
+ groupPickups(roomId:string,ids:Set<string>){
+  if(this.store.settings(roomId)?.kind!=='group')return [];
+  return this.store.agentPickups(roomId,ids).map(({originId,botId})=>{
+   const reply=this.store.agentReply(this.replyId(botId,roomId,originId));
+   return {originId,botId,state:reply?.state??'picked'};
+  });
+ }
  forRoom(roomId:string){
   const ref=this.store.state<{botId:string}>('external-room:'+roomId);
   const connection=ref&&this.forBot(ref.botId);

@@ -1,4 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
+import {publishOnce,type PublishBrief} from './assistant-reminder-receipts.js';
+import {decideReminder} from './assistant-reminder-policy.js';
 import {z} from 'zod';
 import {KTeamError} from '../errors.js';
 import {watchStatus,type WatchDraft,type WatchItem,type WatchState,type WatchReminder,type WatchPrompt,type WatchProposal} from '../protocol/assistant-watch.js';
@@ -46,8 +48,6 @@ interface Saved {
 }
 
 export type ReminderReview={body:string;verifiedTitles?:string[];evidenceDigest?:string;verify?:()=>Promise<void>};
-type PublishReminder=(notice:{kind:'watch-notice';id:string;roomId:string;body:string;deadline:number;guard:()=>Promise<void>})=>Promise<string>;
-
 export class AssistantWatch {
  constructor(
   private store:TeamStore,
@@ -204,7 +204,11 @@ export class AssistantWatch {
   });
   return this.view(assertCurrent);
  }
- async remindDue(enabled:()=>boolean,publish:PublishReminder,review:(draft:WatchDraft,original:DailyItem|undefined)=>Promise<ReminderReview>){
+ confirmReminder(id:string,messageId:string){
+  const row=this.rows(this.prefix()).find(item=>item.reminder&&'assistant-watch-'+fingerprint([item.id,item.draft.checkAt,item.draft.stopAt,item.reminder.at])===id);
+  if(row&&row.reminder?.status!=='sent')this.store.saveOperation({...row,reminder:{...row.reminder,status:'sent',messageId}},row.revision);
+ }
+ async remindDue(enabled:()=>boolean,publish:PublishBrief,review:(draft:WatchDraft,original:DailyItem|undefined)=>Promise<ReminderReview>){
   const roomId=this.room();
   if(!roomId||!enabled())return;
   const prefix=this.prefix(),now=this.now();
@@ -219,16 +223,22 @@ export class AssistantWatch {
     const original=await this.original(row).catch(()=>undefined);
     const checked=await review(row.draft,original);
     await guard(row.revision);
+    const decision=decideReminder({origin:'requested',allowed:enabled(),due:watchStatus({...row,...row.draft},this.now())==='due',
+     handled:row.state!=='active',delivery:row.reminder?.status});
+    if(decision.action!=='send')continue;
     const receipt:WatchReminder={at:this.now(),status:'attempted',verifiedTitles:checked.verifiedTitles,evidenceDigest:checked.evidenceDigest};
-    const attempt=this.store.saveOperation({...row,reminder:receipt},row.revision);
-    let status:WatchReminder['status']='unconfirmed';
-    try{
-     await publish({id:'assistant-watch-'+fingerprint([row.id,row.revision]),kind:'watch-notice',roomId,body:checked.body,
-      deadline:Math.min(row.draft.stopAt,this.now()+5*60000),guard:async()=>{await guard(attempt.revision);if(original)await this.original(row);await checked.verify?.();await guard(attempt.revision);}});
-     status='sent';
-    }finally{
-     if(this.store.operation(row.id)?.revision===attempt.revision)this.store.saveOperation({...attempt,reminder:{...receipt,status}},attempt.revision);
-    }
+    const id='assistant-watch-'+fingerprint([row.id,row.draft.checkAt,row.draft.stopAt,receipt.at]);
+    let attempt:Saved|undefined;
+    await publishOnce(this.store,publish,{id,kind:'watch-notice',roomId,body:checked.body,
+     deadline:Math.min(row.draft.stopAt,this.now()+5*60000),guard:async()=>{
+      await guard(attempt?.revision??row.revision);
+      if(original)await this.original(row);
+      await checked.verify?.();
+      await guard(attempt?.revision??row.revision);
+     }},()=>{attempt=this.store.saveOperation({...row,reminder:receipt},row.revision);},(status,messageId)=>{
+      if(attempt&&this.store.operation(row.id)?.revision===attempt.revision)
+       this.store.saveOperation({...attempt,reminder:status==='unsent'?undefined:{...receipt,status,messageId}},attempt.revision);
+     });
    }catch{/* An invalidated check must not publish or repeat a reserved send. */}
   }
  }

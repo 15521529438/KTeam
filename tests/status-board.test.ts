@@ -7,7 +7,7 @@ import {build} from 'esbuild';
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {statusBoardSharePage,statusBoardSnapshot} from '../src/protocol/status-board.js';
-import {commandRooms,commandRoutes,stationsFor,routeStations} from '../src/protocol/command-map.js';
+import {commandKinds,orderedWork,commandRooms,commandRoutes,stationsFor,routeStations} from '../src/protocol/command-map.js';
 import {privateTempDir} from './helpers/private-temp.js';
 
 const confidential={
@@ -136,4 +136,50 @@ test('a route spanning two map pages keeps both ends visible and preserves all s
  assert.deepEqual(routeStations(nodes,route).map(n=>n.key),['2','8','0','1','3','4','5','6','7']);
  assert.equal(routeStations(nodes,{...route,to:'removed'}),nodes);
  assert.equal(nodes[0]?.key,'0');
+});
+
+test('ordinary delivery, attention, uncertain stops and quiet turns are distinct without including arbitrary job data',()=>{
+ const jobs=[
+  {id:'ok',state:'delivered',trigger:'routine',finishedAt:'2026-01-02T12:00:00Z',results:[{text:confidential.key}]},
+  {id:'ok',state:'delivered'},
+  {id:'check',state:'delivered',needsReview:true},
+  {id:'pending',state:'delivered'},
+  {id:'uncertain',state:'stopped',stopResultUnknown:true},
+  {id:'pause',state:'held'},{id:'stop',state:'stopped'},{id:'cancel',state:'cancelled'},
+  {id:'dispatch',state:'noop',reason:'group_discussion_dispatched'},
+  {id:'quiet',state:'noop',trigger:confidential.command,reason:confidential.command},
+  {id:'new',state:'delivered',finishedAt:'2026-01-03T10:00:00Z'},
+  {id:'run',state:'running',createdAt:'invalid'},
+ ].map(item=>({...item,roomId:'room',activeBotId:'member'}));
+ const result=statusBoardSnapshot({jobs,approvals:[{roomId:'room',jobId:'pending'}],
+  questions:[],proposals:[],creations:[],workingBotIds:['member'],teams:1,
+  rooms:{room:'协作'},bots:{member:'成员'},run:{at:'2026-01-04',failures:[]}});
+ assert.deepEqual(result.blocks.completed?.map(item=>item.jobId),['new','ok']);
+ assert.equal(result.blocks.completed?.[1]?.activity,'例行任务');
+ assert.equal(result.blocks.inProgress[0]?.createdAt,undefined);
+ assert.deepEqual(result.blocks.blocked.map(item=>item.jobId),['check','uncertain']);
+ assert.equal(result.blocks.inactive?.length,5);
+ assert.equal(result.blocks.inactive?.find(item=>item.jobId==='dispatch')?.label,'已派发讨论');
+ assert.equal(result.numbers.needsYou,1);
+ assert.equal(result.limited,false);
+ assert.deepEqual(orderedWork(commandRooms(result)).slice(0,5).map(row=>row.entry.kind),commandKinds);
+ assert.deepEqual(commandRooms(result,'completed').map(room=>room.entries.length),[2]);
+ assert.equal(stationsFor(commandRooms(result,'completed')[0]!,new Map()).length,1);
+ const html=statusBoardSharePage(result);
+ assert.match(html,/<h2>已交付<\/h2>/);
+ assert.match(html,/<h2>其他状态<\/h2>/);
+ for(const token of [confidential.key,confidential.command])assert.ok(!JSON.stringify(result).includes(token));
+ for(const token of ['例行任务','2026-01-02T12','已派发讨论的原文','协作'])assert.ok(!html.includes(token));
+});
+
+test('mixed rooms put one row per state first, then work across rooms by time, with legacy snapshots still usable',()=>{
+ const room=(id:string,index:number)=>({id,roomId:id[0],state:'delivered',finishedAt:'2026-01-0'+index+'T12:00:00Z'});
+ const jobs=[room('a1',1),room('b2',2),room('b4',4),room('a3',3),{id:'issue',roomId:'a',state:'blocked'}];
+ const view=statusBoardSnapshot({jobs,approvals:[],questions:[],proposals:[],creations:[],workingBotIds:[],teams:2,rooms:{},bots:{},run:{at:'2026-01-05',failures:[]}});
+ const rows=orderedWork(commandRooms(view));
+ assert.deepEqual(rows.map(row=>'jobId' in row.entry.item&&row.entry.item.jobId),['b4','issue','a3','b2','a1']);
+ delete view.blocks.completed;delete view.blocks.inactive;delete view.numbers.completed;delete view.numbers.inactive;
+ assert.deepEqual(commandRooms(view,'completed'),[]);
+ assert.equal(orderedWork(commandRooms(view)).length,1);
+ assert.doesNotThrow(()=>statusBoardSharePage(view));
 });

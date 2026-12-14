@@ -54,6 +54,16 @@ test('electron-builder uses unsigned Windows NSIS and portable targets alongside
  assert.equal(config.mac.entitlementsInherit,'desktop/assets/entitlements.mac.inherit.plist');
 });
 
+test('the macOS main app declares Messages automation without granting it to helpers',()=>{
+ const require=createRequire(import.meta.url);
+ const yaml=require('js-yaml') as {load:(text:string)=>any};
+ const plist=require('plist') as {parse:(text:string)=>Record<string,unknown>};
+ const {mac}=yaml.load(read('electron-builder.yml'));
+ assert.match(mac.extendInfo.NSAppleEventsUsageDescription,/iMessage.*批准.*发送/);
+ const key='com.apple.security.automation.apple-events';
+ assert.equal(plist.parse(read(mac.entitlements))[key],true);
+ assert.equal(plist.parse(read(mac.entitlementsInherit))[key],undefined);
+});
 
 test('Arm64 releases use distinct artifacts and reject a feed for the other architecture',async()=>{
  const {windowsRelease,verifyWindowsRelease}=await import(pathToFileURL(join(root,'scripts/windows-release.mjs')).href);

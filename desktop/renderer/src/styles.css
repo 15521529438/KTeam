@@ -237,6 +237,9 @@
 .codex-model-fields label:first-child{flex:1.6 1 225px}
 .codex-model-fields select{min-width:0;text-overflow:ellipsis}
 .codex-model .form-note{margin:6px 0 0}
+.codex-model-test{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px}
+.codex-model-test .form-note{margin:0}
+.codex-model-test .secondary{padding:6px 12px;font-size:12px}
 .modal .codex-model form.workspace-inline{display:flex;flex-direction:row;gap:8px;margin-top:8px}
 .codex-model .workspace-inline input{min-width:0;flex:1}
 .agent-source>label,.modal>label{display:flex;flex-direction:column;font-size:12px;font-weight:550;gap:9px;margin-bottom:20px}
@@ -669,3 +672,6 @@ button.artifact-review-number[aria-disabled="false"]:hover{text-decoration:under
 .message-work-record .message-record-other>summary{cursor:pointer}
 
 .member-role{margin-inline-start:6px;font-size:11px;font-weight:400;color:var(--text-secondary)}
+.group-reply-notice{margin:4px 0 8px auto;max-width:420px;width:fit-content}
+.group-reply-notice summary{display:flex;align-items:center;cursor:pointer;list-style:none}
+.group-reply-notice summary::-webkit-details-marker{display:none}

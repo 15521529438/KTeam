@@ -2704,7 +2704,7 @@ function AppBody() {
             const recoveryJob = mobileRecoveryNotice(room.roomId, work);
             const notice = currentModelFailure(room.roomId, work?.jobs ?? []);
             const failure = notice?.failure;
-            const modelMessage = failure && modelFailureMessage(failure.code, failure.phase);
+            const modelMessage = failure && modelFailureMessage(failure.code, failure.phase, failure.causeCode);
             const job = notice?.job ?? recoveryJob;
             if (!job) return null;
             const member = botById.get(failure?.botId)?.name ?? "成员";
@@ -3481,7 +3481,7 @@ function AppBody() {
             {button("关闭",()=>setToolPanel(undefined))}
           </View>
           {toolPanel?.kind==="statusBoard" && !writesLocked && <MobileStatusBoard
-            key={computer?.credentialId} colors={colors} call={call} button={button} offline={offline}
+            key={computer?.credentialId} colors={colors} dark={dark} call={call} button={button} offline={offline}
             motion={allowMotion && !offline} directory={rooms} bots={bots}
             onOpenRoom={id=>{setToolPanel(undefined);openInboxRoom(id);}}
             onInbox={()=>{

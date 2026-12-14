@@ -1,0 +1,97 @@
+.modal.business-followup{
+ max-width:620px;
+ padding:clamp(14px,3vw,24px);
+ background:var(--paper,#fff);
+ color:var(--text-primary);
+ font-size:13px;
+ line-height:1.6;
+ overflow-wrap:anywhere;
+}
+.business-followup :is(.bf-grid,.bf-list,.bf-guidance,.bf-history,.bf-ai){
+ display:grid;
+ grid-template-columns:minmax(0,1fr);
+ gap:12px;
+}
+.business-followup :is(.bf-heading,.bf-actions,.text-button){
+ display:flex;
+ align-items:center;
+ gap:8px;
+ flex-wrap:wrap;
+}
+.business-followup .bf-heading{justify-content:space-between}
+.business-followup .bf-heading p{flex:1 1 200px}
+.business-followup :is(p:not(.flow-error),small,.bf-actions span,.bf-list span,dt){color:var(--text-secondary);font-size:12px}
+.business-followup .bf-list{gap:6px}
+.business-followup .bf-list button{
+ display:flex;
+ align-items:baseline;
+ flex-wrap:wrap;
+ justify-content:space-between;
+ gap:4px 12px;
+ border:1px solid var(--line);
+ border-radius:9px;
+ padding:10px 12px;
+ text-align:left;
+ overflow-wrap:anywhere;
+}
+.business-followup .bf-list button[aria-pressed=true]{border-color:var(--green);background:var(--selected-surface)}
+.business-followup .bf-list button:enabled:hover{background:var(--hover-surface)}
+.business-followup .bf-list button:disabled[aria-pressed=true]{opacity:1}
+.business-followup .bf-list strong{flex:1 1 170px}
+.business-followup .bf-guidance{gap:7px;padding:14px;background:var(--rail);border-radius:12px}
+.business-followup .bf-guidance .bf-heading strong{font-size:15px}
+.business-followup .bf-due{font-weight:600;color:var(--green)}
+.business-followup dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 16px;margin:4px 0}
+.business-followup dd{margin:0;white-space:pre-wrap}
+.business-followup .bf-history{list-style:none;margin:0;padding:10px 0;white-space:pre-wrap}
+.business-followup .bf-draft{white-space:pre-wrap;padding-top:8px;border-top:1px solid var(--line)}
+.business-followup .bf-draft .bf-actions{justify-content:space-between;margin-bottom:5px}
+.business-followup .bf-draft .bf-actions span:empty{display:none}
+.business-followup .bf-ai{gap:5px}
+.business-followup :is(.bf-actions button,.text-button){font-size:12px}
+.modal.business-followup .text-button{width:auto;justify-self:start;gap:5px;min-height:28px;padding:2px 0}
+.modal.business-followup .bf-actions :is(.secondary,.primary){width:auto;padding:7px 12px;min-height:34px}
+.business-followup summary{cursor:pointer;min-height:28px;color:var(--text-secondary)}
+.business-followup details[open]>summary{margin-bottom:6px;color:var(--text-primary)}
+.business-followup .bf-source>div{white-space:pre-wrap;max-height:130px;overflow:auto}
+.modal.business-followup fieldset{margin:0;min-inline-size:0}
+.modal.business-followup legend{font-size:14px}
+.business-followup .bf-pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:12px}
+.modal.business-followup label{display:grid;gap:4px;min-width:0;font-size:12px;color:var(--text-secondary)}
+.modal.business-followup :is(input,textarea,select){
+ min-width:0;
+ width:100%;
+ padding:8px 10px;
+ color:var(--text-primary);
+ border:1px solid var(--line);
+ border-radius:8px;
+ background-color:var(--paper,#fff);
+ font-size:13px;
+}
+.modal.business-followup textarea{min-height:62px}
+@media (forced-colors:none){
+ .modal.business-followup select{
+  appearance:none;
+  padding-inline-end:34px;
+  background-image:linear-gradient(45deg,transparent 36%,currentColor 45% 55%,transparent 64%),
+                   linear-gradient(-45deg,transparent 36%,currentColor 45% 55%,transparent 64%);
+  background-size:5px 5px;
+  background-position:right 17px center,right 12px center;
+  background-repeat:no-repeat;
+ }
+}
+.business-followup .bf-evidence{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
+.modal.business-followup .bf-grid>.bf-actions{gap:6px}
+.business-followup .bf-evidence{color:var(--text-primary)}
+.business-followup .bf-ai p{line-height:1.65}
+.business-followup .bf-list span{font-weight:500}
+.business-followup .bf-list button[aria-pressed=true] span{color:var(--green)}
+
+.bf-command .text-button,.bf-shortcut{
+ display:inline-flex;
+ align-items:center;
+ gap:5px;
+ font-size:12px;
+ white-space:nowrap;
+}
+.bf-shortcut{margin-top:6px}

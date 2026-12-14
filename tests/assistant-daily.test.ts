@@ -209,7 +209,7 @@ test('a confirmed watch reviews the requested day, excludes a conflicting cancel
   await daily.refresh();
   assert.equal(notices.length,1);
   assert.equal(notices[0]?.roomId,roomId);
-  assert.match(notices[0]!.body,/云之家需要重新登录.*设置 → 连接器/s);
+  assert.match(notices[0]!.body,/云之家需要重新登录.*设置 → 连接器 → 企业连接器 → 云之家/s);
   assert.equal(daily.planView().yzjNeedsLogin,true);
   await daily.close();
   daily=create();

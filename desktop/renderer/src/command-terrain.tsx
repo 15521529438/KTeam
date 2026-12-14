@@ -1,4 +1,4 @@
-import {useEffect,useRef} from 'react';
+import {useEffect,useLayoutEffect,useRef} from 'react';
 
 // Relative position and luminosity only. The chart above owns all member and work data.
 const clusters = [
@@ -6,14 +6,14 @@ const clusters = [
  [.46,.18,.8],[.54,.72,.75],[.64,.37,.45],[.79,.24,1],[.88,.62,.8],[.98,.35,.6],
 ];
 
-function drawStars(canvas:HTMLCanvasElement,w:number,h:number) {
+function drawStars(canvas:HTMLCanvasElement,w:number,h:number,daylight:boolean) {
  const ctx=canvas.getContext('2d');
  if(!ctx||!w||!h)return;
  const scale=Math.min(window.devicePixelRatio,1.5,Math.sqrt(800_000/(w*h)));
  canvas.width=Math.round(w*scale);
  canvas.height=Math.round(h*scale);
  ctx.scale(scale,scale);
- ctx.globalCompositeOperation='lighter';
+ ctx.globalCompositeOperation=daylight?'source-over':'lighter';
  // Diffuse light can be composited at quarter resolution without softening the stars.
  const mist=document.createElement('canvas');
  mist.width=Math.ceil(w/4);
@@ -39,8 +39,10 @@ function drawStars(canvas:HTMLCanvasElement,w:number,h:number) {
   brush.fillRect(0,0,r*2,r*2);
   return stamp;
  }
- const cloud=sprite(32,[[0,'#359d9f'],[.38,'#337fa05f'],[1,'#207da000']]);
- const star=sprite(12,[[0,'#ebffff'],[.11,'#a4ffff'],[.23,'#53edeb66'],[.55,'#42dcd41c'],[1,'#47d4d900']]);
+ const cloud=sprite(32,daylight?[[0,'#42acaa'],[.38,'#357f985f'],[1,'#357f9800']]:
+   [[0,'#359d9f'],[.38,'#337fa05f'],[1,'#207da000']]);
+ const star=sprite(12,daylight?[[0,'#064d60'],[.11,'#00757e'],[.23,'#159e9666'],[.55,'#329c9a1c'],[1,'#329c9a00']]:
+   [[0,'#ebffff'],[.11,'#a4ffff'],[.23,'#53edeb66'],[.55,'#42dcd41c'],[1,'#47d4d900']]);
  const light=(stamp:HTMLCanvasElement,x:number,y:number,size:number,strength:number)=>{
   const radius=size*unit;
   const layer=stamp===cloud?fog:ctx;
@@ -50,7 +52,7 @@ function drawStars(canvas:HTMLCanvasElement,w:number,h:number) {
  for(let i=0;i<950;i++)light(star,random()*w,random()*h,1+3*random(),.07+.28*random());
 
  // Each cluster has several smaller knots and thin, branching filaments.
- ctx.strokeStyle='#77dede';
+ ctx.strokeStyle=daylight?'#00696e':'#77dede';
  ctx.lineWidth=.6;
  ctx.beginPath();
  for(const [u,v,power] of clusters) {
@@ -79,15 +81,16 @@ function drawStars(canvas:HTMLCanvasElement,w:number,h:number) {
 }
 
 // Project a regular grid in world space. Nearer crests hide particles farther
-// away along the same sight line. The star field above is drawn only on resize.
-function landscape(canvas:HTMLCanvasElement,w:number,h:number){
+// away along the same sight line. Stars repaint only on resize or theme changes.
+function landscape(canvas:HTMLCanvasElement,w:number,h:number,daylight:boolean){
  const ctx=canvas.getContext('2d');
  if(!ctx)return;
  const ratio=Math.min(window.devicePixelRatio,1.5,Math.sqrt(800_000/(w*h)));
  canvas.width=Math.round(w*ratio);
  canvas.height=Math.round(h*ratio);
  ctx.scale(ratio,ratio);
- ctx.globalCompositeOperation='lighter';
+ ctx.globalCompositeOperation=daylight?'source-over':'lighter';
+ const peakColor=daylight?'#a35a04':'#ffe2ac',crest=daylight?'#166f76':'#e3fdff',ridgeColor=daylight?'#397b91':'#9ed9ed';
  const unit=Math.min(1.45,Math.max(.75,Math.sqrt(w*h/315000)));
  const columns=Math.min(180,Math.ceil(w/(5.8*unit)));
  const skyline=new Float32Array(Math.ceil(w/3)+1);
@@ -123,7 +126,7 @@ function landscape(canvas:HTMLCanvasElement,w:number,h:number){
     const alpha=fog*(.27+.135*ridge+.47*light);
     const size=radius*(1+.32*light);
     ctx.globalAlpha=Math.max(.02,Math.min(1,alpha));
-    const color=local>.36?'#ffe2ac':light>.45?'#e3fdff':'#9ed9ed';
+    const color=local>.36?peakColor:light>.45?crest:ridgeColor;
     if(color!==tint){ctx.fillStyle=color;tint=color;}
     ctx.fillRect(px,y,size,size);
    }
@@ -134,8 +137,8 @@ function landscape(canvas:HTMLCanvasElement,w:number,h:number){
    ctx.scale(1.75,1);
    const r=Math.min(h*.13,unit*(53+surge*28));
    const light=ctx.createRadialGradient(0,0,0,0,0,r);
-   light.addColorStop(0,'#ffdaa8');
-   light.addColorStop(.24,'#facc895e');
+   light.addColorStop(0,daylight?'#eda22b':'#ffdaa8');
+   light.addColorStop(.24,daylight?'#c685195e':'#facc895e');
    light.addColorStop(1,'#ffdca500');
    ctx.globalAlpha=.21+surge*.54;
    ctx.fillStyle=light;
@@ -146,10 +149,16 @@ function landscape(canvas:HTMLCanvasElement,w:number,h:number){
 }
 
 const layer={position:'absolute',inset:0,width:'100%',height:'100%',pointerEvents:'none'} as const;
-export function CommandTerrain({focusX}:{focusX?:number}){
+export function CommandTerrain({focusX,light}:{focusX?:number;light:boolean}){
  const stars=useRef<HTMLCanvasElement>(null);
  const ground=useRef<HTMLCanvasElement>(null);
  const focus=useRef<(x?:number)=>void>(undefined);
+ const daylight=useRef(light);
+ const repaint=useRef<()=>void>(undefined);
+ useLayoutEffect(()=>{
+  daylight.current=light;
+  repaint.current?.();
+ },[light]);
  useEffect(()=>{
   const sky=stars.current!,surface=ground.current!;
   const reduced=window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -178,8 +187,9 @@ export function CommandTerrain({focusX}:{focusX?:number}){
    if(reduced.matches)draw();
   };
   const resize=(width:number,height:number)=>{
-   drawStars(sky,width,height);
-   paint=landscape(surface,width,height);
+   drawStars(sky,width,height,daylight.current);
+   paint=landscape(surface,width,height,daylight.current);
+   repaint.current=()=>resize(width,height);
    draw();
    sync();
   };
@@ -190,7 +200,7 @@ export function CommandTerrain({focusX}:{focusX?:number}){
   };
   const observer=new ResizeObserver(([{contentRect:{width,height}}])=>{
    window.clearTimeout(pending);
-   if(!width||!height){paint=undefined;sync();}
+   if(!width||!height){paint=undefined;repaint.current=undefined;sync();}
    else if(!paint)resize(width,height);
    else pending=window.setTimeout(()=>resize(width,height),100);
   });
@@ -206,6 +216,7 @@ export function CommandTerrain({focusX}:{focusX?:number}){
   reduced.addEventListener('change',motion);
   return ()=>{
    focus.current=undefined;
+   repaint.current=undefined;
    observer.disconnect();
    intersection.disconnect();
    window.clearTimeout(pending);

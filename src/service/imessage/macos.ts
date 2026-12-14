@@ -1,7 +1,5 @@
-// 自动化测试使用替身脚本和临时数据库，不会弹出系统权限对话框。
-// 真机第一次连接仍要用户在「系统设置 → 隐私与安全性」里接受两项权限：
-// 完全磁盘访问权限用于读取本机「信息」数据库；自动化用于让 KTeam 控制「信息」并发送。
-// 未接受权限时连接或发送会失败。发送结果未知时不会自动重试。
+// 完全磁盘访问权限用于读取本机「信息」。连接时检查账号和批准后发送都需要自动化权限。
+// Once a send starts, an ambiguous result must never trigger another send.
 import {execFile} from 'node:child_process';
 import {existsSync} from 'node:fs';
 import {homedir} from 'node:os';
@@ -13,11 +11,17 @@ import {imessageAvailability, type IMessageBridge, type SendOutcome} from './con
 export interface ScriptResult {code: number | null; stdout: string; stderr: string; killed: boolean}
 type ScriptWait = (script: string, args: string[], signal?: AbortSignal) => Promise<ScriptResult>;
 
-const accountScript = 'tell application "Messages" to get enabled of first account whose service type is iMessage';
+const accountLookup = `set imAccounts to every account whose service type is iMessage
+if (count of imAccounts) is 0 then return false
+set imAccount to item 1 of imAccounts`;
+const accountScript = `tell application "Messages"
+${accountLookup}
+return enabled of imAccount
+end tell`;
 const resolveScript = `on run argv
 set targetHandle to item 1 of argv
 tell application "Messages"
-set imAccount to first account whose service type is iMessage
+${accountLookup}
 if enabled of imAccount is false then error "imessage_signed_out"
 return id of participant targetHandle of imAccount
 end tell
@@ -42,22 +46,23 @@ export function messagesDatabasePath(home: string) {
   return join(home, 'Library', 'Messages', 'chat.db');
 }
 
-function eventError(result: ScriptResult) {
-  return result.stderr + '\n' + result.stdout;
+function automationRequired(result: ScriptResult) {
+  return result.code !== 0 && /(?:^|[\s(])-174[34](?=\)|\s|$)/u.test(result.stderr);
 }
 
 export function classifyAccount(result: ScriptResult): 'signed-in' | 'signed-out' {
-  if (result.killed) throw new KTeamError('imessage_unavailable');
-  if (eventError(result).includes('-1743')) throw new KTeamError('imessage_automation_required');
+  if (result.killed || result.code === null) throw new KTeamError('imessage_unavailable');
+  if (automationRequired(result)) throw new KTeamError('imessage_automation_required');
   if (result.code === 0 && result.stdout.trim() === 'true') return 'signed-in';
-  return 'signed-out';
+  if (result.code === 0 && result.stdout.trim() === 'false') return 'signed-out';
+  throw new KTeamError('imessage_unavailable');
 }
 
 export function classifyResolve(result: ScriptResult): 'ready' | SendOutcome {
-  if (result.killed) return {status: 'rejected', code: 'imessage_unavailable'};
-  const detail = eventError(result);
-  if (detail.includes('-1743')) return {status: 'rejected', code: 'imessage_automation_required'};
-  if (detail.includes('imessage_signed_out') || result.stdout.trim() === 'false') return {status: 'rejected', code: 'imessage_not_signed_in'};
+  if (result.killed || result.code === null) return {status: 'rejected', code: 'imessage_unavailable'};
+  if (automationRequired(result)) return {status: 'rejected', code: 'imessage_automation_required'};
+  const signedOut = result.code === 0 ? result.stdout.trim() === 'false' : result.stderr.includes('imessage_signed_out');
+  if (signedOut) return {status: 'rejected', code: 'imessage_not_signed_in'};
   if (result.code === 0 && result.stdout.trim()) return 'ready';
   return {status: 'rejected', code: 'imessage_send_rejected'};
 }

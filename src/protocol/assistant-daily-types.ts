@@ -103,6 +103,8 @@ export interface DailyItem {
  deadline?:number;
  calendarEnd?:number;
  calendarBusy?:boolean;
+ calendarUncertain?:boolean;
+ verificationHint?:string;
  source:DailySource;
  originalId?:string;
  url?:string;

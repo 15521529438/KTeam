@@ -3,6 +3,9 @@ import type {DatabaseSync} from 'node:sqlite';
 export function installViewRevisions(db:DatabaseSync){
  db.exec('CREATE INDEX IF NOT EXISTS team_job_view_scope ON team_jobs(room_id); CREATE TABLE IF NOT EXISTS view_revisions(scope TEXT PRIMARY KEY,revision INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS job_view_revisions(job_id TEXT PRIMARY KEY,revision INTEGER NOT NULL)');
  const bump=(scope:string)=>`INSERT INTO view_revisions VALUES(${scope},1) ON CONFLICT(scope) DO UPDATE SET revision=revision+1;`;
+ // Repeated polls increment reads, but only first pickup changes the displayed state.
+ db.exec(`CREATE TRIGGER IF NOT EXISTS view_agent_pickup AFTER INSERT ON agent_deliveries BEGIN
+  ${bump("'global'")}${bump("'room:'||NEW.room_id")} END`);
  for(const table of ['team_jobs','team_settings','team_outbox','team_proposals','team_seen','product_operations','product_state','bot_bindings'])for(const event of ['INSERT','UPDATE','DELETE']){
   const row=event==='DELETE'?'OLD':'NEW';let sql=bump("'global'");
   if(['team_jobs','team_settings','team_outbox','team_proposals','team_seen'].includes(table))sql+=bump("'room:'||"+row+'.room_id');

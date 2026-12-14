@@ -62,8 +62,64 @@ export function messageAttention(input:{content:unknown;group:string;stamp:numbe
  return {kind:attention,group:redact(messageText(input.group)).slice(0,70)||'原会话',text,at:input.stamp};
 }
 
-type DirectMessage={id:string;stamp:number;own:boolean;content:unknown;replyTo?:string};
+export type DirectMessage={id:string;stamp:number;own:boolean;author:string;content:unknown;replyTo?:string};
 type DirectAttention={id:string;attention:DailyMessageAttention};
+export const directTriageVersion=12;
+
+const acknowledgement=/^(?:嗯+|好[的啊呀]?|行|可以|明白了?|知道了?|了解了?|收到[了啦]?|没问题|谢谢[你您]?|ok(?:ay)?|thanks?|got it)(?:[,， ]?(?:收到|谢谢[你您]?|知道了))?[。！!.\s]*$/iu;
+const deferred=/[?？]|再|回头|等下|稍后|晚点|稍等|等我|一会|还在|正在|可能|不确定|没定|待定|看情况|到时|还没|尚未|如果|的话|有空就|之后|稍晚|另外|对了|顺便|先等等|看看|问问|[吗呢吧][。！!]*$/u;
+const polarity=/^我?(?:可以的?|行|不行|能|不能|有空|没空|有时间|没时间|方便|不方便|没问题|参加|不参加|去不了|来不了|不用了|不需要|是的|不是|yes|no)[。！!.]*$/iu;
+const timeQuestion=/有(?:没有)?(?:空|时间)|时间.{0,6}方便|几点|什么时候|哪[天日]|时间.*[吗？?]|能(?:否|不能).{0,8}(?:来|去|参加|出席)/u;
+const timeAnswer=/^我?(?:[今明后]天?|周[一二三四五六日天])?(?:一早|早上|上午|中午|下午|晚上|[零一二三四五六七八九十两\d]{1,3}点|\d{1,2}[:：]\d{2})(?:[。！!.]?$|我?(?:要|得|已经|就)?(?:去|到|在|有|出|飞|赶|没空|不在|不行|可以|方便))/u;
+const dayPart=(text:string)=>text.replace(/一早|早上|早晨/g,'上午').match(/上午|中午|下午|晚上/u)?.[0];
+const dayRef=(text:string)=>text.match(/[今明后]天|周[一二三四五六日天]/u)?.[0];
+
+// Only a communication turn can be answered this way. Do not persist the owner's text,
+// use it across conversations, or turn an acknowledgement into a business receipt.
+function answersQuestion(question:string,answer:string){
+ if(deferred.test(answer)||followUp.test(answer)||decision.test(answer)||deadline.test(answer))return false;
+ if(followUp.test(question)||/审批|批准|签字|签署|付款|报销/.test(question))return false;
+ if(polarity.test(answer))return /吗|能否|可否|是否|行不行|方不方便|可不可以/.test(question);
+ if(timeQuestion.test(question)&&timeAnswer.test(answer)){
+  const when=dayPart(question),day=dayRef(question);
+  return (!when||when===dayPart(answer))&&(!day||!dayRef(answer)||day===dayRef(answer));
+ }
+ // Match the requested action as well as the subject. A receipt is not a dispatch.
+ const core=question.replace(/^(?:请问|麻烦问一下)/,'').replace(/(?:了[吗么]?|没有|吗|了没有)?[？?。]+$/,'').trim();
+ const statement=answer.replace(/已经?|刚刚|刚才/g,'');
+ return core.length>=4&&/(?:已经?|刚刚|刚才)/.test(answer)&&statement.includes(core);
+}
+
+function acknowledgedAnswer(request:DirectMessage,answer:DirectMessage,ack:DirectMessage,redact:(text:string)=>string){
+ if(request.own||!answer.own||ack.own||answer.replyTo||ack.replyTo&&ack.replyTo!==answer.id)return false;
+ if(!(request.stamp<answer.stamp&&answer.stamp<ack.stamp)||answer.stamp-request.stamp>3600000||ack.stamp-answer.stamp>2*3600000)return false;
+ const receipt=transcriptExcerpt(ack.content,redact,300),body=transcriptExcerpt(answer.content,redact,300);
+ if(!receipt||!acknowledgement.test(receipt)||!body||body.length>160)return false;
+ const attention=messageAttention({content:request.content,group:'',stamp:request.stamp,direct:true},redact);
+ return attention?.kind==='reply'&&answersQuestion(attention.text,body);
+}
+
+export function directReplies(messages:DirectMessage[],redact:(text:string)=>string,sequenceIntact:boolean){
+ const sorted=[...messages].sort((a,b)=>b.stamp-a.stamp);
+ const replies=new Map<string,DirectMessage>();
+ const byId=new Map(sorted.map(message=>[message.id,message]));
+ for(const message of sorted){
+  if(!message.replyTo||replies.has(message.replyTo))continue;
+  const request=byId.get(message.replyTo);
+  if(request&&request.own!==message.own&&message.stamp>request.stamp)replies.set(request.id,message);
+ }
+ const answered=new Set(replies.keys());
+ const authors=new Set(sorted.map(row=>row.author));
+ const owner=sorted.find(row=>row.own)?.author;
+ if(!sequenceIntact||!owner||authors.size!==2||byId.size!==sorted.length||
+  sorted.some(row=>!row.author||!row.id||row.own!==(row.author===owner)))return {sorted,replies,answered};
+ for(let i=2;i<sorted.length;i++){
+  const request=sorted[i]!,answer=sorted[i-1]!,ack=sorted[i-2]!;
+  if(answered.has(request.id)||sorted[i+1]?.stamp===request.stamp||sorted[i-3]?.stamp===ack.stamp)continue;
+  if(acknowledgedAnswer(request,answer,ack,redact))answered.add(request.id);
+ }
+ return {sorted,replies,answered};
+}
 
 function nearbyProgress(newestFirst:DirectMessage[],request:DirectMessage,text:string,redact:(text:string)=>string) {
  const subject=text.replace(genericTopic,' ');
@@ -84,18 +140,11 @@ function nearbyProgress(newestFirst:DirectMessage[],request:DirectMessage,text:s
 }
 
 /** Keep explicitly linked responses and tentative progress from the same conversation distinct. */
-function directMessageAttention(messages:DirectMessage[],group:string,redact:(text:string)=>string) {
- const sorted=[...messages].sort((a,b)=>b.stamp-a.stamp);
- const replies=new Map<string,DirectMessage>();
- const byId=new Map(sorted.map(message=>[message.id,message]));
- for(const message of sorted){
-  if(!message.replyTo||replies.has(message.replyTo))continue;
-  const request=byId.get(message.replyTo);
-  if(request&&request.own!==message.own&&message.stamp>request.stamp)replies.set(request.id,message);
- }
+function directMessageAttention(messages:DirectMessage[],group:string,redact:(text:string)=>string,sequenceIntact:boolean) {
+ const {sorted,replies,answered}=directReplies(messages,redact,sequenceIntact);
  const items:DirectAttention[]=[];
  for(const message of sorted){
-  if(message.own||replies.has(message.id))continue;
+  if(message.own||answered.has(message.id))continue;
   const attention=messageAttention({content:message.content,group,stamp:message.stamp,direct:true},redact);
   if(!attention)continue;
   items.push({id:message.id,attention});
@@ -118,8 +167,8 @@ function directMessageAttention(messages:DirectMessage[],group:string,redact:(te
  return items;
 }
 
-export function directMessageItems(messages:DirectMessage[],group:string,source:DailySource,idFor:(id:string)=>string,redact:(text:string)=>string):DailyItem[] {
- return directMessageAttention(messages,group,redact).map(({id,attention})=>{
+export function directMessageItems(messages:DirectMessage[],group:string,source:DailySource,idFor:(id:string)=>string,redact:(text:string)=>string,sequenceIntact:boolean):DailyItem[] {
+ return directMessageAttention(messages,group,redact,sequenceIntact).map(({id,attention})=>{
   if(attention.kind==='follow-up'){
    const {response}=attention;
    const detail=[attention.text,dailyFollowUpStatus(attention),response?.text].filter(Boolean).join(' · ');

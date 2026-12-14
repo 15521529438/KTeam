@@ -1,11 +1,12 @@
 import type {PeerExchange} from './peer-exchange.js';
 import type {StatusBoardSnapshot} from './status-board.js';
 
-export type CommandKind = 'inProgress' | 'blocked' | 'needsYou';
+export const commandKinds = ['inProgress', 'completed', 'needsYou', 'blocked', 'inactive'] as const;
+export type CommandKind = typeof commandKinds[number];
 export interface CommandEntry {
   key: string;
   kind: CommandKind;
-  item: StatusBoardSnapshot['blocks'][CommandKind][number];
+  item: NonNullable<StatusBoardSnapshot['blocks'][CommandKind]>[number];
 }
 export interface CommandRoom {
   key: string;
@@ -17,9 +18,9 @@ export interface CommandRoom {
 /** A name is never an identity. Unscoped requests stay separate, even when their titles match. */
 export function commandRooms(snapshot: StatusBoardSnapshot, filter?: CommandKind): CommandRoom[] {
   const rooms = new Map<string, CommandRoom>();
-  for (const kind of ['needsYou', 'blocked', 'inProgress'] as const) {
+  for (const kind of ['needsYou', 'inProgress', 'completed', 'blocked', 'inactive'] as const) {
     if (filter && kind !== filter) continue;
-    snapshot.blocks[kind].forEach((item, index) => {
+    snapshot.blocks[kind]?.forEach((item, index) => {
       const key = kind + ':' + index;
       const roomId = item.sourceRoomId || item.roomId;
       const roomKey = roomId ? 'room:' + roomId : key;
@@ -30,7 +31,29 @@ export function commandRooms(snapshot: StatusBoardSnapshot, filter?: CommandKind
       rooms.set(roomKey, room);
     });
   }
-  return [...rooms.values()];
+  for (const room of rooms.values()) room.entries.sort((a,b) => compareWork(a,b));
+  return [...rooms.values()].sort((a,b) => compareWork(a.entries[0]!,b.entries[0]!));
+}
+
+export function entryTime({item}: CommandEntry) {
+  return item.finishedAt ?? item.createdAt;
+}
+
+function compareWork(a: CommandEntry, b: CommandEntry) {
+  return (Date.parse(entryTime(b) ?? '') || 0) - (Date.parse(entryTime(a) ?? '') || 0);
+}
+
+/** Give each state a place in the overview before filling the rest by recency. */
+export function orderedWork<T extends CommandRoom>(rooms: T[]) {
+  const rows = rooms.flatMap(sector => sector.entries.map(entry => ({entry,sector})))
+    .sort((a,b) => compareWork(a.entry,b.entry));
+  const first = new Map<CommandKind,typeof rows[number]>();
+  const rest = [];
+  for (const row of rows) {
+    if (first.has(row.entry.kind)) rest.push(row);
+    else first.set(row.entry.kind,row);
+  }
+  return [...commandKinds.flatMap(kind => first.get(kind) ?? []), ...rest];
 }
 
 export interface CommandRoute {

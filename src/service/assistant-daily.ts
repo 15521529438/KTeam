@@ -1,3 +1,7 @@
+import {hasPending,publishOnce,type PublishBrief} from './assistant-reminder-receipts.js';
+import {identityFor,meetingKeys,recordDecision,reviewDaily,sameSource,sourceRef} from './assistant-daily-review.js';
+import {decideReminder,reminderKey,reminderMode} from './assistant-reminder-policy.js';
+import {linkEvidence,type EvidenceLinker} from './assistant-evidence-links.js';
 import {createHash, randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {KTeamError} from '../errors.js';
@@ -5,9 +9,9 @@ import {nativeTurn,sharedRuntime} from '../runtime/native.js';
 import {invitationCalendar,invitationContext,messageCalendarDate,type CalendarContext} from './assistant-calendar-context.js';
 import {calendarWindow} from '../runtime/calendar.js';
 import {nextRoutineAt} from '../protocol/routine-calendar.js';
-import {transcriptExcerpt} from './assistant-message-attention.js';
+import {directTriageVersion,transcriptExcerpt} from './assistant-message-attention.js';
 import {dailyChange,dailyCommit,dailyPresetSelection,dailySourceKey,dailyTimes,defaultDaily,type DailyChange,type DailyConfiguration,type DailyCoverage,type DailyItem,type DailySource} from '../protocol/assistant-daily.js';
-import {dailyBriefCard,dailyBriefItems,dailyBriefMessage,dailyMeetingReminder,dailyMessageNotice,dailyMessageNoticeItems,type BriefDelivery} from './assistant-daily-delivery.js';
+import {dailyBriefCard,dailyBriefItems,dailyBriefMessage,dailyMeetingReminder,dailyMessageNotice,dailyMessageNoticeItems} from './assistant-daily-delivery.js';
 import {dailyKinds,dailyCoverageState,dailyPresets,dailySlots,dailySlotLabels,isDailyCalendar,isDailyDirectChats,isDailyMessage,isDailyRecentChats,recentGroupsInterval,yzjCalendarCoverageGap,type DailyPreset,type DailySlot,type DailyBriefDelivery,type DailyRoutineSummary} from '../protocol/assistant-daily-types.js';
 import {dailyReplyTextLimit,type DailyQuickReply} from '../protocol/assistant-daily-card.js';
 import type {TeamStore} from './team-store.js';
@@ -43,9 +47,9 @@ function periodicSourceInterval(source:DailySource){
  if(isDailyCalendar(source))return calendarCheckInterval;
 }
 const sha=(value:string)=>createHash('sha256').update(value).digest('hex');
-const dailyMessageKey=(item:DailyItem)=>sha(JSON.stringify([dailySourceKey(item.source),item.messageAttention]));
-const dailyBriefItemKey=(item:DailyItem)=>item.messageAttention?.kind==='follow-up'&&item.messageAttention.response
- ? item.id+':'+item.messageAttention.response.at:item.id;
+const dailyMessageKey=(item:DailyItem,roomId:string)=>reminderKey(identityFor(roomId,item));
+const legacyMessageKey=(item:DailyItem)=>sha(JSON.stringify([dailySourceKey(item.source),item.messageAttention]));
+const dailyBriefItemKey=(item:DailyItem)=>reminderKey(identityFor('',item));
 const actionId = z.object({id:z.string().max(128)}).strict();
 const watchProposal=z.object({title:z.string().min(1).max(160),condition:z.string().min(1).max(500),
  checkAt:z.iso.datetime({offset:true}).optional(),delayMinutes:z.number().int().min(1).max(1440).optional(),
@@ -69,21 +73,37 @@ interface Brief {
  roomId?:string; planRevision?:number; deadline?:number;
  revision:number;
 }
-type PublishBrief=(input:BriefDelivery)=>Promise<string>;
+
 type MessageNoticeState={version?:1;seen:Record<string,number>;receipt?:{id:string;status:'attempted'|'sent'|'unconfirmed';messageId?:string}};
-type MeetingReminderReceipt={start:number;titleKey:string;status:'attempted'|'sent'|'unconfirmed';messageId?:string};
+type MeetingReminderReceipt={deliveryId?:string;match?:string;start:number;titleKey:string;status:'attempted'|'sent'|'unconfirmed';messageId?:string};
 type YzjLoginNotice={id:string;roomId:string;status:'attempted'|'sent'|'unconfirmed';messageId?:string};
 type YzjLogin=Awaited<ReturnType<AssistantDailySources['checkYzjSources']>>['login'];
 interface Scan {
- replyFormat?:1; at:number; waterline?:number; coverage:DailyCoverage; items:DailyItem[]; recentCursors?:RecentGroupCursors;
+ context?:DailyItem[];cancelled?:DailySourceScan['cancelled']; priorCalendar?:DailyItem[];
+ replyFormat?:1; directVersion?:number; at:number; waterline?:number; coverage:DailyCoverage; items:DailyItem[]; recentCursors?:RecentGroupCursors;
+}
+
+const canIncludeDirect=(source:DailySource)=>isDailyDirectChats(source)||source.kind==='yzj-message'&&!isDailyRecentChats(source);
+const staleDirect=(source:DailySource,scan:Scan|null|undefined)=>canIncludeDirect(source)&&scan?.directVersion!==directTriageVersion;
+function outdatedReplies(source:DailySource,scan:Scan|null|undefined){
+ return source.kind==='yzj-message'&&!scan?.replyFormat||staleDirect(source,scan);
+}
+
+function recheckCursors(scan:Scan,items:DailyItem[]){
+ if(!scan.recentCursors||!isDailyDirectChats(scan.coverage.source))return scan.recentCursors;
+ // The directory may still advertise the old lastMsgId. Reopen the selected chats only.
+ const selected=new Set(items.map(row=>row.id));
+ return Object.fromEntries(Object.entries(scan.recentCursors).filter(([,cursor])=>
+  !(cursor.itemIds??(cursor.itemId?[cursor.itemId]:[])).some(id=>selected.has(id))));
 }
 
 export class AssistantDaily {
  private timer?:NodeJS.Timeout;
  private active?:Promise<void>;
+ private linkBudget=2;
  private controller=new AbortController();
  readonly watches:AssistantWatch;
- constructor(private store:TeamStore,private sources:Pick<AssistantDailySources,"catalog"|"current"|"newsSource"|"scan"|"original">&Partial<Pick<AssistantDailySources,"connectorSetup"|"checkYzjSources"|"legacyDirectPeer"|"fullMessage"|"sendReply"|"verifyReply">>,private assistantRoom:()=>string|undefined,private now=Date.now,private verifyScope?:()=>Promise<void>,private publishBrief?:PublishBrief){
+ constructor(private store:TeamStore,private sources:Pick<AssistantDailySources,"catalog"|"current"|"newsSource"|"scan"|"original">&Partial<Pick<AssistantDailySources,"connectorSetup"|"checkYzjSources"|"legacyDirectPeer"|"fullMessage"|"sendReply"|"verifyReply">>,private assistantRoom:()=>string|undefined,private now=Date.now,private verifyScope?:()=>Promise<void>,private publishBrief?:PublishBrief,private linker:EvidenceLinker=linkEvidence){
   this.watches=new AssistantWatch(store,async()=>{await this.verifyScope?.();},(id,scans,signal)=>this.watchEvidence(id,scans,signal),assistantRoom,now,
    async(draft,digest)=>{
     const current=await this.reviewWatch(draft);
@@ -273,14 +293,91 @@ export class AssistantDaily {
   return {ok:true,source:await this.sources.newsSource(topic)};
  }
  private async current(source:DailySource,checks:Map<string,Promise<boolean>>,signal?:AbortSignal){
-  const provider=source.provider??(source.kind.startsWith('yzj-')?'yzj':undefined);
-  const key=provider?JSON.stringify([provider,source.account,source.revision]):dailySourceKey(source);
+  const key=sourceRef(source);
   let check=checks.get(key);
   if(!check){check=this.sources.current(source,signal).catch(()=>false);checks.set(key,check);}
   return check;
  }
- private retained(plan:Plan) {
-  return plan.config.sources.map(source=>this.store.state<Scan>(this.scanKey(source))).filter((scan):scan is Scan=>Boolean(scan));
+ private retained(plan:Plan,history=false) {
+  return plan.config.sources.flatMap(source=>{
+   const scan=this.store.state<Scan>(this.scanKey(source));
+   return scan&&sameSource(scan.coverage.source,source)&&(history||!staleDirect(source,scan))?[scan]:[];
+  });
+ }
+ private async review(items:DailyItem[],plan:Plan,roomId:string,guard:()=>void,signal:AbortSignal){
+  const now=this.now(),checks=new Map<string,Promise<boolean>>();
+  const scans=this.retained(plan).filter(row=>row.at<=now&&now-row.at<=(periodicSourceInterval(row.coverage.source)??checkInterval));
+  const versions=new Map(scans.map(row=>[sourceRef(row.coverage.source),sha(JSON.stringify(row))]));
+  const allowed=(source:DailySource)=>plan.config.sources.some(row=>sameSource(source,row))?this.current(source,checks,signal):Promise.resolve(false);
+  const assertCurrent=async(sources:DailySource[])=>{
+   await this.verifyScope?.();
+   guard();
+   const active=new Map<string,Promise<boolean>>();
+   for(const source of sources){
+    if(!await this.current(source,active,signal))throw new KTeamError('daily_source_changed',409);
+   }
+   guard();
+   if(this.assistantRoom()!==roomId)throw new KTeamError('daily_brief_scope_changed',409);
+   for(const source of sources){
+    const version=versions.get(sourceRef(source));
+    if(!this.plan()?.config.sources.some(row=>sameSource(source,row))||
+     version&&version!==sha(JSON.stringify(this.store.state(this.scanKey(source)))))throw new KTeamError('daily_source_changed',409);
+   }
+  };
+  const result=await reviewDaily(items,{store:this.store,roomId,timeZone:plan.config.timeZone,now,clock:this.now,signal,
+   linker:input=>{
+    if(this.linkBudget<=0)return linkEvidence(input);
+    this.linkBudget--;
+    return this.linker(input);
+   },scans,allowed,assertCurrent,snoozed:item=>this.isSnoozed(item,this.now()),handled:item=>dailyAttentionHandled(this.store,item,roomId)});
+  const beforeChat=async()=>{
+   // The task may have waited in admission while the connector changed independently
+   // of the plan. Check only the contributing feeds, keeping recent-group cursors.
+   for(const source of result.dependencies){
+    if(!isDailyCalendar(source)&&!isDailyMessage(source))continue;
+    const scan=scans.find(row=>sameSource(row.coverage.source,source));
+    const related=result.items.filter(item=>sameSource(item.source,source));
+    const dates=isDailyCalendar(source)?new Set(related.flatMap(item=>item.deadline?[this.briefDate(plan.config,item.deadline)]:[])):[undefined];
+    for(const date of dates){
+     await assertCurrent([source]);
+     const cursors=scan&&recheckCursors(scan,related);
+     const recent=scan&&cursors?{items:scan.items,context:scan.context,cursors}:undefined;
+     const latest=await this.sources.scan(source,scan?.coverage.from??now,this.now(),plan.config.timeZone,signal,recent,date,scan?.priorCalendar,scan?.cancelled);
+     await assertCurrent([source]);
+     const snapshot=(rows:DailyItem[])=>JSON.stringify(rows.map(({observedAt,verificationHint,replyTarget,...row})=>row)
+      .sort((a,b)=>a.id.localeCompare(b.id)));
+     const selected=related.filter(row=>!date||row.deadline&&this.briefDate(plan.config,row.deadline)===date);
+     const unchanged=date?snapshot(selected)===snapshot(latest.items.filter(row=>selected.some(item=>item.id===row.id))):
+      scan&&snapshot([...scan.items,...scan.context??[]])===snapshot([...latest.items.slice(0,100),...latest.context??[]]);
+     if(!unchanged){
+      if(scan)this.store.setState(this.scanKey(source),{...scan,at:0,recentCursors:cursors});
+      throw new KTeamError('daily_source_changed',409);
+     }
+    }
+   }
+  };
+  return {items:result.items,beforeChat,verify:async()=>{
+   await result.verify();
+   if(result.items.some(item=>this.isSnoozed(item,this.now())||dailyAttentionHandled(this.store,item,roomId)))throw new KTeamError('daily_source_changed',409);
+  }};
+ }
+ private confirmReceipt(id:string,messageId:string){
+  if(id.startsWith('assistant-watch-'))return this.watches.confirmReminder(id,messageId);
+  const op=this.store.operation(id);
+  if(op&&op.roomId===this.assistantRoom()){
+   const field=id.startsWith(briefPrefix)?'delivery':'status';
+   if(['attempted','unconfirmed'].includes(op[field]))this.store.saveOperation({...op,[field]:'sent',messageId},op.revision);
+  }
+  const notices=this.store.state<MessageNoticeState>(messageNoticeKey);
+  if(notices?.receipt?.id===id)this.store.setState(messageNoticeKey,{...notices,receipt:{id,status:'sent',messageId}});
+  const meetings=this.store.state<Record<string,MeetingReminderReceipt>>(meetingReminderKey);
+  if(meetings)for(const [key,row] of Object.entries(meetings)){
+   if((row.deliveryId??key)!==id)continue;
+   meetings[key]={...row,status:'sent',messageId};
+   this.store.setState(meetingReminderKey,meetings);
+  }
+  const login=this.store.state<YzjLoginNotice>(yzjLoginNoticeKey);
+  if(login?.id===id)this.store.setState(yzjLoginNoticeKey,{...login,status:'sent',messageId});
  }
  planView(){
   const draft=this.draft();
@@ -323,7 +420,7 @@ export class AssistantDaily {
    const latest=scans.find(scan=>dailySourceKey(scan.coverage.source)===dailySourceKey(source)&&scan.coverage.source.revision===source.revision)?.coverage;
    return eligible(source)&&latest?{...latest,state:dailyCoverageState(latest)}:{source,checkedAt:latest?.checkedAt??0,from:latest?.from??0,state:'unavailable' as const};
   });
-  const publicItem=({replyTarget,...item}:DailyItem)=>item;
+  const publicItem=({replyTarget,reminderFact,...item}:DailyItem&{reminderFact?:unknown})=>item;
   const briefs=this.store.operationsWithPrefix(briefPrefix).slice(0,20).map(brief=>({
    id:brief.id,slot:brief.slot,day:brief.day,at:brief.at,
    missed:brief.missed===true,delivery:brief.delivery,items:(brief.items as DailyItem[]).filter(item=>eligible(item.source)).map(publicItem),
@@ -332,7 +429,10 @@ export class AssistantDaily {
   return {ok:true,...this.summary(),draft:draft?.committedRevision?undefined:draft,items:visible.map(publicItem),coverage,briefs};
  }
  private isSnoozed(item:DailyItem,now:number){
-  const row=this.store.state<{until:number;observedAt:number;deadline?:number;revision:string}>(snoozePrefix+item.id);
+  const find=(id:string)=>this.store.state<{until:number;observedAt:number;deadline?:number;revision:string}>(snoozePrefix+id);
+  const source=item.source;
+  const row=find(item.id)??(source.kind==='yzj-calendar'&&item.originalId?
+   find(sha(JSON.stringify([source.kind,source.account,source.id,item.originalId]))):undefined);
   return Boolean(row&&row.until>now&&row.revision===item.source.revision&&row.deadline===item.deadline&&(!item.deadline?item.observedAt===row.observedAt:true));
  }
  async snooze(raw:unknown,assertCurrent?:()=>void) {
@@ -347,7 +447,7 @@ export class AssistantDaily {
   return this.view();
  }
  private storedItems(plan:Plan):DailyItem[]{
-  return [...this.retained(plan).flatMap(scan=>scan.items),...this.store.operationsWithPrefix(briefPrefix).slice(0,20).flatMap(brief=>brief.items as DailyItem[])];
+  return [...this.retained(plan,true).flatMap(scan=>scan.items),...this.store.operationsWithPrefix(briefPrefix).slice(0,20).flatMap(brief=>brief.items as DailyItem[])];
  }
  private async accessibleItem(id:string) {
   const plan=this.plan();
@@ -372,14 +472,15 @@ export class AssistantDaily {
   const offers=new Map<string,DailyQuickReply>();
   if(ids.size){
    // Join the normal in-flight upgrade scan, including when history opens before its first result.
-   if(plan.config.sources.some(source=>source.kind==='yzj-message'&&!this.store.state<Scan>(this.scanKey(source))?.replyFormat))await this.run(false);
+   if(plan.config.sources.some(source=>source.kind==='yzj-message'&&outdatedReplies(source,this.store.state<Scan>(this.scanKey(source)))))await this.run(false);
    const core=await sharedRuntime(),now=this.now();
    for(const source of plan.config.sources.filter(source=>source.kind==='yzj-message')){
     const scan=this.store.state<Scan>(this.scanKey(source));
-    if(!scan||scan.coverage.state==='unavailable'||scan.at<now-maxAge||scan.coverage.source.revision!==source.revision)continue;
+    if(!scan||outdatedReplies(source,scan)||scan.coverage.state==='unavailable'||scan.at<now-maxAge||scan.coverage.source.revision!==source.revision)continue;
     for(const item of scan.items){
      if(!item.messageAttention||item.messageAttention.at<now-maxAge||dailySourceKey(item.source)!==dailySourceKey(source)||item.source.revision!==source.revision)continue;
-     const id=dailyAttentionId(item);
+     const scoped=dailyAttentionId(item,identity.roomId);
+     const id=ids.has(scoped)?scoped:dailyAttentionId(item);
      if(!ids.has(id)||attentionState(this.store,id).handled)continue;
      const reply=dailyQuickReply(item,text=>core.redactSecrets(text).text,plan.config.timeZone);
      if(reply)offers.set(id,reply);
@@ -407,7 +508,7 @@ export class AssistantDaily {
   if(!plan)throw new KTeamError('daily_source_unavailable',404);
   let origin=stored;
   if(!origin){
-   const previous=this.storedItems(plan).find(item=>dailyAttentionId(item)===itemId);
+   const previous=this.storedItems(plan).find(item=>dailyAttentionId(item,identity.roomId)===itemId||dailyAttentionId(item)===itemId);
    if(previous)origin=messageOrigin(previous);
   }
   if(!origin||!this.sources.fullMessage)throw new KTeamError('daily_original_unavailable',404);
@@ -522,7 +623,15 @@ export class AssistantDaily {
  async refresh(){await this.run(true);return this.view();}
  private run(manual:boolean){
   if(this.active)return this.active;
-  const pending=this.scan(manual).catch(error=>{if(manual)throw error;}).finally(async()=>{
+  const pending=(async()=>{
+   this.linkBudget=2;
+   const room=this.assistantRoom();
+   if(room&&!this.blocked()&&this.publishBrief?.reconcile&&hasPending(this.store,room)){
+    await this.verifyScope?.();
+    await this.publishBrief.reconcile(room,(id,messageId)=>this.confirmReceipt(id,messageId)).catch(()=>{});
+   }
+   await this.scan(manual);
+  })().catch(error=>{if(manual)throw error;}).finally(async()=>{
    try{if(this.publishBrief)await this.watches.remindDue(()=>!this.blocked()&&!this.controller.signal.aborted,this.publishBrief,(draft,original)=>this.reviewWatch(draft,original));}
    catch(error){if(manual)throw error;}
    finally{if(this.active===pending)this.active=undefined;}
@@ -531,23 +640,47 @@ export class AssistantDaily {
  }
  private async reviewWatch(draft:WatchDraft,original?:DailyItem):Promise<ReminderReview>{
   const body='**约好的检查时间到了**\n\n'+(draft.itemId&&!original?'这一项的原消息暂时无法核对，结果待确认。':watchText(draft.title)+'\n\n'+watchText(draft.condition));
-  if(!draft.calendar||draft.itemId&&!original)return {body};
+  if(draft.itemId&&!original)return {body};
+  if(!draft.calendar){
+   if(!original||reminderMode()!=='enabled')return {body};
+   const current=this.plan(),room=this.assistantRoom();
+   if(!current||!room)return {body};
+   const guard=()=>{if(this.blocked()||this.plan()?.revision!==current.revision)throw new KTeamError('watch_changed',409);};
+   const reviewed=await this.review([original],current,room,guard,this.controller.signal);
+   const hint=reviewed.items[0]?.verificationHint;
+   return hint?{body:body+'\n\n'+watchText(hint),verify:reviewed.verify}:{body};
+  }
   const plan=this.plan(),source=plan?.config.sources.find(item=>item.kind==='yzj-calendar'&&!item.provider);
   const unavailable={body:body+'\n\n实时日历暂时无法复核，会议状态待确认。'};
   if(!plan||plan.config.paused||!source)return unavailable;
   const now=this.now(),signal=AbortSignal.any([this.controller.signal,AbortSignal.timeout(15000)]);
+  const dependencies:DailySource[]=[];
   const verify=async()=>{
    signal.throwIfAborted();
-   if(this.blocked()||this.plan()?.revision!==plan.revision||!await this.sources.current(source,signal))throw new KTeamError('watch_changed',409);
+   for(const row of dependencies)if(!await this.sources.current(row,signal))throw new KTeamError('watch_changed',409);
+   const current=this.plan();
+   if(this.blocked()||current?.revision!==plan.revision||![source,...dependencies].every(dep=>current.config.sources.some(row=>sameSource(row,dep)))||
+    !await this.sources.current(source,signal))throw new KTeamError('watch_changed',409);
   };
   try{
    await verify();
    const scan=await this.sources.scan(source,now,now,plan.config.timeZone,signal,undefined,draft.calendar.day);
-   const seen=this.retained(plan).filter(row=>row.coverage.source.kind==='yzj-message'&&row.coverage.source.account===source.account&&row.coverage.state!=='unavailable'&&row.at>=now-maxAge);
+   const seen=this.retained(plan).filter(row=>row.coverage.source.kind==='yzj-message'&&row.coverage.source.account===source.account&&row.coverage.state!=='unavailable'&&row.at>=now-recentGroupsInterval);
    const checks=new Map<string,Promise<boolean>>();
-   const messages=(await Promise.all(seen.map(async row=>await this.current(row.coverage.source,checks,signal)?row.items:[]))).flat();
+   const messages=(await Promise.all(seen.map(async row=>{
+    if(!await this.current(row.coverage.source,checks,signal))return [];
+    dependencies.push(row.coverage.source);
+    return [...row.items,...row.context??[]];
+   }))).flat();
    await verify();
-   const result=assessWatchCalendar(draft.calendar,scan.items,messages,scan.partial,plan.config.timeZone);
+   const changes=new Map<string,'change'|'restore'|'cancel'>();
+   if(messages.length&&reminderMode()==='enabled')for(const item of scan.items){
+    if(!draft.calendar.titles.includes(item.title))continue;
+    const link=await linkEvidence({target:item,candidates:[...messages,...scan.items],timeZone:plan.config.timeZone,signal,
+     guard:async()=>{signal.throwIfAborted();}});
+    if(link?.relation==='change'||link?.relation==='restore'||link?.relation==='cancel')changes.set(item.id,link.relation);
+   }
+   const result=assessWatchCalendar(draft.calendar,scan.items,messages,scan.partial,plan.config.timeZone,changes);
    return {verifiedTitles:result.verifiedTitles,evidenceDigest:result.evidenceDigest,body:body+'\n\n'+result.lines.join('\n'),verify};
   }catch{return unavailable;}
  }
@@ -557,11 +690,16 @@ export class AssistantDaily {
   await this.verifyScope?.();
   const now=this.now(),controller=this.controller;
   const planRevision=plan.revision;
-  const guard=()=>{controller.signal.throwIfAborted();if(this.plan()?.revision!==planRevision||this.blocked())throw new KTeamError('daily_plan_changed',409);};
+  const proactivity=()=>this.store.state<{revision?:number}>('assistant-proactivity')?.revision??0;
+  const activeRevision=proactivity();
+  const originalRoom=this.assistantRoom();
+  const settingsRevision=originalRoom&&this.store.settings(originalRoom)?.revision;
+  const guard=()=>{controller.signal.throwIfAborted();if(this.plan()?.revision!==planRevision||this.blocked()||
+   activeRevision!==proactivity()||!originalRoom||this.assistantRoom()!==originalRoom||this.store.settings(originalRoom)?.revision!==settingsRevision)throw new KTeamError('daily_plan_changed',409);};
   const yzjDue=plan.config.sources.some(source=>{
    if(!source.kind.startsWith('yzj-'))return false;
    const scan=this.store.state<Scan>(this.scanKey(source));
-   return manual||source.kind==='yzj-message'&&!scan?.replyFormat||now-(scan?.at??0)>=(periodicSourceInterval(source)??checkInterval);
+   return manual||outdatedReplies(source,scan)||now-(scan?.at??0)>=(periodicSourceInterval(source)??checkInterval);
   });
   if(yzjDue&&this.sources.checkYzjSources){
    const {sources,login}=await this.sources.checkYzjSources(plan.config.sources,plan.changedAt,controller.signal);
@@ -593,29 +731,56 @@ export class AssistantDaily {
   for(const source of plan.config.sources) {
    guard();
    const key=this.scanKey(source),previous=this.store.state<Scan>(key);
-   const same=previous?.coverage.source.revision===source.revision?previous:undefined;
+   const same=previous&&sameSource(previous.coverage.source,source)?previous:undefined;
+   const windowDue=isDailyCalendar(source)&&same&&(
+    [ ...same.items.map(item=>item.deadline),...same.priorCalendar?.map(item=>item.deadline)??[],...same.cancelled?.map(item=>item.start)??[] ]
+     .some(at=>at&&at>now&&at<=now+meetingReminderLead&&same.at<at-meetingReminderLead)||
+     next&&!next.prior&&now<next.deadline&&same.at<next.due);
    const interval=periodicSourceInterval(source);
    const retry=next?.prior&&same?.coverage.state==='unavailable';
-   const needsReplyScan=source.kind==='yzj-message'&&!same?.replyFormat;
-   if(!needsReplyScan&&!manual&&(!next||interval!==undefined||next.prior)&&same
+   const needsReplyScan=outdatedReplies(source,same);
+   if(!windowDue&&!needsReplyScan&&!manual&&(!next||interval!==undefined||next.prior)&&same
     &&now-same.at<(retry?briefSourceRetryInterval:interval??checkInterval))continue;
    const from=Math.max(now-7*maxAge,same?.waterline!==undefined?same.waterline-maxAge:same?.coverage.from??now-maxAge);
    let state:DailyCoverage['state']='unavailable',items:DailyItem[]=[],recentCursors:RecentGroupCursors|undefined;
-   let addresses:DailySourceScan['addresses'];
+   let addresses:DailySourceScan['addresses'],context:DailySourceScan['context'],cancelled:DailySourceScan['cancelled'],priorCalendar:DailyItem[]|undefined;
    try {
     if(!await this.current(source,checks,controller.signal))throw new KTeamError('daily_source_changed',409);
-    const result=await this.sources.scan(source,from,now,plan.config.timeZone,controller.signal,same?.recentCursors?{items:same.items,cursors:same.recentCursors}:undefined);
+    if(isDailyCalendar(source)){
+     priorCalendar=(same?.priorCalendar??same?.items??[]).filter(item=>item.deadline&&item.deadline>now);
+     cancelled=same?.cancelled?.filter(item=>item.start>now);
+    }
+    const result=await this.sources.scan(source,from,now,plan.config.timeZone,controller.signal,
+     !needsReplyScan&&same?.recentCursors?{items:same.items,context:same.context,cursors:same.recentCursors}:undefined,undefined,priorCalendar,cancelled);
+    guard();
     if(!await this.current(source,new Map(),controller.signal))throw new KTeamError('daily_source_changed',409);
     state=result.partial?'partial':'ok';
     recentCursors=result.recentCursors;
     addresses=result.addresses;
+    context=result.context;
+    if(isDailyCalendar(source)){
+     const matches=(item:DailyItem,ref:{id:string;start:number})=>item.originalId===ref.id&&item.deadline===ref.start;
+     cancelled=[...new Map([...cancelled??[],...result.cancelled??[]].filter(ref=>!result.items.some(item=>matches(item,ref)&&!item.calendarUncertain))
+      .map(ref=>[JSON.stringify([ref.id,ref.start]),ref])).values()].slice(-100);
+     const missing=priorCalendar?.filter(old=>!result.items.some(item=>item.originalId===old.originalId&&item.deadline===old.deadline));
+     priorCalendar=[...new Map([...missing??[],...result.items].filter(item=>item.calendarBusy&&item.deadline&&item.deadline>now&&
+      !cancelled?.some(ref=>matches(item,ref))).map(item=>[item.id,item])).values()].slice(-100);
+     for(const ref of result.cancelled??[]){
+      const key=sha(JSON.stringify([scanRoom,sourceRef(source),ref.id,ref.start]));
+      recordDecision(this.store,key,now,decideReminder({origin:'automatic',allowed:true,due:true,fact:'withdrawn'}),
+       {ref:sha(ref.id),revision:sourceRef(source),coverage:'instance'},ref.start);
+     }
+    }
     items=[...new Map(result.items.map(item=>[item.id,item])).values()].slice(0,100);
-   }catch{ /* A failed account is never interpreted as an empty successful source. */ }
+   }catch{
+    if(!await this.current(source,new Map(),controller.signal)){priorCalendar=undefined;cancelled=undefined;}
+   }
    await this.verifyScope?.();
    guard();
    if(source.kind==='yzj-message'&&scanRoom&&this.assistantRoom()===scanRoom)
     for(const address of addresses??[])rememberObservedAddress(this.store,scanRoom,source.account,address.peerId,address.nickname);
-   this.store.setState(key,{...(source.kind==='yzj-message'?{replyFormat:1}:{}),at:now,waterline:state==='ok'?now:same?.waterline,coverage:{source,state,checkedAt:now,from},items,recentCursors});
+   this.store.setState(key,{...(source.kind==='yzj-message'?{replyFormat:1}:{}),...(canIncludeDirect(source)?{directVersion:directTriageVersion}:{}),
+    at:now,waterline:state==='ok'?now:same?.waterline,coverage:{source,state,checkedAt:now,from},items,recentCursors,cancelled,priorCalendar,context});
   }
   if(due.length) {
    await this.verifyScope?.();
@@ -627,9 +792,10 @@ export class AssistantDaily {
      dailySourceKey(source)===dailySourceKey(scan.coverage.source)&&source.revision===scan.coverage.source.revision);
    });
    const previous=this.store.operationsWithPrefix(briefPrefix).slice(0,10) as Brief[];
-   const known=new Set((previous[0]?.items??[]).map(item=>item.id));
+   const known=new Set((previous[0]?.items??[]).map(dailyBriefItemKey));
    const recentKnown=new Set(previous.filter(brief=>brief.at>=now-maxAge).flatMap(brief=>brief.items.filter(item=>isDailyRecentChats(item.source)).map(dailyBriefItemKey)));
-   const candidates=scans.flatMap(scan=>scan.items).filter(item=>!this.isSnoozed(item,now)&&!dailyAttentionHandled(this.store,item,this.assistantRoom())&&(next?.slot!=='midday'||!plan.config.middayUrgentOnly||item.urgent)&&(isDailyCalendar(item.source)||!(isDailyRecentChats(item.source)?recentKnown.has(dailyBriefItemKey(item)):known.has(item.id)))).sort((a,b)=>Number(b.urgent)-Number(a.urgent)||b.observedAt-a.observedAt);
+   const readable=await Promise.all(scans.map(async scan=>scan.coverage.state!=='unavailable'&&await this.current(scan.coverage.source,checks,controller.signal)?scan.items:[]));
+   const candidates=readable.flat().filter(item=>!this.isSnoozed(item,now)&&!dailyAttentionHandled(this.store,item,this.assistantRoom())&&(next?.slot!=='midday'||!plan.config.middayUrgentOnly||item.urgent)&&(isDailyCalendar(item.source)||!(isDailyRecentChats(item.source)?recentKnown.has(dailyBriefItemKey(item)):known.has(dailyBriefItemKey(item))))).sort((a,b)=>Number(b.urgent)-Number(a.urgent)||b.observedAt-a.observedAt);
    const core=candidates.length?await sharedRuntime():undefined;
    const items=core?dailyBriefItems(candidates,now,text=>core.redactSecrets(text).text).slice(0,32):[];
    guard();
@@ -676,18 +842,19 @@ export class AssistantDaily {
   await this.verifyScope?.();
   guard();
   const times=new Intl.DateTimeFormat('en-GB',{timeZone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
-  const core=await sharedRuntime(),meetings=new Map<string,{start:number;title:string;source:DailySource}>();
+  const core=await sharedRuntime(),meetings=new Map<string,DailyItem>();
   for(const result of scans){
    if(!result)continue;
    for(const item of result.scan.items){
     const start=item.deadline;
     if(item.calendarBusy!==true||!start||!Number.isFinite(start)||calendarWindow(new Date(start),timeZone).today!==tomorrow||times.format(start)>=earlyMeetingBefore)continue;
     const title=transcriptExcerpt(item.title,text=>core.redactSecrets(text).text,100);
-    if(title)meetings.set(JSON.stringify([start,title]),{start,title,source:result.source});
+    if(title)meetings.set(meetingKeys(roomId,item).match,{...item,title});
    }
   }
   const partial=scans.some(result=>!result||result.scan.partial);
-  const rows=[...meetings.values()].sort((a,b)=>a.start-b.start).slice(0,10);
+  const review=await this.review([...meetings.values()].sort((a,b)=>a.deadline!-b.deadline!).slice(0,10),plan,roomId,guard,signal);
+  const rows=review.items;
   if(!rows.length){
    this.store.saveOperation({id,roomId,checkedAt:now,status:partial?'retry':'empty'},previous?.revision??0);
    return;
@@ -696,20 +863,46 @@ export class AssistantDaily {
    await this.verifyScope?.();
    guard();
    if(this.assistantRoom()!==roomId||this.now()>=due+briefDeliveryWindow)throw new KTeamError('daily_brief_scope_changed',409);
-   const current=new Map<string,Promise<boolean>>();
-   for(const {source} of rows)if(!await this.current(source,current,signal))throw new KTeamError('daily_source_changed',409);
+   await review.verify();
    guard();
   };
   await assertCurrent();
-  const attempt=this.store.saveOperation({id,roomId,checkedAt:now,status:'attempted'},previous?.revision??0);
-  const lines=rows.map(row=>'- '+times.format(row.start)+' · '+row.title);
+  const lines=rows.map(row=>'- '+times.format(row.deadline)+' · '+row.title+(row.verificationHint?' · 待核实 · '+row.verificationHint:''));
   const body='**明天 '+earlyMeetingBefore+' 前的会议**（'+tomorrow+'）\n\n'+lines.join('\n')+(partial?'\n\n部分日历未查全。':'');
-  try{
-   const messageId=await this.publishBrief({kind:'meeting-reminder',id,roomId,body,deadline:due+briefDeliveryWindow,guard:assertCurrent});
-   this.store.saveOperation({...attempt,status:'sent',messageId},attempt.revision);
-  }catch{
-   this.store.saveOperation({...attempt,status:'unconfirmed'},attempt.revision);
+  let attempt:any;
+  await publishOnce(this.store,this.publishBrief,{kind:'meeting-reminder',id,roomId,body,deadline:due+briefDeliveryWindow,guard:assertCurrent,beforeChat:review.beforeChat},
+   ()=>{attempt=this.store.saveOperation({id,roomId,checkedAt:now,status:'attempted'},previous?.revision??0);},
+   (status,messageId)=>{if(attempt)this.store.saveOperation({...attempt,status:status==='unsent'?'retry':status,messageId},attempt.revision);});
+ }
+ private meetingReceipt(roomId:string,item:DailyItem){
+  const receipts=this.store.state<Record<string,MeetingReminderReceipt>>(meetingReminderKey)??{};
+  const {id,match,titleKey}=meetingKeys(roomId,item);
+  return receipts[id]??Object.values(receipts).find(receipt=>receipt.match===match||!receipt.match&&!item.originalId&&receipt.titleKey===titleKey);
+ }
+ private reserveMeetings(roomId:string,items:DailyItem[],deliveryId:string){
+  const now=this.now();
+  const due=items.filter(row=>isDailyCalendar(row.source)&&row.calendarBusy&&row.deadline&&row.deadline>now&&row.deadline<=now+meetingReminderLead);
+  if(!due.length)return;
+  const receipts=Object.fromEntries(Object.entries(this.store.state<Record<string,MeetingReminderReceipt>>(meetingReminderKey)??{})
+   .filter(([,receipt])=>receipt.start>now-maxAge));
+  const ids:string[]=[];
+  for(const item of due){
+   if(this.meetingReceipt(roomId,item))throw new KTeamError('daily_brief_scope_changed',409);
+   const {id,titleKey,match}=meetingKeys(roomId,item);
+   receipts[id]={start:item.deadline!,titleKey,match,status:'attempted',deliveryId};
+   ids.push(id);
   }
+  this.store.setState(meetingReminderKey,receipts);
+  return (status:'unsent'|'sent'|'unconfirmed',messageId?:string)=>{
+   const current=this.store.state<Record<string,MeetingReminderReceipt>>(meetingReminderKey)??{};
+   for(const id of ids){
+    const row=current[id];
+    if(row?.deliveryId!==deliveryId||row.status!=='attempted')continue;
+    if(status==='unsent')delete current[id];
+    else current[id]={...row,status,messageId};
+   }
+   this.store.setState(meetingReminderKey,current);
+  };
  }
  private async deliverMeetingReminders(plan:Plan,guard:()=>void,signal:AbortSignal){
   const roomId=this.assistantRoom();
@@ -725,36 +918,30 @@ export class AssistantDaily {
    return [{item,start,end}];
   }).sort((a,b)=>a.start-b.start);
   if(!items.length)return;
-  const receipts=Object.fromEntries(Object.entries(this.store.state<Record<string,MeetingReminderReceipt>>(meetingReminderKey)??{})
-   .filter(([,receipt])=>receipt.start>now-maxAge));
   const core=await sharedRuntime();
-  for(const {item,start,end} of items){
-   const id='assistant-meeting-'+sha(JSON.stringify([roomId,dailySourceKey(item.source),item.originalId??item.id,start]));
-   const titleKey=sha(JSON.stringify([roomId,item.title.normalize('NFKC').trim().toLowerCase(),start,end]));
-   if(receipts[id]||Object.values(receipts).some(receipt=>receipt.titleKey===titleKey))continue;
+  for(const {item:original,start,end} of items){
+   const {id}=meetingKeys(roomId,original);
+   const existing=this.meetingReceipt(roomId,original);
+   const decision=decideReminder({origin:'automatic',allowed:true,due:true,delivery:existing?.status});
+   if(decision.action!=='send')continue;
+   const review=await this.review([original],plan,roomId,guard,signal);
+   const item=review.items[0];
+   if(!item)continue;
    const body=dailyMeetingReminder(item,start,end,plan.config.timeZone,text=>core.redactSecrets(text).text);
    if(!body)continue;
    const assertEligible=async()=>{
     await this.verifyScope?.();
+    await review.verify();
     guard();
-    if(this.assistantRoom()!==roomId||this.now()>=start||this.isSnoozed(item,this.now()))
+    if(this.assistantRoom()!==roomId||this.now()>=start||this.now()<start-meetingReminderLead)
      throw new KTeamError('daily_brief_scope_changed',409);
-    if(!await this.current(item.source,new Map(),signal))throw new KTeamError('daily_source_changed',409);
-    guard();
    };
    try{await assertEligible();}catch{continue;}
-   // Reserve before sending so an ambiguous receipt or restart cannot send it twice.
-   receipts[id]={start,titleKey,status:'attempted'};
-   this.store.setState(meetingReminderKey,receipts);
-   try{
-    const card=dailyQuickReply(item,text=>core.redactSecrets(text).text,plan.config.timeZone)?dailyBriefCard({id,title:'会前提醒',items:[item],
-     timeZone:plan.config.timeZone,redact:text=>core.redactSecrets(text).text,evidence:new Map(),coverage:[]}):undefined;
-    const messageId=await this.publishBrief({kind:'meeting-reminder',id,roomId,body,...(card?{card}:{}),deadline:start,guard:assertEligible});
-    receipts[id]={start,titleKey,status:'sent',messageId};
-   }catch{
-    receipts[id]={start,titleKey,status:'unconfirmed'};
-   }
-   this.store.setState(meetingReminderKey,receipts);
+   const card=!item.verificationHint&&dailyQuickReply(item,text=>core.redactSecrets(text).text,plan.config.timeZone)?dailyBriefCard({id,roomId,title:'会前提醒',items:[item],
+    timeZone:plan.config.timeZone,redact:text=>core.redactSecrets(text).text,evidence:new Map(),coverage:[]}):undefined;
+   let finish:ReturnType<AssistantDaily['reserveMeetings']>;
+   await publishOnce(this.store,this.publishBrief,{kind:'meeting-reminder',id,roomId,body,card,deadline:start,guard:assertEligible,beforeChat:review.beforeChat},
+    ()=>{finish=this.reserveMeetings(roomId,[item],id);},(status,messageId)=>finish?.(status,messageId));
   }
  }
  private async updateYzjLoginNotice(login:YzjLogin,plan:Plan,guard:()=>void,signal:AbortSignal){
@@ -773,17 +960,29 @@ export class AssistantDaily {
   await assertEligible();
   const id='assistant-yzj-login-'+randomUUID();
   const attempt:YzjLoginNotice={id,roomId,status:'attempted'};
-  // Remember the attempt before publishing. A restart or missing receipt cannot produce a duplicate.
-  this.store.setState(yzjLoginNoticeKey,attempt);
-  try{
-   const messageId=await this.publishBrief({kind:'connector-notice',id,roomId,deadline,guard:async()=>{
-    await assertEligible();
-    const current=await this.sources.checkYzjSources?.(plan.config.sources,plan.changedAt,signal);
-    if(current?.login!=='required')throw new KTeamError('daily_source_changed',409);
-    guard();
-   },body:'**云之家需要重新登录**\n\n小 K 暂时读不到你选择的云之家来源。请在 **设置 → 连接器 → 企业应用 → 云之家** 使用原账号登录。连接恢复后，小 K 会继续检查这些来源。'});
-   this.store.setState(yzjLoginNoticeKey,{...attempt,status:'sent',messageId});
-  }catch{this.store.setState(yzjLoginNoticeKey,{...attempt,status:'unconfirmed'});}
+  await publishOnce(this.store,this.publishBrief,{kind:'connector-notice',id,roomId,deadline,guard:async()=>{
+   await assertEligible();
+   const current=await this.sources.checkYzjSources?.(plan.config.sources,plan.changedAt,signal);
+   if(current?.login!=='required')throw new KTeamError('daily_source_changed',409);
+   guard();
+  },body:'**云之家需要重新登录**\n\n小 K 暂时读不到你选择的云之家来源。请在 **设置 → 连接器 → 企业连接器 → 云之家** 使用原账号登录。连接恢复后，小 K 会继续检查这些来源。'},
+   ()=>this.store.setState(yzjLoginNoticeKey,attempt),
+   (status,messageId)=>this.store.setState(yzjLoginNoticeKey,status==='unsent'?null:{...attempt,status,messageId}));
+ }
+ private reserveMessages(items:DailyItem[],roomId:string,now:number,id?:string){
+  const prior=this.store.state<MessageNoticeState>(messageNoticeKey);
+  const seen=Object.fromEntries(Object.entries(prior?.seen??{}).filter(([,at])=>at>=now-messageCatchupWindow));
+  for(const item of items){
+   const key=dailyMessageKey(item,roomId);
+   if(seen[key]||seen[legacyMessageKey(item)])throw new KTeamError('daily_message_already_reserved',409);
+   seen[key]=now;
+  }
+  const receipt=id?{id,status:'attempted' as const}:prior?.receipt;
+  this.store.setState(messageNoticeKey,{version:1,seen,receipt});
+  return (status:'unsent'|'sent'|'unconfirmed',messageId?:string)=>{
+   if(status==='unsent')this.store.setState(messageNoticeKey,prior??null);
+   else if(id)this.store.setState(messageNoticeKey,{version:1,seen,receipt:{id,status,messageId}});
+  };
  }
  private async deliverMessageNotice(plan:Plan,guard:()=>void,signal:AbortSignal){
   const roomId=this.assistantRoom();
@@ -804,15 +1003,18 @@ export class AssistantDaily {
     if(!attention||attention.kind==='follow-up'&&(!attention.response||attention.response.inferred)||this.isSnoozed(item,now)||dailyAttentionHandled(this.store,item,this.assistantRoom()))return [];
     const at=attention.response?.at??attention.at;
     if(at<attentionCutoff||at>now)return [];
-    const key=dailyMessageKey(item);
-    return seen[key]?[]:[{key,item}];
+    const key=dailyMessageKey(item,roomId);
+    return seen[key]||seen[legacyMessageKey(item)]?[]:[{key,item}];
    });
    if(!fresh.length||!await this.current(source,checks,signal))continue;
    coverage.push(scan.coverage);
    for(const {key,item} of fresh)items.set(key,item);
   }
-  const {calendarEvidence,usedCalendars}=await this.messageCalendarEvidence([...items.values()],plan,now,checks,signal);
-  const body=dailyMessageNotice([...items.values()],plan.config.timeZone,calendarEvidence);
+  if(!items.size)return;
+  const review=await this.review(dailyMessageNoticeItems([...items.values()]).slice(0,3),plan,roomId,guard,signal);
+  const selected=review.items;
+  const {calendarEvidence,usedCalendars}=await this.messageCalendarEvidence(selected,plan,now,checks,signal);
+  const body=dailyMessageNotice(selected,plan.config.timeZone,calendarEvidence);
   if(!body)return;
   const deadline=now+briefDeliveryWindow;
   const assertEligible=async()=>{
@@ -820,24 +1022,18 @@ export class AssistantDaily {
    guard();
    if(this.assistantRoom()!==roomId||this.now()>=deadline)throw new KTeamError('daily_brief_scope_changed',409);
    const current=new Map<string,Promise<boolean>>();
-   for(const source of [...items.values()].map(item=>item.source).concat([...usedCalendars.values()]))if(!await this.current(source,current,signal))throw new KTeamError('daily_source_changed',409);
+   await review.verify();
+   for(const source of usedCalendars.values())if(!await this.current(source,current,signal))throw new KTeamError('daily_source_changed',409);
    guard();
   };
   await assertEligible();
-  const id='assistant-daily-message-'+sha(JSON.stringify([roomId,[...items.keys()].sort()]));
+  const id='assistant-daily-message-'+sha(JSON.stringify([roomId,selected.map(item=>dailyMessageKey(item,roomId)).sort()]));
   const core=await sharedRuntime();
-  const card=dailyBriefCard({id,title:'消息里需要关注的事项',items:dailyMessageNoticeItems([...items.values()]).slice(0,3),
+  const card=dailyBriefCard({id,roomId,title:'消息里需要关注的事项',items:selected,
    timeZone:plan.config.timeZone,redact:text=>core.redactSecrets(text).text,evidence:calendarEvidence,coverage});
-  for(const key of items.keys())seen[key]=now;
-  const receipt={id,status:'attempted' as const};
-  // Once an attempt is reserved, a lost receipt or restart cannot send it twice.
-  this.store.setState(messageNoticeKey,{version:1,seen,receipt});
-  try{
-   const messageId=await this.publishBrief({kind:'message-notice',id,roomId,body,card,deadline,guard:assertEligible});
-   this.store.setState(messageNoticeKey,{version:1,seen,receipt:{id,status:'sent',messageId}});
-  }catch{
-   this.store.setState(messageNoticeKey,{version:1,seen,receipt:{id,status:'unconfirmed'}});
-  }
+  let finish:ReturnType<AssistantDaily['reserveMessages']>|undefined;
+  await publishOnce(this.store,this.publishBrief,{kind:'message-notice',id,roomId,body,card,deadline,guard:assertEligible,beforeChat:review.beforeChat},
+   ()=>{finish=this.reserveMessages(selected,roomId,now,id);},(status,messageId)=>finish?.(status,messageId));
  }
  private async messageCalendarEvidence(items:DailyItem[],plan:Plan,now:number,checks:Map<string,Promise<boolean>>,signal:AbortSignal){
   const calendarEvidence=new Map<string,string|CalendarContext>();
@@ -877,7 +1073,7 @@ export class AssistantDaily {
    const normalize=(text:string)=>text.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
    const context=normalize(attention.text+' '+attention.group);
    const matches=entries.filter(entry=>normalize(entry.title).length>=3&&context.includes(normalize(entry.title)));
-   if(matches.length===1){
+   if(matches.length===1&&!matches[0]?.calendarUncertain){
     const matched=matches[0]!;
     const core=await sharedRuntime();
     const raw=(matched.title+' · '+matched.detail).slice(0,300);
@@ -901,46 +1097,51 @@ export class AssistantDaily {
     continue;
    }
    const allowed=new Map<string,Promise<boolean>>();
-   const visible:DailyItem[]=[];
-   for(const item of brief.items){
+   const visible:DailyItem[]=[],now=this.now();
+   const seen=this.store.state<MessageNoticeState>(messageNoticeKey)?.seen??{};
+   const scans=this.retained(plan);
+   for(const original of brief.items){
     guard();
+    const scan=scans.find(row=>sameSource(row.coverage.source,original.source));
+    const item=scan?.items.find(row=>row.id===original.id);
+    if(!item||!scan||scan.coverage.state==='unavailable'||now-scan.at>(periodicSourceInterval(item.source)??checkInterval))continue;
+    if(item.messageAttention&&(seen[dailyMessageKey(item,roomId)]??seen[legacyMessageKey(item)]??0)>=now-messageCatchupWindow)continue;
+    if(isDailyCalendar(item.source)&&item.deadline&&item.deadline<=now+meetingReminderLead&&this.meetingReceipt(roomId,item))continue;
     if(await this.current(item.source,allowed,signal))visible.push(item);
    }
-   const now=this.now();
    const core=visible.length?await sharedRuntime():undefined;
    const redact=(text:string)=>core?.redactSecrets(text).text??text;
-   const selected=dailyBriefItems(visible.filter(item=>!dailyAttentionHandled(this.store,item,this.assistantRoom())),now,redact).slice(0,5);
+   const review=await this.review(dailyBriefItems(visible,now,redact).slice(0,5),plan,roomId,guard,signal);
+   const selected=review.items;
    const {calendarEvidence,usedCalendars}=await this.messageCalendarEvidence(selected,plan,now,allowed,signal);
    const body=dailyBriefMessage(brief.day,brief.slot,selected,plan.config.timeZone,redact,calendarEvidence);
-   const card=body?dailyBriefCard({id:brief.id,title:brief.day+' '+dailySlotLabels[brief.slot],items:selected,
+   const card=body?dailyBriefCard({id:brief.id,roomId,title:brief.day+' '+dailySlotLabels[brief.slot],items:selected,
     timeZone:plan.config.timeZone,redact,evidence:calendarEvidence,coverage:brief.coverage}):undefined;
    const assertEligible=async()=>{
     await this.verifyScope?.();
     guard();
     if(this.assistantRoom()!==roomId||this.now()>=deadline)throw new KTeamError('daily_brief_scope_changed',409);
     const current=new Map<string,Promise<boolean>>();
-    for(const source of selected.map(item=>item.source).concat([...usedCalendars.values()]))if(!await this.current(source,current,signal))throw new KTeamError('daily_source_changed',409);
+    await review.verify();
+    for(const source of usedCalendars.values())if(!await this.current(source,current,signal))throw new KTeamError('daily_source_changed',409);
     guard();
    };
    if(!body){this.store.saveOperation({...brief,delivery:'expired'},brief.revision);continue;}
    await assertEligible();
-   const attempt=this.store.transaction(()=>{
-    const attempted=this.store.saveOperation({...brief,delivery:'attempted'},brief.revision);
-    const keys=selected.filter(item=>item.messageAttention).map(dailyMessageKey);
-    if(keys.length){
-     const prior=this.store.state<MessageNoticeState>(messageNoticeKey);
-     const seen=Object.fromEntries(Object.entries(prior?.seen??{}).filter(([,at])=>at>=now-messageCatchupWindow));
-     for(const key of keys)seen[key]=now;
-     this.store.setState(messageNoticeKey,{...prior,version:1,seen});
+   let finishMeetings:ReturnType<AssistantDaily['reserveMeetings']>;
+   let attempt:Brief|undefined,finish:ReturnType<AssistantDaily['reserveMessages']>|undefined;
+   await publishOnce(this.store,this.publishBrief,{id:brief.id,roomId,body,card,deadline,guard:assertEligible,beforeChat:review.beforeChat},()=>{
+    finishMeetings=this.reserveMeetings(roomId,selected,brief.id);
+    const messages=selected.filter(item=>item.messageAttention);
+    if(messages.length)finish=this.reserveMessages(messages,roomId,now);
+    attempt=this.store.saveOperation({...brief,delivery:'attempted'},brief.revision);
+   },(status,messageId)=>{
+    if(attempt){
+     finish?.(status,messageId);
+     finishMeetings?.(status,messageId);
+     this.store.saveOperation({...attempt,delivery:status==='unsent'?'pending':status,messageId},attempt.revision);
     }
-    return attempted;
    });
-   try {
-    const messageId=await this.publishBrief({id:brief.id,roomId,body,card,deadline,guard:assertEligible});
-    this.store.saveOperation({...attempt,delivery:'sent',messageId},attempt.revision);
-   } catch {
-    this.store.saveOperation({...attempt,delivery:'unconfirmed'},attempt.revision);
-   }
   }
  }
  async close(){if(this.timer)clearInterval(this.timer);this.controller.abort();await this.active?.catch(()=>{});}
