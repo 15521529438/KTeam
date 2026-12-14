@@ -1,3 +1,4 @@
+import type {FollowupList,FollowupWrite,FollowupResponse} from '../../../src/protocol/business-followup';
 import type {PointAskSettings,PointPermission,PointShortcut} from '../../point-shortcut';
 import type {CodexModelView} from '../../../src/service/codex-model-settings';
 import type {TeamRolesState} from '../../../src/service/team-roles';
@@ -17,8 +18,12 @@ export interface CodexGrantView {supported:boolean;grant:{path:string|null;revis
 export interface Room {revision?:number;sidebarRevision?:number;manualUnread?:boolean;unread?:boolean;lastMessage?:{messageId:string;roomSequence:number;text:string;sender:{kind:string;logicalAgentId?:string};createdAt?:string}|null;pinnedAt?:string|null;memberAgentIds?:string[];botId?:string;roomId:string;title:string;description?:string;kind?:'assistant'|'direct'|'group'|'peer'}
 import type {InlineConversationCard} from '../../../src/protocol/inline-card';
 import type {AssistantDailyCard,DailyAttentionAction,DailyAttentionState,DailyReplyAction,DailyReplyReceipt,DailyAddressAction,DailyQuickReply} from '../../../src/protocol/assistant-daily-card';
-export interface Message {mentions?:string[];introductionSuggestions?:string[];inlineCard?:InlineConversationCard;assistantDailyCard?:AssistantDailyCard;messageId:string;roomId?:string;sender:{kind:string;logicalAgentId?:string};text?:string;roomSequence:number;createdAt?:string;workRef?:string;workRecordAvailable?:boolean;sourceRef?:any;replyToMessageId?:string;artifactReplyMessageId?:string}
+export interface Message {mentions?:string[];introductionSuggestions?:string[];inlineCard?:InlineConversationCard;assistantDailyCard?:AssistantDailyCard;messageId:string;roomId?:string;sender:{kind:string;userId?:string;logicalAgentId?:string};text?:string;roomSequence:number;createdAt?:string;workRef?:string;workRecordAvailable?:boolean;sourceRef?:any;replyToMessageId?:string;artifactReplyMessageId?:string}
 export interface KTeamAPI {
+ businessFollowupDue():Promise<import('../../../src/protocol/business-followup').FollowupDue>;
+ businessFollowups(input:{roomId:string}):Promise<FollowupList>;
+ changeBusinessFollowup(input:FollowupWrite):Promise<FollowupResponse>;
+ businessFollowupAdvice(input:{roomId:string;messageId:string;expectedRevision:number;index:number}):Promise<{ok:true;advice:{suggestion:string;tradeoff:string;draft:string}}>;
  pointAskSettings():Promise<PointAskSettings>;
  savePointAskSettings(input:{shortcut:PointShortcut;expectedRevision:number}):Promise<PointAskSettings>;
  openPointAskPermission(input:{permission:PointPermission}):Promise<{ok:true}>;

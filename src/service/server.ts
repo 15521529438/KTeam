@@ -1,3 +1,6 @@
+import {BusinessAdvice} from './business-advice.js';
+import {businessDue} from './business-due.js';
+import {BusinessFollowups} from './business-followup.js';
 import {previewMessageReference} from './message-references.js';
 import {setAssistantDailyAttention} from './assistant-daily-card-receipts.js';
 import {createEvidenceLinker} from './assistant-evidence-links.js';
@@ -140,7 +143,9 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
   const voiceDuplex=new VoiceDuplex((roomId,botId)=>loadVoiceContext(upstream,teamStore,coordinator,roomId,botId));
   const groupMembers=new GroupMembers(upstream,teamStore);
   const teamRoles = new TeamRoles(upstream,teamStore,undefined,localAgents);
+  const businessFollowups=new BusinessFollowups(conversations,upstream,teamStore);
   const automation = new TeamAutomation(upstream,teamStore,owner.epoch,undefined,coordinator,localAgents,conversations,approvals,{choose:systemOneChoice,judge:kimJudgment},teamRoles);
+  const businessAdvice=new BusinessAdvice(businessFollowups,teamStore,automation.assistant);
   const dailyWork=new AssistantDaily(teamStore,new AssistantDailySources(mailConnectors,enterpriseConnectors),()=>automation.assistant.identity()?.roomId,Date.now,()=>automation.assistant.verifyDailyScope(),dailyBriefPublisher(upstream,teamStore,coordinator,()=>automation.assistant.identity(),owner.epoch),createEvidenceLinker(teamStore,()=>automation.assistant.identity(),systemOneChoice));
   automation.dailyWork=dailyWork;
   const composerAttachments=new ComposerAttachments(options.root,upstream,teamStore,conversations,roomId=>automation.reconcileSubmissions(roomId),(roomId,id,messageId)=>automation.automatic!.accept(roomId,id,messageId));
@@ -437,6 +442,17 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
         if(url.pathname==='/v1/app/integrations/test'&&req.method==='POST')return send(res,200,await integrationSettings.test(await body(req)));
         if(url.pathname==='/v1/app/resources'&&req.method==='GET')return send(res,200,{ok:true,...await appResources()});
         throw new KTeamError('app_settings_operation_forbidden',403);
+      }
+      if(url.pathname.startsWith('/v1/business-followups')){
+        if(client.id!=='kteam-main')throw new KTeamError('user_action_required',403);
+        if(url.pathname==='/v1/business-followups/due'&&req.method==='GET'&&!url.searchParams.size)return send(res,200,await businessDue(businessFollowups));
+        if(url.pathname==='/v1/business-followups/advice'&&req.method==='POST'&&!url.searchParams.size)return send(res,200,await businessAdvice.suggest(await body(req)));
+        if(url.pathname==='/v1/business-followups'&&req.method==='GET'){
+          const after=url.searchParams.get('after')??undefined;
+          if(url.searchParams.size!==(after===undefined?1:2)||!url.searchParams.has('roomId'))throw new KTeamError('followup_invalid');
+          return send(res,200,await businessFollowups.page(text(url.searchParams.get('roomId'),'room_id'),after));
+        }
+        if(url.pathname==='/v1/business-followups/change'&&req.method==='POST'&&!url.searchParams.size)return send(res,200,await businessFollowups.change(await body(req)));
       }
       if(url.pathname==='/v1/routines'||url.pathname==='/v1/routines/remove'||url.pathname==='/v1/routines/pause'||url.pathname==='/v1/routines/trial'){
         if(client.id!=='kteam-main')throw new KTeamError('user_action_required',403);

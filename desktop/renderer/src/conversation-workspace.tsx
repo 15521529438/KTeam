@@ -14,13 +14,13 @@ import type {TeamRolesState} from '../../../src/service/team-roles';
 import {ExecutionFailureDetails} from './execution-failure';
 import {useUserProfile} from './user-profile';
 import React,{useEffect,useRef,useState} from 'react';
-import {X,Share,Search,Pin,FilePlus,FileText,ExternalLink,Trash2,MessageSquarePlus,Monitor,ArrowRight,RefreshCw,Activity,Terminal} from 'lucide-react';
+import {X,Share,Search,Pin,FilePlus,FileText,ExternalLink,Trash2,MessageSquarePlus,Monitor,ArrowRight,RefreshCw,Activity,Radar,Terminal} from 'lucide-react';
 import {api,explain,type Bot,type Message,type Room} from './api';
 import {ConversationMembers} from './components';
 import {Markdown} from './Markdown';
 export type WorkspaceTab='details'|'shared'|'library'|'computer'|'search'|'activity'|'inspector'|'routines';
 const tabs:[WorkspaceTab,string][]=[['details','详情'],['shared','共享'],['library','资料库'],['computer','电脑']];
-type Props={onOpenGrokBotDraft?:()=>void;codexDispatch?:{disabled:boolean;open:()=>void};fleetPaused?:boolean;workControl?:{paused:boolean;disabled:boolean;toggle:()=>Promise<void>};sourceMessage?:Message;onClearSource?:()=>void;onMembersChanged?:()=>Promise<void>;onCreateMember?:()=>void;onGeneratedWork:(jobId:string)=>void;onRecipe:()=>void;onToday:()=>void;focusJobId?:string;roles?:TeamRolesState|null;attention?:WorkAttention[];recovery?:any;onContinue:()=>void;reconnecting:boolean;room:Room;bots:Bot[];settings:any;jobs:any[];tasks:any[];inputReceipts:any[];data:any;onData:()=>Promise<void>;onClose:()=>void;onBot:(bot:Bot)=>void;onRename:()=>void;onPause:()=>Promise<void>;onReview:(task:any)=>void;onNew:(bot:Bot)=>Promise<void>;onDraft:(text:string)=>void;onReply:(m:Message)=>void;onMessage:(m:Message)=>void;tab:WorkspaceTab;setTab:(tab:WorkspaceTab)=>void};export function ConversationWorkspace(p:Props){
+type Props={onBusinessFollowups?:()=>void;onOpenGrokBotDraft?:()=>void;codexDispatch?:{disabled:boolean;open:()=>void};fleetPaused?:boolean;workControl?:{paused:boolean;disabled:boolean;toggle:()=>Promise<void>};sourceMessage?:Message;onClearSource?:()=>void;onMembersChanged?:()=>Promise<void>;onCreateMember?:()=>void;onGeneratedWork:(jobId:string)=>void;onRecipe:()=>void;onToday:()=>void;focusJobId?:string;roles?:TeamRolesState|null;attention?:WorkAttention[];recovery?:any;onContinue:()=>void;reconnecting:boolean;room:Room;bots:Bot[];settings:any;jobs:any[];tasks:any[];inputReceipts:any[];data:any;onData:()=>Promise<void>;onClose:()=>void;onBot:(bot:Bot)=>void;onRename:()=>void;onPause:()=>Promise<void>;onReview:(task:any)=>void;onNew:(bot:Bot)=>Promise<void>;onDraft:(text:string)=>void;onReply:(m:Message)=>void;onMessage:(m:Message)=>void;tab:WorkspaceTab;setTab:(tab:WorkspaceTab)=>void};export function ConversationWorkspace(p:Props){
  const user=useUserProfile();
  const [memberAction,setMemberAction]=useState<"add"|Bot>();
  const {room,bots,settings,jobs,tasks,data,tab,setTab,workControl}=p;
@@ -57,6 +57,7 @@ type Props={onOpenGrokBotDraft?:()=>void;codexDispatch?:{disabled:boolean;open:(
  {pins.length>0&&<section className="workspace-section"><h3><Pin size={15}/>置顶消息</h3>{pins.map(m=><button className="pin-preview" key={m.messageId} onClick={()=>p.onMessage(m)}>{messageDisplayText(m).slice(0,160)||(attachmentMessageView(m)?'附件消息':'')}</button>)}{pinKey.split(',').length>50&&<p className="muted">显示最近 50 条置顶消息。</p>}</section>}
 
   <div className="workspace-actions workspace-quick-actions">
+   {p.onBusinessFollowups&&settings?.delivery!=='external-agent'&&(room.kind==='group'||room.kind==='direct')&&<button type="button" onClick={p.onBusinessFollowups}><Radar size={17}/>我的跟进<ArrowRight size={15}/></button>}
    <button onClick={()=>setTab('activity')}><Activity size={17}/>活动<ArrowRight size={15}/></button>
    <button onClick={()=>setTab('search')}><Search size={17}/>查找会话消息</button>
    {p.codexDispatch&&<button type="button" disabled={p.codexDispatch.disabled} onClick={p.codexDispatch.open}><Terminal size={17}/>派发 Codex 任务<ArrowRight size={15}/></button>}  </div>

@@ -211,6 +211,52 @@ export class TeamStore {
      OR json_type(job.value_json,'$.artifactPeerReview')='object')`).all(roomId,JSON.stringify(messageIds));
   return new Set(rows.map(row=>String(row.message_id)));
  }
+ /** Only local receipts can associate a message with original, appended or recovering work. */
+ workForAnchors(roomId:string,messageIds:string[]){
+  if(!messageIds.length)return [];
+  return this.db.prepare(`WITH anchors AS (SELECT value AS message_id FROM json_each(?)),
+   appended AS (
+    SELECT b.origin_id AS message_id,json_extract(o.value_json,'$.jobId') AS job_id
+    FROM team_outbox b JOIN product_operations o ON o.id='work-input:'||b.id
+    WHERE b.room_id=? AND b.state='sent' AND b.origin_id IN anchors
+     AND json_extract(o.value_json,'$.roomId')=b.room_id AND json_extract(o.value_json,'$.messageId')=b.origin_id
+     AND json_extract(o.value_json,'$.mode')='append'
+     AND json_extract(o.value_json,'$.status') IN ('waiting_boundary','staged','injected','completed','needs_review')
+   ), origins AS (
+    SELECT message_id FROM anchors UNION
+    SELECT origin_id FROM team_jobs j WHERE room_id=? AND (id IN (SELECT job_id FROM appended) OR EXISTS (
+     SELECT 1 FROM json_each(j.value_json,'$.results') r WHERE json_extract(r.value,'$.messageId') IN anchors))
+   ), mail AS (
+    SELECT json_extract(value_json,'$.jobId') AS job_id,json_extract(value_json,'$.originId') AS source,
+     json_extract(value_json,'$.botId') AS bot_id,
+     CASE WHEN json_extract(value_json,'$.status') IN ('pending','unknown')
+      OR (json_extract(value_json,'$.status')='accepted' AND json_extract(value_json,'$.taskRef') IS NOT NULL
+       AND NOT coalesce(json_extract(value_json,'$.effectSynced'),0)) THEN 1 ELSE 0 END AS unsettled
+    FROM product_operations WHERE id GLOB 'mail-intent:*' AND json_extract(value_json,'$.roomId')=?
+   )
+   SELECT id,state,origin_id AS originId,json_extract(value_json,'$.stopResultUnknown') AS stopResultUnknown,
+    coalesce(json_extract(value_json,'$.failure.code'),json_extract(value_json,'$.reason')) AS failureCode,
+    (SELECT max(unsettled) FROM mail WHERE source=j.origin_id AND
+      (job_id=j.id OR bot_id=coalesce(json_extract(j.value_json,'$.activeBotId'),json_extract(j.value_json,'$.failure.botId')))) AS mailUnsettled,
+    json_extract(value_json,'$.needsReview') AS needsReview,json_extract(value_json,'$.recoveryOf') AS recoveryOf,
+    json_extract(value_json,'$.recoveryContext.unexecutedReply.messageId') AS recoveredReceipt,
+    json_extract(value_json,'$.currentHandoffId') AS handoffId,
+    CASE WHEN json_extract(value_json,'$.handoffReceipt.operationId')=json_extract(value_json,'$.currentHandoffId')
+     THEN (SELECT json_group_array(json_extract(m.value,'$.state'))
+      FROM json_each(j.value_json,'$.handoffReceipt.members') m) END AS memberStates,
+    (SELECT json_group_array(message_id) FROM appended WHERE job_id=j.id) AS inputs,
+    (SELECT json_group_array(json_extract(r.value,'$.messageId')) FROM json_each(j.value_json,'$.results') r) AS receipts
+   FROM team_jobs j WHERE room_id=? AND origin_id IN origins`)
+   .all(JSON.stringify(messageIds),roomId,roomId,roomId,roomId).map(row=>({
+    id:String(row.id),originId:String(row.originId),state:String(row.state),
+    stopResultUnknown:!!row.stopResultUnknown,needsReview:!!row.needsReview,
+    mailUnsettled:row.mailUnsettled===null?undefined:!!row.mailUnsettled,failureCode:String(row.failureCode??''),
+    recoveryOf:row.recoveryOf?String(row.recoveryOf):undefined,handoffId:row.handoffId?String(row.handoffId):undefined,
+    recoveredReceipt:row.recoveredReceipt?String(row.recoveredReceipt):undefined,
+    memberStates:row.memberStates?JSON.parse(String(row.memberStates)) as string[]:[],
+    inputs:JSON.parse(String(row.inputs)) as string[],receipts:JSON.parse(String(row.receipts)) as string[]
+   }));
+ }
  jobForMessage(roomId:string,messageId:string){const row=this.db.prepare("SELECT value_json FROM team_jobs WHERE room_id=? AND EXISTS(SELECT 1 FROM json_each(team_jobs.value_json,'$.results') WHERE json_extract(value,'$.messageId')=?) ORDER BY rowid DESC LIMIT 1").get(roomId,messageId);return row?JSON.parse(String(row.value_json)):null;}
  inboxJobs(){return this.db.prepare("SELECT id,room_id AS roomId,state,substr(json_extract(value_json,'$.reason'),1,512) AS reason FROM (SELECT * FROM team_jobs ORDER BY rowid DESC LIMIT 100) WHERE state IN ('unknown','blocked')").all();}
  jobs(roomId?:string){return this.db.prepare('SELECT value_json FROM team_jobs '+(roomId?'WHERE room_id=? ':'')+'ORDER BY rowid DESC LIMIT 100').all(...(roomId?[roomId]:[])).map(row=>JSON.parse(String(row.value_json)));}
