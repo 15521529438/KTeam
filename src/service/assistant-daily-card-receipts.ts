@@ -1,3 +1,5 @@
+import {identityFor} from './assistant-daily-review.js';
+import {reminderKey} from './assistant-reminder-policy.js';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
 import type {AssistantDailyCard,DailyAttentionState,DailyReplyAction,DailyQuickReply} from '../protocol/assistant-daily-card.js';
@@ -20,7 +22,9 @@ const action=z.object({
  expectedRevision:z.number().int().nonnegative(),
 }).strict();
 
-export function dailyAttentionId(item:DailyItem){
+export function dailyAttentionId(item:DailyItem,roomId?:string){
+ if(roomId)return reminderKey(identityFor(roomId,item));
+ // Cards already in history use a content fingerprint and retain their original CAS key.
  return bodyHash(JSON.stringify([dailySourceKey(item.source),item.source.revision,item.id,item.messageAttention?.at??item.observedAt,item.messageAttention?.kind,item.messageAttention?.text,item.deadline??null]));
 }
 
@@ -30,7 +34,10 @@ export function attentionState(store:TeamStore,id:string):DailyAttentionState{
 
 export function dailyAttentionHandled(store:TeamStore,item:DailyItem,roomId:string|undefined){
  if(!item.messageAttention)return false;
- if(attentionState(store,dailyAttentionId(item)).handled)return true;
+ if(attentionState(store,dailyAttentionId(item,roomId)).handled||attentionState(store,dailyAttentionId(item)).handled)return true;
+ // A reply discharges the communication request only. A deferred decision or a deliverable
+ // stays visible until it is handled or its own completion condition is met.
+ if(!['reply','invitation'].includes(item.messageAttention.kind))return false;
  const key=dailyReplyKey(item);
  return !!roomId&&!!key&&dailyReplyReceipt(store,roomId,{key})?.status==='sent';
 }

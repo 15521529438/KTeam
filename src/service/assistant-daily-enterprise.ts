@@ -156,23 +156,25 @@ export class AssistantDailyEnterprise {
    signal.throwIfAborted();
    const results=await Promise.allSettled(due.slice(index,index+4).map(async group=>{
     const entries=await this.messages(provider,group.id,cut,now,signal);
+    let sequenceIntact=true;
     const messages=entries.flatMap(entry=>{
      const stamp=timestamp(entry.create_time??entry.createTime??entry.send_time??entry.msg_time);
      const sender=string(row(entry.sender).id??entry.senderId??entry.sender_id??entry.userid);
      const own=sender===user||entry.is_self===true;
-     if(!Number.isFinite(stamp)||stamp<cut||stamp>now||!sender||!direct&&own)return [];
+     if(!Number.isFinite(stamp)||!sender){sequenceIntact=false;return [];}
+     if(stamp<cut||stamp>now||!direct&&own)return [];
      const id=string(entry.message_id??entry.messageId??entry.msg_id)||
       (provider==='wecom'?hash([sender,stamp,entry.msg_type,string(row(entry.text).content)]):'');
-     if(!id)return [];
+     if(!id){sequenceIntact=false;return [];}
      const mentions=Array.isArray(entry.mentions)?entry.mentions:[];
      const urgent=mentions.some(mention=>string(row(row(mention).id).open_id??row(mention).id)===user);
      const content=provider==='feishu'?row(entry.body).content:entry.text??entry.content;
      const senderName=string(row(entry.sender).name??entry.sender_name);
-     return [{id,stamp,urgent,content,own,senderName,replyTo:string(entry.parent_id),mentionPresent:mentions.length>0}];
+     return [{id,stamp,urgent,content,own,author:sender,senderName,replyTo:string(entry.parent_id),mentionPresent:mentions.length>0}];
     }).sort((a,b)=>b.stamp-a.stamp).slice(0,messageLimit);
     if(direct){
      const contact=group.name||messages.find(message=>!message.own&&message.senderName)?.senderName||'飞书单聊';
-     return directMessageItems(messages,contact,source,id=>hash([source.account,group.id,id]),text=>core.redactSecrets(text).text);
+     return directMessageItems(messages,contact,source,id=>hash([source.account,group.id,id]),text=>core.redactSecrets(text).text,sequenceIntact);
     }
     const latest=messages[0];
     if(!latest)return;

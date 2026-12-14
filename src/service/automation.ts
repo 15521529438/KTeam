@@ -58,6 +58,7 @@ import {systemOneChoice,kimJudgment} from '../runtime/decision.js';
 import {parseUserBrief, replySuppression, userBriefTool, userRequestedSilence, type UserBrief} from './user-brief.js';
 import {PrivateConversations} from './private-conversations.js';
 import {TeamAssistant} from './assistant.js';
+import {attemptNotice,confirmNotice,finishNotice} from './assistant-notice.js';
 import {createHarness} from '../runtime/harness.js';
 import {recoverHarnessProcesses} from '../runtime/harness-process.js';
 import {ToolApprovals} from './tool-approvals.js';
@@ -129,7 +130,7 @@ export class TeamAutomation {
  }
  start(){
   if(this.recovering)return;this.starting=true;
-  this.recovering=(async()=>{await recoverHarnessProcesses(this.store);await this.handoffs?.recoverRestart();await this.automatic?.recover();await this.reconcileSubmissions();await this.inputs?.recover();await this.retirePriorClaims();await this.approvals?.reconcileRuntimeVersion();await this.approvals?.reconcilePendingPolicy();})();
+  this.recovering=(async()=>{await recoverHarnessProcesses(this.store);await this.handoffs?.recoverRestart();await this.automatic?.recover();await this.reconcileSubmissions();await this.assistant.recoverNotices();await this.inputs?.recover();await this.retirePriorClaims();await this.approvals?.reconcileRuntimeVersion();await this.approvals?.reconcilePendingPolicy();})();
   void this.recovering.then(()=>{this.starting=false;if(!this.accepting)return;this.assistant.start();this.timer=setInterval(()=>void this.dispatch(),750);this.timer.unref();void this.tick();},()=>{this.starting=false;this.accepting=false;});
  }
  async retirePriorClaims(roomId?:string){
@@ -364,7 +365,7 @@ export class TeamAutomation {
  private current(team:TeamSettings,signal:AbortSignal){signal.throwIfAborted();if(this.store.workPaused())throw new KTeamError('team_paused',409);const latest=this.store.settings(team.roomId);if(!latest||latest.paused||latest.revision!==team.revision)throw new KTeamError('team_scope_changed');}
  private async assertRoomMember(roomId:string,botId:string){const snapshot=await this.upstream.membership(roomId),members=snapshot.members as any[];if((snapshot.room as any)?.status!=='active'||!members.some(m=>m.status==='active'&&m.subject?.kind==='agent'&&m.subject.logicalAgentId===botId)||!members.some(m=>m.status==='active'&&m.subject?.kind==='user'&&m.subject.userId==='user.local'))throw new KTeamError('team_scope_changed',403);}
  private async run(job:any,signal:AbortSignal){
-  let heartbeat:ExecutionHeartbeat|undefined,executionSignal=signal;const continuation=job.handoffResume;
+  let heartbeat:ExecutionHeartbeat|undefined,executionSignal=signal,noticeRejected=false;const continuation=job.handoffResume;
   try{
    const parentId=job.peer?.rootJobId??job.masterRelay?.rootJobId??job.groupResponse?.sourceJobId??job.id;
    if(this.store.operation('staged-interrupt:'+parentId)){
@@ -470,13 +471,14 @@ export class TeamAutomation {
    if(job.trigger==='recovery'){for(const botId of job.recoveryBotIds??[])this.assertBinding(botId,job.recoveryBindings[botId]);if(job.recoveryBotIds?.some((botId:string)=>!eligible.some(b=>b.id===botId)))throw new KTeamError('recovery_member_changed',409);}
    if(job.trigger==='regenerate'){const binding=this.store.binding(job.regenerationBotId);if(binding?.kind!=='xiaok-hosted')throw new KTeamError('regeneration_readonly_unavailable');this.assertBinding(job.regenerationBotId,job.regenerationBinding);}
    if(job.trigger==='assistant-notice'){this.assertBinding(eligible[0]!.id,job.noticeBinding);if(team.revision!==job.noticeSettingsRevision||team.quiet||!this.assistant.enabled()){job.state='noop';job.reason='assistant_scope_changed';this.store.save(job);return;}}
-   const teamAwareness=team.kind==='assistant'&&this.coordinator?await this.assistant.snapshot(eligible[0]!.id,job.roomId):undefined;
-   if(job.trigger==='assistant-notice'&&teamAwareness&&!teamAwareness.groups.some(g=>g.roomId===job.notice?.sourceRoomId)){teamAwareness.groups.push(await this.assistant.team(job.notice.sourceRoomId));}
+   const teamAwareness=team.kind==='assistant'&&this.coordinator
+    ?job.trigger==='assistant-notice'?{groups:[await this.assistant.team(job.notice.sourceRoomId)]}:await this.assistant.snapshot(eligible[0]!.id,job.roomId)
+    :undefined;
    const awarenessSources=new Map<string,any>((teamAwareness?.groups??[]).map(g=>[g.roomId,g]));
    const recordAwareness=(groups:any[])=>{for(const group of groups){const prior=awarenessSources.get(group.roomId);if(prior&&prior.roomRevision!==group.roomRevision)throw new KTeamError('assistant_team_changed',409);awarenessSources.set(group.roomId,{roomId:group.roomId,roomRevision:group.roomRevision});}};
    if(job.trigger==='assistant-notice'){
     const source=teamAwareness?.groups.find(group=>group.roomId===job.notice?.sourceRoomId);
-    if(!source||!this.assistant.noticeMatches(job.notice,source)){
+    if(!source||!await this.assistant.reviewNotice(job,eligible[0]!.id,source)){
      job.state='noop';job.reason='assistant_notice_source_changed';this.store.save(job);return;
     }
    }
@@ -686,7 +688,7 @@ export class TeamAutomation {
     const currentContext=this.conversations?await this.conversations.data(job.roomId):conversation;
     const sourceConversation=await this.privateChats?.sourceContext(job);if(sourceConversation&&this.conversations&&!job.masterRelay){(sourceConversation as any).shared=(await this.conversations.data(sourceConversation.roomId)).shared;await this.privateChats?.validatePeer(job);}
     const sharedTools=!job.groupResponse&&this.conversations&&collaborationTurn(job.trigger)?[{permission:'safe',definition:{name:'update_shared_context',description:'把本群讨论形成的当前方向、共识、待办和未定事项整理到共享纪要。这是对共享文档的整体替换，先合并已有纪要，保留其他成员仍然有效的事实与待核实项，不用个人片段覆盖全部内容。可随讨论变化；不是审批或授权，不触发新讨论。只记录消息支持的事实，不把建议写成用户承诺。',inputSchema:{type:'object',additionalProperties:false,required:['text','expectedRevision'],properties:{text:{type:'string',maxLength:8192},expectedRevision:{type:'integer',minimum:0}}}},execute:async(input:Record<string,unknown>)=>{await assertBotCurrent();if(Object.keys(input).some(k=>!['text','expectedRevision'].includes(k))||typeof input.text!=='string'||input.text.length>8192||!Number.isSafeInteger(input.expectedRevision))throw new KTeamError('invalid_input');try{const value=await this.upstream.updateConversation(job.roomId,{operation:'shared.replace',requestId:'shared-'+digest(JSON.stringify([job.id,botId,input])).slice(0,48),text:input.text,expectedRevision:input.expectedRevision,sourceMessageIds:[origin.messageId],logicalAgentId:botId,admission},true);const verified=await this.upstream.conversationData(job.roomId);if((verified.shared as any)?.revision!==(value.shared as any)?.revision||(verified.shared as any)?.text!==input.text)throw new KTeamError('shared_context_verification_failed',409);await assertBotCurrent();return JSON.stringify({...value,verified:true,shared:verified.shared});}catch(error){if(error instanceof KTeamError&&error.code==='conversation_revision_conflict')return JSON.stringify({ok:false,code:error.code,shared:(await this.upstream.conversationData(job.roomId)).shared});throw error;}}}]:[];
-    const assistantTools=team.kind==='assistant'&&job.trigger!=='regenerate'&&this.coordinator?this.assistant.tools(botId,job.roomId,assertBotCurrent,recordAwareness):[];
+    const assistantTools=team.kind==='assistant'&&!['regenerate','assistant-notice'].includes(job.trigger)&&this.coordinator?this.assistant.tools(botId,job.roomId,assertBotCurrent,recordAwareness):[];
     const dailyTools=team.kind==='assistant'&&origin.sender?.kind==='user'&&!job.trigger?this.dailyWork?.tools(job.roomId,String(origin.messageId),assertBotCurrent)??[]:[];
     const evidenceTools=harness?[{permission:'prompt',definition:{name:'export_redacted_evidence',description:'将文本或 JSON 配置导出为脱敏证据副本，按凭据字段和已知密钥格式清除，不覆盖原文件和已有证据；使用专用测试配置，分享前核对业务敏感内容。',inputSchema:{type:'object',additionalProperties:false,required:['source','destination'],properties:{source:{type:'string'},destination:{type:'string'}}}},execute:async(input:unknown)=>{const core=await sharedRuntime();return JSON.stringify(await exportEvidence(input,profile(bot).workspace||process.env.HOME||process.cwd(),assertBotCurrent,toolScopePolicy(core,toolScope,this.store.root).assertFile,core.redactSecrets));}}]:[];
     const backupTools=harness?[{permission:'prompt',definition:{name:'backup_database',description:'为运行中的 SQLite 数据库创建一致性私有快照，校验完整性和每张表行数；不覆盖旧快照，不切换写入位置。不能用 WAL 为零作为热复制安全依据。',inputSchema:{type:'object',additionalProperties:false,required:['source','destination'],properties:{source:{type:'string'},destination:{type:'string'}}}},execute:async(input:unknown)=>JSON.stringify(await snapshotDatabase(input,profile(bot).workspace||process.env.HOME||process.cwd(),assertBotCurrent,toolScopePolicy(await sharedRuntime(),toolScope,this.store.root).assertFile))}]:[];
@@ -929,21 +931,26 @@ export class TeamAutomation {
     artifactsOwner.assertPublishable();mailIntent.assertPublishable();const effectSnapshot=await this.upstream.aimpEffects(job.roomId,task.taskRef);if((effectSnapshot.effects as any[]).some(effect=>['registered','executing','unknown'].includes(effect.state)))throw new KTeamError('delivery_effect_unresolved',409);
     if(job.trigger!=='assistant-notice'){job.answerDraft=response.text;this.store.save(job);}
     if(this.coordinator)await this.upstream.requireReady();
-    const noticeSource=job.trigger==='assistant-notice'?await this.assistant.team(job.notice.sourceRoomId):undefined;
     const expectedRoomRevision=await this.coordinator?.guardConversation(job.roomId);await assertBotCurrent();this.current(team,signal);
-    if(noticeSource&&(!this.assistant.enabled()||!this.assistant.noticeMatches(job.notice,noticeSource))){
+    const noticeSource=job.trigger==='assistant-notice'?await this.assistant.team(job.notice.sourceRoomId):undefined;
+    if(noticeSource&&!await this.assistant.reviewNotice(job,botId,noticeSource)){
      await this.stopTask(job.roomId,task,'主动提醒的来源或设置已变化');
      delete job.task;delete job.partialText;delete job.answerDraft;
      job.state='noop';job.reason='assistant_notice_source_changed';job.finishedAt=new Date().toISOString();
      this.store.save(job);return;
     }
-    if(noticeSource){job.answerDraft=response.text;this.store.save(job);}
+    if(noticeSource){
+     this.current(team,signal);this.assertBinding(botId,binding);
+     attemptNotice(this.store,job,botId,task.taskRef,response.text);
+    }
     let sent;
     try{sent=await this.upstream.aimp(job.roomId,'chat',{...admission,expectedRoomRevision,text:response.text,model:response.model,usage:response.usage});}
     catch(error){
+     if(noticeSource&&error instanceof KTeamError&&error.status<500&&error.code!=='upstream_operation_unknown')noticeRejected=true;
      if(!(error instanceof KTeamError)||error.code!=='upstream_operation_unknown')throw error;
      try{const message=await findOwnerMessage(this.upstream,job.roomId,m=>m.sourceRef?.kind==='aimp_reply'&&m.sourceRef.taskRef===task.taskRef&&m.sender?.logicalAgentId===botId&&digest(String(m.text))===digest(response.text.trim()));if(!message)throw error;sent={message};}catch{throw error;}
     }
+    if(noticeSource)confirmNotice(this.store,job,sent.message);
     await this.coordinator?.guardConversation(job.roomId);this.current(team,signal);
     const message=sent.message as any;
     if(inlineCard&&message?.sender?.logicalAgentId===botId&&message.sourceRef?.taskRef===task.taskRef){
@@ -1002,6 +1009,6 @@ export class TeamAutomation {
     job.failure=this.store.withModelBudgetEvidence(job).failure;
    }
    this.store.save(job);
-  }finally{heartbeat?.stop();}
+  }finally{heartbeat?.stop();finishNotice(this.store,job,noticeRejected);}
  }
 }

@@ -1,5 +1,6 @@
 import {previewMessageReference} from './message-references.js';
 import {setAssistantDailyAttention} from './assistant-daily-card-receipts.js';
+import {createEvidenceLinker} from './assistant-evidence-links.js';
 import {dailyBriefPublisher} from './assistant-daily-delivery.js';
 import {AssistantDaily} from './assistant-daily.js';
 import {AssistantDailySources} from './assistant-daily-sources.js';
@@ -140,7 +141,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
   const groupMembers=new GroupMembers(upstream,teamStore);
   const teamRoles = new TeamRoles(upstream,teamStore,undefined,localAgents);
   const automation = new TeamAutomation(upstream,teamStore,owner.epoch,undefined,coordinator,localAgents,conversations,approvals,{choose:systemOneChoice,judge:kimJudgment},teamRoles);
-  const dailyWork=new AssistantDaily(teamStore,new AssistantDailySources(mailConnectors,enterpriseConnectors),()=>automation.assistant.identity()?.roomId,Date.now,()=>automation.assistant.verifyDailyScope(),dailyBriefPublisher(upstream,teamStore,coordinator,()=>automation.assistant.identity(),owner.epoch));
+  const dailyWork=new AssistantDaily(teamStore,new AssistantDailySources(mailConnectors,enterpriseConnectors),()=>automation.assistant.identity()?.roomId,Date.now,()=>automation.assistant.verifyDailyScope(),dailyBriefPublisher(upstream,teamStore,coordinator,()=>automation.assistant.identity(),owner.epoch),createEvidenceLinker(teamStore,()=>automation.assistant.identity(),systemOneChoice));
   automation.dailyWork=dailyWork;
   const composerAttachments=new ComposerAttachments(options.root,upstream,teamStore,conversations,roomId=>automation.reconcileSubmissions(roomId),(roomId,id,messageId)=>automation.automatic!.accept(roomId,id,messageId));
   const workRecovery = new WorkRecovery(upstream,teamStore,coordinator);
@@ -514,7 +515,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
         }
         throw new KTeamError('route_not_found',404);
       }
-      if(url.pathname==='/v1/assistant/proactivity'&&req.method==='POST'){const input=record(await body(req));if(Object.keys(input).some(k=>k!=='enabled')||typeof input.enabled!=='boolean')throw new KTeamError('invalid_input');return send(res,200,{ok:true,...automation.assistant.setEnabled(input.enabled)});}
+      if(url.pathname==='/v1/assistant/proactivity'&&req.method==='POST'){if(client.id!=='kteam-main')throw new KTeamError('assistant_scope_required',403);const input=record(await body(req));if(Object.keys(input).some(k=>k!=='enabled')||typeof input.enabled!=='boolean')throw new KTeamError('invalid_input');return send(res,200,{ok:true,...automation.assistant.setEnabled(input.enabled)});}
       if(url.pathname.startsWith('/v1/team-recipes/')){if(client.id!=='kteam-main')throw new KTeamError('recipe_client_forbidden',403);const recipes=new TeamRecipes(upstream,teamStore,coordinator,teamRoles);if(req.method==='GET'&&url.pathname==='/v1/team-recipes/imports')return send(res,200,recipes.imports());if(req.method==='GET'&&url.pathname==='/v1/team-recipes/export')return send(res,200,await recipes.export(url.searchParams.get('roomId')??''));if(req.method==='POST'&&url.pathname==='/v1/team-recipes/preview')return send(res,200,await recipes.preview(await body(req,80*1024)));if(req.method==='POST'&&url.pathname==='/v1/team-recipes/import')return send(res,200,await recipes.import(await body(req)));throw new KTeamError('route_not_found',404);}
       if(url.pathname==='/v1/bot-questions/answer'&&req.method==='POST')return send(res,200,await automation.privateChats!.answer(await body(req)));
       if(url.pathname==='/v1/team-workspace'){if(client.id!=='kteam-main')throw new KTeamError('app_settings_forbidden',403);const service=new TeamWorkspace(upstream,teamStore),roomId=url.searchParams.get('roomId')??'';if(req.method==='GET')return send(res,200,await service.view(roomId));if(req.method==='POST')return send(res,200,await service.save(roomId,await body(req)));throw new KTeamError('route_not_found',404);}

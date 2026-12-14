@@ -1,4 +1,5 @@
-import {createHash} from 'node:crypto';
+import {prepareChat,reconcileChats,ReminderRejected,type PublishBrief} from './assistant-reminder-receipts.js';
+import {randomUUID,createHash} from 'node:crypto';
 import type {Upstreams} from '../adapters/upstream.js';
 import {KTeamError} from '../errors.js';
 import {dailySlotLabels,dailyCoverageState,dailyEnterpriseLabels,dailyFollowUpStatus,isDailyCalendar,isDailyDirectChats,isDailyMessage,yzjCalendarCoverageGap,type DailyMessageAttention,type DailyItem,type DailyCoverage,type DailySlot} from '../protocol/assistant-daily-types.js';
@@ -64,6 +65,7 @@ function describeAttention(item:DailyItem,time:Intl.DateTimeFormat,evidence?:str
       ?'可选回复  我核对后再确认 / 请先把相关材料发我'
       :'可引用这条提醒，补上你的回复口径。']
    : [];
+ if(item.verificationHint)followUp.unshift(item.verificationHint);
  return {context,label,source,text:escape(attention.text),followUp:followUp.map(escape)};
 }
 const dateAndTime=(timeZone:string)=>new Intl.DateTimeFormat('zh-CN',{timeZone,month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
@@ -123,13 +125,14 @@ export function dailyBriefMessage(day:string,slot:DailySlot,items:DailyItem[],ti
    if(!attention)return;
    const safe={...item,messageAttention:attention};
    const {context,source,text,followUp}=describeAttention(safe,times,messageCalendarContext(safe,timeZone,calendarEvidence.get(item.id)));
-   const next=followUp.filter(value=>/^(?:同一单聊后续|对方回复|回复草稿|已核对|已查看|日历暂未|会议时间|会议的|可选回复|请确认会议日期)/.test(value));
+   const next=followUp.filter(value=>/^(?:发现相关|同一单聊后续|对方回复|回复草稿|已核对|已查看|日历暂未|会议时间|会议的|可选回复|请确认会议日期)/.test(value));
    return '- **'+context+'**（'+source+'）'+text+(next.length?' '+next.join(' '):'');
   }
   const title=transcriptExcerpt(item.title,redact,90);
   if(!title)return;
   if(isDailyCalendar(item.source)){
    const detail=transcriptExcerpt(item.detail,redact,120);
+   if(item.verificationHint||item.calendarUncertain)return '- **会议待核实** '+times.format(item.deadline!)+' · '+plain(title)+' · '+plain(item.verificationHint??'会邀状态无法确认');
    return '- **'+(item.urgent?'日程冲突':'日程')+'** '+times.format(item.deadline!)+' · '+plain(title)+(detail?.includes('冲突')?' · '+plain(detail.slice(detail.indexOf('冲突'))):'');
   }
   const label=item.source.kind in itemLabels?itemLabels[item.source.kind as keyof typeof itemLabels]:undefined;
@@ -139,7 +142,7 @@ export function dailyBriefMessage(day:string,slot:DailySlot,items:DailyItem[],ti
 }
 
 export function dailyBriefCard(input:{
- id:string;title:string;items:DailyItem[];timeZone:string;redact:(text:string)=>string;
+ id:string;roomId?:string;title:string;items:DailyItem[];timeZone:string;redact:(text:string)=>string;
  evidence:ReadonlyMap<string,string|CalendarContext>;coverage:DailyCoverage[];
 }):PublishedBriefCard|undefined{
  const originals:Record<string,MessageOrigin>={};
@@ -155,12 +158,13 @@ export function dailyBriefCard(input:{
   .sort((a,b)=>a.deadline!-b.deadline!).flatMap(item=>{
    const title=transcriptExcerpt(item.title,redact,90);
    if(!title)return [];
-   const detail=transcriptExcerpt(item.detail,redact,120);
-   const reply=dailyQuickReply(item,redact,timeZone);
+   const hint=item.verificationHint??(item.calendarUncertain?'会邀状态无法确认，请核实':undefined);
+   const detail=hint??transcriptExcerpt(item.detail,redact,120);
+   const reply=hint?undefined:dailyQuickReply(item,redact,timeZone);
    brief.agenda.push({id:item.id,...(reply?{reply}:{}),start:times.format(item.deadline!),
     ...(Number.isFinite(item.calendarEnd)?{end:times.format(item.calendarEnd!)}:{}),
-    title,...(detail?{detail}:{}),conflict:detail?.includes('冲突')===true});
-   return [[times.format(item.deadline!),title+(detail?.includes('冲突')?' · '+detail.slice(detail.indexOf('冲突')):'')]];
+    title:hint?'待核实 · '+title:title,...(detail?{detail}:{}),conflict:detail?.includes('冲突')===true});
+   return [[times.format(item.deadline!),title+(hint?' · 待核实 · '+hint:detail?.includes('冲突')?' · '+detail.slice(detail.indexOf('冲突')):'')]];
   });
  if(calendarRows.length)sections.push({kind:'heading',text:'日程安排',level:3},{kind:'table',columns:['时间','事项'],rows:calendarRows});
  for(const item of items.filter(item=>!isDailyCalendar(item.source))){
@@ -172,7 +176,7 @@ export function dailyBriefCard(input:{
    const safe={...item,messageAttention:redacted};
    const attention=describeAttention(safe,times,evidence.get(item.id),value=>value);
    const reply=dailyQuickReply(item,redact,timeZone);
-   const rowId=dailyAttentionId(item),origin=messageOrigin(item);
+   const rowId=dailyAttentionId(item,input.roomId),origin=messageOrigin(item);
    if(origin)originals[rowId]=origin;
    brief.attention.push({id:rowId,expandable:!!origin,...(reply?{reply}:{}),label:attention.label,title:group,
     detail:attention.source+' · '+snippet,next:attention.followUp.filter(value=>!reply||!isDailyReplyHint(value)).map(value=>redact(value).slice(0,240)),
@@ -246,29 +250,34 @@ export function dailyMeetingReminder(item:DailyItem,start:number,end:number,time
  const title=transcriptExcerpt(item.title,redact,90);
  if(!title)return;
  const times=new Intl.DateTimeFormat('zh-CN',{timeZone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+ if(item.verificationHint||item.calendarUncertain)return '**会议安排待核实**\n\n'+times.formatRange(start,end)+' · '+plain(title)+'\n\n'+plain(item.verificationHint??'日历中的会邀状态无法确认，请核实本次安排。');
  return '**会议即将开始**\n\n'+times.formatRange(start,end)+' · '+plain(title);
 }
 
-export type BriefDelivery={kind?:'message-notice'|'connector-notice'|'meeting-reminder'|'watch-notice';id:string;roomId:string;body:string;card?:AssistantDailyCard;deadline:number;guard:()=>Promise<void>};
+export type BriefDelivery={prepare?:()=>void;beforeChat?:()=>Promise<void>;kind?:'message-notice'|'connector-notice'|'meeting-reminder'|'watch-notice';id:string;roomId:string;body:string;card?:AssistantDailyCard;deadline:number;guard:()=>Promise<void>};
 
 /** Publish with the same host-owned admission as other assistant chat replies. */
 export function dailyBriefPublisher(upstream:Upstreams,store:TeamStore,coordinator:TeamCoordinator,assistant:()=>{roomId:string;botId:string}|undefined,hostFence:number){
- return async ({kind,id,roomId,body,card,deadline,guard}:BriefDelivery)=>{
+ const publish:PublishBrief=async ({kind,id,roomId,body,card,deadline,guard,prepare,beforeChat})=>{
   const identity=assistant(),binding=identity&&store.binding(identity.botId);
   if(!identity||identity.roomId!==roomId||!binding)throw new KTeamError('assistant_scope_required',403);
-  const botId=identity.botId;
+  const botId=identity.botId,settingsRevision=store.settings(roomId)?.revision;
+  let roomRevision:number|undefined;
   const current=async()=>{
    const expectedRoomRevision=await coordinator.guardConversation(roomId);
    await guard();
    const target=assistant();
-   if(target?.roomId!==roomId||target.botId!==botId||store.binding(botId)?.revision!==binding.revision||expectedRoomRevision===undefined||Date.now()>=deadline)
+   roomRevision??=expectedRoomRevision;
+   if(target?.roomId!==roomId||target.botId!==botId||store.binding(botId)?.revision!==binding.revision||expectedRoomRevision===undefined||
+    roomRevision!==expectedRoomRevision||store.settings(roomId)?.revision!==settingsRevision||Date.now()>=deadline)
     throw new KTeamError('daily_brief_scope_changed',409);
    return expectedRoomRevision;
   };
   await coordinator.ensureConversationContract(roomId);
   await current();
-  const eventId=(kind:string)=>'msg_'+hash(id+':'+kind).slice(0,32);
-  const threadId='assistant-daily-'+hash(id).slice(0,24);
+  const attempt=prepare?id+':'+randomUUID():id;
+  const eventId=(kind:string)=>'msg_'+hash(attempt+':'+kind).slice(0,32);
+  const threadId='assistant-daily-'+hash(attempt).slice(0,24);
   const topic=kind==='watch-notice'?'跟进提醒':kind==='connector-notice'?'连接提醒':kind==='message-notice'?'新消息提醒':kind==='meeting-reminder'?'会前提醒':'简报';
   const description='在小 K 私聊中投递'+topic;
   const expires=new Date(Math.min(deadline,Date.now()+300000)).toISOString();
@@ -276,18 +285,34 @@ export function dailyBriefPublisher(upstream:Upstreams,store:TeamStore,coordinat
    payload:{kind:'task.request@1',must_understand:true,description,deadline:new Date(deadline).toISOString(),expires,budget:'none',
     acceptance:{predicates:['artifact_hash'],subjective:topic+'来自已确认来源的运行结果。',trust_root:LOCAL_HUMAN},assignee:agentAddress(botId),reviewer:LOCAL_HUMAN},
   })).task as any;
-  await current();
+  const stop=async()=>{
+   const reason='提醒条件已变化，未发送';
+   await upstream.aimp(roomId,'event',{id:eventId('stop'),roomId,threadId,taskRef:task.taskRef,
+    targetEvent:{id:task.headId,hash:task.headHash},act:'stop',body:reason,payload:{kind:'task.stop@1',must_understand:true,reason}}).catch(()=>{});
+  };
+  const recheck=async(final=false)=>{
+   try{
+    if(final)await beforeChat?.();
+    return await current();
+   }catch(error){await stop();throw error;}
+  };
+  await recheck();
   task=(await upstream.aimp(roomId,'agent-event',{logicalAgentId:botId,id:eventId('accept'),roomId,threadId,taskRef:task.taskRef,act:'accept',body:'准备投递'+topic+'。',
    targetEvent:{id:task.headId,hash:task.headHash},payload:{kind:'task.accept@1',must_understand:true,terms_hash:task.termsHash,caveats:[]},
   })).task as any;
-  await current();
-  task=(await upstream.aimp(roomId,'begin-execution',{logicalAgentId:botId,taskRef:task.taskRef,requestId:id,expectedRevision:task.revision,bindingRevision:binding.revision,hostFence})).task as any;
+  await recheck();
+  task=(await upstream.aimp(roomId,'begin-execution',{logicalAgentId:botId,taskRef:task.taskRef,requestId:hash(attempt),expectedRevision:task.revision,bindingRevision:binding.revision,hostFence})).task as any;
   const admission={logicalAgentId:botId,roomId,taskRef:task.taskRef,epoch:task.epoch,bindingRevision:binding.revision,hostFence};
-  const expectedRoomRevision=await current();
+  const expectedRoomRevision=await recheck(true);
   const matches=(message:any)=>message?.roomId===roomId&&message.sender?.logicalAgentId===botId&&message.sourceRef?.kind==='aimp_reply'&&message.sourceRef.taskRef===task.taskRef&&message.text===body;
+  prepareChat(store,{id,roomId,botId,taskRef:task.taskRef,binding:binding.revision},body,prepare);
   let message:any;
   try{message=(await upstream.aimp(roomId,'chat',{...admission,expectedRoomRevision,text:body})).message;}
   catch(error){
+   if(error instanceof KTeamError&&error.code!=='upstream_operation_unknown'&&[400,401,403,404,409,422].includes(error.status)){
+    await stop();
+    throw new ReminderRejected(error.message);
+   }
    if(!(error instanceof KTeamError)||error.code!=='upstream_operation_unknown')throw error;
    message=await findOwnerMessage(upstream,roomId,matches);
    if(!message)throw error;
@@ -302,4 +327,6 @@ export function dailyBriefPublisher(upstream:Upstreams,store:TeamStore,coordinat
   }).then(()=>upstream.aimp(roomId,'verify-delivery',{taskRef:task.taskRef})).catch(()=>{});
   return String(message.messageId);
  };
+ publish.reconcile=(roomId,confirm)=>reconcileChats(store,upstream,assistant,roomId,confirm);
+ return publish;
 }

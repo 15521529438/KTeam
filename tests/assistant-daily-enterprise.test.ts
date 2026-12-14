@@ -129,3 +129,21 @@ test('Feishu uses a separate user-scoped p2p query and reports outbound follow-u
  assert.equal(items[1]?.messageAttention?.kind,'follow-up');
  assert.equal(items[1]?.observedAt,now-1000);
 });
+
+test('a p2p answer acknowledged by its sender does not make a separate request disappear',async()=>{
+ const enterprise=new AssistantDailyEnterprise({
+  dailyEnterpriseIdentity:async provider=>provider==='feishu'?status(provider):undefined,
+  dailyEnterpriseRead:async(_provider,args)=>args[1]==='+chat-list'
+   ?{ok:true,data:{chats:[{chat_id:'oc_direct',chat_mode:'p2p',name:'测试联系人'}]}}
+   :{ok:true,data:{messages:[
+    {message_id:'previous',create_time:String(now-4000),sender:{id:'peer'},body:{content:'请确认项目排期'}},
+    {message_id:'question',create_time:String(now-3000),sender:{id:'peer'},body:{content:'明天上午有空吗？'}},
+    {message_id:'answer',create_time:String(now-2000),sender:{id:'fixture-feishu'},body:{content:'不方便'}},
+    {message_id:'ack',create_time:String(now-1000),sender:{id:'peer'},body:{content:'知道了'}},
+   ]}},
+ });
+ const source=(await enterprise.catalog()).find(entry=>entry.id===recentDirectChatsId)!;
+ const scan=await enterprise.scan(source,now-60000,now,'Asia/Shanghai',signal);
+ assert.deepEqual(scan.items.map(row=>row.messageAttention?.text),['请确认项目排期']);
+ assert.ok(!JSON.stringify(scan).includes('不方便'));
+});
