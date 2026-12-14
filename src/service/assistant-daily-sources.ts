@@ -12,7 +12,7 @@ import type {DailyReplyAddress} from '../protocol/assistant-daily-card.js';
 import {peerKey,suggestedContactAddress} from './assistant-contact-address.js';
 import type {MessageOrigin} from './assistant-daily-card-receipts.js';
 import {replyIdValid} from './assistant-daily-replies.js';
-import {directMessageItems,messageAttention,messageText,transcriptExcerpt} from './assistant-message-attention.js';
+import {directMessageItems,directReplies,directTriageVersion,messageAttention,messageText,transcriptExcerpt,type DirectMessage} from './assistant-message-attention.js';
 import {evidenceExcerpt} from './assistant-evidence-links.js';
 import {AssistantDailyEnterprise} from './assistant-daily-enterprise.js';
 import {calendarOverlap,yzjCalendarEntries,yzjTimestamp as when} from './assistant-calendar-source.js';
@@ -51,7 +51,7 @@ type RecentSnapshot={items:DailyItem[];context?:DailyItem[];cursors:RecentGroupC
 export type DailySourceScan={items:DailyItem[];context?:DailyItem[];partial:boolean;cancelled?:{id:string;start:number}[];recentCursors?:RecentGroupCursors;addresses?:{peerId:string;nickname:string}[]};
 const messageRows=(value:unknown)=>rows(value,'list','messages','items').map(row=>row.message&&typeof row.message==='object'?object(row.message):row);
 const recentGroupFields='{success:.success,data:{more:.data.more,list:[.data.list[]|{groupId,groupType,groupName,name,lastMsgId,lastMsgSendTime}]}}';
-const recentMessageFields='{success:.success,data:{group:(.data | if type=="object" then (.group//{} | {groupId,groupName,name,groupType}) else {} end),list:[(.data | if type=="array" then . else (.list//.messages//.items) end)[]|(.message//.)|{msgId,messageId,id,replyMsgId,fromOpenId,senderOpenId,openId,sendTime,createTime,timestamp,atOpenIds,mentionOpenIds,notifyToOpenIds,content:((.content//.text) | if type=="string" then .[:300] elif type=="object" then (.content//.text) | if type=="string" then .[:300] else null end else null end)}]}}';
+const recentMessageFields='{success:.success,data:{group:(.data | if type=="object" then (.group//. | {groupId,groupName,name,groupType}) else {} end),list:[(.data | if type=="array" then . else (.list//.messages//.items) end)[]|(.message//.)|{msgId,messageId,id,replyMsgId,fromOpenId,senderOpenId,openId,sendTime,createTime,timestamp,atOpenIds,mentionOpenIds,notifyToOpenIds,content:((.content//.text) | if type=="string" then .[:300] elif type=="object" then (.content//.text) | if type=="string" then .[:300] else null end else null end)}]}}';
 
 function originalFor(groupId:string,id:string,content:unknown){
  const length=messageText(content).length;
@@ -81,6 +81,18 @@ function yzjMessageTime(value:unknown){
  return when(value);
 }
 const messageTime=(entry:Record<string,unknown>)=>yzjMessageTime(entry.sendTime??entry.createTime??entry.timestamp);
+
+function directRows(page:Record<string,unknown>[],user:string,cut:number,now:number){
+ const messages:DirectMessage[]=[];
+ let sequenceIntact=true;
+ for(const row of page){
+  const id=field(row,'msgId','messageId','id'),author=messageAuthor(row),stamp=messageTime(row);
+  if(!id||!author||!Number.isFinite(stamp)){sequenceIntact=false;continue;}
+  if(stamp<cut||stamp>now)continue;
+  messages.push({id,stamp,author,own:author===user,content:row.content??row.text,replyTo:field(row,'replyMsgId')});
+ }
+ return {messages,sequenceIntact};
+}
 
 export class AssistantDailySources {
  private readonly otherEnterprise:AssistantDailyEnterprise;
@@ -191,24 +203,30 @@ export class AssistantDailySources {
    if(isYzjRecentGroups(source)||isDailyDirectChats(source))return this.recentChats(source,identity.user,from,now,signal,recent);
    const value=await this.messagePage(source.id,signal);
    const core=await sharedRuntime();
-   const conversation=object(object(value).group);
-   const directConversation=conversation.groupType===1||source.id.startsWith(identity.user+'-')||source.id.endsWith('-'+identity.user);
+   const conversation=object(object(value).group??value);
+   if(field(conversation,'groupId')&&field(conversation,'groupId')!==source.id)throw new KTeamError('daily_source_changed',409);
    const messages=messageRows(value);
+   const directConversation=Number(conversation.groupType)===1||source.id.startsWith(identity.user+'-')||source.id.endsWith('-'+identity.user)||
+    messages.every(row=>row.groupType===1||row.groupType==='private'||row.chatType==='private');
    const name=field(conversation,'groupName','name')||source.label;
+   const directPage=directConversation&&Number(conversation.groupType)!==2?directRows(messages,identity.user,from,now):undefined;
+   const answered=directPage&&directReplies(directPage.messages,text=>core.redactSecrets(text).text,directPage.sequenceIntact).answered;
    let contact:ReturnType<typeof directContact>|null;
    return {items:messages.flatMap(entry=>{
     const id=field(entry,'msgId','messageId','id'),sender=messageAuthor(entry);
     const stamp=messageTime(entry);
     const direct=directConversation||entry.groupType===1||entry.groupType==='private'||entry.chatType==='private';
-    const verifiedDirect=conversation.groupType!==2&&(conversation.groupType===1||entry.groupType===1||
+    const verifiedDirect=Number(conversation.groupType)!==2&&(Number(conversation.groupType)===1||entry.groupType===1||
      entry.groupType==='private'||entry.chatType==='private'||source.id===identity.user+'-'+sender||source.id===sender+'-'+identity.user);
     const addressed=mentionsUser(entry,identity.user);
     if(!id||!sender||sender===identity.user||!Number.isFinite(stamp)||stamp<from||!direct&&!addressed)return [];
+    const attention=messageAttention({content:entry.content??entry.text,group:source.label,stamp,addressed,direct},text=>core.redactSecrets(text).text);
+    if(verifiedDirect&&answered?.has(id)&&(attention?.kind==='reply'||attention?.kind==='invitation'))return [];
     if(verifiedDirect&&contact===undefined)contact=directContact(messages,identity.user,name)??null;
     const title=addressed?'有人在云之家 @了你':'收到云之家私聊消息';
     return [item(id,title,field(entry,'content','text')||'请在原会话核对内容',stamp,{...originalFor(source.id,id,entry.content??entry.text),originalId:id,url:urlFor(field(entry,'webUrl','url'),yzjDomains),
      replyTarget:{kind:direct?'direct':'group',id:source.id,name,...(verifiedDirect&&contact?.peerId===sender?contact:{})},
-     messageAttention:messageAttention({content:entry.content??entry.text,group:source.label,stamp,addressed,direct},text=>core.redactSecrets(text).text)})];
+     messageAttention:attention})];
    }),partial:true};
   }
   const today=calendarDate??calendarWindow(new Date(now),timeZone).today;
@@ -272,7 +290,7 @@ export class AssistantDailySources {
  private async recentChats(source:DailySource,user:string,from:number,now:number,signal:AbortSignal,previous?:RecentSnapshot):Promise<DailySourceScan>{
   const core=await sharedRuntime();
   const direct=isDailyDirectChats(source);
-  const triageVersion=direct?11:8;
+  const triageVersion=direct?directTriageVersion:8;
   const groups=new Map<string,{lastId:string;lastAt:number;name:string}>();
   for(let page=1;page<=5&&groups.size<recentGroupsLimit;page++){
    signal.throwIfAborted();
@@ -313,7 +331,7 @@ export class AssistantDailySources {
      return {key,lastId,items:ids.flatMap(id=>known.get(id)??[]),context};
     }
     const response=await this.messagePage(groupId,signal,true);
-    const group=object(object(response).group);
+    const group=object(object(response).group??response);
     if(field(group,'groupId')&&field(group,'groupId')!==groupId||group.groupType!=null&&Number(group.groupType)!==(direct?1:2))
      throw new KTeamError('daily_source_changed',409);
     const page=messageRows(response);
@@ -337,12 +355,8 @@ export class AssistantDailySources {
      return [...hints.filter(item=>item.messageAttention).slice(0,2),...hints.filter(item=>!item.messageAttention).slice(0,1)];
     };
     if(direct){
-     const messages=page.flatMap(message=>{
-      const id=field(message,'msgId','messageId','id'),author=messageAuthor(message),stamp=messageTime(message);
-      if(!id||!author||!(stamp>=cut&&stamp<=now))return [];
-      return [{id,stamp,own:author===user,content:message.content??message.text,replyTo:field(message,'replyMsgId')}];
-     });
-     const items=directMessageItems(messages,name||'云之家单聊',source,id=>digest([key,id]),text=>core.redactSecrets(text).text);
+     const {messages,sequenceIntact}=directRows(page,user,cut,now);
+     const items=directMessageItems(messages,name||'云之家单聊',source,id=>digest([key,id]),text=>core.redactSecrets(text).text,sequenceIntact);
      const contact=directContact(page,user,name);
      const address=contact?.suggestedAddress&&name?{peerId:contact.peerId,nickname:contact.suggestedAddress}:undefined;
      const byItem=new Map(messages.map(m=>[digest([key,m.id]),m]));

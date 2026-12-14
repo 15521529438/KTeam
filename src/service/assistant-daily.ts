@@ -9,7 +9,7 @@ import {nativeTurn,sharedRuntime} from '../runtime/native.js';
 import {invitationCalendar,invitationContext,messageCalendarDate,type CalendarContext} from './assistant-calendar-context.js';
 import {calendarWindow} from '../runtime/calendar.js';
 import {nextRoutineAt} from '../protocol/routine-calendar.js';
-import {transcriptExcerpt} from './assistant-message-attention.js';
+import {directTriageVersion,transcriptExcerpt} from './assistant-message-attention.js';
 import {dailyChange,dailyCommit,dailyPresetSelection,dailySourceKey,dailyTimes,defaultDaily,type DailyChange,type DailyConfiguration,type DailyCoverage,type DailyItem,type DailySource} from '../protocol/assistant-daily.js';
 import {dailyBriefCard,dailyBriefItems,dailyBriefMessage,dailyMeetingReminder,dailyMessageNotice,dailyMessageNoticeItems} from './assistant-daily-delivery.js';
 import {dailyKinds,dailyCoverageState,dailyPresets,dailySlots,dailySlotLabels,isDailyCalendar,isDailyDirectChats,isDailyMessage,isDailyRecentChats,recentGroupsInterval,yzjCalendarCoverageGap,type DailyPreset,type DailySlot,type DailyBriefDelivery,type DailyRoutineSummary} from '../protocol/assistant-daily-types.js';
@@ -80,7 +80,21 @@ type YzjLoginNotice={id:string;roomId:string;status:'attempted'|'sent'|'unconfir
 type YzjLogin=Awaited<ReturnType<AssistantDailySources['checkYzjSources']>>['login'];
 interface Scan {
  context?:DailyItem[];cancelled?:DailySourceScan['cancelled']; priorCalendar?:DailyItem[];
- replyFormat?:1; at:number; waterline?:number; coverage:DailyCoverage; items:DailyItem[]; recentCursors?:RecentGroupCursors;
+ replyFormat?:1; directVersion?:number; at:number; waterline?:number; coverage:DailyCoverage; items:DailyItem[]; recentCursors?:RecentGroupCursors;
+}
+
+const canIncludeDirect=(source:DailySource)=>isDailyDirectChats(source)||source.kind==='yzj-message'&&!isDailyRecentChats(source);
+const staleDirect=(source:DailySource,scan:Scan|null|undefined)=>canIncludeDirect(source)&&scan?.directVersion!==directTriageVersion;
+function outdatedReplies(source:DailySource,scan:Scan|null|undefined){
+ return source.kind==='yzj-message'&&!scan?.replyFormat||staleDirect(source,scan);
+}
+
+function recheckCursors(scan:Scan,items:DailyItem[]){
+ if(!scan.recentCursors||!isDailyDirectChats(scan.coverage.source))return scan.recentCursors;
+ // The directory may still advertise the old lastMsgId. Reopen the selected chats only.
+ const selected=new Set(items.map(row=>row.id));
+ return Object.fromEntries(Object.entries(scan.recentCursors).filter(([,cursor])=>
+  !(cursor.itemIds??(cursor.itemId?[cursor.itemId]:[])).some(id=>selected.has(id))));
 }
 
 export class AssistantDaily {
@@ -284,10 +298,10 @@ export class AssistantDaily {
   if(!check){check=this.sources.current(source,signal).catch(()=>false);checks.set(key,check);}
   return check;
  }
- private retained(plan:Plan) {
+ private retained(plan:Plan,history=false) {
   return plan.config.sources.flatMap(source=>{
    const scan=this.store.state<Scan>(this.scanKey(source));
-   return scan&&sameSource(scan.coverage.source,source)?[scan]:[];
+   return scan&&sameSource(scan.coverage.source,source)&&(history||!staleDirect(source,scan))?[scan]:[];
   });
  }
  private async review(items:DailyItem[],plan:Plan,roomId:string,guard:()=>void,signal:AbortSignal){
@@ -326,7 +340,8 @@ export class AssistantDaily {
     const dates=isDailyCalendar(source)?new Set(related.flatMap(item=>item.deadline?[this.briefDate(plan.config,item.deadline)]:[])):[undefined];
     for(const date of dates){
      await assertCurrent([source]);
-     const recent=scan?.recentCursors?{items:scan.items,context:scan.context,cursors:scan.recentCursors}:undefined;
+     const cursors=scan&&recheckCursors(scan,related);
+     const recent=scan&&cursors?{items:scan.items,context:scan.context,cursors}:undefined;
      const latest=await this.sources.scan(source,scan?.coverage.from??now,this.now(),plan.config.timeZone,signal,recent,date,scan?.priorCalendar,scan?.cancelled);
      await assertCurrent([source]);
      const snapshot=(rows:DailyItem[])=>JSON.stringify(rows.map(({observedAt,verificationHint,replyTarget,...row})=>row)
@@ -335,7 +350,7 @@ export class AssistantDaily {
      const unchanged=date?snapshot(selected)===snapshot(latest.items.filter(row=>selected.some(item=>item.id===row.id))):
       scan&&snapshot([...scan.items,...scan.context??[]])===snapshot([...latest.items.slice(0,100),...latest.context??[]]);
      if(!unchanged){
-      if(scan)this.store.setState(this.scanKey(source),{...scan,at:0});
+      if(scan)this.store.setState(this.scanKey(source),{...scan,at:0,recentCursors:cursors});
       throw new KTeamError('daily_source_changed',409);
      }
     }
@@ -432,7 +447,7 @@ export class AssistantDaily {
   return this.view();
  }
  private storedItems(plan:Plan):DailyItem[]{
-  return [...this.retained(plan).flatMap(scan=>scan.items),...this.store.operationsWithPrefix(briefPrefix).slice(0,20).flatMap(brief=>brief.items as DailyItem[])];
+  return [...this.retained(plan,true).flatMap(scan=>scan.items),...this.store.operationsWithPrefix(briefPrefix).slice(0,20).flatMap(brief=>brief.items as DailyItem[])];
  }
  private async accessibleItem(id:string) {
   const plan=this.plan();
@@ -457,11 +472,11 @@ export class AssistantDaily {
   const offers=new Map<string,DailyQuickReply>();
   if(ids.size){
    // Join the normal in-flight upgrade scan, including when history opens before its first result.
-   if(plan.config.sources.some(source=>source.kind==='yzj-message'&&!this.store.state<Scan>(this.scanKey(source))?.replyFormat))await this.run(false);
+   if(plan.config.sources.some(source=>source.kind==='yzj-message'&&outdatedReplies(source,this.store.state<Scan>(this.scanKey(source)))))await this.run(false);
    const core=await sharedRuntime(),now=this.now();
    for(const source of plan.config.sources.filter(source=>source.kind==='yzj-message')){
     const scan=this.store.state<Scan>(this.scanKey(source));
-    if(!scan||scan.coverage.state==='unavailable'||scan.at<now-maxAge||scan.coverage.source.revision!==source.revision)continue;
+    if(!scan||outdatedReplies(source,scan)||scan.coverage.state==='unavailable'||scan.at<now-maxAge||scan.coverage.source.revision!==source.revision)continue;
     for(const item of scan.items){
      if(!item.messageAttention||item.messageAttention.at<now-maxAge||dailySourceKey(item.source)!==dailySourceKey(source)||item.source.revision!==source.revision)continue;
      const scoped=dailyAttentionId(item,identity.roomId);
@@ -684,7 +699,7 @@ export class AssistantDaily {
   const yzjDue=plan.config.sources.some(source=>{
    if(!source.kind.startsWith('yzj-'))return false;
    const scan=this.store.state<Scan>(this.scanKey(source));
-   return manual||source.kind==='yzj-message'&&!scan?.replyFormat||now-(scan?.at??0)>=(periodicSourceInterval(source)??checkInterval);
+   return manual||outdatedReplies(source,scan)||now-(scan?.at??0)>=(periodicSourceInterval(source)??checkInterval);
   });
   if(yzjDue&&this.sources.checkYzjSources){
    const {sources,login}=await this.sources.checkYzjSources(plan.config.sources,plan.changedAt,controller.signal);
@@ -723,7 +738,7 @@ export class AssistantDaily {
      next&&!next.prior&&now<next.deadline&&same.at<next.due);
    const interval=periodicSourceInterval(source);
    const retry=next?.prior&&same?.coverage.state==='unavailable';
-   const needsReplyScan=source.kind==='yzj-message'&&!same?.replyFormat;
+   const needsReplyScan=outdatedReplies(source,same);
    if(!windowDue&&!needsReplyScan&&!manual&&(!next||interval!==undefined||next.prior)&&same
     &&now-same.at<(retry?briefSourceRetryInterval:interval??checkInterval))continue;
    const from=Math.max(now-7*maxAge,same?.waterline!==undefined?same.waterline-maxAge:same?.coverage.from??now-maxAge);
@@ -736,7 +751,7 @@ export class AssistantDaily {
      cancelled=same?.cancelled?.filter(item=>item.start>now);
     }
     const result=await this.sources.scan(source,from,now,plan.config.timeZone,controller.signal,
-     same?.recentCursors?{items:same.items,context:same.context,cursors:same.recentCursors}:undefined,undefined,priorCalendar,cancelled);
+     !needsReplyScan&&same?.recentCursors?{items:same.items,context:same.context,cursors:same.recentCursors}:undefined,undefined,priorCalendar,cancelled);
     guard();
     if(!await this.current(source,new Map(),controller.signal))throw new KTeamError('daily_source_changed',409);
     state=result.partial?'partial':'ok';
@@ -764,7 +779,8 @@ export class AssistantDaily {
    guard();
    if(source.kind==='yzj-message'&&scanRoom&&this.assistantRoom()===scanRoom)
     for(const address of addresses??[])rememberObservedAddress(this.store,scanRoom,source.account,address.peerId,address.nickname);
-   this.store.setState(key,{...(source.kind==='yzj-message'?{replyFormat:1}:{}),at:now,waterline:state==='ok'?now:same?.waterline,coverage:{source,state,checkedAt:now,from},items,recentCursors,cancelled,priorCalendar,context});
+   this.store.setState(key,{...(source.kind==='yzj-message'?{replyFormat:1}:{}),...(canIncludeDirect(source)?{directVersion:directTriageVersion}:{}),
+    at:now,waterline:state==='ok'?now:same?.waterline,coverage:{source,state,checkedAt:now,from},items,recentCursors,cancelled,priorCalendar,context});
   }
   if(due.length) {
    await this.verifyScope?.();
