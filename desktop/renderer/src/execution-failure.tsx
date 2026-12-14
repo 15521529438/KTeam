@@ -1,7 +1,8 @@
 import {useState} from 'react';
 import {ChevronDown,CircleAlert,X} from 'lucide-react';
 import {currentModelFailure,modelFailureMessage} from '../../../src/protocol/model-failure-notice';
-import {executionDiagnostic,executionFailure} from '../../../src/protocol/execution-failure';
+import {isCodexMember} from './codex-task';
+import {executionDiagnostic,executionFailure,unsupportedCodexModel} from '../../../src/protocol/execution-failure';
 import {explain,type Bot} from './api';
 const phases={routing:'选择处理成员',preparing:'准备执行环境',model:'请求模型',tool:'执行工具',delivery:'提交回复与交付',unknown:'未记录'};
 export function ExecutionFailureDetails({job,bots}:{job:any;bots:Bot[]}){
@@ -53,16 +54,18 @@ export function useModelFailureNotice(roomId:string|undefined,jobs:any[]){
 export function ModelFailureNotice({notice,bots,onSettings,onDetails,onDismiss}:{
  notice:FailureNotice;
  bots:Bot[];
- onSettings:()=>void;
+ onSettings:(bot?:Bot)=>void;
  onDetails:()=>void;
  onDismiss:()=>void;
 }){
  const {failure}=notice;
- const canChangeMember=!!failure.botId&&(failure.httpStatus===429||failure.code==='model_tool_approval_unavailable');
+ const affected=bots.find(bot=>bot.id===failure.botId);
+ const codex=unsupportedCodexModel(failure.code,failure.causeCode);
+ const member=codex||failure.httpStatus===429||failure.code==='model_tool_approval_unavailable'?affected:undefined;
  const routingProblem=failure.phase==='routing'&&['execution_timeout','model_request_timeout'].includes(failure.code)
   ||['group_plan_invalid','group_dependency_cycle','routing_invalid','iteration_budget_exhausted','group_research_evidence_missing'].includes(failure.code);
- const name=bots.find(bot=>bot.id===failure.botId)?.name.replace(/ · KTeam .+$/,'')??'成员';
- const message=modelFailureMessage(failure.code,failure.phase);
+ const name=affected?.name.replace(/ · KTeam .+$/,'')??'成员';
+ const message=modelFailureMessage(failure.code,failure.phase,failure.causeCode);
  const source=failure.model?name+' · '+failure.model:name;
  return <section className="model-failure-notice" aria-label={message.title}>
   <details>
@@ -75,7 +78,7 @@ export function ModelFailureNotice({notice,bots,onSettings,onDetails,onDismiss}:
    <div className="model-failure-body">
     <p>{message.guidance}</p>
     <div className="model-failure-actions">
-     {!routingProblem&&<button type="button" onClick={onSettings}>{canChangeMember?'调整成员模型':'打开模型设置'}</button>}
+     {!routingProblem&&(!codex||member&&isCodexMember(member))&&<button type="button" onClick={()=>onSettings(member)}>{codex?'调整 Codex 模型':member?'调整成员模型':'打开模型设置'}</button>}
      <button type="button" onClick={onDetails}>查看失败详情</button>
     </div>
    </div>

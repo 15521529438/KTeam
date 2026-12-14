@@ -1,6 +1,10 @@
 export type ExecutionPhase='routing'|'preparing'|'model'|'tool'|'delivery'|'unknown';
 export interface ExecutionFailure{code:string;phase:ExecutionPhase;at:string;botId?:string;model?:string;toolName?:string;httpStatus?:number;exception?:string;message?:string;causeCode?:string;evidence:'captured'|'legacy-inferred'|'legacy-unavailable'}
+export function unsupportedCodexModel(code:string,causeCode?:string){
+ return code==='native_model_unsupported'||code==='native_result_unknown'&&causeCode==='native_model_unsupported';
+}
 const diagnosticCodes=new Set([
+ 'native_model_unsupported','native_result_unknown',
  'builtin_runtime_unavailable','native_probe_required','native_probe_response_invalid','native_probe_interrupted','native_installation_changed','native_installation_refresh_required',
  'model_binding_changed','model_tool_approval_unavailable','model_authentication_failed','model_endpoint_unavailable','model_connection_failed',
  'model_request_timeout','model_quota_exhausted','model_http_429','model_rate_limited','model_provider_quota_exhausted','model_provider_balance_insufficient','model_service_unavailable','model_execution_failed','model_response_protocol_invalid',
@@ -14,7 +18,9 @@ export function executionDiagnostic(job:any){
  const phase=diagnosticPhases.has(failure.phase)?failure.phase:'unknown';
  const code=diagnosticCodes.has(failure.code)?failure.code:'unclassified';
  const mode=job.routine?.mode==='read-only'||job.harness?.permissionMode==='read-only'?'read-only':job.harness?.permissionMode==='default'?'host-policy':'unknown';
- const next=code==='model_authentication_failed'||code==='credential_store_unavailable'?'检查模型连接和安全凭据':
+ const next=unsupportedCodexModel(code,failure.causeCode)?
+  (code==='native_result_unknown'?'先核对上次执行结果，再为该成员选择账号支持的 Codex 模型':'为该成员选择账号支持的 Codex 模型并测试连接'):
+  code==='model_authentication_failed'||code==='credential_store_unavailable'?'检查模型连接和安全凭据':
   ['model_http_429','model_rate_limited','model_provider_quota_exhausted','model_provider_balance_insufficient','model_quota_exhausted'].includes(code)?'检查供应商额度或限流状态，也可更换模型':
   code==='native_probe_required'||code==='native_probe_response_invalid'||code==='native_installation_changed'||code==='native_installation_refresh_required'?'在 Agent 设置中重新验证当前安装':
    code==='tool_approval_changed'?'返回原工作查看当前审批':

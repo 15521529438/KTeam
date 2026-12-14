@@ -106,8 +106,16 @@ const tokenCount=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger(
 export interface NativeOutput{text:string;sessionId?:string;model?:string;usage:{inputTokens:number;outputTokens:number};toolCalls?:unknown[];usageReported?:boolean}
 export function parseNativeOutput(id:LocalAgentId,result:ProcessResult):NativeOutput{
  if(id==='muse'&&result.code!==0&&/missing meta credentials/i.test(result.stderr))throw new KTeamError('native_login_required',503);
- if(id!=='codebuddy'&&result.code!==0)throw new KTeamError(nativeFailure(result),503);
+ if(id!=='codebuddy'&&id!=='codex'&&result.code!==0)throw new KTeamError(nativeFailure(result),503);
  const values:any[]=[];try{values.push(JSON.parse(result.stdout.trim()));}catch{for(const line of result.stdout.split('\n')){try{values.push(JSON.parse(line));}catch{/* Native diagnostics are not assistant messages. */}}}
+ if(id==='codex'&&(result.code!==0||values.some(v=>v?.type==='error'||v?.type==='turn.failed'||v?.is_error===true))){
+  // Thread IDs can contain 429, and assistant/tool output can quote arbitrary diagnostics.
+  const messages=values.map(v=>v?.type==='error'?v.message:v?.type==='turn.failed'?v.error?.message:undefined)
+   .filter((value):value is string=>typeof value==='string');
+  if(messages.some(message=>/^The '[a-z0-9_.:/-]+' model is not supported when using Codex with a ChatGPT account\.?$/i.test(message.trim())))
+   throw new KTeamError('native_model_unsupported',503);
+  throw new KTeamError(nativeFailure({...result,stdout:messages.join('\n')}),503);
+ }
  if(id==='muse'){
   const terminal=values.filter(event=>event?.stream?.kind==='session'&&event.payload?.kind==='run_terminal');
   const done=terminal[0];

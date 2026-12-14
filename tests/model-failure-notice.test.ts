@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import {Children,isValidElement} from 'react';
 import assert from 'node:assert/strict';
+import {executionDiagnostic} from '../src/protocol/execution-failure.js';
 import {currentModelFailure,modelFailureMessage} from '../src/protocol/model-failure-notice.js';
 const failed={id:'routing',roomId:'group',originId:'message',trigger:'group-discussion',state:'blocked',failure:{code:'model_authentication_failed',phase:'routing',httpStatus:401,botId:'cto',model:'model'}};
 test('group routing authentication failures remain visible without a recoverable work projection',()=>{
@@ -23,6 +24,31 @@ test('credential and quota explanations describe actionable causes without raw p
  assert.match(modelFailureMessage('model_quota_exhausted','model').reason,/额度|限流/);
  assert.match(modelFailureMessage('model_service_unavailable','model').guidance,/工作记录已保留/);
 });
+const rejectedCodex={id:'rejected',roomId:'direct',originId:'request',state:'blocked',trigger:'recovery',
+ failure:{botId:'developer',code:'native_model_unsupported',phase:'preparing',evidence:'captured'}};
+const uncertainCodex={...rejectedCodex,state:'unknown',failure:{...rejectedCodex.failure,
+ code:'native_result_unknown',causeCode:'native_model_unsupported',phase:'model'}};
+test('a Codex model rejection explains the probe or preserves an unknown outcome without guessing other causes',()=>{
+ for(const job of [rejectedCodex,uncertainCodex]){
+  const notice=currentModelFailure('direct',[job])!;
+  assert.equal(notice.failure.code,job.failure.code);
+  const message=modelFailureMessage(notice.failure.code,notice.failure.phase,notice.failure.causeCode);
+  assert.match(message.reason,/账号不支持所选模型/);
+  assert.doesNotMatch(message.reason,/额度|余额/);
+  const diagnostic=executionDiagnostic(job)!;
+  assert.equal(diagnostic.code,job.failure.code);
+  assert.match(diagnostic.next,/Codex 模型/);
+  if(job===uncertainCodex){
+   assert.match(message.reason,/结果待核对/);
+   assert.match(message.guidance,/核对.*不会自动重试/);
+  }
+  assert.equal(currentModelFailure('direct',[{...job,id:'retry',state:'delivered'},job]),undefined);
+ }
+ for(const failure of [{code:'native_execution_failed'},{code:'native_result_unknown',causeCode:'native_execution_failed'}]){
+  assert.equal(currentModelFailure('direct',[{...uncertainCodex,failure}]),undefined);
+ }
+});
+
 function findButton(element:any,label:string):any{
  if(!isValidElement<any>(element))return;
  if(element.type==='button'&&(element.props['aria-label']??element.props.children)===label)return element;
@@ -54,6 +80,19 @@ test('failure notice starts collapsed and offers independent dismissal, settings
    assert(html.indexOf('关闭本次失败提示')>html.indexOf('</details>'));
    for(const label of ['关闭本次失败提示',action,'查看失败详情'])findButton(element,label).props.onClick();
    assert.deepEqual(calls,['dismiss','settings','details']);
+  }
+  const developer={id:'developer',name:'开发',binding:{kind:'local-native',modelId:'local-agent:codex'}};
+  for(const job of [rejectedCodex,uncertainCodex]){
+   let target:unknown;
+   const props={notice:currentModelFailure('direct',[job]),onSettings:(bot:unknown)=>{target=bot;}};
+   const element=ModelFailureNotice({...props,bots:[{id:'other',name:'其他成员'},developer]});
+   assert.match(renderToStaticMarkup(element),/开发.*账号不支持所选模型/);
+   findButton(element,'调整 Codex 模型').props.onClick();
+   assert.equal(target,developer);
+   for(const bots of [[],[{...developer,binding:null}]]){
+    const stale=ModelFailureNotice({...props,bots});
+    assert.doesNotMatch(renderToStaticMarkup(stale),/调整 Codex 模型|打开模型设置/);
+   }
   }
   const storage=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
   const saved=new Map<string,string>();

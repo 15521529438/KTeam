@@ -209,6 +209,7 @@ const reasons:Record<string,string>={
  codex_member_required:'请选择已绑定本机 Codex 的成员',
  native_codex_write_sandbox_unavailable:'这台电脑尚不支持受限的 Codex 写入任务',
  native_codex_login_unavailable:'无法安全使用本机 Codex 登录，请检查 Codex 的登录状态',
+ native_model_unsupported:'当前 Codex 账号不支持所选模型，请选择其他模型',
  native_codex_config_unavailable:'无法读取本机 Codex 配置',
  native_codex_provider_unsupported:'本机 Codex 的模型配置无法用于受限任务',
 

@@ -458,7 +458,11 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
       if(url.pathname==='/v1/builtin-agent'&&req.method==='GET')return send(res,200,{ok:true,agent:await builtinAgent.status(url.searchParams.get('modelId')??undefined)});
       if(url.pathname==='/v1/builtin-agent/probe'&&req.method==='POST')return send(res,202,{ok:true,agent:await builtinAgent.start(await body(req))});
       if(url.pathname==='/v1/local-agents'&&req.method==='GET')return send(res,200,await localAgents.catalog());
-      if(url.pathname==='/v1/local-agents/probe'&&req.method==='POST')return send(res,202,{ok:true,probe:await localAgents.startProbe(await body(req))});
+      if(url.pathname==='/v1/local-agents/probe'&&req.method==='POST'){
+        const input=record(await body(req)),member=Object.hasOwn(input,'botId');
+        if(member&&client.id!=='kteam-main')throw new KTeamError('user_action_required',403);
+        return send(res,member?200:202,{ok:true,probe:await localAgents.startProbe(input)});
+      }
       const nativeProbe=/^\/v1\/local-agents\/([a-z0-9-]+)\/probe$/.exec(url.pathname)?.[1];if(isLocalAgent(nativeProbe)&&req.method==='GET')return send(res,200,{ok:true,probe:localAgents.probeView(nativeProbe)});
       if(url.pathname==='/v1/local-agents/bind'&&req.method==='POST'){const input=record(await body(req));if(typeof input.botId!=='string')throw new KTeamError('invalid_bot_id');return send(res,200,await changeSource(input.botId,()=>localAgents.bind(input,links)));}
       if(url.pathname==='/v1/local-agents/create'&&req.method==='POST')return send(res,201,await localAgents.create(await body(req),coordinator));

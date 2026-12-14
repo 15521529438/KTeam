@@ -2704,7 +2704,7 @@ function AppBody() {
             const recoveryJob = mobileRecoveryNotice(room.roomId, work);
             const notice = currentModelFailure(room.roomId, work?.jobs ?? []);
             const failure = notice?.failure;
-            const modelMessage = failure && modelFailureMessage(failure.code, failure.phase);
+            const modelMessage = failure && modelFailureMessage(failure.code, failure.phase, failure.causeCode);
             const job = notice?.job ?? recoveryJob;
             if (!job) return null;
             const member = botById.get(failure?.botId)?.name ?? "成员";
