@@ -9,10 +9,11 @@ import type { PeerExchange } from "../../src/protocol/peer-exchange";
 import type { StatusBoardSnapshot } from "../../src/protocol/status-board";
 import { MobileAvatar } from "./avatar";
 
-type BoardColors = { text: string; muted: string; green: string; panel: string; line: string };
+type BoardColors = { bg: string; user: string; text: string; muted: string; green: string; panel: string; line: string };
 type DirectoryRoom = { roomId: string; title: string; kind: string; revision?: number; memberAgentIds?: string[] };
 type BoardProps = {
   colors: BoardColors;
+  dark: boolean;
   call(method: "statusBoard.view" | "statusBoard.refresh"): Promise<StatusBoardSnapshot | { neverRan: true }>;
   call(method: "group.members", input: { roomId: string }): Promise<{ members: Parameters<typeof mobileGroupMemberIds>[0] }>;
   call(method: "peerExchanges.list", input: { roomId: string; originIds: string[] }): Promise<{ exchanges: PeerExchange[] }>;
@@ -25,13 +26,31 @@ type BoardProps = {
   onOpenRoom(id: string): void;
 };
 
-const kinds = {
-  inProgress: { label: "进行中", color: "#70e1ce" },
-  completed: { label: "已交付", color: "#91baff" },
-  blocked: { label: "受阻或待核", color: "#ff948a" },
-  needsYou: { label: "待处理", color: "#ffda92" },
-  inactive: { label: "其他状态", color: "#b4b7cd" },
-} satisfies Record<CommandKind, { label: string; color: string }>;
+function boardTheme(colors: BoardColors, dark: boolean) {
+  const kinds = {
+    inProgress: { label: "进行中", color: dark ? "#70e1ce" : "#087268" },
+    completed: { label: "已交付", color: dark ? "#91baff" : "#245fb2" },
+    blocked: { label: "受阻或待核", color: dark ? "#ff948a" : "#b13c36" },
+    needsYou: { label: "待处理", color: dark ? "#ffda92" : "#8d5708" },
+    inactive: { label: "其他状态", color: dark ? "#b4b7cd" : "#575e78" },
+  } satisfies Record<CommandKind, { label: string; color: string }>;
+  const map = dark ? "#081b20" : "#eff8f6";
+  return {
+    colors, kinds, map,
+    glow: dark ? "#64ede4" : "#6dcbb8",
+    dust: dark ? "#84e7df" : "#297e78",
+    disabled: dark ? "#607b77" : "#9dafab",
+    transferColor: { request: kinds.needsYou.color, result: kinds.inProgress.color },
+    styles: boardStyles(colors, map, dark),
+  };
+}
+
+const BoardTheme = React.createContext<ReturnType<typeof boardTheme> | null>(null);
+function useBoardTheme() {
+  const theme = React.useContext(BoardTheme);
+  if (!theme) throw Error("missing_board_theme");
+  return theme;
+}
 
 function workTime(entry: CommandEntry) {
   const stamp = entryTime(entry);
@@ -41,7 +60,6 @@ function workTime(entry: CommandEntry) {
 
 const pageSize = 6;
 const transferDuration = 1850;
-const transferColor = { request: "#f4d99b", result: "#77eed2" };
 const center = { x: 160, y: 120 };
 const anchor = ({ x, y }: typeof center) => ({ left: `${x / 320 * 100}%`, top: `${y / 260 * 100}%` } as const);
 
@@ -60,6 +78,7 @@ function usePhase(duration: number) {
 function NodeVisual({ active, related, motion, children }: {
   active: boolean; related: boolean; motion?: boolean; children: React.ReactNode;
 }) {
+  const { styles } = useBoardTheme();
   const target = active ? 1 : related ? 0.85 : 0;
   const focus = useRef(new Animated.Value(target)).current;
   useEffect(() => {
@@ -71,7 +90,7 @@ function NodeVisual({ active, related, motion, children }: {
     return () => shift.stop();
   }, [focus, target, motion]);
   return <Animated.View style={[styles.visual, {
-    opacity: focus.interpolate({ inputRange: [0, 1], outputRange: [0.76, 1] }),
+    opacity: focus.interpolate({ inputRange: [0, 1], outputRange: [0.94, 1] }),
     transform: [{ scale: focus.interpolate({ inputRange: [0, 1], outputRange: [0.9, 1] }) }],
   }]}>{children}</Animated.View>;
 }
@@ -114,6 +133,7 @@ function trajectory(start: Point, end: Point, nodes: Point[]) {
 const Signal = React.memo(function Signal({ arc, size, color }: {
   arc: ReturnType<typeof trajectory>; size: { width: number; height: number }; color: string;
 }) {
+  const { styles, colors } = useBoardTheme();
   const phase = usePhase(transferDuration);
   const samples = Array.from({ length: 17 }, (_, i) => arc.at(i / 16));
   return <View pointerEvents="none" style={StyleSheet.absoluteFill}>
@@ -134,7 +154,7 @@ const Signal = React.memo(function Signal({ arc, size, color }: {
         inputRange, outputRange: samples.map(p => scale * p[key]), extrapolate: "clamp",
       });
       return <Animated.View key={i} style={[styles.signal, {
-        backgroundColor: i ? color : "#ffffff", shadowColor: color,
+        backgroundColor: i ? color : colors.text, shadowColor: color,
         opacity: phase.interpolate({
           inputRange: [start, start + 0.1, start + 0.55, start + 0.65],
           outputRange: [0, 1 - i * 0.07, 1 - i * 0.07, 0], extrapolate: "clamp",
@@ -152,13 +172,14 @@ function WorkMap({ entries, room, selected, selectedKind, motion, onSelect, empt
   entries: Station[]; room?: string; selected?: number; selectedKind?: CommandKind; motion?: boolean; onSelect?(index: number): void;
   empty?: string; route?: CommandRoute; pass?: number; paused?: boolean;
 }) {
+  const { styles, colors, kinds, transferColor, glow, map, dust: stars } = useBoardTheme();
   const [size, setSize] = useState({ width: 0, height: 0 });
   const hub = entries.length === 1 && room ? { x: 90, y: center.y } : center;
   const points = entries.map(({ entries: work }, index) => {
     const [x, y] = positions[entries.length][index];
     const point = room || entries.length > 1 ? { x, y } : center;
     const primary = index === selected && selectedKind ? selectedKind : work[0]?.kind;
-    return { ...point, color: primary ? kinds[primary].color : "#b4d3d2" };
+    return { ...point, color: primary ? kinds[primary].color : colors.muted };
   });
   const start = route && points[entries.findIndex(node => node.botId === route.from)];
   const end = route && points[entries.findIndex(node => node.botId === route.to)];
@@ -168,16 +189,16 @@ function WorkMap({ entries, room, selected, selectedKind, motion, onSelect, empt
     <Svg width="100%" height="100%" viewBox="0 0 320 260" preserveAspectRatio="none" pointerEvents="none">
       <Defs>
         <RadialGradient id="glow">
-          <Stop offset="0" stopColor="#64ede4" stopOpacity={0.65} />
-          <Stop offset="0.4" stopColor="#268d88" stopOpacity={0.2} />
-          <Stop offset="1" stopColor="#07232a" stopOpacity={0} />
+          <Stop offset="0" stopColor={glow} stopOpacity={0.65} />
+          <Stop offset="0.4" stopColor={stars} stopOpacity={0.2} />
+          <Stop offset="1" stopColor={map} stopOpacity={0} />
         </RadialGradient>
       </Defs>
       {nebula.map(([cx, cy]) => <Circle key={cx} cx={cx} cy={cy} r={58} fill="url(#glow)" opacity={0.48} />)}
-      {dust.map((d, i) => <Path key={i} d={d} stroke="#84e7df" strokeWidth={0.7 + i * 0.6}
+      {dust.map((d, i) => <Path key={i} d={d} stroke={stars} strokeWidth={0.7 + i * 0.6}
         opacity={0.3 + i * 0.22} strokeLinecap="round" fill="none" />)}
       <Circle cx={hub.x} cy={hub.y} r="78" fill="url(#glow)" />
-      <Circle cx={hub.x} cy={hub.y} r="35" fill="none" stroke="#70c5bc" strokeOpacity={0.36} strokeDasharray="2 5" />
+      <Circle cx={hub.x} cy={hub.y} r="35" fill="none" stroke={colors.green} strokeOpacity={0.36} strokeDasharray="2 5" />
       {!!room && points.map(({ x, y, color }, index) =>
         <G key={entries[index].key} opacity={index === selected ? 1 : 0.56}>
           <Line x1={hub.x} y1={hub.y} x2={x} y2={y} stroke={color} strokeWidth={1} strokeDasharray="2 3" />
@@ -195,7 +216,7 @@ function WorkMap({ entries, room, selected, selectedKind, motion, onSelect, empt
     {motion && !paused && arc && beam && size.width > 0 &&
       <Signal key={route?.messageId + ":" + pass} arc={arc} size={size} color={beam} />}
     {!!room && <View style={[styles.node, anchor(hub)]}>
-      <View style={[styles.disc, { borderColor: "#72e7da" }]}><MessagesSquare size={20} color="#b8eee6" /></View>
+      <View style={[styles.disc, { borderColor: colors.green }]}><MessagesSquare size={20} color={colors.green} /></View>
       <Text style={styles.nodeLabel} maxFontSizeMultiplier={1.2} numberOfLines={1}>{room}</Text>
     </View>}
     {entries.map(({ botId, name, key, entries: work }, index) => {
@@ -206,20 +227,20 @@ function WorkMap({ entries, room, selected, selectedKind, motion, onSelect, empt
         accessibilityLabel={[name, `${work.length} 项工作`, ...parts.map(kind => kinds[kind].label)].join("，")}
         onPress={() => onSelect?.(index)} style={[styles.node, anchor(points[index])]}>
         <NodeVisual active={active} related={points[index] === start || points[index] === end} motion={motion}>
-          <View style={[styles.disc, { borderColor: color, backgroundColor: active ? "#204444" : "#10292c" }]}>
+          <View style={[styles.disc, { borderColor: color, backgroundColor: active ? colors.user : colors.panel }]}>
             {botId || work[0]?.item.memberName ? <MobileAvatar id={botId} name={name} size={34} /> :
               <Layers size={19} color={color} />}
             {parts.length > 1 && <View style={styles.markers}>
               {parts.map(kind => <View key={kind} style={[styles.marker, { backgroundColor: kinds[kind].color }]} />)}
             </View>}
           </View>
-          <Text style={[styles.nodeLabel, { color: active ? "#061619" : color, backgroundColor: active ? color : "#09171a" }]}
+          <Text style={[styles.nodeLabel, { color: active ? colors.panel : color, backgroundColor: active ? color : colors.panel }]}
             numberOfLines={1} maxFontSizeMultiplier={1.2}>{name}</Text>
         </NodeVisual>
       </Pressable>;
     })}
     {empty && <View style={styles.empty}>
-      <Radar size={36} color="#72e7da" />
+      <Radar size={36} color={colors.green} />
       <Text style={[styles.mapTitle, { marginRight: 0, textAlign: "center" }]}>{empty}</Text>
     </View>}
   </View>;
@@ -228,15 +249,16 @@ function WorkMap({ entries, room, selected, selectedKind, motion, onSelect, empt
 function PageButtons({ index, total, label, change }: {
   index: number; total: number; label: string; change(index: number): void;
 }) {
+  const { styles, colors, disabled } = useBoardTheme();
   return <View style={styles.row}>
     <TouchButton accessibilityRole="button" accessibilityLabel={`上一${label}`} disabled={!index}
       style={styles.arrow} onPress={() => change(index - 1)}>
-      <ChevronLeft color={index ? "#ebf7f4" : "#516968"} size={19} />
+      <ChevronLeft color={index ? colors.text : disabled} size={19} />
     </TouchButton>
     <Text style={styles.counter}>{index + 1} / {total}</Text>
     <TouchButton accessibilityRole="button" accessibilityLabel={`下一${label}`} disabled={index + 1 === total}
       style={styles.arrow} onPress={() => change(index + 1)}>
-      <ChevronRight color={index + 1 < total ? "#ebf7f4" : "#516968"} size={19} />
+      <ChevronRight color={index + 1 < total ? colors.text : disabled} size={19} />
     </TouchButton>
   </View>;
 }
@@ -275,6 +297,7 @@ function RoomScene({ room, call, bots, motion, onInbox, originIds, memberAgentId
 function Stations({ room, initialEntry, memberAgentIds, contacts, loading, bots, motion, onInbox }: Pick<RoomContext, "bots" | "motion" | "onInbox"> & {
   room: CommandRoom; initialEntry?: string; memberAgentIds?: string[]; contacts?: Contacts | null; loading: boolean;
 }) {
+  const { styles, kinds } = useBoardTheme();
   const [handoff, setHandoff] = useState(0);
   const [pass, setPass] = useState(0);
   const [playback, setPlayback] = useState<"single" | "sequence" | "paused">("single");
@@ -341,8 +364,8 @@ function Stations({ room, initialEntry, memberAgentIds, contacts, loading, bots,
       {item && "title" in item && !!item.title && <Text style={styles.subject}>{item.title}</Text>}
       {item && "kind" in item && (item.kind === "approval" || item.kind === "question") &&
         <TouchButton style={styles.inbox} accessibilityRole="button" onPress={onInbox}>
-          <Inbox color="#ffda92" size={16} />
-          <Text style={{ color: "#ffda92" }}>前往收件箱</Text>
+          <Inbox color={kinds.needsYou.color} size={16} />
+          <Text style={{ color: kinds.needsYou.color }}>前往收件箱</Text>
         </TouchButton>}
     </View>}
     {!stations.length && !loading && contacts !== null && <Text style={styles.notice}>本次快照中该会话暂无工作记录。</Text>}
@@ -361,6 +384,7 @@ function Handoffs({ routes, people, index, locate, canLocate, playing, toggle }:
   routes: CommandRoute[]; people: ReadonlyMap<string, { name: string }>; index: number; locate(index: number): void;
   canLocate: boolean; playing: boolean; toggle?: () => void;
 }) {
+  const { styles, colors, transferColor } = useBoardTheme();
   const route = routes[index];
   const actor = (id: string) => {
     const name = people.get(id)?.name.replace(/ · KTeam .+$/, "") || "成员";
@@ -376,8 +400,8 @@ function Handoffs({ routes, people, index, locate, canLocate, playing, toggle }:
       <Text style={styles.mapTitle}>交接记录</Text>
       {toggle && <TouchButton style={styles.play} accessibilityRole="button"
         accessibilityLabel={playing ? "暂停交接回放" : "回放交接记录"} onPress={toggle}>
-        <Icon size={15} color="#8cf1de" />
-        <Text style={{ color: "#8cf1de" }}>{playing ? "暂停" : "回放"}</Text>
+        <Icon size={15} color={colors.green} />
+        <Text style={{ color: colors.green }}>{playing ? "暂停" : "回放"}</Text>
       </TouchButton>}
       {routes.length > 1 && <PageButtons index={index} total={routes.length} label="条交接" change={locate} />}
     </View>
@@ -388,7 +412,7 @@ function Handoffs({ routes, people, index, locate, canLocate, playing, toggle }:
       <View style={{ alignItems: "center" }}>
         <Text style={{ color }}>{route.kind === "request" ? "派发" : "回传"}</Text>
         <MoveRight size={26} color={color} />
-        {canLocate && <Text style={{ color: "#72e7da", fontSize: 12 }}>定位到地图</Text>}
+        {canLocate && <Text style={{ color: colors.green, fontSize: 12 }}>定位到地图</Text>}
       </View>
       {actor(route.to)}
     </TouchButton>
@@ -396,6 +420,7 @@ function Handoffs({ routes, people, index, locate, canLocate, playing, toggle }:
 }
 
 function WorkList({ rooms, inspect }: { rooms: CommandRoom[]; inspect(room: CommandRoom, entry: CommandEntry): void }) {
+  const { styles, colors, kinds } = useBoardTheme();
   const rows = useMemo(() => orderedWork(rooms), [rooms]);
   const [page, setPage] = useState(0);
   if (!rows.length) return null;
@@ -421,15 +446,16 @@ function WorkList({ rooms, inspect }: { rooms: CommandRoom[]; inspect(room: Comm
             <Text style={styles.counter}>{workTime(entry)}</Text>
           </View>
         </View>
-        <ChevronRight color="#abccc8" size={16} />
+        <ChevronRight color={colors.muted} size={16} />
       </TouchButton>;
     })}
   </View>;
 }
 
-function CommandMap({ snapshot, motion, onInbox, onOpenRoom, call, bots, directory, offline, revealMap }: Omit<BoardProps, "button" | "colors"> & {
+function CommandMap({ snapshot, motion, onInbox, onOpenRoom, call, bots, directory, offline, revealMap }: Omit<BoardProps, "button" | "colors" | "dark"> & {
   snapshot: StatusBoardSnapshot; revealMap(): void;
 }) {
+  const { styles, colors, kinds } = useBoardTheme();
   const [filter, setFilter] = useState<CommandKind>();
   const [selection, setSelection] = useState<Selection>();
   const select = (room: CommandRoom, entry?: CommandEntry) => {
@@ -460,14 +486,14 @@ function CommandMap({ snapshot, motion, onInbox, onOpenRoom, call, bots, directo
     <View style={styles.filters}>
       {[undefined, ...commandKinds].map(kind => {
         const active = filter === kind;
-        const color = kind ? kinds[kind].color : "#d3e9e4";
+        const color = kind ? kinds[kind].color : colors.text;
         const count = kind ? snapshot.numbers[kind] :
           commandKinds.reduce((total, key) => total + (snapshot.numbers[key] ?? 0), 0);
         const label = kind ? kinds[kind].label : "全部";
         return <TouchButton key={kind ?? "all"} accessibilityRole="button" accessibilityState={{ selected: active }}
           accessibilityLabel={`${label}，${count == null ? "请刷新快照" : count + " 项"}`} disabled={count == null}
           onPress={() => { setFilter(active ? undefined : kind); setSelection(undefined); }}
-          style={[styles.filter, active && { backgroundColor: "#163135", borderColor: color }]}>
+          style={[styles.filter, active && { backgroundColor: colors.user, borderColor: color }]}>
           <Text style={[styles.number, { color }]}>{count ?? "—"}</Text>
           <Text style={{ fontSize: 13, color }}>{label}</Text>
         </TouchButton>;
@@ -477,7 +503,7 @@ function CommandMap({ snapshot, motion, onInbox, onOpenRoom, call, bots, directo
       {visible ? <TouchButton style={[styles.row, { flex: 1, minHeight: 44, gap: 6 }]}
         accessibilityRole="button" accessibilityLabel={`打开会话，${visible.title}`} onPress={() => onOpenRoom(visible.roomId)}>
         <Text numberOfLines={1} style={[styles.mapTitle, { marginRight: 0 }]}>{visible.title}</Text>
-        <ArrowUpRight size={16} color="#bcebe4" />
+        <ArrowUpRight size={16} color={colors.green} />
       </TouchButton> : <Text numberOfLines={1} style={styles.mapTitle}>{room.title}</Text>}
       {rooms.length > 1 && <PageButtons index={roomIndex} total={rooms.length} label="个会话"
         change={next => select(rooms[next])} />}
@@ -492,7 +518,9 @@ function CommandMap({ snapshot, motion, onInbox, onOpenRoom, call, bots, directo
   </View>;
 }
 
-export function MobileStatusBoard({ colors, call, button, offline, motion, onInbox, onOpenRoom, directory, bots }: BoardProps) {
+export function MobileStatusBoard({ colors, dark, call, button, offline, motion, onInbox, onOpenRoom, directory, bots }: BoardProps) {
+  const theme = useMemo(() => boardTheme(colors, dark), [colors, dark]);
+  const { styles } = theme;
   const [snapshot, setSnapshot] = useState<StatusBoardSnapshot>();
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -529,7 +557,7 @@ export function MobileStatusBoard({ colors, call, button, offline, motion, onInb
     }
   };
 
-  return <ScrollView ref={scroll} contentContainerStyle={styles.page}>
+  return <BoardTheme.Provider value={theme}><ScrollView ref={scroll} contentContainerStyle={styles.page}>
     <View style={styles.toolbar}>
       <View style={{ flex: 1 }}>
         {snapshot && <>
@@ -558,46 +586,46 @@ export function MobileStatusBoard({ colors, call, button, offline, motion, onInb
       <WorkMap entries={[]}
         empty={loading ? "正在读取上次结果…" : refreshing ? "正在生成快照…" : "点击「手动刷新」生成团队快照"} />
     </View>}
-  </ScrollView>;
+  </ScrollView></BoardTheme.Provider>;
 }
 
-const styles = StyleSheet.create({
+const boardStyles = (colors: BoardColors, map: string, dark: boolean) => StyleSheet.create({
   page: { padding: 14, paddingBottom: 36, gap: 12, maxWidth: 560, alignSelf: "center", width: "100%" },
   toolbar: { flexDirection: "row", alignItems: "center", gap: 8 },
-  board: { borderRadius: 22, overflow: "hidden", backgroundColor: "#081317" },
+  board: { borderRadius: 22, overflow: "hidden", backgroundColor: colors.panel, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line },
   filters: { padding: 10, gap: 4, flexDirection: "row", flexWrap: "wrap" },
   filter: { flexBasis: "30%", flexGrow: 1, paddingVertical: 6, gap: 1, alignItems: "center", borderRadius: 14, borderWidth: 1, borderColor: "transparent" },
-  markers: { position: "absolute", bottom: -3, flexDirection: "row", gap: 2, borderRadius: 8, padding: 3, backgroundColor: "#081317" },
+  markers: { position: "absolute", bottom: -3, flexDirection: "row", gap: 2, borderRadius: 8, padding: 3, backgroundColor: colors.panel },
   marker: { width: 6, height: 6, borderRadius: 3 },
-  workList: { paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: "#254146" },
-  workTitle: { color: "#ebf7f4", fontWeight: "500", fontSize: 15 },
+  workList: { paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.line },
+  workTitle: { color: colors.text, fontWeight: "500", fontSize: 15 },
   workRow: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 58, paddingVertical: 10,
-    marginHorizontal: 16, borderTopWidth: StyleSheet.hairlineWidth, borderColor: "#1b3236" },
+    marginHorizontal: 16, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.line },
   number: { fontSize: 21, fontWeight: "700", fontVariant: ["tabular-nums"] },
   bar: { flexDirection: "row", alignItems: "center", minHeight: 44, paddingLeft: 16, paddingRight: 6, gap: 6 },
-  mapTitle: { color: "#ebf7f4", fontWeight: "600", fontSize: 16, flexShrink: 1, marginRight: "auto" },
+  mapTitle: { color: colors.text, fontWeight: "600", fontSize: 16, flexShrink: 1, marginRight: "auto" },
   row: { flexDirection: "row", alignItems: "center" },
   arrow: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
-  counter: { fontSize: 13, color: "#abccc8", fontVariant: ["tabular-nums"] },
+  counter: { fontSize: 13, color: colors.muted, fontVariant: ["tabular-nums"] },
   signal: { position: "absolute", width: 8, height: 8, left: -4, top: -4, borderRadius: 4, shadowOpacity: 1, shadowRadius: 6 },
   pulse: { position: "absolute", width: 40, height: 40, borderRadius: 20, marginTop: -20, marginLeft: -20,
     borderWidth: 1.5, shadowOpacity: 0.85, shadowRadius: 5 },
   visual: { width: "100%", gap: 3, alignItems: "center" },
   play: { flexDirection: "row", alignItems: "center", gap: 5, minHeight: 44, paddingHorizontal: 4 },
-  map: { width: "100%", aspectRatio: 320 / 260, minHeight: 256 },
+  map: { backgroundColor: map, width: "100%", aspectRatio: 320 / 260, minHeight: 256 },
   empty: { ...StyleSheet.absoluteFill, alignItems: "center", justifyContent: "center", gap: 14, padding: 16 },
   node: { position: "absolute", width: 80, marginLeft: -40, marginTop: -20, gap: 3, alignItems: "center" },
   disc: { width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center",
-    backgroundColor: "#0f2426", borderWidth: 1.5 },
+    backgroundColor: colors.panel, borderWidth: 1.5 },
   nodeLabel: { paddingHorizontal: 5, paddingVertical: 2, fontSize: 12, borderRadius: 5, overflow: "hidden",
-    backgroundColor: "#0f2426", color: "#bcebe4", maxWidth: "100%" },
+    backgroundColor: colors.panel, color: colors.green, maxWidth: "100%" },
   handoffs: { paddingBottom: 16 },
   actor: { flex: 1, paddingHorizontal: 12, alignItems: "center", gap: 6 },
-  actorName: { color: "#daf2ed", textAlign: "center", fontSize: 13 },
-  notice: { color: "#abccc8", padding: 16 },
-  detail: { backgroundColor: "#112125", paddingBottom: 14 },
-  context: { color: "#b6d1cc", paddingHorizontal: 16, fontSize: 13 },
-  subject: { color: "#f1fbf9", paddingHorizontal: 16, marginTop: 10, fontSize: 15, lineHeight: 23 },
+  actorName: { color: colors.text, textAlign: "center", fontSize: 13 },
+  notice: { color: colors.muted, padding: 16 },
+  detail: { backgroundColor: colors.bg, paddingBottom: 14 },
+  context: { color: colors.muted, paddingHorizontal: 16, fontSize: 13 },
+  subject: { color: colors.text, paddingHorizontal: 16, marginTop: 10, fontSize: 15, lineHeight: 23 },
   inbox: { flexDirection: "row", alignSelf: "flex-start", alignItems: "center", minHeight: 44,
-    marginTop: 10, marginLeft: 16, paddingHorizontal: 14, borderRadius: 14, gap: 6, backgroundColor: "#362f20" },
+    marginTop: 10, marginLeft: 16, paddingHorizontal: 14, borderRadius: 14, gap: 6, backgroundColor: dark ? "#403427" : "#fff2d8" },
 });

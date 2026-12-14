@@ -1,4 +1,4 @@
-import {useEffect,useLayoutEffect,useRef,useState} from 'react';
+import {useEffect,useLayoutEffect,useRef,useState,useSyncExternalStore} from 'react';
 import {ArrowRight,ChevronLeft,ChevronRight,Layers,Pause,Play,RadioTower} from 'lucide-react';
 import {commandKinds,routeStations,type Station,type CommandKind,type CommandRoom,type CommandRoute} from '../../../src/protocol/command-map';
 import type {Bot,Room} from './api';
@@ -18,19 +18,28 @@ const starPositions=[
 const place=({x,y}:Point)=>({left:x*100+'%',top:y*100+'%'});
 const duration=1850;
 
+// The shell resolves both saved preferences and system changes. Canvas pixels
+// can't inherit CSS, so observe only that resolved value while the map is open.
+function watchTheme(notify:()=>void) {
+ const observer=new MutationObserver(notify);
+ observer.observe(document.documentElement,{attributes:true,attributeFilter:['data-app-theme']});
+ return ()=>observer.disconnect();
+}
+const lightTheme=()=>document.documentElement.dataset.appTheme!=='dark';
+
 function FlowSurface({scene,flightId,track}:{scene:Scene;flightId:string;track:React.RefObject<HTMLDivElement|null>}) {
  const ref=useRef<HTMLCanvasElement>(null);
  const model=useRef(scene);
- const paint=useRef<()=>void>(undefined);
+ const paint=useRef<(redraw:boolean)=>void>(undefined);
  const clock=useRef({id:flightId,elapsed:0});
  useLayoutEffect(()=>{
   const previous=model.current;
   model.current=scene;
   if(clock.current.id===flightId&&previous.playing===scene.playing&&previous.paused===scene.paused&&
-     previous.highlight===scene.highlight&&previous.sky===scene.sky&&previous.pins.length===scene.pins.length&&
+     previous.light===scene.light&&previous.highlight===scene.highlight&&previous.sky===scene.sky&&previous.pins.length===scene.pins.length&&
      previous.routes===scene.routes&&previous.pins.every((p,i)=>p.key===scene.pins[i].key))return;
   if(clock.current.id!==flightId)clock.current={id:flightId,elapsed:0};
-  paint.current?.();
+  paint.current?.(previous.light!==scene.light);
  });
  useEffect(()=>{
   const canvas=ref.current!;
@@ -71,11 +80,15 @@ function FlowSurface({scene,flightId,track}:{scene:Scene;flightId:string;track:R
    }
    if(!reduced.matches)frame=requestAnimationFrame(render);
   }
-  function update(){
+  function update(){refresh(false);}
+  function refresh(redraw:boolean){
    cancel();
    if(!visible||!w||!h||document.visibilityState!=='visible'||!document.hasFocus()){
-    // Draw once on first layout, even in a background window.
-    if(w&&h&&!time)drawFlow(ctx!,model.current,w,h,time,1,levels,1);
+    // A background window can still be visible. Repaint without advancing playback.
+    if(w&&h&&(redraw||!time)){
+     const progress=reduced.matches?1:Math.min(1,clock.current.elapsed/duration);
+     drawFlow(ctx!,model.current,w,h,time,progress,levels,1);
+    }
     return;
    }
    render(performance.now());
@@ -85,7 +98,7 @@ function FlowSurface({scene,flightId,track}:{scene:Scene;flightId:string;track:R
    const ratio=Math.min(window.devicePixelRatio,2,Math.sqrt(1_800_000/Math.max(1,w*h)));
    canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);
    ctx.setTransform(ratio,0,0,ratio,0,0);
-   update();
+   refresh(true);
   });
   const observer=new IntersectionObserver(([entry])=>{visible=entry.isIntersecting;update();});
   resize.observe(canvas);observer.observe(canvas);
@@ -93,7 +106,7 @@ function FlowSurface({scene,flightId,track}:{scene:Scene;flightId:string;track:R
   window.addEventListener('focus',update);
   window.addEventListener('blur',update);
   document.addEventListener('visibilitychange',update);
-  paint.current=update;
+  paint.current=refresh;
   return ()=>{
    paint.current=undefined;
    cancel();observer.disconnect();resize.disconnect();
@@ -144,6 +157,7 @@ interface Props {
 }
 export function CommandChart({sector,stations,bots,routes,route,focus,selectedEntry,onFocus,onOpen,sky,preview,
  playing,paused,live,newRoutes,replayId,onFinish,onPlay,onSeek}:Props) {
+ const light=useSyncExternalStore(watchTheme,lightTheme,()=>true);
  const track=useRef<HTMLDivElement>(null);
  const [page,setPage]=useState(0);
  const [hover,setHover]=useState<string>();
@@ -172,11 +186,11 @@ export function CommandChart({sector,stations,bots,routes,route,focus,selectedEn
  const caption=route?(route.kind==='request'?'派发':'回传'):undefined;
  return <div className="cr-field" data-sky={sky} data-transfer={route?.kind} role="group" aria-label="协作地图">
   <div className="cr-stage">
-   {sky&&<CommandTerrain focusX={pin?.x}/>}
+   {sky&&<CommandTerrain light={light} focusX={pin?.x}/>}
    <div className="cr-plot" data-zoom={!!focus&&!route}
      style={{transformOrigin:place(pins.find(p=>p.key===focus)??hub).left+' 50%'}}>
     <FlowSurface track={track} flightId={JSON.stringify([replayId,route?.messageId,live])}
-      scene={{pins,hub,sky,highlight,routes,route,parallel,paused,playing,onFinish}}/>
+      scene={{pins,hub,sky,light,highlight,routes,route,parallel,paused,playing,onFinish}}/>
     <button className="cr-hub" type="button" style={place(hub)} disabled={!onOpen} onClick={onOpen}
       title={onOpen?'打开会话 · '+sector.title:sector.title}>
      {sky&&<span className="cr-beacon"><RadioTower size={23}/></span>}

@@ -4,14 +4,14 @@ import type {CommandRoute} from '../../../src/protocol/command-map';
 export type Point={x:number;y:number};
 export type Pin=Point&{key:string;botId?:string};
 export type Scene={
- pins:Pin[]; hub:Point; sky:boolean; highlight?:string; routes:CommandRoute[];
+ pins:Pin[]; hub:Point; sky:boolean; light:boolean; highlight?:string; routes:CommandRoute[];
  route?:CommandRoute; parallel:CommandRoute[]; paused:boolean; playing:boolean; onFinish:()=>void;
 };
-const gold='#ffd38c',mint='#76eedc',silver='#b3d2de';
+const night={request:'#ffd38c',result:'#76eedc',silver:'#b3d2de'};
+const day={request:'#af6108',result:'#007d72',silver:'#3a717c'};
 const tau=Math.PI*2;
 const clamp=(t:number)=>Math.max(0,Math.min(1,t));
 const smooth=(t:number)=>t*t*(3-2*t);
-const hue=(route:CommandRoute)=>route.kind==='request'?gold:mint;
 type Brush=CanvasRenderingContext2D;
 type Curve=(t:number)=>Point;
 
@@ -52,7 +52,7 @@ function strand(pin:Point,hub:Point,phase:number,amplitude:number):Curve {
    y:pin.y+(hub.y-pin.y)*smooth(Math.min(1,t*1.24))+amplitude*envelope*Math.sin(phase-8.5*t)};
  };
 }
-function ribbon(c:Brush,pin:Point,hub:Point,time:number,index:number,power:number,tone:string) {
+function ribbon(c:Brush,pin:Point,hub:Point,time:number,index:number,power:number,tone:string,silver:string) {
  const phase=time*2.5+index*1.7;
  const width=Math.min(33,Math.abs(pin.x-hub.x)*.125);
  const color=power>.05?tone:silver;
@@ -117,21 +117,23 @@ function flight(c:Brush,path:Curve,progress:number,color:string) {
 
 // Work in CSS pixels. Pixel ratio only affects the backing store.
 export function drawFlow(c:Brush,scene:Scene,width:number,height:number,time:number,progress:number,levels:Map<string,number>,delta:number) {
- const {sky,route,routes,pins,highlight}=scene;
+ const {sky,route,routes,pins,highlight,light}=scene;
+ const palette=light?day:night;
  const project=(p:Point)=>({x:p.x*width,y:p.y*height});
  const hub=project(scene.hub);
  const positions=new Map(pins.map(p=>[p.botId,project(p)]));
- const tone=route?hue(route):gold;
+ const tone=palette[route?.kind??'request'];
  const intensity=route?Math.exp(-(((progress-.44)*8)**2)):0;
  const radius=Math.min(height*.345,width*.144,153);
  c.clearRect(0,0,width,height);
  c.save();
- c.globalCompositeOperation='lighter';
+ // Additive light washes out the intersections on a pale background.
+ c.globalCompositeOperation=light?'source-over':'lighter';
  c.lineCap='round';
  // Ambient points breathe in place, independently of verified task transfers.
  for(let i=0;i<180;i++){
   const x=((i*241.7)%173)/173*width,y=((i*31.31)%113)/113*height;
-  dot(c,{x,y},.52+(i%4)*.11,silver,.1+.12*Math.sin(i+time*.87));
+  dot(c,{x,y},.52+(i%4)*.11,palette.silver,.1+.12*Math.sin(i+time*.87));
  }
  if(!sky) {
   glow(c,hub,radius*1.85,tone,.048+intensity*.12);
@@ -143,17 +145,17 @@ export function drawFlow(c:Brush,scene:Scene,width:number,height:number,time:num
    const next=value+(target-value)*Math.min(1,delta*9);
    levels.set(pin.key,next);
    const entry=route||highlight?0:Math.max(0,1-Math.abs(time-.68-i*.105)*1.85);
-   ribbon(c,project(pin),hub,time,i,Math.max(next,entry||-1),tone);
+   ribbon(c,project(pin),hub,time,i,Math.max(next,entry||-1),tone,palette.silver);
   }
   c.save();c.globalAlpha=1;c.globalCompositeOperation='source-over';
-  drawCommandCore(c,hub.x,hub.y,radius,time,.09+(highlight ? .34 : 0)+intensity*.57,tone);
+  drawCommandCore(c,hub.x,hub.y,radius,time,.09+(highlight ? .34 : 0)+intensity*.57,tone,light);
   c.restore();
  } else {
   for(const pin of pins){
    const p=project(pin);
    const active=highlight===pin.key||!!route&&(pin.botId===route.from||pin.botId===route.to);
    if(active)glow(c,p,65,tone,.33);
-   line(c,t=>({x:p.x+(hub.x-p.x)*t,y:p.y+(hub.y-p.y)*t}),active?tone:silver,active ? .58 : .22,.8);
+   line(c,t=>({x:p.x+(hub.x-p.x)*t,y:p.y+(hub.y-p.y)*t}),active?tone:palette.silver,active ? .58 : .22,.8);
   }
   const seen=new Set<string>();
   for(const link of routes) {
@@ -161,7 +163,7 @@ export function drawFlow(c:Brush,scene:Scene,width:number,height:number,time:num
    const key=JSON.stringify([link.from,link.to,link.kind]);
    if(!a||!b||seen.has(key))continue;
    seen.add(key);
-   line(c,arc(a,b,hub),hue(link),route?.messageId===link.messageId ? .7 : route ? .11 : .48,1.1);
+   line(c,arc(a,b,hub),palette[link.kind],route?.messageId===link.messageId ? .7 : route ? .11 : .48,1.1);
   }
  }
  if(!route){c.restore();return;}
@@ -171,7 +173,7 @@ export function drawFlow(c:Brush,scene:Scene,width:number,height:number,time:num
    const enter=strand(a,hub,0,0),exit=strand(b,hub,0,0);
    const path:Curve=sky?arc(a,b,hub):t=>t<.5?enter(t*2):exit(2-t*2);
    const lag=.22*i/Math.max(1,scene.parallel.length);
-   flight(c,path,clamp((progress-lag)/(1-lag)),hue(transfer));
+   flight(c,path,clamp((progress-lag)/(1-lag)),palette[transfer.kind]);
   }
  }
  c.restore();
