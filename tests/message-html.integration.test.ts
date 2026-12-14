@@ -1,3 +1,4 @@
+import {htmlPreviews} from '../desktop/html-preview.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
@@ -53,7 +54,32 @@ test('delivered HTML survives restart, rechecks Room access after choosing a pat
   const source={roomId,messageId,htmlIndex:0},metadata=artifactDownloadRoute+'?metadata=1';
   host=await startHost({root,upstream:f.upstream.options});
   assert.deepEqual(await hostRequest(root,'kteam-main',metadata,source),{ok:true,name:'flow.html'});
-  for(const route of [metadata,artifactDownloadRoute]){
+  let now=0;
+  const frames=htmlPreviews(root,()=>now);
+  await assert.rejects(frames.prepare({...source,url:'file:///tmp/fake'}),/unknown_field/);
+  await assert.rejects(frames.prepare({...source,roomId:otherRoom}));
+  const prepared=await frames.prepare(source);
+  assert.match(prepared.url,/^kteam-preview:\/\/page\/[0-9a-f]{64}$/);
+  assert.equal(prepared.name,'flow.html');
+  assert.equal(prepared.bytes,Buffer.byteLength(html));
+  assert.equal(frames.permits(prepared.url),true);
+  assert.equal((await frames.respond(new Request(prepared.url,{method:'POST'}))).status,404);
+  const [first,duplicate]=await Promise.all([frames.respond(new Request(prepared.url)),frames.respond(new Request(prepared.url))]);
+  assert.equal(duplicate.status,404);
+  assert.equal(frames.permits(prepared.url),false);
+  assert.equal(await first.text(),html);
+  assert.equal(first.headers.get('cache-control'),'no-store');
+  const csp=first.headers.get('content-security-policy')!;
+  for(const rule of ['sandbox allow-scripts',"script-src 'unsafe-inline'","connect-src 'none'","form-action 'none'","frame-src 'none'","worker-src 'none'"])assert.ok(csp.includes(rule));
+  assert.doesNotMatch(csp,/allow-same-origin|allow-forms|allow-popups|allow-top-navigation|unsafe-eval/);
+  const stale=await frames.prepare(source);
+  now+=30001;
+  assert.equal(frames.permits(stale.url),false);
+  assert.equal((await frames.respond(new Request(stale.url))).status,404);
+  const closed=await frames.prepare(source);
+  frames.clear();
+  assert.equal((await frames.respond(new Request(closed.url))).status,404);
+  for(const route of [metadata,metadata+'&preview=html',artifactDownloadRoute]){
    await assert.rejects(hostRequest(root,'kteam-companion',route,source),/artifact_download_forbidden/);
    for(const forged of [{roomId:otherRoom},{messageId:originId},{htmlIndex:1}]){
     await assert.rejects(hostRequest(root,'kteam-main',route,{...source,...forged}),/message_html_unavailable/);
@@ -68,12 +94,15 @@ test('delivered HTML survives restart, rechecks Room access after choosing a pat
   await saveArtifact(root,source,async name=>{assert.equal(name,'flow.html');return target;});
   assert.deepEqual(readFileSync(target),Buffer.from(html));
   assert.deepEqual((await f.upstream.messages(roomId,0,30)).messages,before.messages);
-  const blocked=join(f.root,'revoked.html');
+  const blocked=join(f.root,'revoked.html'),revoked=await frames.prepare(source);
   await assert.rejects(saveArtifact(root,source,async()=>{
    const current=(await f.upstream.membership(roomId)).room;
    assert.equal(f.broker.room.archiveRoom({roomId,expectedRoomRevision:current.revision},owner).ok,true);
    return blocked;
   }),/team_scope_changed|room_not_found/);
   assert.equal(existsSync(blocked),false);
+  const unavailable=await frames.respond(new Request(revoked.url));
+  assert.equal(unavailable.status,404);
+  assert.doesNotMatch(await unavailable.text(),/render|script|flow.html/);
  }finally{await host?.close();await f.close();}
 });

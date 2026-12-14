@@ -376,7 +376,13 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
           name=file.file.name;
           data=file.body;
         }
-        if(url.searchParams.get('metadata')==='1')return send(res,200,{ok:true,name});
+        if(url.searchParams.get('metadata')==='1'){
+          if(url.searchParams.get('preview')==='html'){
+            if(!name.toLowerCase().endsWith('.html'))throw new KTeamError('message_html_unavailable',404);
+            return send(res,200,{ok:true,name,bytes:data.length,sha256:createHash('sha256').update(data).digest('hex')});
+          }
+          return send(res,200,{ok:true,name});
+        }
         res.writeHead(200,{'content-type':'application/octet-stream','content-length':data.length,'cache-control':'no-store','x-content-type-options':'nosniff'});
         res.end(data);
         return;

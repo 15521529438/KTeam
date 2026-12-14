@@ -83,6 +83,7 @@ export interface KTeamAPI {
  artifactReview(input:{roomId:string;toolCallId:string}):Promise<ArtifactReviewView>;
  submitArtifactReview(input:{roomId:string;toolCallId:string;expectedSha256:string;action:ArtifactReviewDecision['action'];notes:ArtifactReviewNote[]}):Promise<{ok:true;decision:ArtifactReviewDecision}>;
  previewGeneratedFile(input:{roomId:string;toolCallId:string}):Promise<{ok:true;name:string;bytes:number;kind:string;content:string;mediaType?:string;reason?:string}>;
+ prepareHtmlPreview(input:ArtifactDownloadIdentity):Promise<{ok:true;url:string;name:string;bytes:number}>;
  openMessageHtml(input:{roomId:string;messageId:string;htmlIndex:number}):Promise<{ok:true}>;
  downloadArtifact(input:ArtifactDownloadIdentity):Promise<{ok:true;cancelled:boolean}>;
  openArtifactFolder(input:ArtifactDownloadIdentity):Promise<{ok:true}>;

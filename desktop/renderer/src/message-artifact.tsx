@@ -7,9 +7,9 @@ import './message-artifact.css';
 
 type Action='open'|'download'|'preview';
 const failures:Record<Action,string>={
- open:'未能确认网页已打开，请先用静态预览查看。',
+ open:'未能确认网页已打开，请用预览查看。',
  download:'未能确认下载结果，请检查保存位置。',
- preview:'无法打开静态预览，请稍后重试。'
+ preview:'无法打开预览，请稍后重试。'
 };
 
 function Source({page}:{page:MessageHtmlArtifact}){
@@ -56,7 +56,7 @@ export function MessageArtifact({roomId,messageId,page,hasFile}:Props){
    <button type="button" className="secondary" disabled={!!pending} onClick={()=>void run('download')}>
     <Download size={14} aria-hidden="true"/>{pending==='download'?'正在下载…':'下载'}
    </button>
-   <button type="button" className="text-button" disabled={!!pending} onClick={()=>void run('preview')}>静态预览</button>
+   <button type="button" className="text-button" disabled={!!pending} onClick={()=>void run('preview')}>预览</button>
   </div>
   {error&&<span className="flow-error" role="alert">{error}</span>}
   {saved&&<span role="status">已保存</span>}

@@ -24,7 +24,7 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 
 ### Open HTML straight from a reply
 
-When a member returns a complete HTML document, click **Open page** on its card to interact with it in a separate offline window. Use **Static preview** to inspect the layout without running scripts, or **Download** to save the original HTML. Existing replies are supported too.
+Click **Preview** to run a self-contained HTML page inside KTeam. This works for member replies, generated files and attachments. **Open page** opens a reply in a separate offline window. You can switch to a static view or download the original file. Browsing a conversation never runs its scripts.
 
 In a Mac direct chat, a local Codex member can read and write its own managed KTeam Space folder. New or updated HTML files with verified write results appear in the conversation. Other members’ folders and custom directories stay outside this grant. Opening a link in chat does not give the member network access.
 

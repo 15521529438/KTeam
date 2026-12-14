@@ -1,3 +1,4 @@
+import type {ArtifactDownloadIdentity} from '../../../src/protocol/artifact-download';
 import {messageHtmlArtifacts} from '../../../src/protocol/message-html';
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {X,ExternalLink,Monitor,Maximize2,Minimize2,Download,FolderOpen} from 'lucide-react';
@@ -38,31 +39,73 @@ async function readPreview(identity:Identity):Promise<Preview>{
  const kind=value.image?'image':value.preview===null?'unsupported':identity.extension==='md'?'markdown':identity.extension==='html'?'html':'text';
  return {ok:true,kind,name:value.file.name,bytes:value.file.bytes,mediaType:value.image?.mediaType,content:value.image?.base64??value.preview??'',truncated:value.truncated};
 }
+function artifactSource(identity:Identity):ArtifactDownloadIdentity{
+ const {roomId}=identity;
+ if('toolCallId' in identity)return {roomId,toolCallId:identity.toolCallId};
+ const {messageId}=identity;
+ return 'htmlIndex' in identity?{roomId,messageId,htmlIndex:identity.htmlIndex}:{roomId,messageId,fileId:identity.fileId};
+}
+
 export function ArtifactViewer({roomId}:{roomId?:string}){
- const [selection,setIdentity]=useState<Identity>(),[preview,setPreview]=useState<{source:Identity;data:Preview}>(),[error,setError]=useState(''),[busy,setBusy]=useState(false),[expanded,setExpanded]=useState(false),[review,setReview]=useState(false),[attempt,setAttempt]=useState(0);
- const [save,setSave]=useState<{source:Identity;pending?:boolean;error?:string}>();
- const identity=selection?.roomId===roomId?selection:undefined;
- const closeButton=useRef<HTMLButtonElement>(null),trigger=useRef<HTMLElement|null>(null);
- useEffect(()=>{const open=(event:Event)=>{
-  const value=(event as CustomEvent<Identity>).detail;
-  if(typeof value?.roomId!=='string'||(!('toolCallId' in value)&&!('fileId' in value)&&!('htmlIndex' in value)))return;
-  trigger.current=document.activeElement as HTMLElement|null;
-  setIdentity(value);setError('');setReview('toolCallId' in value&&value.review===true);
- };window.addEventListener(eventName,open);return()=>window.removeEventListener(eventName,open);},[]);
- useEffect(()=>{setIdentity(value=>value?.roomId===roomId?value:undefined);setExpanded(false);},[roomId]);
- useEffect(()=>{if(!identity)return;let live=true;void readPreview(identity).then(data=>{if(live)setPreview({source:identity,data});}).catch(e=>{if(live)setError(explain(e));});return()=>{live=false;};},[identity,attempt]);
- useEffect(()=>{if(identity)closeButton.current?.focus();},[identity]);
- const data=preview?.source===identity?preview?.data:undefined;
- const html=useMemo(()=>data?.kind==='html'?htmlPreview(data.content):'', [data]);
- if(!identity)return null;
+ const [selection,setSelection]=useState<{identity:Identity;id:number;trigger:HTMLElement|null}>();
+ const sequence=useRef(0);
+ useEffect(()=>{
+  const open=(event:Event)=>{
+   const identity=(event as CustomEvent<Identity>).detail;
+   if(typeof identity?.roomId!=='string'||!identity.roomId||!('toolCallId' in identity||'fileId' in identity||'htmlIndex' in identity))return;
+   setSelection({identity,id:++sequence.current,trigger:document.activeElement as HTMLElement|null});
+  };
+  window.addEventListener(eventName,open);
+  return()=>window.removeEventListener(eventName,open);
+ },[]);
+ // Quick jump selects the room and dispatches its artifact in the same event.
+ // Only mount the panel after that room becomes current.
+ useEffect(()=>{setSelection(previous=>previous?.identity.roomId===roomId?previous:undefined);},[roomId]);
+ if(!selection||selection.identity.roomId!==roomId)return null;
  const close=()=>{
-  const previous=trigger.current;
-  setIdentity(undefined);setExpanded(false);
-  requestAnimationFrame(()=>{if(previous?.isConnected&&previous.getClientRects().length)previous.focus({preventScroll:true});});
+  const previous=selection.trigger;
+  setSelection(undefined);
+  window.requestAnimationFrame(()=>{if(previous?.isConnected&&previous.getClientRects().length)previous.focus({preventScroll:true});});
  };
+ // A new selection owns its loading, error and iframe state, even for a second click on the same file.
+ return <ArtifactPanel key={selection.id} identity={selection.identity} close={close}/>;
+}
+
+function ArtifactPanel({identity,close}:{identity:Identity;close:()=>void}){
  const generated='toolCallId' in identity?identity:undefined;
- const source='toolCallId' in identity?{roomId:identity.roomId,toolCallId:identity.toolCallId}:
-  'htmlIndex' in identity?identity:{roomId:identity.roomId,messageId:identity.messageId,fileId:identity.fileId};
+ const source=useMemo(()=>artifactSource(identity),[identity]);
+ const [preview,setPreview]=useState<{data:Preview;url?:string}>(),[error,setError]=useState('');
+ const [busy,setBusy]=useState(false),[expanded,setExpanded]=useState(false),[review,setReview]=useState(generated?.review===true);
+ const [request,setRequest]=useState({interactive:true});
+ const [save,setSave]=useState<{source:Identity;pending?:boolean;error?:string}>();
+ const closeButton=useRef<HTMLButtonElement>(null);
+ const reload=(interactive:boolean)=>{
+  setPreview(undefined);setError('');setRequest({interactive});
+ };
+ useEffect(()=>{
+  let live=true;
+  async function load(){
+   const data=await readPreview(identity);
+   if(!live)return;
+   const html=data.kind==='html'||/\.html$/i.test(data.name);
+   if(!html||!request.interactive||review){setPreview({data});return;}
+   try{
+    const value=await api.prepareHtmlPreview(source);
+    if(!live)return;
+    if(value?.ok!==true||typeof value.url!=='string'||!/^kteam-preview:\/\/page\/[0-9a-f]{64}$/.test(value.url)||
+       typeof value.name!=='string'||!value.name||!Number.isSafeInteger(value.bytes)||value.bytes<0)throw Error('invalid_preview');
+    setPreview({data:{ok:true,kind:'html',content:'',name:value.name,bytes:value.bytes},url:value.url});
+   }catch{
+    if(live){setPreview({data});setError('交互预览不可用，请重试或切换到静态版。');}
+   }
+  }
+  void load().catch(e=>{if(live)setError(explain(e));});
+  return()=>{live=false;};
+ },[identity,source,request,review]);
+ useEffect(()=>{closeButton.current?.focus();},[]);
+ const data=preview?.data;
+ const html=data&&(data.kind==='html'||/\.html$/i.test(data.name))&&!review;
+ const staticDocument=useMemo(()=>!request.interactive&&data?.kind==='html'?htmlPreview(data.content):'', [data,request]);
  const download=async()=>{
   setSave({source:identity,pending:true});
   try{
@@ -95,18 +138,26 @@ export function ArtifactViewer({roomId}:{roomId?:string}){
     <button ref={closeButton} className="icon-button" aria-label="关闭产物预览" onClick={close}><X size={19}/></button>
    </div>
   </header>
-  {error&&(!review||data)&&<p role="alert" className="flow-error">{error}{!data&&<button className="text-button" onClick={()=>{setError('');setAttempt(value=>value+1);}}>重新读取</button>}</p>}
+  {error&&(!review||data)&&<p role="alert" className="flow-error">{error}
+   {(!data||html&&request.interactive&&!preview?.url)&&<button className="text-button" onClick={()=>reload(request.interactive)}>重新读取</button>}
+  </p>}
   {save?.source===identity&&save.error&&<p role="alert" className="flow-error">{save.error}</p>}
   <div className="artifact-viewer-content">
    {review&&generated?<ArtifactReviewPanel key={generated.roomId+':'+generated.toolCallId} roomId={generated.roomId} toolCallId={generated.toolCallId}/>:<>
     {!data&&!error&&<p className="artifact-document" role="status">正在读取产物…</p>}
-    {data?.kind==='html'&&<iframe title={data.name} sandbox="" referrerPolicy="no-referrer" srcDoc={html}/>}
+    {preview?.url&&<iframe key={preview.url} title={preview.data.name} sandbox="allow-scripts" referrerPolicy="no-referrer"
+     src={preview.url} onError={()=>{setPreview({data:preview.data});setError('交互预览加载失败，请重试或切换到静态版。');}}/>}
+    {staticDocument&&<iframe key="static" title={data?.name} sandbox="" referrerPolicy="no-referrer" srcDoc={staticDocument}/>}
     {data?.kind==='markdown'&&<div className="artifact-document"><Markdown text={data.content}/></div>}
     {data?.kind==='text'&&<pre className="artifact-document">{data.content}</pre>}
     {data?.kind==='image'&&<img className="artifact-image" alt={data.name} src={'data:'+data.mediaType+';base64,'+data.content}/>}
-    {data?.kind==='unsupported'&&<p className="artifact-document">{data.reason==='preview_too_large'?'文件较大，请使用系统默认程序查看。':'此格式可使用系统默认程序打开。'}</p>}
+    {data?.kind==='unsupported'&&(!html||!request.interactive)&&<p className="artifact-document">{data.reason==='preview_too_large'?'文件较大，请使用系统默认程序查看。':'此格式可使用系统默认程序打开。'}</p>}
    </>}
   </div>
-  {data&&<footer>{(data.bytes/1024).toFixed(1)} KiB{data.truncated?' · 预览已截断':''}{data.kind==='html'?' · 静态预览':''}{save?.source===identity&&!save.pending&&!save.error&&<span role="status"> · 已下载</span>}</footer>}
+  {data&&<footer>{(data.bytes/1024).toFixed(1)} KiB{data.truncated?' · 预览已截断':''}
+   {html&&<>
+    {preview?.url?' · 交互预览 · 离线':staticDocument?' · 静态预览':''}
+    <button type="button" className="text-button" onClick={()=>reload(!request.interactive)}>{request.interactive?'切换静态版':'切换交互版'}</button>
+   </>}{save?.source===identity&&!save.pending&&!save.error&&<span role="status"> · 已下载</span>}</footer>}
  </aside>;
 }

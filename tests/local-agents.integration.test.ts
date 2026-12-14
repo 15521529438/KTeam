@@ -1,3 +1,4 @@
+import {htmlPreviews} from '../desktop/html-preview.js';
 import {privateTempDir as mkdtempSync} from './helpers/private-temp.js';
 import {execFileSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
@@ -66,10 +67,14 @@ test('a local direct Codex reply delivers only the HTML actually created in this
   assert.ok(!JSON.stringify([reply,page]).includes(cwd));
   assert.equal((await api.previewGeneratedFile(source)).content,html);
   assert.deepEqual(await hostArtifactDownload(f.root,source),Buffer.from(html));
+  const frames=htmlPreviews(f.root),ticket=await frames.prepare(source);
+  assert.equal(await (await frames.respond(new Request(ticket.url))).text(),html);
+  const old=await frames.prepare(source);
   await assert.rejects(hostArtifactDownload(f.root,{...source,roomId:other.roomId}),/generated_file_not_found/);
   await assert.rejects(hostRequest(f.root,'kteam-companion',artifactDownloadRoute,source),/artifact_download_forbidden/);
   writeFileSync(report,'已被替换');
   await assert.rejects(hostArtifactDownload(f.root,source),/generated_file_changed/);
+  assert.equal((await frames.respond(new Request(old.url))).status,404);
  }finally{await host?.close();await automation?.close();await f.close();}
 });
 
