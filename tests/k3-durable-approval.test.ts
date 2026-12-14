@@ -27,7 +27,7 @@ for(const approved of [true,false])test(`strict K3 durable ${approved?'allow':'d
  try{
   await assert.rejects(open({...port,resumeProfile:undefined}).run('must fail closed',()=>{}),/tool_batch_profile_unavailable/);assert.equal(requests.length,0);
   const events:any[]=[];await open().run('ORIGINAL_K3_TASK',(event:any)=>events.push(event));
-  assert.equal(first,1);assert.equal(second,0);assert.equal(requests.length,1);assert(events.some(event=>event.type==='run_suspended'));
+  assert.equal(first,1);assert.equal(second,0);assert.equal(requests.length,1);assert(events.some(event=>event.type==='run_suspended'));assert.equal(events.some((event:any)=>event.type==='assistant_thinking'),false);
   const saved=await store.load('k3-durable');assert.equal(saved.toolBatch.resumeProfile,'k3-public-context-v1');assert.doesNotMatch(JSON.stringify(saved),/PRIVATE_K3|reasoningProvenance/);
   session=new core.AgentSessionState();session.restoreSnapshot(saved);
   await assert.rejects(open({...port,ownerId:'other-job'}).run('wrong owner',()=>{}),/tool_batch_execution_unknown/);assert.equal(second,0);

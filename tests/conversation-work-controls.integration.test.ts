@@ -28,13 +28,13 @@ test('the header renders a current timeout only until the conversation work resu
  const {createElement}=await import('react');
  const {mkdtempSync,writeFileSync,rmSync}=await import('node:fs');
  const {pathToFileURL}=await import('node:url');
-  const output=await build({stdin:{contents:"export {stagedControlLabel} from './desktop/renderer/src/work-control-symbol';export {ConversationWorkControls,ConversationRunProgress} from './desktop/renderer/src/conversation-work-controls';export {WorkRecoveryNotice} from './desktop/renderer/src/work-recovery';",resolveDir:process.cwd(),loader:'tsx'},bundle:true,platform:'node',format:'esm',write:false,packages:'external'});
+  const output=await build({stdin:{contents:"export {stagedControlLabel} from './desktop/renderer/src/work-control-symbol';export {ConversationWorkControls,ConversationRunProgress} from './desktop/renderer/src/conversation-work-controls';export {WorkRecoveryNotice} from './desktop/renderer/src/work-recovery';export {Composer} from './desktop/renderer/src/components';",resolveDir:process.cwd(),loader:'tsx'},bundle:true,platform:'node',format:'esm',write:false,packages:'external'});
   const directory=mkdtempSync(join(process.cwd(),'node_modules/.kteam-work-header-')),file=join(directory,'render.mjs');
   const previous=(globalThis as any).window;
   (globalThis as any).window={kteam:{}};
   try{
    writeFileSync(file,output.outputFiles[0]!.text);
-   const {ConversationWorkControls,ConversationRunProgress,WorkRecoveryNotice,stagedControlLabel}=await import(pathToFileURL(file).href);
+   const {ConversationWorkControls,ConversationRunProgress,WorkRecoveryNotice,stagedControlLabel,Composer}=await import(pathToFileURL(file).href);
   const roomId='product',stop={id:'original',roomId,state:'blocked',stopNotice:{confirmed:true,cause:'timeout',lastProgressAt:'2026-12-03T00:59:43Z'}};
   const reply={id:'discussion-reply',roomId,state:'delivered',trigger:'group-response'};
   const recovery={jobId:stop.id};
@@ -71,24 +71,35 @@ test('the header renders a current timeout only until the conversation work resu
   assert.match(header(uncertain),/停止结果待核对/);
   assert.doesNotMatch(header(uncertain),/继续这项工作/);
   assert.match(notice(uncertain),/工作中断了/);
-  const runningJob={id:'running-job',roomId,state:'running',activeBotId:'bot-1',toolTrace:[],partialText:'部分回复'};
+  const runningJob={id:'running-job',roomId,state:'running',activeBotId:'bot-1',toolTrace:[],createdAt:new Date(Date.now()-5000).toISOString(),partialText:'**部分回复**',partialThinking:'思考**过程**'};
   const progress=(props:any={})=>renderToStaticMarkup(createElement(ConversationRunProgress,{
-   job:runningJob,bots:[{id:'bot-1',name:'成员甲'}],roomKind:'direct',privateWaitCount:0,disabled:false,onStop(){},...props,
+   job:runningJob,bots:[{id:'bot-1',name:'成员甲'}],roomKind:'direct',privateWaitCount:0,...props,
   }));
   const active=progress();
   assert.match(active,/class="run-progress"/);
   assert.match(active,/成员甲 正在回复…/);
-  assert.match(active,/aria-label="中断当前执行"[^>]*>中断<\/button>/);
-  assert.match(active,/部分回复/);
-  assert.match(progress({disabled:true}),/aria-label="中断当前执行"[^>]*disabled=""/);
+  assert.match(active,/工作了 [456]s/);
+  assert.match(active,/class="run-reasoning"/);
+  assert.match(active,/<summary>推理<\/summary>/);
+  assert.match(active,/<strong>过程<\/strong>/);
+  assert.match(active,/class="run-answer"/);
+  assert.match(active,/<strong>部分回复<\/strong>/);
+  assert.doesNotMatch(active,/中断当前执行/);
   const stopping=progress({job:{...runningJob,state:'stopping'}});
   assert.match(stopping,/正在停止…/);
   assert.doesNotMatch(stopping,/中断当前执行/);
   const routing=progress({job:{...runningJob,state:'routing'},roomKind:'group',routingJobId:'running-job',routingLabel:'负责人 正在分派成员'});
   assert.match(routing,/负责人 正在分派成员/);
-  assert.match(routing,/aria-label="中断当前执行"/);
   assert.match(progress({privateWaitCount:1}),/等待你在私聊中确认…/);
   assert.match(progress({job:{...runningJob,activeBotId:undefined},roomKind:'assistant'}),/小K 正在回复…/);
+  const composer=(props:any={})=>renderToStaticMarkup(createElement(Composer,{value:'',setValue(){},onSend(){},busy:false,...props}));
+  assert.match(composer(),/class="send-button"[^>]*disabled=""[^>]*aria-label="发送消息"/);
+  const interrupt={stopping:false,disabled:false,onInterrupt(){}};
+  assert.match(composer({interrupt}),/class="send-button stop-button" aria-label="中断当前执行"/);
+  assert.doesNotMatch(composer({interrupt}),/class="send-button" aria-label="发送消息"/);
+  assert.match(composer({interrupt:{...interrupt,stopping:true}}),/aria-label="正在停止"/);
+  assert.match(composer({interrupt:{...interrupt,stopping:true}}),/disabled=""/);
+  assert.match(composer({interrupt:{...interrupt,disabled:true}}),/disabled=""/);
 
  }finally{
   rmSync(directory,{recursive:true,force:true});
