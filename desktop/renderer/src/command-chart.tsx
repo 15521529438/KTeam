@@ -1,13 +1,13 @@
 import {useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {ArrowRight,ChevronLeft,ChevronRight,Layers,Pause,Play,RadioTower} from 'lucide-react';
-import {routeStations,type Station,type CommandKind,type CommandRoom,type CommandRoute} from '../../../src/protocol/command-map';
+import {commandKinds,routeStations,type Station,type CommandKind,type CommandRoom,type CommandRoute} from '../../../src/protocol/command-map';
 import type {Bot,Room} from './api';
 import {CommandTerrain} from './command-terrain';
 import {drawFlow,type Scene,type Point} from './command-flow';
 import {Avatar} from './avatar';
 
 export type Sector = CommandRoom & {room?: Room};
-export const category:Record<CommandKind,string> = {inProgress:'进行中',blocked:'受阻',needsYou:'待处理'};
+export const category:Record<CommandKind,string> = {inProgress:'进行中',blocked:'受阻',needsYou:'待处理',completed:'已交付',inactive:'其他状态'};
 const capacity=6;
 const starPositions=[
  [],[[.73,.46]],[[.2,.35],[.8,.56]],[[.5,.14],[.81,.64],[.19,.64]],
@@ -106,19 +106,22 @@ function FlowSurface({scene,flightId,track}:{scene:Scene;flightId:string;track:R
  return <canvas className="cr-light" ref={ref} aria-hidden="true"/>;
 }
 
-function StationNode({station,bot,point,sky,focused,endpoint,dim,onClick,onHover}:{
- station:Station;bot?:Bot;point:Point;sky:boolean;focused:boolean;endpoint?:'from'|'to';dim:boolean;
+function StationNode({station,bot,point,sky,focused,selectedEntry,endpoint,dim,onClick,onHover}:{
+ station:Station;selectedEntry?:string;bot?:Bot;point:Point;sky:boolean;focused:boolean;endpoint?:'from'|'to';dim:boolean;
  onClick:()=>void;onHover:(key?:string)=>void;
 }) {
- const first=station.entries[0],kind=first?.kind;
+ const first=station.entries.find(e=>e.key===selectedEntry)??station.entries.find(e=>e.kind==='inProgress')??station.entries[0];
+ const kind=first?.kind;
+ const kinds=commandKinds.filter(key=>station.entries.some(entry=>entry.kind===key));
+ const summary=kinds.map(key=>category[key]+' '+station.entries.filter(entry=>entry.kind===key).length).join(' · ');
  const state=first?(first.item.memberName?first.item.label:category[first.kind]):'群成员';
- return <button type="button" className="cr-station" data-tone={kind} data-end={endpoint}
+ return <button type="button" className="cr-station" title={summary||undefined} data-tone={kind} data-end={endpoint}
     data-dim={dim} data-side={point.x<.5?'left':'right'} aria-pressed={focused}
     style={place(point)} onClick={onClick} onPointerEnter={()=>onHover(station.key)} onPointerLeave={()=>onHover()}
     onFocus={()=>onHover(station.key)} onBlur={()=>onHover()}>
   <span className="cr-orb">
    {station.botId?<Avatar {...bot} id={station.botId} name={station.name} front/>:<Layers size={18}/>}
-   {kind&&<i/>}
+   {kind&&<span className="cr-signals" aria-hidden="true">{kinds.map(k=><i key={k} data-tone={k}/>)}</span>}
   </span>
   <span className="cr-caption"><strong>{station.name}</strong><small>{state}{station.entries.length>1?' +'+(station.entries.length-1):''}</small></span>
   {!sky&&endpoint&&<ArrowRight size={14}/>}
@@ -135,11 +138,11 @@ function lane(index:number,count:number):Point {
 
 interface Props {
  sector:Sector;stations:Station[];bots:Map<string,Bot>;routes:CommandRoute[];route?:CommandRoute;
- focus?:string;onFocus:(key?:string)=>void;onOpen?:()=>void;sky:boolean;preview?:string;
+ selectedEntry?:string;focus?:string;onFocus:(key?:string)=>void;onOpen?:()=>void;sky:boolean;preview?:string;
  playing:boolean;paused:boolean;live:boolean;newRoutes?:CommandRoute[];replayId:number;onFinish:()=>void;
  onPlay:()=>void;onSeek:(index:number)=>void;
 }
-export function CommandChart({sector,stations,bots,routes,route,focus,onFocus,onOpen,sky,preview,
+export function CommandChart({sector,stations,bots,routes,route,focus,selectedEntry,onFocus,onOpen,sky,preview,
  playing,paused,live,newRoutes,replayId,onFinish,onPlay,onSeek}:Props) {
  const track=useRef<HTMLDivElement>(null);
  const [page,setPage]=useState(0);
@@ -183,7 +186,7 @@ export function CommandChart({sector,stations,bots,routes,route,focus,onFocus,on
      const line=route&&[route,...parallel].find(r=>r.from===station.botId||r.to===station.botId);
      const endpoint=line?(line.from===station.botId?'from':'to'):undefined;
      const dim=route?!endpoint:!!pin&&pin.key!==station.key&&!related.has(station.botId??'');
-     return <StationNode key={station.key} station={station} bot={station.botId?bots.get(station.botId):undefined}
+     return <StationNode selectedEntry={selectedEntry} key={station.key} station={station} bot={station.botId?bots.get(station.botId):undefined}
       point={pins[i]} sky={sky} focused={focus===station.key} endpoint={endpoint} dim={dim} onHover={setHover}
       onClick={()=>{setPage(current);onFocus(focus===station.key?undefined:station.key);}}/>;
     })}

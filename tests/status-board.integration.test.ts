@@ -11,6 +11,9 @@ import {initConfig} from '../src/service/config.js';
 import {TeamCoordinator} from '../src/service/coordination.js';
 import {startHost} from '../src/service/server.js';
 import {TeamStore} from '../src/service/team-store.js';
+import {ConversationService} from '../src/service/conversation.js';
+import {PeerExchanges} from '../src/service/peer-exchanges.js';
+import {StatusBoard} from '../src/service/status-board.js';
 import {realUpstreams} from './helpers/real-upstreams.js';
 
 test('desktop board reads a persisted snapshot, reports upstream failure and recovers only by manual refresh',async()=>{
@@ -57,6 +60,8 @@ test('desktop board reads a persisted snapshot, reports upstream failure and rec
   const first=await refresh();
   assert.equal(first.run.ok,true);
   assert.equal(first.numbers.blocked,1);
+  assert.equal(first.numbers.completed,3);
+  assert.equal(first.blocks.completed?.length,3);
   assert.equal(first.blocks.blocked[0]?.roomId,roomId);
   assert.equal(first.blocks.blocked[0]?.botId,botId);
   assert.deepEqual(first.origins,[{roomId:groupId,originIds:[originId]}]);
@@ -74,6 +79,9 @@ test('desktop board reads a persisted snapshot, reports upstream failure and rec
   assert.deepEqual(failed.run.failures.map(failure=>failure.source),['teams']);
   assert.equal(failed.numbers.teams,null);
   assert.equal(failed.numbers.blocked,1);
+  assert.deepEqual(failed.blocks.completed,[]);
+  assert.deepEqual(failed.blocks.blocked,[]);
+  for(const id of [roomId,groupId,botId])assert.ok(!JSON.stringify(failed).includes(id));
   assert.deepEqual(failed.origins,[]);
 
   await host.close();
@@ -84,16 +92,70 @@ test('desktop board reads a persisted snapshot, reports upstream failure and rec
   assert.equal(recovered.run.ok,true);
   assert.equal(recovered.numbers.teams,first.numbers.teams);
   assert.deepEqual(recovered.origins,first.origins);
+  assert.deepEqual(recovered.blocks.completed,first.blocks.completed);
   assert.deepEqual(await read(),recovered);
   const brokerDb=new DatabaseSync(join(fixture.root,'broker.sqlite'));
   try {
    brokerDb.function('solpi_disclosure_write_guard_v1',()=>0);
    brokerDb.prepare("DELETE FROM room_members WHERE room_id=? AND subject_kind='user'").run(groupId);
-   assert.deepEqual((await refresh()).origins,[]);
+   const revoked=await refresh();
+   assert.deepEqual(revoked.origins,[]);
+   assert.deepEqual(revoked.blocks.completed,[]);
+   assert.ok(!JSON.stringify(revoked).includes(groupId));
   } finally {
    brokerDb.close();
   }
  } finally {
   try { await host?.close(); } finally { await fixture.close(); }
  }
+});
+
+
+test('refresh keeps recent results, work in progress and incidents when another category fills the window',async()=>{
+ const fixture=await realUpstreams(),store=new TeamStore(fixture.root);
+ try{
+  const coordinator=new TeamCoordinator(fixture.upstream,store,1,{catalog:async()=>({defaultModelId:'fixture'}),identity:async()=>({model:'fixture',fingerprint:'fixture'})});
+  const {botId}=await coordinator.bootstrap({requestSource:'user'});
+  const {roomId}=(await coordinator.createGroup({title:'混合工作',memberAgentIds:[botId],requestId:'coverage-group'},{requestSource:'user'})).room;
+  const conversations=new ConversationService(fixture.root,fixture.upstream,store);
+  const board=new StatusBoard({
+   store,scope:id=>conversations.scope(id),peerExchanges:new PeerExchanges(fixture.upstream,store),
+   approvals:()=>[],questions:()=>[],proposals:()=>[],creations:()=>[],workingBotIds:()=>store.workingBotIds(),
+   rooms:async()=>(await fixture.upstream.listTeams()).rooms,bots:async()=>(await fixture.upstream.listBots()).agents,now:Date.now,
+  });
+  const save=(id:string,state:string,extra:Record<string,unknown>={})=>{
+   store.enqueue(id,roomId,'origin-'+id);
+   store.save({...store.job(id),state,activeBotId:botId,createdAt:'2026-01-01T00:00:00Z',...extra});
+  };
+  store.transaction(()=>{
+   save('active','running');
+   save('review','delivered',{needsReview:true});
+   save('uncertain','stopped',{stopResultUnknown:true});
+   save('cancelled','cancelled');
+   save('finished-last','delivered',{trigger:'routine',finishedAt:'2026-01-03T00:00:00Z',contextCapture:'sensitive task text'});
+   for(let i=0;i<120;i++)save('finished-'+i,'delivered',{finishedAt:'2026-01-02T00:00:00Z'});
+  });
+  assert.ok(!JSON.stringify(store.statusBoardJobs([roomId])).includes('sensitive task text'));
+  const view=await board.refresh();
+  assert.equal(view.run.ok,true);
+  assert.equal(view.limited,true);
+  assert.deepEqual(view.blocks.inProgress.map(job=>job.jobId),['active']);
+  assert.deepEqual(view.blocks.blocked.map(job=>job.jobId).sort(),['review','uncertain']);
+  assert.deepEqual(view.blocks.inactive?.map(job=>job.jobId),['cancelled']);
+  assert.equal(view.blocks.completed?.length,50);
+  assert.equal(view.blocks.completed?.[0]?.jobId,'finished-last');
+  assert.equal(view.blocks.completed?.[0]?.finishedAt,'2026-01-03T00:00:00Z');
+  assert.equal(view.blocks.completed?.[0]?.activity,'例行任务');
+  assert.equal(view.origins?.[0]?.originIds.length,100);
+  assert.equal(view.origins?.[0]?.originIds[0],'origin-finished-last');
+  store.transaction(()=>{for(let i=0;i<120;i++)save('failure-'+i,'blocked');});
+  const next=await board.refresh();
+  assert.deepEqual(next.blocks.completed,view.blocks.completed);
+  assert.deepEqual(next.blocks.inProgress,view.blocks.inProgress);
+  assert.equal(next.blocks.blocked.length,50);
+  store.setState('deleted-conversation:'+roomId,true);
+  const deleted=await board.refresh();
+  assert.deepEqual(deleted.origins,[]);
+  assert.ok(!JSON.stringify(deleted).includes(roomId));
+ }finally{store.close();await fixture.close();}
 });

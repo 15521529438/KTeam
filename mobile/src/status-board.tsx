@@ -3,7 +3,7 @@ import React, { useEffect, useEffectEvent, useMemo, useRef, useState } from "rea
 import { Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { ArrowUpRight, ChevronLeft, ChevronRight, Inbox, Layers, MessagesSquare, MoveRight, Pause, Play, Radar, RefreshCw } from "lucide-react-native";
 import Svg, { Circle, Defs, G, Line, Path, RadialGradient, Stop } from "react-native-svg";
-import { commandRooms, commandRoutes, routeStations, stationsFor, type CommandRoom, type CommandKind, type CommandRoute, type Station } from "../../src/protocol/command-map";
+import { commandKinds, commandRooms, commandRoutes, entryTime, orderedWork, routeStations, stationsFor, type CommandEntry, type CommandRoom, type CommandKind, type CommandRoute, type Station } from "../../src/protocol/command-map";
 import { mobileGroupMemberIds } from "../../src/protocol/mobile-sync";
 import type { PeerExchange } from "../../src/protocol/peer-exchange";
 import type { StatusBoardSnapshot } from "../../src/protocol/status-board";
@@ -26,10 +26,19 @@ type BoardProps = {
 };
 
 const kinds = {
-  inProgress: { label: "进行中", color: "#51e5c0" },
-  blocked: { label: "受阻", color: "#ff8c84" },
-  needsYou: { label: "待处理", color: "#ffd073" },
-};
+  inProgress: { label: "进行中", color: "#70e1ce" },
+  completed: { label: "已交付", color: "#91baff" },
+  blocked: { label: "受阻或待核", color: "#ff948a" },
+  needsYou: { label: "待处理", color: "#ffda92" },
+  inactive: { label: "其他状态", color: "#b4b7cd" },
+} satisfies Record<CommandKind, { label: string; color: string }>;
+
+function workTime(entry: CommandEntry) {
+  const stamp = entryTime(entry);
+  if (!stamp || !Number.isFinite(Date.parse(stamp))) return undefined;
+  return new Date(stamp).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
 const pageSize = 6;
 const transferDuration = 1850;
 const transferColor = { request: "#f4d99b", result: "#77eed2" };
@@ -139,8 +148,8 @@ const Signal = React.memo(function Signal({ arc, size, color }: {
 }, (a, b) => a.arc.path === b.arc.path && a.color === b.color &&
   a.size.width === b.size.width && a.size.height === b.size.height);
 
-function WorkMap({ entries, room, selected, motion, onSelect, empty, route, pass, paused }: {
-  entries: Station[]; room?: string; selected?: number; motion?: boolean; onSelect?(index: number): void;
+function WorkMap({ entries, room, selected, selectedKind, motion, onSelect, empty, route, pass, paused }: {
+  entries: Station[]; room?: string; selected?: number; selectedKind?: CommandKind; motion?: boolean; onSelect?(index: number): void;
   empty?: string; route?: CommandRoute; pass?: number; paused?: boolean;
 }) {
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -148,7 +157,8 @@ function WorkMap({ entries, room, selected, motion, onSelect, empty, route, pass
   const points = entries.map(({ entries: work }, index) => {
     const [x, y] = positions[entries.length][index];
     const point = room || entries.length > 1 ? { x, y } : center;
-    return { ...point, color: work[0] ? kinds[work[0].kind].color : "#b4d3d2" };
+    const primary = index === selected && selectedKind ? selectedKind : work[0]?.kind;
+    return { ...point, color: primary ? kinds[primary].color : "#b4d3d2" };
   });
   const start = route && points[entries.findIndex(node => node.botId === route.from)];
   const end = route && points[entries.findIndex(node => node.botId === route.to)];
@@ -191,13 +201,17 @@ function WorkMap({ entries, room, selected, motion, onSelect, empty, route, pass
     {entries.map(({ botId, name, key, entries: work }, index) => {
       const active = index === selected;
       const { color } = points[index];
+      const parts = [...new Set(work.map(row => row.kind))];
       return <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: active }}
-        accessibilityLabel={[`第 ${index + 1} 项`, name, work[0]?.item.label ?? "群成员"].filter(Boolean).join("，")}
+        accessibilityLabel={[name, `${work.length} 项工作`, ...parts.map(kind => kinds[kind].label)].join("，")}
         onPress={() => onSelect?.(index)} style={[styles.node, anchor(points[index])]}>
         <NodeVisual active={active} related={points[index] === start || points[index] === end} motion={motion}>
           <View style={[styles.disc, { borderColor: color, backgroundColor: active ? "#204444" : "#10292c" }]}>
             {botId || work[0]?.item.memberName ? <MobileAvatar id={botId} name={name} size={34} /> :
               <Layers size={19} color={color} />}
+            {parts.length > 1 && <View style={styles.markers}>
+              {parts.map(kind => <View key={kind} style={[styles.marker, { backgroundColor: kinds[kind].color }]} />)}
+            </View>}
           </View>
           <Text style={[styles.nodeLabel, { color: active ? "#061619" : color, backgroundColor: active ? color : "#09171a" }]}
             numberOfLines={1} maxFontSizeMultiplier={1.2}>{name}</Text>
@@ -230,8 +244,10 @@ function PageButtons({ index, total, label, change }: {
 type RoomContext = Pick<BoardProps, "call" | "bots" | "motion" | "onInbox">;
 type Contacts = { members: string[]; routes: CommandRoute[] };
 
-function RoomScene({ room, call, bots, motion, onInbox, originIds, memberAgentIds, filter }: RoomContext & {
-  room: CommandRoom; originIds?: string[]; memberAgentIds?: string[]; filter?: CommandKind;
+type Selection = { roomKey: string; entryKey?: string; revision: number };
+
+function RoomScene({ room, call, bots, motion, onInbox, originIds, memberAgentIds, selection, filter }: RoomContext & {
+  room: CommandRoom; originIds?: string[]; memberAgentIds?: string[]; selection?: Selection; filter?: CommandKind;
 }) {
   const [contacts, setContacts] = useState<Contacts | null>();
   const pending = useRef<Promise<Contacts> | null>(null);
@@ -250,24 +266,28 @@ function RoomScene({ room, call, bots, motion, onInbox, originIds, memberAgentId
     return () => { current = false; };
   }, [call, roomId, originIds, memberAgentIds]);
 
-  return <Stations key={filter} room={room} contacts={contacts} loading={!!originIds?.length && contacts === undefined}
+  return <Stations key={selection?.revision ?? filter} room={room} initialEntry={selection?.entryKey}
+    memberAgentIds={originIds?.length ? contacts?.members : filter ? undefined : memberAgentIds}
+    contacts={contacts} loading={!!originIds?.length && contacts === undefined}
     bots={bots} motion={motion} onInbox={onInbox} />;
 }
 
-function Stations({ room, contacts, loading, bots, motion, onInbox }: Pick<RoomContext, "bots" | "motion" | "onInbox"> & {
-  room: CommandRoom; contacts?: Contacts | null; loading: boolean;
+function Stations({ room, initialEntry, memberAgentIds, contacts, loading, bots, motion, onInbox }: Pick<RoomContext, "bots" | "motion" | "onInbox"> & {
+  room: CommandRoom; initialEntry?: string; memberAgentIds?: string[]; contacts?: Contacts | null; loading: boolean;
 }) {
-  const [focus, setFocus] = useState(0);
-  const [index, setIndex] = useState(0);
   const [handoff, setHandoff] = useState(0);
   const [pass, setPass] = useState(0);
   const [playback, setPlayback] = useState<"single" | "sequence" | "paused">("single");
   const [pinned, setPinned] = useState<CommandRoute>();
   const routes = contacts?.routes ?? [];
   const people = useMemo(() => new Map(bots.map(bot => [bot.id, bot])), [bots]);
-  const stations = routeStations(stationsFor({ ...room, room: { memberAgentIds: contacts?.members } }, people), pinned);
+  const stations = routeStations(stationsFor({ ...room, room: { memberAgentIds } }, people), pinned);
+  const initialKey = initialEntry ?? room.entries.find(row => row.kind === "inProgress")?.key;
+  const [focus, setFocus] = useState(() => Math.max(0, stations.findIndex(node =>
+    node.entries.some(row => row.key === initialKey))));
   const current = stations[focus] ? focus : 0;
   const selected = stations[current];
+  const [index, setIndex] = useState(() => Math.max(0, selected?.entries.findIndex(row => row.key === initialKey) ?? -1));
   const entry = selected?.entries[index];
   const first = current - current % pageSize;
   const item = entry?.item;
@@ -305,7 +325,7 @@ function Stations({ room, contacts, loading, bots, motion, onInbox }: Pick<RoomC
   }, [motion, playing, handoff]);
   return <>
     <WorkMap room={room.roomId ? room.title : undefined} entries={stations.slice(first, first + pageSize)}
-      selected={current - first} onSelect={i => { pause(); pick(first + i); }} motion={motion}
+      selected={current - first} selectedKind={entry?.kind} onSelect={i => { pause(); pick(first + i); }} motion={motion}
       route={routes[handoff]} pass={pass} paused={playback === "paused"} />
     {stations.length > pageSize && <View style={styles.bar}>
       <Text style={styles.mapTitle}>节点</Text>
@@ -316,14 +336,16 @@ function Stations({ room, contacts, loading, bots, motion, onInbox }: Pick<RoomC
         <Text style={[styles.mapTitle, entry && { color: kinds[entry.kind].color }]}>{item?.label ?? "群成员"}</Text>
         {selected.entries.length > 1 && <PageButtons index={index} total={selected.entries.length} label="项" change={value => { pause(); setIndex(value); }} />}
       </View>
-      <Text style={styles.context}>{[...new Set([item ? item.memberName : selected.name, room.title].filter(Boolean))].join(" · ")}</Text>
+      <Text style={styles.context}>{[...new Set([item ? item.memberName : selected.name, room.title, item?.activity,
+        entry ? workTime(entry) : "快照中暂无工作"].filter(Boolean))].join(" · ")}</Text>
       {item && "title" in item && !!item.title && <Text style={styles.subject}>{item.title}</Text>}
       {item && "kind" in item && (item.kind === "approval" || item.kind === "question") &&
         <TouchButton style={styles.inbox} accessibilityRole="button" onPress={onInbox}>
-          <Inbox color="#ffd073" size={16} />
-          <Text style={{ color: "#ffd073" }}>前往收件箱</Text>
+          <Inbox color="#ffda92" size={16} />
+          <Text style={{ color: "#ffda92" }}>前往收件箱</Text>
         </TouchButton>}
     </View>}
+    {!stations.length && !loading && contacts !== null && <Text style={styles.notice}>本次快照中该会话暂无工作记录。</Text>}
     {contacts === null && <Text style={styles.notice}>群内交接记录暂不可用，可手动刷新后重试。</Text>}
     {loading && <Text style={styles.notice}>正在读取群内交接…</Text>}
     {contacts && !routes.length && <Text style={styles.notice}>近期工作暂无可显示的交接记录。</Text>}
@@ -373,42 +395,81 @@ function Handoffs({ routes, people, index, locate, canLocate, playing, toggle }:
   </View>;
 }
 
-function CommandMap({ snapshot, motion, onInbox, onOpenRoom, call, bots, directory, offline }: Omit<BoardProps, "button" | "colors"> & {
-  snapshot: StatusBoardSnapshot;
+function WorkList({ rooms, inspect }: { rooms: CommandRoom[]; inspect(room: CommandRoom, entry: CommandEntry): void }) {
+  const rows = useMemo(() => orderedWork(rooms), [rooms]);
+  const [page, setPage] = useState(0);
+  if (!rows.length) return null;
+  const start = page * pageSize;
+  return <View style={styles.workList}>
+    <View style={styles.bar}>
+      <Text style={styles.mapTitle}>工作记录 · {rows.length}</Text>
+      {rows.length > pageSize && <PageButtons index={page} total={Math.ceil(rows.length / pageSize)}
+        label="页记录" change={setPage} />}
+    </View>
+    {rows.slice(start, start + pageSize).map(({ sector, entry }) => {
+      const { item, kind } = entry;
+      const { color } = kinds[kind];
+      return <TouchButton key={entry.key} style={styles.workRow} accessibilityRole="button"
+        accessibilityHint="在地图中定位这项工作" onPress={() => inspect(sector, entry)}>
+        <View style={[styles.marker, { backgroundColor: color }]} />
+        <View style={{ flex: 1, gap: 4 }}>
+          <Text style={styles.workTitle} numberOfLines={1}>
+            {[...new Set([item.memberName, sector.title].filter(Boolean))].join(" · ")}
+          </Text>
+          <View style={[styles.row, { gap: 8 }]}>
+            <Text style={{ flex: 1, color, fontSize: 13 }} numberOfLines={2}>{[item.label, item.activity].filter(Boolean).join(" · ")}</Text>
+            <Text style={styles.counter}>{workTime(entry)}</Text>
+          </View>
+        </View>
+        <ChevronRight color="#abccc8" size={16} />
+      </TouchButton>;
+    })}
+  </View>;
+}
+
+function CommandMap({ snapshot, motion, onInbox, onOpenRoom, call, bots, directory, offline, revealMap }: Omit<BoardProps, "button" | "colors"> & {
+  snapshot: StatusBoardSnapshot; revealMap(): void;
 }) {
   const [filter, setFilter] = useState<CommandKind>();
-  const [roomKey, setRoomKey] = useState<string>();
+  const [selection, setSelection] = useState<Selection>();
+  const select = (room: CommandRoom, entry?: CommandEntry) => {
+    setSelection(previous => ({ roomKey: room.key, entryKey: entry?.key, revision: (previous?.revision ?? 0) + 1 }));
+    if (entry) revealMap();
+  };
   const rooms = useMemo(() => {
     const result = commandRooms(snapshot, filter);
+    const active = result.findIndex(room => room.entries.some(row => row.kind === "inProgress"));
+    if (active > 0) result.unshift(...result.splice(active, 1));
     if (!filter && !offline) {
       const included = new Set(result.map(room => room.roomId));
-      for (const { roomId, originIds } of snapshot.origins ?? []) {
-        if (!originIds.length || included.has(roomId)) continue;
-        const group = directory.find(row => row.kind === "group" && row.roomId === roomId);
-        if (!group) continue;
+      for (const group of directory) {
+        const { roomId } = group;
+        if (group.kind !== "group" || !roomId || included.has(roomId)) continue;
         included.add(roomId);
         result.push({ key: "room:" + roomId, roomId, title: group.title || "群聊", entries: [] });
       }
     }
     return result;
   }, [snapshot, filter, offline, directory]);
-  const roomIndex = Math.max(0, rooms.findIndex(room => room.key === roomKey));
+  const roomIndex = Math.max(0, rooms.findIndex(room => room.key === selection?.roomKey));
   const room = rooms[roomIndex];
   const visible = directory.find(row => row.kind !== "peer" && row.roomId && row.roomId === room?.roomId);
   const group = visible?.kind === "group" ? visible : undefined;
   const originIds = !offline && group ? snapshot.origins?.find(origin => origin.roomId === group.roomId)?.originIds : undefined;
   return <View style={styles.board}>
     <View style={styles.filters}>
-      {([undefined, "inProgress", "blocked", "needsYou"] as const).map(kind => {
+      {[undefined, ...commandKinds].map(kind => {
         const active = filter === kind;
         const color = kind ? kinds[kind].color : "#d3e9e4";
         const count = kind ? snapshot.numbers[kind] :
-          snapshot.numbers.inProgress + snapshot.numbers.blocked + snapshot.numbers.needsYou;
+          commandKinds.reduce((total, key) => total + (snapshot.numbers[key] ?? 0), 0);
+        const label = kind ? kinds[kind].label : "全部";
         return <TouchButton key={kind ?? "all"} accessibilityRole="button" accessibilityState={{ selected: active }}
-          onPress={() => { setFilter(kind); setRoomKey(undefined); }}
+          accessibilityLabel={`${label}，${count == null ? "请刷新快照" : count + " 项"}`} disabled={count == null}
+          onPress={() => { setFilter(active ? undefined : kind); setSelection(undefined); }}
           style={[styles.filter, active && { backgroundColor: "#163135", borderColor: color }]}>
-          <Text style={[styles.number, { color }]}>{count}</Text>
-          <Text style={{ fontSize: 13, color }}>{kind ? kinds[kind].label : "全部"}</Text>
+          <Text style={[styles.number, { color }]}>{count ?? "—"}</Text>
+          <Text style={{ fontSize: 13, color }}>{label}</Text>
         </TouchButton>;
       })}
     </View>
@@ -418,14 +479,16 @@ function CommandMap({ snapshot, motion, onInbox, onOpenRoom, call, bots, directo
         <Text numberOfLines={1} style={[styles.mapTitle, { marginRight: 0 }]}>{visible.title}</Text>
         <ArrowUpRight size={16} color="#bcebe4" />
       </TouchButton> : <Text numberOfLines={1} style={styles.mapTitle}>{room.title}</Text>}
-      {rooms.length > 1 && <PageButtons index={roomIndex} total={rooms.length} label="组"
-        change={next => setRoomKey(rooms[next].key)} />}
+      {rooms.length > 1 && <PageButtons index={roomIndex} total={rooms.length} label="个会话"
+        change={next => select(rooms[next])} />}
     </View>}
     {room ? <RoomScene
-      key={JSON.stringify([room.key, group?.revision, group?.memberAgentIds, originIds])} filter={filter}
-      room={room} memberAgentIds={group?.memberAgentIds} originIds={originIds} call={call} bots={bots} motion={motion} onInbox={onInbox} /> :
+      key={JSON.stringify([room.key, group?.revision, group?.memberAgentIds, originIds])} selection={selection}
+      room={room} filter={filter} memberAgentIds={offline ? undefined : group?.memberAgentIds}
+      originIds={originIds} call={call} bots={bots} motion={motion} onInbox={onInbox} /> :
       <WorkMap entries={[]}
         empty={filter ? `暂无${kinds[filter].label}事项` : "本次快照暂无工作记录"} />}
+    <WorkList key={filter} rooms={rooms} inspect={select} />
   </View>;
 }
 
@@ -435,6 +498,7 @@ export function MobileStatusBoard({ colors, call, button, offline, motion, onInb
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const refreshPending = useRef(false);
+  const scroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   useEffect(() => {
     let active = true;
@@ -465,7 +529,7 @@ export function MobileStatusBoard({ colors, call, button, offline, motion, onInb
     }
   };
 
-  return <ScrollView contentContainerStyle={styles.page}>
+  return <ScrollView ref={scroll} contentContainerStyle={styles.page}>
     <View style={styles.toolbar}>
       <View style={{ flex: 1 }}>
         {snapshot && <>
@@ -484,9 +548,12 @@ export function MobileStatusBoard({ colors, call, button, offline, motion, onInb
       {!snapshot.run.ok && <Text accessibilityRole="alert" style={{ color: colors.text }}>
         刷新未完成，{snapshot.run.failures.map(failure => failure.source === "teams" ? "团队" : "成员").join("、")}读取失败。以下为本次可用结果。
       </Text>}
+      {commandKinds.some(kind => snapshot.numbers[kind] == null || !snapshot.blocks[kind]) &&
+        <Text style={{ color: colors.muted }}>旧快照未统计全部状态，请手动刷新查看完整分类。</Text>}
       {snapshot.limited && <Text style={{ color: colors.muted }}>工作记录读取有上限，每类最多展示 50 条。</Text>}
       <CommandMap key={snapshot.ranAt} snapshot={snapshot} motion={motion} onInbox={onInbox}
-        directory={directory} bots={bots} call={call} offline={offline} onOpenRoom={onOpenRoom} />
+        directory={directory} bots={bots} call={call} offline={offline} onOpenRoom={onOpenRoom}
+        revealMap={() => scroll.current?.scrollTo({ y: 0, animated: motion })} />
     </> : <View style={styles.board}>
       <WorkMap entries={[]}
         empty={loading ? "正在读取上次结果…" : refreshing ? "正在生成快照…" : "点击「手动刷新」生成团队快照"} />
@@ -498,8 +565,14 @@ const styles = StyleSheet.create({
   page: { padding: 14, paddingBottom: 36, gap: 12, maxWidth: 560, alignSelf: "center", width: "100%" },
   toolbar: { flexDirection: "row", alignItems: "center", gap: 8 },
   board: { borderRadius: 22, overflow: "hidden", backgroundColor: "#081317" },
-  filters: { padding: 10, gap: 4, flexDirection: "row" },
-  filter: { flex: 1, paddingVertical: 8, gap: 3, alignItems: "center", borderRadius: 14, borderWidth: 1, borderColor: "transparent" },
+  filters: { padding: 10, gap: 4, flexDirection: "row", flexWrap: "wrap" },
+  filter: { flexBasis: "30%", flexGrow: 1, paddingVertical: 6, gap: 1, alignItems: "center", borderRadius: 14, borderWidth: 1, borderColor: "transparent" },
+  markers: { position: "absolute", bottom: -3, flexDirection: "row", gap: 2, borderRadius: 8, padding: 3, backgroundColor: "#081317" },
+  marker: { width: 6, height: 6, borderRadius: 3 },
+  workList: { paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: "#254146" },
+  workTitle: { color: "#ebf7f4", fontWeight: "500", fontSize: 15 },
+  workRow: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 58, paddingVertical: 10,
+    marginHorizontal: 16, borderTopWidth: StyleSheet.hairlineWidth, borderColor: "#1b3236" },
   number: { fontSize: 21, fontWeight: "700", fontVariant: ["tabular-nums"] },
   bar: { flexDirection: "row", alignItems: "center", minHeight: 44, paddingLeft: 16, paddingRight: 6, gap: 6 },
   mapTitle: { color: "#ebf7f4", fontWeight: "600", fontSize: 16, flexShrink: 1, marginRight: "auto" },

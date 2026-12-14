@@ -209,6 +209,46 @@ export class TeamStore {
  jobForMessage(roomId:string,messageId:string){const row=this.db.prepare("SELECT value_json FROM team_jobs WHERE room_id=? AND EXISTS(SELECT 1 FROM json_each(team_jobs.value_json,'$.results') WHERE json_extract(value,'$.messageId')=?) ORDER BY rowid DESC LIMIT 1").get(roomId,messageId);return row?JSON.parse(String(row.value_json)):null;}
  inboxJobs(){return this.db.prepare("SELECT id,room_id AS roomId,state,substr(json_extract(value_json,'$.reason'),1,512) AS reason FROM (SELECT * FROM team_jobs ORDER BY rowid DESC LIMIT 100) WHERE state IN ('unknown','blocked')").all();}
  jobs(roomId?:string){return this.db.prepare('SELECT value_json FROM team_jobs '+(roomId?'WHERE room_id=? ':'')+'ORDER BY rowid DESC LIMIT 100').all(...(roomId?[roomId]:[])).map(row=>JSON.parse(String(row.value_json)));}
+ /** A busy history in one status must not evict another status. Rank lightweight
+  * candidates before projecting fields. Execution context and bodies stay in SQLite. */
+ statusBoardJobs(roomIds?:string[]){
+  const limit=100;
+  const rows=this.db.prepare(`
+   WITH ranked AS (
+    SELECT j.rowid AS seq, row_number() OVER (
+     PARTITION BY CASE
+      WHEN j.state IN ('queued','routing','running','stopping','waiting') THEN 'active'
+      WHEN j.state='delivered' AND json_type(j.value_json,'$.needsReview') IS NOT 'true' THEN 'completed'
+      WHEN j.state IN ('blocked','unknown','delivered') OR (j.state='stopped' AND json_type(j.value_json,'$.stopResultUnknown')='true') THEN 'blocked'
+      ELSE 'inactive' END
+     ORDER BY coalesce(json_extract(j.value_json,'$.finishedAt'),json_extract(j.value_json,'$.createdAt')) DESC,j.rowid DESC
+    ) AS position
+    FROM team_jobs j
+    WHERE j.state IN ('queued','routing','running','stopping','waiting','delivered','unknown','blocked','held','stopped','cancelled','noop')
+    AND j.room_id IN (SELECT room_id FROM team_settings WHERE ? OR room_id IN (SELECT value FROM json_each(?)))
+    AND NOT EXISTS(SELECT 1 FROM product_state WHERE key='deleted-conversation:'||j.room_id AND value_json='true')
+   )
+   SELECT ranked.position,j.id,j.room_id AS roomId,j.origin_id AS originId,j.state,
+    json_extract(j.value_json,'$.createdAt') AS createdAt,json_extract(j.value_json,'$.finishedAt') AS finishedAt,
+    json_extract(j.value_json,'$.activeBotId') AS activeBotId,json_extract(j.value_json,'$.trigger') AS trigger,
+    substr(json_extract(j.value_json,'$.reason'),1,200) AS reason,
+    json_type(j.value_json,'$.needsReview')='true' AS needsReview,
+    json_type(j.value_json,'$.stopResultUnknown')='true' AS stopResultUnknown,
+    json_extract(j.value_json,'$.peer.sourceRoomId') AS sourceRoomId,
+    json_extract(j.value_json,'$.peer.sourceJobId') AS sourceJobId,
+    json_extract(j.value_json,'$.peer.rootJobId') AS rootJobId,
+    json_extract(j.value_json,'$.peer.fromBotId') AS fromBotId,
+    json_extract(j.value_json,'$.peer.toBotId') AS toBotId,
+    root.room_id AS rootRoomId,root.origin_id AS rootOriginId
+   FROM ranked JOIN team_jobs j ON j.rowid=ranked.seq
+   LEFT JOIN team_jobs root ON root.id=json_extract(j.value_json,'$.peer.rootJobId')
+   WHERE ranked.position<=? ORDER BY coalesce(finishedAt,createdAt) DESC,seq DESC
+  `).all(roomIds===undefined?1:0,JSON.stringify(roomIds??[]),limit+1);
+  const jobs=rows.filter(row=>Number(row.position)<=limit).map(row=>({
+   ...row,needsReview:row.needsReview===1,stopResultUnknown:row.stopResultUnknown===1,
+  }));
+  return {jobs,jobsLimited:jobs.length<rows.length};
+ }
  automaticInputRooms():string[]{return this.db.prepare("SELECT DISTINCT json_extract(value_json,'$.roomId') AS roomId FROM product_operations WHERE id GLOB 'message-handling:*' AND json_extract(value_json,'$.status') IN ('pending','deciding','decided')").all().map(row=>String(row.roomId));}
  automaticInputRecords(roomId?:string):any[]{return this.db.prepare("SELECT value_json FROM product_operations WHERE id GLOB 'message-handling:*' AND json_extract(value_json,'$.status') IN ('pending','deciding','decided','needs_review')"+(roomId?" AND json_extract(value_json,'$.roomId')=?":"")+" ORDER BY CASE WHEN json_extract(value_json,'$.status')='needs_review' THEN 1 ELSE 0 END,json_extract(value_json,'$.sequence'),rowid LIMIT 1000").all(...(roomId?[roomId]:[])).map(row=>JSON.parse(String(row.value_json)));}
  workInputRecords(roomId?:string,jobId?:string):any[]{return this.db.prepare("SELECT value_json FROM product_operations WHERE id GLOB 'work-input:*' AND "+(roomId?"json_extract(value_json,'$.roomId')=?":"json_extract(value_json,'$.status') IN ('preparing','waiting_boundary','staged','injected')")+(jobId?" AND json_extract(value_json,'$.jobId')=?":"")+" ORDER BY json_extract(value_json,'$.createdAt') DESC LIMIT 100").all(...(roomId?[roomId]:[]),...(jobId?[jobId]:[])).map(row=>JSON.parse(String(row.value_json)));}

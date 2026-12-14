@@ -16,7 +16,7 @@ type RecordRow = {roomId:string;id:string;originId:string;activeBotId?:string};
 
 // The live window may extend the saved origins. Never infer an actor from a display name.
 export function routeLookup(roomId:string,members:string[],jobs:RecordRow[],snapshot?:StatusBoardSnapshot) {
- const legacy=new Set(snapshot && [...snapshot.blocks.inProgress,...snapshot.blocks.blocked]
+ const legacy=new Set(snapshot && [...snapshot.blocks.inProgress,...snapshot.blocks.blocked,...(snapshot.blocks.completed??[]),...(snapshot.blocks.inactive??[])]
   .filter(item=>!item.botId&&item.roomId===roomId&&(!item.sourceRoomId||item.sourceRoomId===roomId))
   .map(item=>item.jobId));
  const jobBots=new Map<string,string>();

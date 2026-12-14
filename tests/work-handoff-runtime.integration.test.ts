@@ -82,6 +82,11 @@ test('the original HTTP adapter, AgentRuntime and SessionStore yield after a rea
   assert.equal(exchanges.length,2);
   const ownerId=bots[0]!.id,routes=commandRoutes(exchanges,originIds,bots.map(bot=>bot.id));
   assert.equal(snapshot.numbers.teams,1);
+  for(const child of children){
+   const delivered=snapshot.blocks.completed?.find(item=>item.jobId===child.jobId);
+   assert.equal(delivered?.sourceRoomId,roomId);
+   assert.equal(delivered?.botId,child.botId);
+  }
   assert.equal(routes.length,4);
   assert.deepEqual(routes.map(line=>line.kind),['result','result','request','request']);
   for(const target of targets){
