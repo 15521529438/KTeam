@@ -44,6 +44,13 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Reserve the mail OAuth callback port on hosted Ubuntu
+        if: runner.environment == 'github-hosted' && runner.os == 'Linux' && matrix.os == 'ubuntu-latest'
+        run: |
+          # Keep ephemeral sockets off the registered callback before checkout and tests.
+          # Explicit binds still exercise both the real callback and the busy-port case.
+          reserved=$(cat /proc/sys/net/ipv4/ip_local_reserved_ports)
+          sudo sysctl -qw "net.ipv4.ip_local_reserved_ports=${reserved:+$reserved,}48176"
       - uses: actions/checkout@v4
         with:
           path: kteam
