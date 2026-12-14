@@ -1,5 +1,8 @@
 import {modelToolOutputNotice,unexecutedModelToolOutput} from '../../../src/protocol/model-tool-output';
 import {showGeneratedFile} from './artifact-viewer';
+import {messageHtmlArtifacts} from '../../../src/protocol/message-html';
+import {MessageArtifact} from './message-artifact';
+import type {Message} from './api';
 import {MailApprovalFront} from './mail-approval-front';
 import {approvalChangeText,approvalReceiptSummary,applicationApprovalLabel,fileOperationLabel,mixedInspectionWarning,toolApprovalSummary} from '../../../src/protocol/tool-approval-summary';
 import {imessageApprovalFront} from '../../../src/protocol/imessage-approval';
@@ -131,15 +134,35 @@ export function ApprovalReceiptNotice({approval,bot,onWork}:{approval:any;bot?:B
 function GeneratedFileButton({event}:{event:any}){const[error,setError]=useState(''),[busy,setBusy]=useState(false);return <div><button className="secondary" disabled={busy} onClick={()=>{setBusy(true);setError('');void showGeneratedFile({roomId:event.file.roomId,toolCallId:event.id}).catch(e=>setError(explain(e))).finally(()=>setBusy(false));}}><FileText size={16} strokeWidth={1.6} aria-hidden="true"/>打开 {event.file.name}</button>{error&&<p className="flow-error" role="alert">{error}</p>}</div>;}
 export function ToolTrace({events}:{events:any[]}){if(!events.length)return null;return <><div className="generated-files">{events.filter(e=>e.state==='completed'&&e.file).map(e=><GeneratedFileButton key={e.id} event={e}/>)}</div><details className="tool-trace"><summary><Terminal size={13}/>工具记录 · {[...new Set(events.map(e=>e.name))].join('、')} · {events.length} 条记录</summary>{events.map(e=><div key={e.id}><strong>{e.name}<small>{e.state==='completed'?'已返回':e.state==='running'?'执行中':'未完成'}</small></strong>{e.input&&<pre>{typeof e.input==='string'?e.input:JSON.stringify(e.input,null,2)}</pre>}{e.result&&<pre>{typeof e.result==='string'?e.result:JSON.stringify(e.result,null,2)}</pre>}{e.code&&<p>{explain(e.code)}</p>}</div>)}</details></>;}
 
-export function RuntimeMessageContent({text,cards=[],files=[]}:{text:string;cards?:any[];files?:any[]}){
+export function RuntimeMessageContent({message,text,cards=[],files=[]}:{message?:Message;text:string;cards?:any[];files?:any[]}){
+ const pages=React.useMemo(()=>message&&message.text===text?messageHtmlArtifacts(message):[],[message,text]);
  if(unexecutedModelToolOutput(text))return <p role="alert">{modelToolOutputNotice}请在工作记录中核对并恢复。</p>;
- const parts:React.ReactNode[]=[];let start=0;
+ const parts:React.ReactNode[]=[];
+ let start=0,nextPage=0;
+ const appendText=(end:number)=>{
+  if(end<=start)return;
+  parts.push(<Markdown key={'text-'+start} text={text.slice(start,end)} files={files}/>);
+  start=end;
+ };
+ // Offsets for both kinds of artifacts refer to the original message. Never split a page
+ // if a runtime card happens to fall inside the replaced source range.
+ const appendUntil=(offset:number)=>{
+  while(message?.roomId&&nextPage<pages.length&&pages[nextPage].start<offset){
+   const page=pages[nextPage++];
+   appendText(page.start);
+   const hasFile=files.some(entry=>entry.file?.roomId===message.roomId&&entry.file.name===page.name&&
+    (entry.state==='completed'&&entry.id||entry.attachment?.roomId===message.roomId&&entry.attachment.fileId));
+   parts.push(<MessageArtifact key={JSON.stringify([message.roomId,message.messageId,page.index])}
+    roomId={message.roomId} messageId={message.messageId} page={page} hasFile={hasFile}/>);
+   start=page.end;
+  }
+  appendText(offset);
+ };
  for(const [index,card]of cards.entries()){
-  const offset=Math.max(start,Math.min(text.length,Number.isSafeInteger(card.offset)?card.offset:text.length));
-  if(offset>start)parts.push(<Markdown key={'text-'+index} text={text.slice(start,offset)} files={files}/>);
-  parts.push(<div className="runtime-card" key={card.artifactId??index}><A2uiArtifactRenderer artifactContent={card.content} artifactRef={{key:card.artifactId,artifactId:card.artifactId}}/></div>);start=offset;
+  appendUntil(Math.min(text.length,Number.isSafeInteger(card.offset)?card.offset:text.length));
+  parts.push(<div className="runtime-card" key={card.artifactId??index}><A2uiArtifactRenderer artifactContent={card.content} artifactRef={{key:card.artifactId,artifactId:card.artifactId}}/></div>);
  }
- if(start<text.length||!parts.length)parts.push(<Markdown key="text-final" text={text.slice(start)} files={files}/>);
+ appendUntil(text.length);
  return <>{parts}</>;
 }
 

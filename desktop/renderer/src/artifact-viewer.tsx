@@ -1,3 +1,4 @@
+import {messageHtmlArtifacts} from '../../../src/protocol/message-html';
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {X,ExternalLink,Monitor,Maximize2,Minimize2,Download,FolderOpen} from 'lucide-react';
 import {api,explain} from './api';
@@ -5,11 +6,13 @@ import {Markdown} from './Markdown';
 import {ArtifactReviewPanel} from './artifact-review';
 type GeneratedIdentity={roomId:string;toolCallId:string;review?:boolean};
 type AttachmentIdentity={roomId:string;messageId:string;fileId:string;name:string;extension:string};
-type Identity=GeneratedIdentity|AttachmentIdentity;
+type MessageHtmlIdentity={roomId:string;messageId:string;htmlIndex:number};
+type Identity=GeneratedIdentity|AttachmentIdentity|MessageHtmlIdentity;
 type Preview=Awaited<ReturnType<typeof api.previewGeneratedFile>> & {truncated?:boolean};
 const eventName='kteam:preview-generated-file';
 /** Callers pass receipt identity only. Content is resolved and verified by the host. */
 export async function showGeneratedFile(identity:GeneratedIdentity){window.dispatchEvent(new CustomEvent(eventName,{detail:identity}));}
+export function showMessageHtml(identity:MessageHtmlIdentity){window.dispatchEvent(new CustomEvent(eventName,{detail:identity}));}
 export function showMessageAttachment(identity:AttachmentIdentity){window.dispatchEvent(new CustomEvent(eventName,{detail:identity}));}
 export function htmlPreview(content:string){
  const doc=new DOMParser().parseFromString(content,'text/html');
@@ -22,6 +25,14 @@ export function htmlPreview(content:string){
 }
 async function readPreview(identity:Identity):Promise<Preview>{
  if('toolCallId' in identity)return api.previewGeneratedFile({roomId:identity.roomId,toolCallId:identity.toolCallId});
+ if('htmlIndex' in identity){
+  const {roomId,messageId,htmlIndex}=identity;
+  const {message}=await api.conversationMessage({roomId,messageId});
+  if(message?.roomId!==roomId||message.messageId!==messageId)throw Error('message_html_unavailable');
+  const artifact=messageHtmlArtifacts(message)[htmlIndex];
+  if(!artifact)throw Error('message_html_unavailable');
+  return {ok:true,kind:'html',name:artifact.name,bytes:new TextEncoder().encode(artifact.content).length,content:artifact.content};
+ }
  const {roomId,messageId,fileId}=identity;
  const value=await api.previewMessageAttachment({roomId,messageId,fileId,variant:'full'});
  const kind=value.image?'image':value.preview===null?'unsupported':identity.extension==='md'?'markdown':identity.extension==='html'?'html':'text';
@@ -34,7 +45,7 @@ export function ArtifactViewer({roomId}:{roomId?:string}){
  const closeButton=useRef<HTMLButtonElement>(null),trigger=useRef<HTMLElement|null>(null);
  useEffect(()=>{const open=(event:Event)=>{
   const value=(event as CustomEvent<Identity>).detail;
-  if(typeof value?.roomId!=='string'||(!('toolCallId' in value)&&!('fileId' in value)))return;
+  if(typeof value?.roomId!=='string'||(!('toolCallId' in value)&&!('fileId' in value)&&!('htmlIndex' in value)))return;
   trigger.current=document.activeElement as HTMLElement|null;
   setIdentity(value);setError('');setReview('toolCallId' in value&&value.review===true);
  };window.addEventListener(eventName,open);return()=>window.removeEventListener(eventName,open);},[]);
@@ -51,7 +62,7 @@ export function ArtifactViewer({roomId}:{roomId?:string}){
  };
  const generated='toolCallId' in identity?identity:undefined;
  const source='toolCallId' in identity?{roomId:identity.roomId,toolCallId:identity.toolCallId}:
-  {roomId:identity.roomId,messageId:identity.messageId,fileId:identity.fileId};
+  'htmlIndex' in identity?identity:{roomId:identity.roomId,messageId:identity.messageId,fileId:identity.fileId};
  const download=async()=>{
   setSave({source:identity,pending:true});
   try{
@@ -62,7 +73,8 @@ export function ArtifactViewer({roomId}:{roomId?:string}){
  const external=async(target:'browser'|'system'|'folder')=>{
   setBusy(true);setError('');
   try{
-   if(target==='folder')await api.openArtifactFolder(source);
+   if('htmlIndex' in identity)await api.openMessageHtml(identity);
+   else if(target==='folder')await api.openArtifactFolder(source);
    else if('toolCallId' in identity)await api.openGeneratedFile({roomId:identity.roomId,toolCallId:identity.toolCallId,target});
    else await api.openLibrary({roomId:identity.roomId,fileId:identity.fileId});
   }catch(e){setError(explain(e));}finally{setBusy(false);}
@@ -75,8 +87,10 @@ export function ArtifactViewer({roomId}:{roomId?:string}){
     <button className="icon-button" aria-label="下载" title="下载" aria-busy={save?.source===identity&&save.pending} disabled={busy||save?.pending||!data} onClick={()=>void download()}><Download size={16} aria-hidden="true"/></button>
     {generated&&data&&['markdown','text'].includes(data.kind)&&<button className="secondary" aria-pressed={review} onClick={()=>setReview(value=>!value)}>{review?'返回预览':'审阅产物'}</button>}
     {generated&&<button className="icon-button" aria-label="浏览器打开" title="浏览器打开" disabled={busy||!data} onClick={()=>void external('browser')}><ExternalLink size={16}/></button>}
+    {'htmlIndex' in identity?<button className="secondary" disabled={busy||!data} onClick={()=>void external('browser')}>打开网页</button>:<>
     <button className="icon-button" aria-label="系统默认打开" title="系统默认打开" disabled={busy||!data} onClick={()=>void external('system')}><Monitor size={16}/></button>
     <button className="icon-button" aria-label="打开所在文件夹" title="打开所在文件夹" disabled={busy||!data} onClick={()=>void external('folder')}><FolderOpen size={16} aria-hidden="true"/></button>
+    </>}
     <button className="icon-button artifact-expand" aria-label={expanded?'缩小预览':'展开预览'} title={expanded?'缩小预览':'展开预览'} aria-pressed={expanded} onClick={()=>setExpanded(value=>!value)}>{expanded?<Minimize2 size={17}/>:<Maximize2 size={17}/>}</button>
     <button ref={closeButton} className="icon-button" aria-label="关闭产物预览" onClick={close}><X size={19}/></button>
    </div>

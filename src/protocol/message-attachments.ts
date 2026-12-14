@@ -1,3 +1,4 @@
+import {messageHtmlArtifacts} from './message-html.js';
 import {inlineCardMessageText} from './inline-card.js';
 import {modelToolOutputNotice,unexecutedModelToolOutput} from './model-tool-output.js';
 
@@ -36,7 +37,14 @@ export const attachmentImageType=(extension:string)=>imageTypes[extension];
 export function messagePreviewText(message:any){
  const payload=attachmentMessageView(message),text=payload?.text??message?.text??'';
  if(message?.sender?.kind==='agent'&&unexecutedModelToolOutput(text))return modelToolOutputNotice;
- if(!payload)return message?.sender?.kind==='agent'?inlineCardMessageText(text):text;
+ if(!payload){
+  if(message?.sender?.kind!=='agent')return text;
+  let summary=text;
+  for(const file of messageHtmlArtifacts(message).reverse()){
+   summary=summary.slice(0,file.start)+'[网页 · '+file.name+']'+summary.slice(file.end);
+  }
+  return inlineCardMessageText(summary);
+ }
  if(message?.sender?.kind==='agent'&&payload.text===''&&payload.attachments.length===1)return payload.attachments[0]!.name;
  const images=payload.attachments.filter(file=>attachmentImageType(file.extension)).length,files=payload.attachments.length-images;
  return [text.trim(),images?(images===1?'[图片]':'[图片×'+images+']'):'',files?(files===1?'[文件]':'[文件×'+files+']'):''].filter(Boolean).join(' ');

@@ -101,7 +101,7 @@ export const MessageRow=memo(function MessageRow({message,bots,onAction,onDailyU
   </ReactMarkdown></>:'查看原消息'}</span>
  </button>}
  <div className={attachmentsOnly?'message-attachment-only':'message-text'} onContextMenu={e=>{e.preventDefault();setBelow((menuRef.current?.getBoundingClientRect().top??0)<390);setReactions(false);setMenu(true);}}>
-  {message.assistantDailyCard?<AssistantDigestCard onUpdate={update=>{if(message.roomId)onDailyUpdate?.(message.roomId,update);}} messageId={message.messageId} card={message.assistantDailyCard} text={messageDisplayText(message)} onOpen={()=>action('assistant-daily')} onDraft={()=>action('assistant-calendar-check-draft')}/>:!attachmentsOnly&&<RuntimeMessageContent text={messageDisplayText(message)} cards={cards} files={files}/>}
+  {message.assistantDailyCard?<AssistantDigestCard onUpdate={update=>{if(message.roomId)onDailyUpdate?.(message.roomId,update);}} messageId={message.messageId} card={message.assistantDailyCard} text={messageDisplayText(message)} onOpen={()=>action('assistant-daily')} onDraft={()=>action('assistant-calendar-check-draft')}/>:!attachmentsOnly&&<RuntimeMessageContent message={message} text={text} cards={cards} files={files}/>}
   {attachments&&<MessageAttachments message={message}/>}
   {canFollowMessage(roomKind,message,externalRoom)&&followupRequest(text)&&
    <button type="button" className="text-button bf-shortcut" onClick={()=>action('business-followup')}><Radar size={14}/>跟进这件事</button>}
@@ -149,7 +149,7 @@ export function Composer({followup,mentionMembers=[],onPasteFiles,onAddFiles,onO
  const local=!dictating&&!composing&&!mentions.length?followup:undefined;
  const submit=()=>local?local.open():onSend(mentions);
  const picker=useRef<HTMLInputElement>(null),pickerContext=useRef<string|undefined>(undefined);const canSend=!dictating&&!composing&&!!(value.trim()||attachmentCount)&&!busy&&!attachmentsBusy;
- return <><div className="composer-reply" hidden={!reply}><Reply size={14}/><span>回复：{messageDisplayText(reply).slice(0,120)}</span><button className="icon-button" type="button" aria-label="取消回复" onClick={onCancelReply}><X size={15}/></button></div>
+ return <><div className="composer-reply" hidden={!reply}><Reply size={14}/><span>回复：{reply?messagePreviewText(reply).slice(0,120):''}</span><button className="icon-button" type="button" aria-label="取消回复" onClick={onCancelReply}><X size={15}/></button></div>
  {local&&<div className="composer-reply bf-command">
   <Radar size={14} aria-hidden="true"/><span role="status" title={local.hint}>{local.hint}</span>
   <button type="button" className="text-button" disabled={!canSend} onClick={()=>onSend(mentions)}>作为消息发送</button>

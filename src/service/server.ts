@@ -30,7 +30,8 @@ import {ConversationSidebar} from './sidebar.js';
 import {join} from 'node:path';
 import {windowsCertificate,windowsEndpointPath,publishWindowsEndpoint,windowsPipe} from './windows-transport.js';
 import {ToolOutput} from './tool-output.js';
-import {originalSequences} from './room-reads.js';
+import {originalMessage,originalSequences} from './room-reads.js';
+import {messageHtmlArtifacts} from '../protocol/message-html.js';
 import {DesktopChanges} from './desktop-changes.js';
 import {ConversationUpdates} from './conversation-updates.js';
 import {MemberWorkspace} from './member-workspace.js';
@@ -343,6 +344,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
       if(url.pathname===artifactLocationRoute&&req.method==='POST'){
         if(client.id!=='kteam-main')throw new KTeamError('artifact_location_forbidden',403);
         const source=artifactDownloadIdentity(await body(req));
+        if('htmlIndex' in source)throw new KTeamError('artifact_location_forbidden',403);
         if('toolCallId' in source){
           await conversations.scope(source.roomId);
           const path=generatedFilePath(teamStore,source.roomId,source.toolCallId);
@@ -360,6 +362,15 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
           await conversations.scope(source.roomId);
           ({name,data}=generatedFileBytes(teamStore,source.roomId,source.toolCallId));
           await conversations.scope(source.roomId);
+        }else if('htmlIndex' in source){
+          await conversations.scope(source.roomId);
+          const message=await originalMessage(upstream,source.roomId,source.messageId);
+          if(message?.roomId!==source.roomId||message.messageId!==source.messageId)throw new KTeamError('message_html_unavailable',404);
+          const artifact=messageHtmlArtifacts(message)[source.htmlIndex];
+          if(!artifact)throw new KTeamError('message_html_unavailable',404);
+          await conversations.scope(source.roomId);
+          name=artifact.name;
+          data=Buffer.from(artifact.content,'utf8');
         }else{
           const file=await composerAttachments.publishedFile(source);
           name=file.file.name;
