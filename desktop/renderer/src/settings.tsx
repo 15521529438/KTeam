@@ -28,8 +28,9 @@ import type {SpaceSettings} from '../../../src/service/kteam-space';
 import {UpdateCheckSettings} from './update-check';
 import {AgentConnect} from './flows';
 import {LINGEE_SESSION_AGENT} from '../../../src/session-agent-sources';
+import {LingeeConnectorRow, useLingeeConnections} from './lingee-connector';
 
-function useResource<T=any>(method:'spaceSettings'|'appPreferences'|'status'|'modelSettings'|'appResources'|'localAgents'|'assistantState'|'agentConnections'){
+function useResource<T=any>(method:'spaceSettings'|'appPreferences'|'status'|'modelSettings'|'appResources'|'localAgents'|'assistantState'){
  const [data,setData]=useState<T>(),[error,setError]=useState(''),[loading,setLoading]=useState(true),[generation,setGeneration]=useState(0);
  useEffect(()=>{let current=true;setLoading(true);setError('');void api[method]().then(value=>{if(current)setData(value);}).catch(e=>{if(current)setError(explain(e));}).finally(()=>{if(current)setLoading(false);});return()=>{current=false;};},[method,generation]);
  return {data,setData,error,loading,reload:()=>setGeneration(n=>n+1)};
@@ -86,24 +87,11 @@ function ConnectorSettings({initialConnector,bots,onBot,onCreate,onOpenConversat
 }
 
 function LingeeConnectorSettings({onOpenConversation}:{onOpenConversation:(roomId:string)=>Promise<void>}){
- const resource=useResource<Awaited<ReturnType<typeof api.agentConnections>>>('agentConnections');
  const [dialog,setDialog]=useState<{id?:string}>();
- const connections=resource.data?.connections.filter(connection=>connection.driver===LINGEE_SESSION_AGENT&&
-  ['issued','candidate','confirming','connected'].includes(connection.status))??[];
+ const state=useLingeeConnections(!!dialog);
  return <>
-  <div className="settings-row">
-   <span><strong>Lingee CLI（灵基）</strong><small style={{display:'block',marginTop:5}}>在本机终端接入灵基会话，核对确认码后连接。</small></span>
-   <button className="secondary" aria-label="连接 Lingee CLI" onClick={()=>setDialog({})}>连接</button>
-  </div>
-  {resource.loading?<Loading/>:resource.error?<Failure error={resource.error} retry={resource.reload}/>:connections.map(connection=>{
-   const connected=connection.status==='connected';
-   const action=connected?'查看接收方式':'继续接入';
-   return <div className="settings-row" key={connection.id}>
-    <div><strong>{connection.name}</strong><small className="settings-description">{connected?'已接入':connection.status==='issued'?'等待在终端运行命令':'等待确认接入'}</small></div>
-    <button className="secondary" aria-label={action+' '+connection.name} onClick={()=>setDialog({id:connection.id})}>{action}</button>
-   </div>;
-  })}
-  {dialog&&<AgentConnect fixedDriver={LINGEE_SESSION_AGENT} initial={dialog.id} onClose={()=>{setDialog(undefined);resource.reload();}} onDone={onOpenConversation}/>}
+  <LingeeConnectorRow {...state} onOpen={id=>setDialog({id})}/>
+  {dialog&&<AgentConnect fixedDriver={LINGEE_SESSION_AGENT} initial={dialog.id} onClose={()=>setDialog(undefined)} onDone={onOpenConversation}/>}
  </>;
 }
 

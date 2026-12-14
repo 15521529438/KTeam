@@ -39,9 +39,10 @@ export function AgentConnect({initial,initialName='',bot,fixedDriver,onClose,onD
    await navigator.clipboard.writeText(invite.instruction);setCopied(true);
   })}>{copied?<Check size={16}/>:<Copy size={16}/>} {copied?'已复制':label}</button>
  </>;
- return <Modal title={fixedDriver?'连接 Lingee CLI':initial?'外部 Agent 连接':bot?'更换外部 Agent 会话':'接入外部 Agent'} onClose={onClose}>
+ const lingeeTitle=connection?.status==='connected'?'Lingee CLI 接收方式':'连接 Lingee CLI';
+ return <Modal title={fixedDriver?lingeeTitle:initial?'外部 Agent 连接':bot?'更换外部 Agent 会话':'接入外部 Agent'} onClose={onClose}>
   {error&&<p className="flow-error" role="alert">{error}</p>}
-  {!invite?(loadingInitial?<p role="status">正在读取连接…</p>:<form onSubmit={e=>{
+  {!invite?(loadingInitial?<p role="status">正在读取连接…</p>:fixedDriver&&initial&&error?<button className="secondary" onClick={onClose}>返回连接器</button>:<form onSubmit={e=>{
    e.preventDefault();void run(async()=>{
     const result=await api.inviteAgent({name,driver,requestId:request.current,...(bot?{botId:bot.id}:{})});
     setInvite(result);await onSave?.(result.connection.id);

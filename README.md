@@ -81,7 +81,7 @@ Boundaries in three buckets: **shipped / limited / explicitly out**. Undelivered
 ### Voice and member settings
 
 - **Dictation and calls.** Configure a speech service, then use the microphone to dictate a draft for review. The phone button starts a one-on-one call. In real-time mode the speech provider receives the member instructions and up to 12 recent direct messages. Calls in this mode do not use tools or write to the chat.
-- **Member setup.** Connect Lingee CLI under **Settings → Connectors → Enterprise connectors** or when creating a member. Set the model and reasoning effort separately for each local Codex member.
+- **Member setup.** Connect Lingee CLI under **Settings → Connectors → Enterprise connectors** or when creating a member. The Lingee row shows the selected session and recent inbox activity. If the session is waiting to receive messages, open the receiving instructions to resume it. Set the model and reasoning effort separately for each local Codex member.
 - **Fewer interruptions.** Expand or dismiss model errors. On macOS with isolation available, supported read-only queries on a single workspace JSON file can run without confirmation. Access to internal session records outside the workspace still needs approval. The card shows the target file when identifiable.
 
 ### Limited

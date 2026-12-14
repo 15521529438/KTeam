@@ -66,6 +66,12 @@
 .tool-approval>div{flex-wrap:wrap}.tool-approval small{overflow-wrap:anywhere}
 
 /* Groups own their outer divider; rows only separate adjacent items. */
+.settings-row.enterprise-row{flex-wrap:wrap;gap:12px}
+.enterprise-row>span{flex:1;min-width:140px;overflow-wrap:anywhere}
+.enterprise-row small{display:block}
+.enterprise-row strong+small{margin-top:5px}
+.enterprise-row select{max-width:100%;margin-top:6px}
+.enterprise-actions{display:flex;flex-wrap:wrap;gap:8px}
 .settings-list>:is(.settings-row,.settings-model,.settings-member,.settings-resource):last-child{border-bottom:0}
 .settings-block>.settings-row:last-of-type{border-bottom:0}
 
