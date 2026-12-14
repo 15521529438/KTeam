@@ -159,3 +159,47 @@ test('refresh keeps recent results, work in progress and incidents when another 
   assert.ok(!JSON.stringify(deleted).includes(roomId));
  }finally{store.close();await fixture.close();}
 });
+
+test('queued successors reflect failed predecessors transitively without disclosing them or changing stored work',async()=>{
+ const fixture=await realUpstreams(),store=new TeamStore(fixture.root);
+ try{
+  const coordinator=new TeamCoordinator(fixture.upstream,store,1,{catalog:async()=>({defaultModelId:'fixture'}),identity:async()=>({model:'fixture',fingerprint:'fixture'})});
+  const {roomId}=await coordinator.bootstrap({requestSource:'user'});
+  const conversations=new ConversationService(fixture.root,fixture.upstream,store);
+  const board=new StatusBoard({
+   store,scope:id=>conversations.scope(id),peerExchanges:new PeerExchanges(fixture.upstream,store),
+   approvals:()=>[],questions:()=>[],proposals:()=>[],creations:()=>[],workingBotIds:()=>store.workingBotIds(),
+   rooms:async()=>(await fixture.upstream.listTeams()).rooms,bots:async()=>(await fixture.upstream.listBots()).agents,now:Date.now,
+  });
+  const save=(id:string,state:string,afterJobId?:string)=>{
+   store.enqueue(id,roomId,'origin-'+id);
+   store.save({...store.job(id),state,afterJobId,...(afterJobId?{}:{reason:'private-parent-reason',contextCapture:'private-parent-body'})});
+  };
+  const failed=['blocked','stopped','unknown','missing'];
+  for(const state of [...failed,'running']){
+   if(state!=='missing')save('parent-'+state,state);
+   save('child-'+state,'queued','parent-'+state);
+   save('tail-'+state,'queued','child-'+state);
+  }
+  const before=await board.refresh();
+  assert.equal(before.run.ok,true);
+  const queued=before.blocks.blocked.filter(job=>job.state==='queued');
+  const expected=failed.flatMap(state=>['child-'+state,'tail-'+state]).sort();
+  assert.deepEqual(queued.map(job=>job.jobId).sort(),expected);
+  assert.equal(before.numbers.blocked,expected.length+2);
+  assert.deepEqual(before.blocks.inProgress.map(job=>job.jobId).sort(),['child-running','parent-running','tail-running']);
+  for(const item of queued){
+   assert.match(item.label,/前序工作未完成/);
+   assert.doesNotMatch(JSON.stringify(item),/parent-|private-parent|afterJobId/);
+   assert.equal(store.job(item.jobId).state,'queued');
+  }
+  assert.ok(!JSON.stringify(before).includes('parent-missing'));
+  for(const state of failed)save('parent-'+state,state==='stopped'?'noop':'delivered');
+  const after=await board.refresh();
+  assert.equal(after.numbers.blocked,0);
+  assert.deepEqual(after.blocks.inProgress.filter(job=>job.state==='queued').map(job=>job.jobId).sort(),
+   [...expected,'child-running','tail-running'].sort());
+  assert.equal(after.numbers.inProgress,expected.length+3);
+  assert.equal(store.job('tail-blocked').afterJobId,'child-blocked');
+ }finally{store.close();await fixture.close();}
+});

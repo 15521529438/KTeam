@@ -112,10 +112,10 @@ export class StatusBoard {
    if(listed.get(job.roomId)!=='peer'||handoffs.has(job.id))return [job];
    // An unmatched private receipt signals a current issue, never a public
    // delivery, a named handoff, or permission to display its contents.
-   const {id,roomId,state,needsReview,stopResultUnknown,createdAt,finishedAt}=job;
+   const {id,roomId,state,prerequisiteBlocked,needsReview,stopResultUnknown,createdAt,finishedAt}=job;
    if(['queued','routing','running','stopping','waiting','blocked','unknown'].includes(state)
     ||state==='delivered'&&needsReview||state==='stopped'&&stopResultUnknown){
-    return [{id,roomId,state,needsReview,stopResultUnknown,createdAt,finishedAt}];
+    return [{id,roomId,state,prerequisiteBlocked,needsReview,stopResultUnknown,createdAt,finishedAt}];
    }
    return [];
   });

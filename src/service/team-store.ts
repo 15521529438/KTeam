@@ -213,22 +213,34 @@ export class TeamStore {
   * candidates before projecting fields. Execution context and bodies stay in SQLite. */
  statusBoardJobs(roomIds?:string[]){
   const limit=100;
+  // claim() cannot start successors of failed prerequisites. Propagate only
+  // that fact, without exposing a parent ID, changing the queue or retrying.
   const rows=this.db.prepare(`
-   WITH ranked AS (
-    SELECT j.rowid AS seq, row_number() OVER (
+   WITH RECURSIVE dependencies(child,parent) AS (
+    SELECT id,json_extract(value_json,'$.afterJobId') FROM team_jobs WHERE state='queued' AND json_extract(value_json,'$.afterJobId') IS NOT NULL
+    UNION
+    SELECT j.id,d.value FROM team_jobs j, json_each(j.value_json,'$.dependsOnJobIds') d WHERE j.state='queued'
+   ), blocked_queue(id) AS (
+    SELECT d.child FROM dependencies d LEFT JOIN team_jobs p ON p.id=d.parent
+    WHERE p.id IS NULL OR p.state IN ('blocked','unknown','stopped','cancelled')
+    UNION
+    SELECT d.child FROM dependencies d JOIN blocked_queue b ON d.parent=b.id
+   ), ranked AS (
+    SELECT j.rowid AS seq,b.id IS NOT NULL AS prerequisiteBlocked, row_number() OVER (
      PARTITION BY CASE
+      WHEN b.id IS NOT NULL THEN 'blocked'
       WHEN j.state IN ('queued','routing','running','stopping','waiting') THEN 'active'
       WHEN j.state='delivered' AND json_type(j.value_json,'$.needsReview') IS NOT 'true' THEN 'completed'
       WHEN j.state IN ('blocked','unknown','delivered') OR (j.state='stopped' AND json_type(j.value_json,'$.stopResultUnknown')='true') THEN 'blocked'
       ELSE 'inactive' END
      ORDER BY coalesce(json_extract(j.value_json,'$.finishedAt'),json_extract(j.value_json,'$.createdAt')) DESC,j.rowid DESC
     ) AS position
-    FROM team_jobs j
+    FROM team_jobs j LEFT JOIN blocked_queue b ON b.id=j.id
     WHERE j.state IN ('queued','routing','running','stopping','waiting','delivered','unknown','blocked','held','stopped','cancelled','noop')
     AND j.room_id IN (SELECT room_id FROM team_settings WHERE ? OR room_id IN (SELECT value FROM json_each(?)))
     AND NOT EXISTS(SELECT 1 FROM product_state WHERE key='deleted-conversation:'||j.room_id AND value_json='true')
    )
-   SELECT ranked.position,j.id,j.room_id AS roomId,j.origin_id AS originId,j.state,
+   SELECT ranked.position,ranked.prerequisiteBlocked,j.id,j.room_id AS roomId,j.origin_id AS originId,j.state,
     json_extract(j.value_json,'$.createdAt') AS createdAt,json_extract(j.value_json,'$.finishedAt') AS finishedAt,
     json_extract(j.value_json,'$.activeBotId') AS activeBotId,json_extract(j.value_json,'$.trigger') AS trigger,
     substr(json_extract(j.value_json,'$.reason'),1,200) AS reason,
@@ -245,7 +257,7 @@ export class TeamStore {
    WHERE ranked.position<=? ORDER BY coalesce(finishedAt,createdAt) DESC,seq DESC
   `).all(roomIds===undefined?1:0,JSON.stringify(roomIds??[]),limit+1);
   const jobs=rows.filter(row=>Number(row.position)<=limit).map(row=>({
-   ...row,needsReview:row.needsReview===1,stopResultUnknown:row.stopResultUnknown===1,
+   ...row,prerequisiteBlocked:row.prerequisiteBlocked===1,needsReview:row.needsReview===1,stopResultUnknown:row.stopResultUnknown===1,
   }));
   return {jobs,jobsLimited:jobs.length<rows.length};
  }

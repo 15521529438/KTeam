@@ -260,7 +260,10 @@
  .cr-map header { padding:12px 10px 0 }
  .cr-modes button { padding:4px 6px }
  .cr-modes svg,.cr-map h2 svg { display:none }
-
+}
+@container command (max-width:330px) {
+ .cr-metrics>* { flex-direction:column; align-items:flex-start; padding:7px 9px }
+ .cr-metrics strong { font-size:18px }
 }
 
 .cr-replaying { display:flex; align-items:center; gap:4px; width:100%; padding:8px 4px; font-size:11px }

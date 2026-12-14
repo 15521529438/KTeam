@@ -96,7 +96,8 @@ export function statusBoardSnapshot(source: StatusBoardSource): StatusBoardSnaps
       activity: typeof job.trigger === 'string' && Object.hasOwn(activities,job.trigger) ? activities[job.trigger] : undefined,
       ...member(source, job.activeBotId, job.id, job.roomId),
     };
-    if (activeStates.has(state)) inProgress.push({ ...base, label: workLabels[state]! });
+    if (state === 'queued' && job.prerequisiteBlocked === true) blocked.push({ ...base, label: '前序工作未完成，暂时无法执行' });
+    else if (activeStates.has(state)) inProgress.push({ ...base, label: workLabels[state]! });
     else if (blockedStates.has(state)) blocked.push({ ...base, label: workLabels[state]!, reason: typeof job.reason === 'string' && job.reason ? job.reason.slice(0, 200) : undefined });
     else if (state === 'delivered' && job.needsReview === true) blocked.push({ ...base, state: 'needs_review', label: '交付有未完成项，需核对' });
     else if (state === 'delivered') completed.push({ ...base, label: '已交付' });
