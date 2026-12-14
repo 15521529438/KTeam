@@ -1,5 +1,5 @@
 import {CodexModelSettings} from './codex-model-settings';
-import {CodexWriteSettings,isCodexMember} from './codex-task';
+import {CodexWriteSettings} from './codex-task';
 import {BotMemory} from './bot-memory';
 import {BotToolScopes} from './bot-tool-scopes';
 import {SkillLearning} from './skill-learning';
@@ -8,7 +8,7 @@ import {ModelSettingsPanel} from './model-settings';
 import {SettingsTabs} from './settings-shared';
 import React,{useEffect,useRef,useState} from 'react';
 import {ArrowRight,Check,Copy,Link,MessageCircle,ChevronDown,LoaderCircle} from 'lucide-react';
-import {api,explain,type Bot,type Room} from './api';
+import {api,explain,isCodexMember,type Bot,type Room} from './api';
 import {Modal,Avatar} from './components';
 import{LocalAgentSelect,BUILTIN,localDriver,ensureLocalAgent,ensureBuiltinAgent}from'./local-agents';
 import type {LocalDiscoveryCatalog} from '../../../src/service/local-discovery.js';

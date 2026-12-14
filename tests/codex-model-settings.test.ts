@@ -42,7 +42,13 @@ test('Codex member choices survive reopening, fence stale edits and inherit each
   await assert.rejects(api.saveCodexModelSettings({...input,effort:'xhigh'}),/codex_effort_invalid/);
   await assert.rejects(api.saveCodexModelSettings({...input,bindingRevision:3}),/codex_model_changed/);
   await assert.rejects(api.saveCodexModelSettings({...input,provider:'override'}),/unknown_field/);
+  const probe={driver:'codex',botId:'one',bindingRevision:4,expectedRevision:0};
+  await assert.rejects(hostRequest(root,'kteam-companion','/v1/local-agents/probe',probe),/user_action_required/);
+  await assert.rejects(api.probeLocalAgent({...probe,botId:'other'}),/codex_member_required/);
+  await assert.rejects(api.probeLocalAgent({...probe,model:'inject'}),/unknown_field/);
+  await assert.rejects(api.probeLocalAgent({...probe,bindingRevision:5}),/codex_model_changed/);
   await dispatchDesktop(api,'saveCodexModelSettings',[input]);
+  await assert.rejects(api.probeLocalAgent(probe),/codex_model_changed/);
   await assert.rejects(api.saveCodexModelSettings(input),/codex_model_changed/);
   await host.close();host=await startHost({root,upstream});
   const saved=await api.codexModelSettings('one'),other=await api.codexModelSettings('two');

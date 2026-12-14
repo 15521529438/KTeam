@@ -50,7 +50,7 @@ function hostResponse(root:string,client:ClientId,route:string,value:unknown,max
     });
     req.on('error', reject);
     // The CUA installer has up to two minutes to run, followed by a readiness probe.
-    const timeout=route==='/v1/app/integrations/cua'?180_000:20_000;
+    const timeout=route==='/v1/app/integrations/cua'?180_000:route==='/v1/local-agents/probe'?130_000:20_000;
     req.setTimeout(timeout, () => req.destroy(new KTeamError(value === undefined ? 'host_timeout' : 'host_operation_unknown', 503)));
     if (value !== undefined) req.write(JSON.stringify(value));
     req.end();

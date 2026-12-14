@@ -1,4 +1,4 @@
-import {executionFailure} from './execution-failure.js';
+import {executionFailure,unsupportedCodexModel} from './execution-failure.js';
 const codes=new Set(['model_response_protocol_invalid','model_authentication_failed','model_quota_exhausted','model_http_429','model_rate_limited','model_provider_quota_exhausted','model_provider_balance_insufficient','model_service_unavailable','model_endpoint_unavailable','model_request_rejected','model_request_timeout','model_connection_failed','group_plan_invalid','group_dependency_cycle','routing_invalid','iteration_budget_exhausted','group_research_evidence_missing','model_tool_approval_unavailable']);
 const providerRemedies:Readonly<Record<string,{reason:string;guidance:string}>>={
  model_http_429:{reason:'供应商限制了请求，具体原因未确认',guidance:'请查看供应商的限流、余额和额度状态。'},
@@ -18,11 +18,17 @@ export function currentModelFailure(roomId:string|undefined,jobs:any[]){
   const failure=executionFailure(job),key=job.trigger==='group-discussion'?'routing':failure?.botId??job.activeBotId??job.groupResponse?.botId??job.execution?.botId??job.id;
   // A retry replaces only its own member/phase; another member's reply cannot hide this blocker.
   if(seen.has(key))continue;seen.add(key);
-  if(failure&&(codes.has(failure.code)||failure.phase==='routing'&&failure.code==='execution_timeout')&&!(closedResearch&&failure.code==='group_research_evidence_missing'))return {job,failure};
+  if(failure&&(unsupportedCodexModel(failure.code,failure.causeCode)||codes.has(failure.code)||failure.phase==='routing'&&failure.code==='execution_timeout')&&!(closedResearch&&failure.code==='group_research_evidence_missing'))return {job,failure};
   if(job===latest&&!['group-response','group-discussion'].includes(job.trigger))return;
  }
 }
-export function modelFailureMessage(code:string,phase:string){
+export function modelFailureMessage(code:string,phase:string,causeCode?:string){
+ if(unsupportedCodexModel(code,causeCode)){
+  const reason='当前 Codex 账号不支持所选模型';
+  return code==='native_result_unknown'
+   ?{title:'执行结果待核对',reason:'上次执行结果待核对，'+reason,guidance:'请先核对上次执行记录。为该成员更换模型后，原任务不会自动重试。'}
+   :{title:'成员暂时无法回复',reason,guidance:'请在电脑上为该成员选择可用的 Codex 模型，再测试连接。'};
+ }
  if(phase==='routing'&&['execution_timeout','model_request_timeout'].includes(code))return {title:'成员分派超时',reason:'消息已送达，暂未派发执行',guidance:'可在执行记录中查看分派或续接状态。'};
  const providerRemedy=Object.hasOwn(providerRemedies,code)?providerRemedies[code]:undefined;
  if(providerRemedy)return {title:phase==='routing'?'群聊未能安排成员回复':'成员暂时无法回复',...providerRemedy};

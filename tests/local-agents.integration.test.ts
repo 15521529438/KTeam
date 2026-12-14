@@ -317,3 +317,54 @@ test('Codex turns use the saved member model and effort without rebinding or cha
   assert.deepEqual(f.store.binding(bot.id),binding);
  }finally{await f.close();}
 });
+
+test('a member can recover from a rejected Codex default without certifying another member or replaying a task',async()=>{
+ const f=await setup();
+ try{
+  await ready(f);
+  const {bot,roomId}=await f.local.create({name:'单独选择模型',driver:'codex',requestId:'probe-model-one'},f.c);
+  const other=await f.local.create({name:'默认模型',driver:'codex',requestId:'probe-model-other'},f.c);
+  const binding=f.store.binding(bot.id)!;
+  let sent=0;
+  const turn=()=>f.local.turn({binding,botId:bot.id,roomId,profileRevision:1,system:'fixture',prompt:'synthetic-job',
+   signal:new AbortController().signal,onRequest:()=>{sent++;},assertCurrent:()=>{}});
+  f.changeInstallation();
+  f.setMode('model-refused');
+  await assert.rejects(turn(),/native_model_unsupported/);
+  assert.equal(sent,0);
+  const failed=f.local.probeView('codex');
+  assert.equal(failed.reason,'native_model_unsupported');
+  const {saveCodexModelSettings}=await import('../src/service/codex-model-settings.js');
+  const member={botId:bot.id,bindingRevision:binding.revision};
+  await saveCodexModelSettings(f.store,{...member,expectedRevision:0,model:'fixture-rescue',effort:'medium'});
+  const check=()=>f.local.startProbe({driver:'codex',...member,expectedRevision:1});
+  f.setMode('normal');
+  const count=f.calls.length;
+  const attempts=await Promise.all([check(),check()]);
+  assert.ok(attempts.every(x=>x.state==='ready'));
+  assert.equal(f.calls.length,count+1);
+  const probeArgs:string[]=f.calls.at(-1).args;
+  assert.ok(probeArgs.includes('model="fixture-rescue"')&&probeArgs.includes('model_reasoning_effort="medium"'));
+  assert.ok(probeArgs.some(a=>a.includes('KTEAM_READY_'))&&!probeArgs.some(a=>a.includes('synthetic-job')||a.includes('="write"')));
+  assert.deepEqual(f.local.probeView('codex'),failed);
+  await assert.rejects(f.local.identity('local-agent:codex'),/native_model_unsupported/);
+  assert.equal(sent,0);
+  assert.equal((await turn()).text,'SYNTHETIC_NATIVE_REPLY');
+  assert.equal(sent,1);
+  assert.equal(f.calls.length,count+2);
+  assert.ok(f.calls.at(-1).args.includes('model="fixture-rescue"'));
+  f.setMode('model-refused');
+  await assert.rejects(f.local.startProbe({driver:'codex',botId:other.bot.id,bindingRevision:f.store.binding(other.bot.id)!.revision,expectedRevision:0}),/native_model_unsupported/);
+  assert.ok(!f.calls.at(-1).args.includes('model="fixture-rescue"'));
+  await assert.rejects(turn(),e=>e instanceof KTeamError&&e.code==='native_result_unknown'&&(e.details as any)?.causeCode==='native_model_unsupported');
+  assert.equal(sent,2);
+  await saveCodexModelSettings(f.store,{...member,expectedRevision:1,model:null,effort:null});
+  await assert.rejects(check(),/codex_model_changed/);
+  await assert.rejects(turn(),/native_model_unsupported/);
+  assert.equal(sent,2);
+  f.changeLauncher();
+  await assert.rejects(turn(),/native_installation_changed/);
+  assert.equal(sent,2);
+  assert.deepEqual(f.store.binding(bot.id),binding);
+ }finally{await f.close();}
+});
