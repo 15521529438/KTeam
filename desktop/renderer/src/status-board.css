@@ -16,7 +16,7 @@
 .status-board-page h2 { font-size:14px; letter-spacing:0; line-height:1.5 }
 .status-board-page :is(h1,h2,p) { margin:0 }
 .cr-top,.cr-top h1,.cr-top button,.cr-map header,.cr-map h2,.cr-actions,.cr-actions button,
-.cr-select,.cr-route-heading,.cr-route-heading button,.cr-queue header,.cr-queue header button,.cr-row>span:first-child,
+.cr-route-heading,.cr-route-heading button,.cr-queue header,.cr-queue header button,.cr-row>span:first-child,
 .cr-legend,.cr-legend span,.cr-pages,.cr-pages button,.cr-details header,.cr-metrics span {
  display:flex; align-items:center; gap:8px;
 }
@@ -53,12 +53,10 @@
 .cr-map header { padding:12px 18px 0 }
 .cr-map h2 { flex:none }
 .cr-map h2 svg { color:var(--quiet) }
-.cr-select { min-width:0; max-width:60%; position:relative }
-.cr-select select {
- width:100%; appearance:none; color:#d7e7e9; background:#15252b; border:1px solid #ffffff13;
- padding:6px 28px 6px 10px; border-radius:7px; font-size:12px; cursor:pointer; text-overflow:ellipsis;
+.cr-select {
+ min-width:0; max-width:60%; color:#d7e7e9; background-color:#15252b; border:1px solid #ffffff13;
+ padding:6px 10px; border-radius:7px; font-size:12px; cursor:pointer;
 }
-.cr-select svg { position:absolute; right:8px; pointer-events:none }
 .cr-empty { flex:1; display:grid; place-content:center; justify-items:center; gap:16px; color:var(--quiet) }
 .cr-empty svg { color:#588c8b }
 .cr-modes,.cr-modes button,.cr-timeline,.cr-journey,.cr-play { display:flex; align-items:center; gap:6px }

@@ -2,6 +2,7 @@ import {KTeamError,record,fields} from '../src/errors.js';
 const locations:Record<string,string>={
  accessibility:'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
  'screen-recording':'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+ 'full-disk-access':'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles',
  automation:'x-apple.systempreferences:com.apple.preference.security?Privacy_Automation',
 };
 /** Main chooses a fixed System Settings pane; renderer cannot supply a URL. */

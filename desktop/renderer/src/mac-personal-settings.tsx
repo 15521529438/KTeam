@@ -77,7 +77,7 @@ export function MacPersonalSettings() {
           })}>{connected ? '断开连接' : status === 'denied' ? '重新申请' : '申请授权'}</button>
         </div>;
       })}
-      <label>允许访问的会话
+      <label className="settings-field"><span>允许访问的会话</span>
         <select disabled={busy || !view.grant} value={view.grant?.scope?.roomId ?? ''} onChange={event => {
           const room = rooms.find(room => room.roomId === event.target.value);
           void change({action: 'scope', scope: room?.botId ? {botId: room.botId, roomId: room.roomId} : null});

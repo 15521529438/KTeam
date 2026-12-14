@@ -7,8 +7,9 @@ export const isIMessageTool = (name: unknown) =>
 export const imessageErrors = {
   imessage_unsupported: '此连接器只在可使用本机「信息」的 Mac 上可用。Windows 以及无法使用本机「信息」的 Mac 不能连接。',
   imessage_not_signed_in: '请先在 Mac 的「信息」中登录 iMessage，然后再连接。',
-  imessage_permission_required: '系统尚未允许 KTeam 读取本机「信息」。请在系统设置 → 隐私与安全性 → 完全磁盘访问权限中允许 KTeam，然后重新连接。',
-  imessage_automation_required: '系统尚未允许 KTeam 控制「信息」。请在系统设置 → 隐私与安全性 → 自动化中允许 KTeam 控制「信息」，再重新发起这一次发送。KTeam 不会自动重发。',
+  imessage_database_missing: '找不到这台 Mac 的「信息」记录。请打开「信息」，确认 iMessage 已登录，等待同步后重试。',
+  imessage_permission_required: '无法读取本机「信息」。请在「完全磁盘访问权限」中开启 KTeam，按系统提示重新打开应用后重试。',
+  imessage_automation_required: '请在「自动化」中允许 KTeam 控制「信息」后重试。KTeam 不会自动重发消息。',
   imessage_disconnected: 'iMessage 尚未连接，或当前私聊的授权已失效。',
   imessage_busy: '已有一项 iMessage 操作正在处理。',
   imessage_changed: '连接或会话已变化，请重新读取后再提交。',
@@ -36,10 +37,8 @@ export function imessageAvailability(platform: string, localMessages: boolean):
   return {supported: true};
 }
 
-export const memberScope = z.object({
-  botId: z.string().min(1).max(256),
-  roomId: z.string().min(1).max(256),
-}).strict();
+const scopeId = z.string().min(1).max(256).refine(value => value === value.trim());
+export const memberScope = z.object({botId: scopeId, roomId: scopeId}).strict();
 export type Scope = z.infer<typeof memberScope>;
 
 const plain = (value: string) => value === value.trim() && !/[\u0000-\u001f\u007f]/.test(value) && !value.startsWith('-');
@@ -47,11 +46,21 @@ export const recipientSchema = z.string().min(1).max(256).refine(plain);
 export const messageTextSchema = z.string().min(1).max(8000).refine(text => text.trim().length > 0 && !text.includes('\0'));
 export const chatIdSchema = z.string().min(1).max(300).refine(plain);
 
-export const connectionSchema = z.object({
-  version: z.literal(1),
-  revision: z.string().uuid(),
-  scope: memberScope.nullable(),
-}).strict();
+const revision = z.string().uuid();
+const permissions = z.object({read: z.boolean(), send: z.boolean()}).strict();
+export type IMessagePermissions = z.infer<typeof permissions>;
+const enabled = permissions.refine(value => value.read || value.send);
+export const grantSchema = z.object({version: z.literal(1), revision, scope: memberScope, permissions: enabled}).strict();
+
+// Only a previously stored v1 connection can imply both permissions. The
+// control and bridge protocols always require an explicit choice.
+export const connectionSchema = z.discriminatedUnion('version', [
+  z.object({version: z.literal(1), revision, scope: memberScope.nullable()}).strict(),
+  z.object({version: z.literal(2), revision, scope: memberScope.nullable(), permissions}).strict()
+    .refine(value => !!value.scope === (value.permissions.read || value.permissions.send)),
+]).transform(value => value.version === 2 ? value : {
+  ...value, version: 2 as const, permissions: {read: !!value.scope, send: !!value.scope},
+});
 export type Connection = z.infer<typeof connectionSchema>;
 
 export const sendCommandSchema = z.object({
@@ -67,12 +76,16 @@ export const commandSchema = z.discriminatedUnion('action', [
 ]);
 export type IMessageCommand = z.infer<typeof commandSchema>;
 
-export const controlSchema = z.discriminatedUnion('action', [
+export function allowsIMessage(permissions: IMessagePermissions, action: IMessageCommand['action']) {
+  return action === 'send' ? permissions.send : permissions.read;
+}
+
+export const controlSchema = z.union([
   z.object({action: z.literal('connect')}).strict(),
-  z.object({action: z.literal('disconnect'), revision: z.string().uuid()}).strict(),
-  z.object({action: z.literal('scope'), revision: z.string().uuid(), scope: memberScope.nullable()}).strict(),
-  z.object({action: z.literal('conversations'), revision: z.string().uuid()}).strict(),
-  z.object({action: z.literal('messages'), revision: z.string().uuid(), chatId: chatIdSchema}).strict(),
+  z.object({action: z.literal('check'), revision}).strict(),
+  z.object({action: z.literal('disconnect'), revision}).strict(),
+  z.object({action: z.literal('scope'), revision, scope: memberScope, permissions: enabled}).strict(),
+  z.object({action: z.literal('scope'), revision, scope: z.null()}).strict(),
 ]);
 
 export interface Conversation {
@@ -111,6 +124,7 @@ export interface IMessageView {
   phase: 'unsupported' | 'disconnected' | 'connected';
   revision: string | null;
   scope: Scope | null;
+  permissions: IMessagePermissions;
 }
 
 function appleNumber(date: unknown): number | undefined {
