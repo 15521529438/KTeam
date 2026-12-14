@@ -102,3 +102,35 @@ test('approved external sessions appear in the member picker until revoked',asyn
   assert.equal((await entry())?.directoryMember,false);
  }finally{await f.close();}
 });
+
+test('group receipts track the addressed message without acknowledging it or exposing credentials',async()=>{
+ const f=await setup();
+ try{
+  const a=await connected(f,'甲成员'),b=await connected(f,'乙成员');
+  const group=await f.coordinator.createGroup({title:'回执测试',goal:'',requestId:'receipt-test-group',memberAgentIds:[a.view.botId,b.view.botId]},user);
+  const roomId=group.room.roomId,origin=await human(f,roomId,'@甲成员 请核对');
+  const originId=origin.messageId as string,ids=new Set([originId]);
+  const receipts=()=>f.links.groupPickups(roomId,ids);
+  assert.deepEqual(receipts(),[]);
+  const revision=f.store.viewRevision(roomId);
+  await f.links.listen(a.credential,{roomId,after:0,wait:0});
+  assert.ok(f.store.viewRevision(roomId)>revision);
+  assert.deepEqual(receipts(),[{originId,botId:a.view.botId,state:'picked'}]);
+  assert.deepEqual(f.links.groupPickups(b.view.roomId,ids),[]);
+  assert.deepEqual(f.links.groupPickups(roomId,new Set(['other'])),[]);
+  await f.links.listen(a.credential,{roomId,after:0,wait:0});
+  assert.equal(receipts().length,1);
+  await f.links.reply(a.credential,{roomId,originId,text:'已核对'});
+  assert.deepEqual(receipts(),[{originId,botId:a.view.botId,state:'sent'}]);
+ }finally{await f.close();}
+});
+
+test('group message projection retains only validated mention addresses, without the envelope',async()=>{
+ const {projectMessage}=await import('../src/service/conversation-pages.js');
+ const mentions=['agent://kteam.local/example'];
+ const row={sender:{kind:'user'},text:'请核对',sourceRef:{kind:'aimp_l0',envelope:{mentions,body:'hidden'}}};
+ const message=projectMessage(row);
+ assert.deepEqual(message.mentions,mentions);
+ assert.equal(message.envelope,undefined);
+ assert.equal(projectMessage({...row,sender:{kind:'agent'}}).mentions,undefined);
+});

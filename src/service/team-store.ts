@@ -47,6 +47,11 @@ export class TeamStore {
  stateEntries(prefix:string){return this.db.prepare('SELECT key,value_json FROM product_state WHERE substr(key,1,?)=?').all(prefix.length,prefix).map(r=>({key:String(r.key),value:JSON.parse(String(r.value_json))}));}
  resetSourceGates(){this.db.prepare("UPDATE product_state SET value_json='null' WHERE substr(key,1,16)='source-changing:'").run();}
  setState(key:string,value:unknown){this.db.prepare('INSERT INTO product_state VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json').run(key,JSON.stringify(value));}
+ agentPickups(roomId:string,ids:Set<string>){
+  if(!ids.size)return [];
+  return this.db.prepare(`SELECT origin_id AS originId,bot_id AS botId FROM agent_deliveries
+   WHERE room_id=? AND origin_id IN (SELECT value FROM json_each(?))`).all(roomId,JSON.stringify([...ids])) as {originId:string;botId:string}[];
+ }
  agentDelivery(botId:string,roomId:string,originId:string){this.db.prepare('INSERT INTO agent_deliveries VALUES(?,?,?,1) ON CONFLICT(bot_id,room_id,origin_id) DO UPDATE SET reads=reads+1').run(botId,roomId,originId);return Number(this.db.prepare('SELECT reads FROM agent_deliveries WHERE bot_id=? AND room_id=? AND origin_id=?').get(botId,roomId,originId)?.reads??0);}
  agentReply(id:string):any{const row=this.db.prepare('SELECT value_json FROM agent_reply_outbox WHERE id=?').get(id);return row?JSON.parse(String(row.value_json)):null;}
  prepareAgentReply(value:any){const prior=this.agentReply(value.id);if(prior&&prior.hash!==value.hash)throw new KTeamError('agent_reply_conflict',409);if(!prior)this.db.prepare('INSERT INTO agent_reply_outbox VALUES(?,?,?,?,?,?)').run(value.id,value.linkId,value.roomId,value.hash,'pending',JSON.stringify({...value,state:'pending'}));return prior;}

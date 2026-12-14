@@ -140,7 +140,7 @@ export class ConversationUpdates {
    const {stamp,jobs,tasks,allTasks,recordCursor,activeLimited}=taskRead.value;
    if(stamp!==taskStamp){
     work={ok:true,jobs,tasks,answerReceipts:this.automation.privateChats?.answerReceipts?.(roomId,ids)??[],stagedInputReceipts:this.store.stagedInputReceipts(roomId,[...ids]),recordCursor,activeLimited,tasksLimited:allTasks.length>tasks.length,
-     workingBotIds:this.store.workingBotIds(),questions:this.automation.privateChats?.questions(roomId)??[],approvals:this.approvals.list(roomId),connection:this.links.forRoom(roomId),
+     workingBotIds:this.store.workingBotIds(),questions:this.automation.privateChats?.questions(roomId)??[],approvals:this.approvals.list(roomId),connection:this.links.forRoom(roomId),groupPickups:this.links.groupPickups(roomId,ids),
      recovery:jobs.some(job=>['unknown','blocked','stopped'].includes(job.state))?this.recovery.view(roomId,allTasks):undefined,
      pendingSubmissions:this.store.pendingSubmissions(roomId),inputReceipts:[...this.automation.automatic?.receipts(roomId)??[],...this.automation.inputs?.receipts(roomId)??[]],
      inputCapabilities:jobs.filter(job=>['routing','running','waiting'].includes(job.state)).map(job=>this.automation.inputs?.capability(job))};
