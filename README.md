@@ -10,27 +10,34 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Current version 0.12.0** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.12.0](#whats-new-in-0120) or [Earlier versions (brief)](#earlier-versions-brief).
+**Current version 0.13.0** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.13.0](#whats-new-in-0130) or [Earlier versions (brief)](#earlier-versions-brief).
 
 ---
 
-## What's new in 0.12.0
+## What's new in 0.13.0
 
-### Follow handoffs and pick up recurring work
+### Start a private follow-up in chat
 
-- Open **Team Command Room** on desktop and select a conversation on the collaboration map. Switch between **Flow** and **Star** to see who assigned a task and who reported back. Scrub the handoff timeline to review earlier activity. Refresh the work snapshot manually and handle approvals in the inbox.
-- Under **Conversation details → Routines**, schedule an AI task daily or at an interval. Each recurring task keeps its own thread and past results. Pending work and approvals stay with the run that created them. One-off tasks and public searches start fresh each time.
-- If a run is active, choose **Wait for the current result** to follow it. To start over, choose **Stop and rerun** and confirm. Completed actions remain in effect. KTeam holds the next run if it cannot confirm the previous one stopped safely.
-- When long conversations are summarized repeatedly, KTeam tracks the current step, unfinished work and quotes checked against their sources. Missing details are marked unknown. Earlier notes remain available for review. If the model writes a tool request into its closing answer, KTeam can retry the summary once within budget without running any tools again.
-- Desktop conversations refresh when data changes, reducing idle polling and repeat reads when switching chats. Phone updates send fewer duplicate message identifiers.
+1. On desktop, open an internal group or member chat you own. Quote a message and type `帮我跟进这件事，周五前确认客户收到月报` (follow up and confirm by Friday that the customer received the monthly report). Without a quote, the composer previews the latest eligible message.
+2. Use your send shortcut or click **跟进这件事**. Review the original message, goal and acceptance criteria, set a deadline and confirm. The record is private. To post the text to the chat instead, choose **作为消息发送**.
+3. Revisit **Conversation details → My follow-ups**. Add facts from meetings, notes or customer calls. When someone reports back, check each result and record acceptance separately. Due reminders appear in the desktop inbox.
 
-### Work with files in Space and review outgoing messages
+### Open HTML straight from a reply
 
-- Choose a root folder in **Settings → General → KTeam Space**. Built-in bots working there can read and write ordinary files in the root and its subfolders by default, including files shared by other members. Routine file operations with verifiable targets can proceed without repeated prompts. Changing the root leaves existing workspaces in place.
-- Sign in to iMessage in Messages on your Mac. Under **Settings → Connectors → App connectors → Messages**, choose **Connect iMessage**. If prompted, open Full Disk Access or Automation from there. Reopen KTeam if macOS asks, then retry. After macOS grants access, choose a member and enable reading or sending separately under **Member permissions**. Open the direct chat to use the selected tools. Review the recipient and full text before approving each send.
-- Mail approval cards on desktop and mobile show recipients, subject and body. Expand long messages to read the full text.
+When a member returns a complete HTML document, click **Open page** on its card to interact with it in a separate offline window. Use **Static preview** to inspect the layout without running scripts, or **Download** to save the original HTML. Existing replies are supported too.
 
-[Full 0.12.0 release notes](release-notes/0.12.0.md)
+### Check team progress and reminders
+
+- Filter **Team Command Room** by work in progress, delivered results, blocked work or items needing your attention. Queued tasks show when earlier work is blocking them. Flow and Star views follow the app’s light or dark theme.
+- In a group, use `@` to mention a member connected through an external session to see whether they picked up the message. If a reply is late, expand the notice to check the original task. The **小K** assistant rechecks schedules and acknowledged replies before sending reminders.
+
+### Check connections and permissions
+
+- Open **Settings → Connectors → App connectors**. At the top of the page, find all Lingee sessions in one row under **Enterprise connectors**. Switch sessions to check connection status and recent inbox activity.
+- On Mac, open the **Messages** connector and follow the link to the required system permission. Choose one member and enable reading and sending separately for that direct chat. Review the recipient and full text before approving each send.
+- In a local Codex member’s **Bot settings → Agent**, click **Test connection** to check the selected model. If your account cannot use it, open that member’s model settings from the chat notice. Changing models does not retry the original task.
+
+[Full 0.13.0 release notes in Chinese](release-notes/0.13.0.md)
 
 ## Ask about anything on your Mac
 
@@ -72,9 +79,9 @@ Boundaries in three buckets: **shipped / limited / explicitly out**. Undelivered
 
 | Category | Contents |
 |---|---|
-| Collaboration | Multi-bot group chat / DMs, AIMP discussion and approval cards, dispatch and delivery, desktop drafts, Team Command Room (collaboration map, handoff timeline and manual refresh), routines, phone pairing for shared session/approval flows |
+| Collaboration | Multi-bot group chat / DMs, AIMP discussion and approval cards, dispatch and delivery, desktop drafts, private follow-ups, Team Command Room (collaboration map, handoff timeline and manual refresh), routines, phone pairing for shared session/approval flows |
 | Local agents | Built-in, xiaok CLI, Codex, Kimi, ZCode, Antigravity, Grok Build, CodeBuddy, Lingee CLI (discover → bind only after login and a real call succeed) |
-| Connectors | Mail: Gmail, Outlook, QQ, NetEase 163, other IMAP/SMTP; enterprise IM: Yunzhijia, WeCom, DingTalk, Feishu; Telegram Bot; Obsidian vault; local iMessage (Mac only); Mac calendar / reminders / places (Apple silicon) |
+| Connectors | Mail (Gmail, Outlook, QQ, NetEase 163, other IMAP/SMTP), enterprise connectors (Lingee, Yunzhijia, WeCom, DingTalk, Feishu), Telegram Bot, Obsidian vault, local iMessage (Mac only), Mac calendar / reminders / places (Apple silicon) |
 | Tools | Web search and read, skills, plugins, MCP |
 | CUA (computer use) | After the computer-use driver is installed, operate the local UI inside authorized windows; tools page shows driver version and updates; task-scoped grants or long-lived member grants after signature checks (revocable) |
 
@@ -171,21 +178,11 @@ Official releases publish automatically after GitHub Actions passes Mac/Windows 
 
 ## Earlier versions (brief)
 
-Details live under [release-notes](release-notes/). One-line summaries only:
+See [release notes](release-notes/) for the full history.
 
-- **0.11.3** — [Ask from any app, dictation and voice calls](release-notes/0.11.3.md)
-- **0.11.2** — [Desktop handoff receipts, mobile sync and mail drafts](release-notes/0.11.2.md)
-- **0.11.1** — [Continuous inbox delivery, group mentions and collaboration reviews](release-notes/0.11.1.md)
-- **0.11.0** — [Member setup and default workspace permissions](release-notes/0.11.0.md)
-- **0.10.10** — Group dispatch/verification progress, staged-delivery pilot, tools/auth consolidation, approval modes, local agents & desktop drafts, CUA driver version. [Notes](release-notes/0.10.10.md)
-- **0.10.9** — Fewer confirms for public queries and read-only diagnostics; approval context in notifications. [Notes](release-notes/0.10.9.md)
-- **0.10.8** — Team status board (manual refresh), preview sidebar, first-run discovery. [Notes](release-notes/0.10.8.md)
-- **0.10.7** — Default workspace file confirms, in-group owners, session auth and status bar. [Notes](release-notes/0.10.7.md)
-- **0.10.6** — Gmail/Outlook/GitHub/Telegram/Obsidian, Mac calendar/reminders/places, Win ARM64 packages. [Notes](release-notes/0.10.6.md)
-- **0.10.5** — First phase of same-LAN cross-machine shared rooms (no public relay).
-- **0.10.4–0.10.0** — XiaoK brief/calendar cards, follow-ups, artifact preview and approval UX.
-- **0.9.x** — Pause/resume, Codex write grants, reminder delivery, delivery continuation.
-- **0.8.x–0.3** — Early multi-bot collaboration and desktop basics; see [release-notes](release-notes/) and historical Releases.
+- **0.12.0** — [Team Command Room, recurring tasks, KTeam Space and send approvals](release-notes/0.12.0.md)
+- **0.11.x** — [Ask from any app, dictation and calls](release-notes/0.11.3.md), [mobile sync](release-notes/0.11.2.md), [group mentions](release-notes/0.11.1.md) and [member setup](release-notes/0.11.0.md)
+- **0.10.x and earlier** — [Tools and permissions](release-notes/0.10.10.md), [connectors and Windows ARM64](release-notes/0.10.6.md), multi-bot collaboration and delivery
 
 ## Feedback
 
