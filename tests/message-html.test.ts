@@ -30,6 +30,20 @@ test('rich replies keep the full literal arrow, UTF-8, surrounding prose and bou
  }
 });
 
+test('plain data links keep nested JS parentheses and inline code examples stay literal',()=>{
+ const page='<html><script>draw(scale(2), () => run())</script></html>';
+ const plain='[图表](data:text/html,'+encodeURIComponent(page)+')';
+ const prefix='示例 `'+link+'`、``代码 ` '+plain+'``。实际文件 ';
+ const text=prefix+plain+'。'+link;
+ const [first,second]=from(text);
+ assert.deepEqual(first,{index:0,name:'KTeam-1.html',content:page,start:prefix.length,end:prefix.length+plain.length});
+ assert.equal(second?.content,html);
+ assert.equal(second?.start,text.indexOf(link,prefix.length));
+ assert.deepEqual(from(plain.slice(0,-1)),[]);
+ assert.deepEqual(from('`'+plain+'`'),[]);
+ assert.equal(from('未完成的链接 [查看](data:text/html,broken(\n'+link)[0]?.content,html);
+});
+
 test('HTML projection never treats malformed, partial, privileged or oversized data as a document',()=>{
  for(const text of [
   '```html\n'+document,'```js\n'+link+'\n```','<html><body>截断','<p>一段话</p>','<!doctype html><script>x=>1',

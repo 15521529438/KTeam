@@ -24,6 +24,24 @@ function decodeData(encoded:string,base64:boolean){
  }catch{return;}
 }
 
+// encodeURIComponent leaves JS parentheses intact. A plain Markdown destination
+// ends at the first unmatched close. In <...>, a literal => is not the end.
+function dataEnd(text:string,body:number,angled:boolean){
+ let depth=0;
+ for(let i=body;i<text.length;i++){
+  const c=text[i];
+  if(c==='\r'||c==='\n')return {next:i+1};
+  if(angled){
+   if(c==='>'&&text[i+1]===')')return {end:i,next:i+2};
+  }else if(c==='(')depth++;
+  else if(c===')'){
+   if(!depth)return {end:i,next:i+1};
+   depth--;
+  }
+ }
+ return {next:text.length};
+}
+
 function fileName(before:string,label:string,content:string,index:number){
  const hints=[...before.matchAll(/`([^`\r\n]{1,72}\.html)`/giu)];
  const title=/<title(?:\s[^>]{0,256})?>([^<]{1,72})<\/title\s*>/iu.exec(content)?.[1];
@@ -57,25 +75,31 @@ export function messageHtmlArtifacts(message:MessageSource):MessageHtmlArtifact[
 
  // Consume whole fenced blocks, including non-HTML examples. Do not interpret
  // links in sample code or the unfinished remainder of a streaming response.
- const candidates=/^ {0,3}(`{3,}|~{3,})([^\r\n]*)\r?\n|\[([^\]\r\n]{1,180})\]\([ \t]*(<?)data:text\/html(?:;charset=utf-8)?(;base64)?,/gimu;
+ const candidates=/^ {0,3}(`{3,}|~{3,})([^\r\n]*)\r?\n|\[([^\]\r\n]{1,180})\]\([ \t]*(<?)data:text\/html(?:;charset=utf-8)?(;base64)?,|(`+)/gimu;
  for(let match;results.length<maxMessageHtmlArtifacts&&(match=candidates.exec(text));){
   const start=match.index,body=candidates.lastIndex;
-  if(match[1]){
+  const [,fence,language,label,angle,base64,ticks]=match;
+  if(ticks){
+   const delimiter=/`+|[\r\n]/g;
+   delimiter.lastIndex=body;
+   let close=delimiter.exec(text);
+   while(close&&close[0]!==ticks&&close[0][0]==='`')close=delimiter.exec(text);
+   if(!close)break;
+   candidates.lastIndex=delimiter.lastIndex;
+  }else if(fence){
    const close=/^ {0,3}(`{3,}|~{3,})[ \t]*$/gm;
    close.lastIndex=body;
    let end=close.exec(text);
-   while(end&&(end[1]![0]!==match[1][0]||end[1]!.length<match[1].length))end=close.exec(text);
+   while(end&&(end[1]![0]!==fence[0]||end[1]!.length<fence.length))end=close.exec(text);
    if(!end)break;
    candidates.lastIndex=close.lastIndex;
-   if(/^html(?:\s|$)/iu.test(match[2]!.trim()))add(start,close.lastIndex,text.slice(body,end.index).replace(/\r?\n$/u,''));
+   if(/^html(?:\s|$)/iu.test(language!.trim()))add(start,close.lastIndex,text.slice(body,end.index).replace(/\r?\n$/u,''));
   }else{
-   // A JS arrow (=>) in an angle-delimited data URL contains a literal '>'.
-   const terminator=match[4]?'>)':')';
-   const end=text.indexOf(terminator,body);
-   if(end===-1)break;
-   candidates.lastIndex=end+terminator.length;
-   const content=decodeData(text.slice(body,end),!!match[5]);
-   if(content!==undefined)add(start,candidates.lastIndex,content,/\.html$/iu.test(match[3]!)?match[3]!: '');
+   const {end,next}=dataEnd(text,body,!!angle);
+   candidates.lastIndex=next;
+   if(end===undefined)continue;
+   const content=decodeData(text.slice(body,end),!!base64);
+   if(content!==undefined)add(start,candidates.lastIndex,content,/\.html$/iu.test(label!)?label!: '');
   }
  }
  return results;
