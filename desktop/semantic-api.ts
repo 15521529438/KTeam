@@ -67,6 +67,23 @@ export function createDesktopAPI(call:Call,options:{agentLauncher?:string[];agen
  attachmentContent:(input:{roomId:string;id:string})=>call('/v1/composer-attachments/content?roomId='+room(input.roomId)+'&id='+room(input.id)),
  generatedFiles:(input:any)=>call('/v1/teams/'+room(input.roomId)+'/generated-files'+'?'+new URLSearchParams(Object.entries({cursor:input.cursor,botId:input.botId}).filter(([,value])=>value!==undefined).map(([key,value])=>[key,String(value)])).toString()),
  teamRecipeImports:()=>call('/v1/team-recipes/imports'),exportTeamRecipe:(roomId:string)=>call('/v1/team-recipes/export?roomId='+room(roomId)),previewTeamRecipe:(input:unknown)=>call('/v1/team-recipes/preview',input),importTeamRecipe:(input:unknown)=>call('/v1/team-recipes/import',input),
+ businessFollowups:async(input:{roomId:string})=>{
+  const path='/v1/business-followups?roomId='+room(input.roomId),seen=new Set<string>();
+  let page=await call(path);
+  if(!page.next)return page;
+  const items=[...page.items];let limited=!!page.limited;
+  while(page.next){
+   if(seen.has(page.next))throw Error('followup_invalid');
+   seen.add(page.next);
+   page=await call(path+'&after='+room(page.next));
+   items.push(...page.items);
+   limited ||= !!page.limited;
+  }
+  return {ok:true,items,...(limited?{limited:true}:{})};
+ },
+ businessFollowupDue:()=>call('/v1/business-followups/due'),
+ businessFollowupAdvice:(input:unknown)=>call('/v1/business-followups/advice',input),
+ changeBusinessFollowup:(input:unknown)=>call('/v1/business-followups/change',input),
  stageEvidence:(input:unknown)=>call('/v1/work/stage-evidence',input),
  reviewStage:(input:unknown)=>call('/v1/work/stage-review',input),
  stopWork:(input:unknown)=>call('/v1/work/stop',input),
