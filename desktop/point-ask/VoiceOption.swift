@@ -54,8 +54,9 @@ struct VoiceOption {
             if idle() > now-before { pressed = (now,baseline) }
             return false
         }
+        // Auto-repeated keystrokes can update the idle time without advancing the counter.
         guard current.isEmpty, let start, now-start.time <= Self.maxHold,
-              activity() == start.activity else { return false }
+              activity() == start.activity, idle() > now-start.time else { return false }
         cooldown = now + 0.35
         return true
     }

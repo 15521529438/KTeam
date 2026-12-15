@@ -50,6 +50,8 @@ tick([],delta:3)
 tick(option)
 activity &+= 1 // a complete key, click, scroll or drag during the hold
 tick([])
+tick(option)
+tick([],idle:0.01) // key repeat without a counter change
 tick(option,idle:0.01) // chord inside the first sample
 tick([])
 tick(option,blocked:true) // secure field or mouse already held
