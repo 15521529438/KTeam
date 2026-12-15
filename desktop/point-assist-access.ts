@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {KTeamError} from '../src/errors.js';
 
 export type PointAssistTarget={roomId:string;botId:string;name:string};
+export function pointMemberName(name:string){return name.replace(/ · KTeam .+$/,'');}
 export function sameTarget(left:PointAssistTarget,right:PointAssistTarget){
  return left.roomId===right.roomId&&left.botId===right.botId&&left.name===right.name;
 }
@@ -59,8 +60,8 @@ export function voiceAssistChoices(rooms:RoomChoice[],bots:BotChoice[]):PointAss
  for(const room of rooms){
   if((room.kind!=='assistant'&&room.kind!=='direct')||!room.roomId||!room.botId||room.delivery==='external-agent')continue;
   const bot=available.get(room.botId);
-  if(!bot||choices.has(room.roomId))continue;
-  choices.set(room.roomId,{roomId:room.roomId,botId:bot.id,name:bot.name});
+  if(!bot||choices.has(bot.id)&&room.kind!=='assistant')continue;
+  choices.set(bot.id,{roomId:room.roomId,botId:bot.id,name:pointMemberName(bot.name)});
  }
  return [...choices.values()].sort((a,b)=>Number(!!available.get(b.botId)?.isAssistant)-Number(!!available.get(a.botId)?.isAssistant));
 }

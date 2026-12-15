@@ -23,6 +23,17 @@ const theme=window.matchMedia('(prefers-color-scheme:dark)');
 const sync=()=>{document.documentElement.dataset.appTheme=theme.matches?'dark':'light';};
 sync();
 theme.addEventListener('change',sync);
+function memberLabels(choices:PointAssistTarget[]){
+ const counts=new Map<string,number>(),seen=new Map<string,number>();
+ for(const {name} of choices)counts.set(name,(counts.get(name)??0)+1);
+ return choices.map(choice=>{
+  const {name}=choice;
+  if(counts.get(name)===1)return choice;
+  const number=(seen.get(name)??0)+1;
+  seen.set(name,number);
+  return {...choice,name:name+'（'+number+'）'};
+ });
+}
 function Panel(){
  const [state,setState]=useState<Selection>(),[notice,setNotice]=useState('');
  const [choosing,setChoosing]=useState(false);
@@ -31,7 +42,9 @@ function Panel(){
  function load(){
   if(loading.current)return;
   loading.current=true;setNotice('');setState(undefined);
-  void panel.target().then(setState,()=>setNotice('暂时无法读取协作成员，请重试。')).finally(()=>{loading.current=false;});
+  void panel.target().then(({target,choices})=>{
+   setState({target,choices:choices&&memberLabels(choices)});
+  },()=>setNotice('暂时无法读取协作成员，请重试。')).finally(()=>{loading.current=false;});
  }
  useEffect(load,[]);
  useLayoutEffect(()=>{

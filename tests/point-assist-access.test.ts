@@ -78,16 +78,18 @@ test('随处问协作请求去重，原通话和其他协作占用时保留输�
 
 test('语音快捷键仅读取现有内置私聊的标识和名称，不创建对话或公开历史',async()=>{
  const {voiceAssistChoices,assistSettingsPage}=await import('../desktop/point-assist-access.js');
- const member={id:'bot',name:'助理',binding:{kind:'xiaok-hosted'},isAssistant:true,token:'hidden'};
+ const member={id:'bot',name:'助理 · KTeam abc123',binding:{kind:'xiaok-hosted'},isAssistant:true,token:'hidden'};
  const direct={roomId:'private',botId:'bot',kind:'assistant',lastMessage:{text:'private-history'}};
  const choices=voiceAssistChoices([
-  {roomId:'second',kind:'direct',botId:'other'},direct,direct,
+  {roomId:'second',kind:'direct',botId:'other'},{...direct,roomId:'extra',kind:'direct'},direct,direct,
+  {...direct,roomId:'extra2',kind:'direct'},{roomId:'third',kind:'direct',botId:'other'},
   {...direct,roomId:'group',kind:'group'},{...direct,roomId:'out',delivery:'external-agent'},
   {...direct,roomId:'removed',botId:'removed'},{...direct,roomId:'outside',botId:'outside'},
   {...direct,roomId:'unknown',botId:'missing'},
  ],[member,{...member,id:'removed',archivedAt:1},{...member,id:'outside',binding:{kind:'local-native'}},
   {...member,id:'other',name:'其他成员',isAssistant:false}]);
  assert.deepEqual(choices,[target,{roomId:'second',botId:'other',name:'其他成员'}]);
+ assert.ok(sameTarget(choices[0]!,target));
  assert.deepEqual(voiceAssistChoices([],[]),[]);
  for(const value of ['voice','models','computer'])assert.equal(assistSettingsPage(value),value);
  for(const value of [true,'__proto__','file:///tmp','permissions',{},['voice']])assert.equal(assistSettingsPage(value),undefined);

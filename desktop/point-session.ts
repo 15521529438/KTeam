@@ -1,5 +1,6 @@
 import {randomBytes} from 'node:crypto';
 import {encodeAttachmentMessage,type MessageAttachment} from '../src/protocol/message-attachments.js';
+import {pointMemberName} from './point-assist-access.js';
 import type {createDesktopAPI} from './semantic-api.js';
 
 type API=Pick<ReturnType<typeof createDesktopAPI>,'bots'|'ensureAssistant'|'direct'|'send'|'stageAttachment'|'cancelAttachment'|'sendAttachments'|'conversationUpdates'|'conversationMessage'>;
@@ -50,7 +51,7 @@ function prepare(t:Turn){
 async function choices(api:API):Promise<Choice[]>{
  const {bots}=await api.bots();
  return bots.filter((b:any)=>b.binding&&(b.isAssistant===true||b.directoryMember===true)&&!b.archivedAt)
-  .map((b:any)=>({id:b.id,name:b.name.replace(/ · KTeam .+$/,''),revision:b.binding.revision,assistant:b.isAssistant===true}))
+  .map((b:any)=>({id:b.id,name:pointMemberName(b.name),revision:b.binding.revision,assistant:b.isAssistant===true}))
   .sort((a:Choice,b:Choice)=>Number(b.assistant)-Number(a.assistant));
 }
 

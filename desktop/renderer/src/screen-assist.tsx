@@ -276,7 +276,7 @@ export function ScreenAssist(props:Props){
    <small>{id?'只提供你确认的内容，不写入聊天记录。':'先在本机预览 30 秒，确认提问前不会发送画面。'}</small></span></p>}
   {view.canWrite===false&&<small>{fillLimit[view.writeReason??'']??'此窗口仅可查看'}，草稿请手动填入。</small>}
   {view.vision===false&&!textOnly&&<p className="assist-warning">当前模型无法读图，请先在本机识别文字。</p>}
-  {(!!view.windows?.length||!!id)&&<div className={'assist-body'+(id?' has-preview':'')}>
+  {(view.windows!==undefined||!!id)&&<div className={'assist-body'+(id?' has-preview':'')}>
    {id&&<div className="assist-evidence">
     {preview?<><div className="assist-preview-status"><strong>{textOnly?'仅提供以下识别文字':'当时画面'} · {new Date(preview.expiresAt-30000).toLocaleTimeString('zh-CN',{hour12:false})}</strong>
      <span>{remaining(preview.expiresAt,now)} 秒后清除</span></div>
@@ -288,11 +288,11 @@ export function ScreenAssist(props:Props){
     </div>
    </div>}
    <div className="assist-fields">
-    {!liveBusy&&!sent&&!edit&&(!!id||view.windows!==undefined)&&<AssistVoiceOptions view={view} busy={busy} hasInput={!!question||!!context}
+    {!liveBusy&&!sent&&!edit&&<AssistVoiceOptions view={view} busy={busy} hasInput={!!question||!!context}
      onSettings={page=>void stop(true,undefined,page==='voice'?props.openVoiceSettings:page==='models'?props.openModelSettings:props.openComputerSettings)}
      onReselect={()=>void list(true)}/>}
     {showLive&&<AssistLive view={view} disabled={!!pending&&pending!=='extend'||voiceBusy||noteBusy} onBusy={setLiveBusy} onChange={next=>merge(next.preview?{...next,answer:undefined}:next)} onError={(e:unknown)=>{liveError.current=String(e).includes('voice_recorder')?'麦克风不可用，请检查权限。':assistErrorMessage(e);}} onStop={()=>void stop(false,liveError.current)}/>}
-    {!liveBusy&&!sent&&<>
+    {!liveBusy&&!sent&&(!!id||!!view.windows?.length)&&<>
      {priorDraft&&<details><summary>上次草稿 · 未加入本次提问</summary>
       <p className="assist-prior">{priorDraft}</p>
       <button className="text-button" disabled={busy||context.length+priorDraft.length+1>4000}
