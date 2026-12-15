@@ -34,7 +34,8 @@ test('随处问快捷键紧跟通用设置中的发送消息，按实际快捷�
   const voice = (shortcut: string, conflict = false, busy = false) => renderToStaticMarkup(
     VoiceShortcutField({settings: {shortcut, conflict, revision: 3}, busy, error: ''}));
   const tap = voice('OptionTap');
-  assert.match(tap, /单独轻按并松开 Option，组合键不触发/);
+  assert.match(tap, /单独按下左或右 Option，松开时触发，组合键不触发/);
+  assert.match(tap, /再次轻按可收起空白语音条或打断当前一轮/);
   assert.match(tap, /value="OptionTap" selected="">轻按 ⌥ Option/);
   const primary = voice('Command+Shift+Alt+Space');
   assert.match(primary, /语音协作快捷键.*不会自动开麦或共享画面/);
