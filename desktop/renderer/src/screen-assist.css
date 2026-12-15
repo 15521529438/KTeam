@@ -83,3 +83,6 @@
 .screen-assist .assist-note{display:grid;gap:9px;grid-template-columns:minmax(0,1fr)}
 .screen-assist .assist-note>button{justify-self:start}
 .screen-assist .assist-warning{margin:10px 0}
+.screen-assist .assist-follow{border-top:1px solid var(--line);padding-top:12px}
+.screen-assist .assist-prior{white-space:pre-wrap;user-select:text;max-height:160px;overflow:auto}
+.screen-assist .assist-follow textarea{min-height:56px}

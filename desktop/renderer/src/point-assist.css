@@ -1,0 +1,17 @@
+.point-assist .modal-backdrop{padding:0;display:block;overflow-y:auto;background:var(--paper)}
+.point-assist .modal.screen-assist{
+ border:0;border-radius:0;box-shadow:none;max-height:none;overflow:visible;
+ padding:14px 17px 16px;background:var(--paper);
+}
+.point-assist .modal.screen-assist>header{-webkit-app-region:drag;margin-bottom:2px}
+.point-assist .modal.screen-assist>header button{-webkit-app-region:no-drag}
+.point-assist .modal.screen-assist h2{font-size:15px}
+.point-assist .modal.screen-assist .assist-bar{top:0;margin-bottom:10px}
+.point-assist .assist-window-picker label{flex-basis:170px}
+.point-assist .assist-privacy{margin:10px 0 4px;padding:8px 10px}
+.point-assist .assist-body.has-preview{gap:12px}
+.point-assist .assist-fields,.point-assist .assist-evidence{gap:8px}
+.point-assist .assist-frame{min-height:74px}
+.point-assist .assist-ocr{max-height:175px}
+.point-assist .assist-suggestion p{margin-top:4px}
+.point-assist-notice{padding:20px;display:grid;gap:14px;justify-items:start}

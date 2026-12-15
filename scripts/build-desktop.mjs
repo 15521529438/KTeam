@@ -16,7 +16,7 @@ writeFileSync('build/build-info.json',buildInfo);
 // extraResources excludes its source from ASAR; use a separate staging path.
 mkdirSync('build/package-identity',{recursive:true});writeFileSync('build/package-identity/build-info.json',buildInfo);
 const common={alias:{'sodium-universal':'sodium-javascript','sodium-native':'sodium-javascript'},bundle:true,platform:'node',target:'node24',format:'cjs',packages:'bundle',external:['sharp','electron','@napi-rs/keyring','better-sqlite3','onnxruntime-node','node-pty','nodejieba']};
-await build({...common,entryPoints:{main:'desktop/main.ts',preload:'desktop/preload.ts','service-owner':'desktop/service-owner-entry.ts','service-child':'desktop/service-child-entry.ts'},outdir:'build',outExtension:{'.js':'.cjs'}});
+await build({...common,entryPoints:{main:'desktop/main.ts',preload:'desktop/preload.ts','point-assist-preload':'desktop/point-assist-preload.ts','service-owner':'desktop/service-owner-entry.ts','service-child':'desktop/service-child-entry.ts'},outdir:'build',outExtension:{'.js':'.cjs'}});
 await build({...common,entryPoints:['src/runtime/native-child.ts'],outfile:'build/native-child.cjs'});
 await build({...common,entryPoints:['src/agent-cli.ts'],outfile:'build/agent-cli.cjs'});
 await build({...common,entryPoints:['desktop/host-entry.ts'],outfile:'build/host.cjs'});

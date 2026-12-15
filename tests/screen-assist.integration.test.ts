@@ -41,6 +41,7 @@ test('isolated screen turn sends just the preview once, refuses the other client
  const answer={suggestion:'核实范围',tradeoff:'有分歧',draft:'请确认模块',box:{x:.3,y:.2,w:.2,h:.4}};
  const calls:any[]=[];
  let beforeReply:()=>Promise<void>=async()=>{};
+ let badReply=false;
  const provider=createServer(async(req,res)=>{
   let raw='';
   for await(const chunk of req)raw+=chunk;
@@ -50,7 +51,7 @@ test('isolated screen turn sends just the preview once, refuses the other client
   calls.push(JSON.parse(raw));await beforeReply();
   res.writeHead(200,{'content-type':'text/event-stream'});
   const chunk=(delta:object,finish_reason:string|null)=>'data: '+JSON.stringify({id:'image',object:'chat.completion.chunk',model:'fixture',choices:[{index:0,delta,finish_reason}]})+'\n\n';
-  res.end(chunk({role:'assistant',content:JSON.stringify({...answer,box:{x:0,y:0,w:.01,h:.01},anchor:'本机标签'})},null)+chunk({},'stop')+'data: [DONE]\n\n');
+  res.end(chunk({role:'assistant',content:badReply?'?':JSON.stringify({...answer,box:{x:0,y:0,w:.01,h:.01},anchor:'本机标签'})},null)+chunk({},'stop')+'data: [DONE]\n\n');
  });
  await new Promise<void>(done=>provider.listen(0,'127.0.0.1',done));
  let assist:ScreenAssist|undefined;
@@ -76,7 +77,8 @@ test('isolated screen turn sends just the preview once, refuses the other client
    list:async()=>[{app:'Fixture',ordinal:1,id:'single'}],check:async()=>same,stable:async()=>stable,
    capture:async()=>({png:Buffer.from(png),width:64,height:32}),close:()=>{}
   });
-  const session=assist=new ScreenAssist(call,source,()=>now,async()=> '仅可见的文字',async(_frame,anchor)=>anchor==='本机标签'?answer.box:undefined);
+  let beforeSend:((input:any)=>Promise<void>)|undefined;
+  const session=assist=new ScreenAssist(async(url,input)=>{await beforeSend?.(input);return call(url,input);},source,()=>now,async()=> '仅可见的文字',async(_frame,anchor)=>anchor==='本机标签'?answer.box:undefined);
   const api=createDesktopAPI(call,{nativeActions:{screenAssist:input=>session.invoke(input)}});
   const run=(input:unknown)=>dispatchDesktop(api,'screenAssist',[input]) as Promise<AssistView>;
   const prefs='/v1/screen-assist/preferences';
@@ -144,10 +146,68 @@ test('isolated screen turn sends just the preview once, refuses the other client
   const live=await run({action:'liveAsk',assistId:fifth.assistId,expectedRevision:begin.revision,audioBase64:wav.toString('base64')});
   assert.equal(live.transcript,'核实范围');
   assert.deepEqual(live.answer,answer);
+  const speak={action:'liveAsk',assistId:fifth.assistId,expectedRevision:live.revision,audioBase64:wav.toString('base64')};
+  const more=await run(speak);
+  assert.match(JSON.stringify(calls.at(-1)),/请确认模块/);
+  // The IPC response raced with the user's interruption. Roll back only this turn.
+  const cancelLive={action:'interrupt',assistId:fifth.assistId,expectedRevision:live.revision};
+  const recovered=await run(cancelLive);
+  assert.ok(recovered.revision!>more.revision!);
+  await assert.rejects(run(cancelLive),/assist_stale/);
+  const edited=await run({...speak,expectedRevision:recovered.revision});
+  assert.deepEqual(edited.answer,answer);
+  assert.match(JSON.stringify(calls.at(-1)),/请确认模块/);
   same=false;
   await assert.rejects(run({action:'heartbeat',assistId:fifth.assistId}),/assist_changed|assist_cancelled/);
   await run({action:'stop',assistId:fifth.assistId});
   same=true;
+  stable=false;
+  const fresh=await start(),ref={assistId:fresh.assistId,expectedRevision:1};
+  const follow={action:'followup',...ref,confirmed:true,question:'只改时间',
+   previous:{suggestion:answer.suggestion,tradeoff:answer.tradeoff,draft:'手动编辑的周一演示'}};
+  await assert.rejects(run(follow),/assist_stale/);
+  const initial=await run({...ask,...ref,context:'仅首轮摘录'});
+  assert.equal(initial.revision,2);
+  for(let n=0;n<16;n++){now+=2000;await run({action:'heartbeat',assistId:fresh.assistId});}
+  const edit={...follow,expectedRevision:initial.revision};
+  for(const extra of [{confirmed:false},{png:fresh.preview!.png},{ocr:'敏感摘录'},{context:'隐藏摘录'},{previous:{...follow.previous,anchor:'hidden'}}])
+   await assert.rejects(run({...edit,...extra}),/assist_invalid/);
+  await assert.rejects(hostRequest(root,'kteam-companion','/v1/screen-assist',edit),/user_action_required/);
+  const revised=await run(edit);
+  assert.equal(revised.answer!.box,undefined);assert.equal(revised.preview,undefined);
+  const sent=JSON.stringify(calls.at(-1));
+  assert.match(sent,/手动编辑的周一演示/);assert.doesNotMatch(sent,/仅首轮摘录|data:image|仅可见的文字/);
+  assert.equal(calls.at(-1).tools?.length??0,0);
+  await assert.rejects(run(edit),/assist_stale/);
+  badReply=true;
+  const error=await run({...edit,expectedRevision:revised.revision});
+  assert.equal(error.turnError,'assist_model');assert.ok(error.revision!>revised.revision!);
+  badReply=false;
+  const resumed=await run({...edit,expectedRevision:error.revision});
+  assert.equal(resumed.answer?.draft,answer.draft);
+  await run({action:'stop',assistId:fresh.assistId});
+  for(const early of [true,false]){
+   const next=await start(),ref={assistId:next.assistId,expectedRevision:1},count:number=calls.length;
+   let resume!:()=>void,ready!:()=>void;
+   const pending=new Promise<void>(resolve=>{resume=resolve;}),started=new Promise<void>(resolve=>{ready=resolve;});
+   if(early)beforeSend=async input=>{if(input.action==='ask'){ready();await pending;}};
+   else beforeReply=async()=>{ready();await pending;};
+   const old=assert.rejects(run({...ask,...ref}),/assist_cancelled/);
+   try{
+    await started;
+    await assert.rejects(run({...ask,...ref}),/assist_busy/);
+    const cancelled=await run({action:'interrupt',...ref});
+    assert.equal(cancelled.imageSubmitted,true);
+    await assert.rejects(run({action:'interrupt',...ref}),/assist_stale/);
+    beforeSend=undefined;beforeReply=async()=>{};
+    const replacement=await run({...follow,...ref,expectedRevision:cancelled.revision});
+    assert.equal(replacement.answer?.draft,answer.draft);
+    await assert.rejects(run({action:'interrupt',...ref}),/assist_stale/);
+   }finally{resume();await old;}
+   assert.equal(calls.length-count,early?1:2);
+   await run({action:'stop',assistId:next.assistId});
+  }
+  const count=calls.length;
   const prior=await start();
   await api.assistPreferences({...enable,expectedRevision:1,continuous:false,notes:false});
   await assert.rejects(run({action:'heartbeat',assistId:prior.assistId}),/assist_expired/);
@@ -157,7 +217,7 @@ test('isolated screen turn sends just the preview once, refuses the other client
   assert.equal(last.liveAvailable,false);
   integrations(false);
   await assert.rejects(run({...ask,assistId:last.assistId}),/assist_changed/);
-  assert.equal(calls.length,4);assert.deepEqual(await history(),before);
+  assert.equal(calls.length,count);assert.deepEqual(await history(),before);
  }finally{await assist?.stop().catch(()=>{});provider.closeAllConnections();provider.close();await host?.close();await f.close();}
 });
 

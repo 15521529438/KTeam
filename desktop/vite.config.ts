@@ -2,7 +2,9 @@ import {defineConfig} from 'vite';
 import {fileURLToPath} from 'node:url';
 import {createDesktopAPI,dispatchDesktop} from './semantic-api.ts';
 import {hostRequest} from '../src/service/client.ts';
-export default defineConfig({root:fileURLToPath(new URL('./renderer',import.meta.url)),base:'./',build:{outDir:'../../build/renderer',emptyOutDir:true},server:{host:'127.0.0.1',port:5192,strictPort:true},plugins:[{
+export default defineConfig({root:fileURLToPath(new URL('./renderer',import.meta.url)),base:'./',build:{outDir:'../../build/renderer',emptyOutDir:true,rolldownOptions:{
+ input:['index.html','point-assist.html'].map(name=>fileURLToPath(new URL('./renderer/'+name,import.meta.url)))
+}},server:{host:'127.0.0.1',port:5192,strictPort:true},plugins:[{
  name:'kteam-development-semantic-api',configureServer(server){
   if(!process.env.KTEAM_DEV_DATA_DIR)return;
   const api=createDesktopAPI((route,value)=>hostRequest(process.env.KTEAM_DEV_DATA_DIR!,'kteam-main',route,value));

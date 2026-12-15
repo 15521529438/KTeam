@@ -16,7 +16,7 @@ type Props={
  onClose:(hangup:boolean,notice?:string)=>void;
  openComputerSettings:()=>void;onGoal?:(messageId:string,title:string)=>void;
 };
-type Action='list'|'start'|'mask'|'ocr'|'ask'|'extend'|'stop';
+type Action='list'|'start'|'mask'|'ocr'|'ask'|'followup'|'interrupt'|'extend'|'stop';
 type Edit='crop'|'mask';
 const fillLimit:Record<string,string>={
  no_driver:'尚未连接支持填写的驱动',
@@ -62,12 +62,14 @@ export function ScreenAssist(props:Props){
  const [target,setTarget]=useState(''),[label,setLabel]=useState('');
  const [now,setNow]=useState(Date.now),[error,setError]=useState(''),[permission,setPermission]=useState(false);
  const [question,setQuestion]=useState(''),[context,setContext]=useState(''),[draft,setDraft]=useState('');
+ const [priorDraft,setPriorDraft]=useState(''),[notice,setNotice]=useState('');
  const [edit,setEdit]=useState<Edit>(),[copyPublished,setCopyPublished]=useState('');
  const [pending,setPending]=useState<Action>(),[sent,setSent]=useState(false);
  const [voiceBusy,setVoiceBusy]=useState(false),[liveBusy,setLiveBusy]=useState(false),[noteBusy,setNoteBusy]=useState(false);
  const current=useRef(view),generation=useRef(0),lock=useRef<Action|undefined>(undefined),mounted=useRef(false);
  const callbacks=useRef(props);callbacks.current=props;
  const liveError=useRef<string>(undefined);
+ const operation=useRef(0);
  const windowId=useRef('');windowId.current=target;
  const id=view.assistId;
  const busy=!!pending||voiceBusy||liveBusy||noteBusy;
@@ -89,6 +91,7 @@ export function ScreenAssist(props:Props){
   const windowAtStop=windowId.current;
   windowId.current='';
   commit({ok:true});setTarget('');setLabel('');setQuestion('');setContext('');setDraft('');
+  setPriorDraft('');setNotice('');
   setVoiceBusy(false);setLiveBusy(false);setNoteBusy(false);setEdit(undefined);setSent(false);
   setPermission(false);setError('');setCopyPublished('');liveError.current=undefined;
   return prior?release({action:'stop',assistId:prior}):windowAtStop?release({action:'cancelStart',windowId:windowAtStop}):Promise.resolve(true);
@@ -101,10 +104,12 @@ export function ScreenAssist(props:Props){
   callbacks.current.onClose(hangup,acknowledged?message:unconfirmed);
   if(acknowledged)afterClose?.();
  },[]);
- async function list(){
+ async function list(keepDraft=false){
   if(lock.current)return;
+  const retained=keepDraft?draft:!current.current.assistId?priorDraft:'';
   lock.current='list';setPending('list');
   const released=clear(),epoch=generation.current;
+  if(retained)setPriorDraft(retained);
   try{
    if(!await released)throw Error('assist_busy');
    if(generation.current!==epoch)return;
@@ -157,13 +162,29 @@ export function ScreenAssist(props:Props){
   const monitor=setInterval(tick,250),heartbeat=setInterval(()=>void beat(),1000);
   return ()=>{clearInterval(monitor);clearInterval(heartbeat);};
  },[id,stop]);
- async function run(action:Exclude<Action,'stop'|'list'>,box?:AssistBox){
+ async function interrupt(){
+  if(lock.current!=='ask'&&lock.current!=='followup')return;
+  const {assistId,revision}=current.current,epoch=generation.current;
+  if(!assistId||!revision)return;
+  operation.current++;lock.current='interrupt';setPending('interrupt');
+  try{
+   const next=await api.screenAssist({action:'interrupt',assistId,expectedRevision:revision});
+   if(generation.current!==epoch)return;
+   if(next.assistId!==assistId||!next.revision||next.revision<=revision)throw Error('assist_stale');
+   merge(next);setSent(!!next.imageSubmitted);
+   setNotice(next.imageSubmitted?'已打断。已提交的内容无法撤回，原问题可继续修改。':'已打断，未提交画面。');
+  }catch(e){if(generation.current===epoch)void stop(false,assistErrorMessage(e));}
+  finally{if(generation.current===epoch){lock.current=undefined;setPending(undefined);}}
+ }
+ async function run(action:Exclude<Action,'stop'|'list'|'interrupt'>,box?:AssistBox){
   if(lock.current||voiceBusy||(liveBusy||noteBusy)&&action!=='extend')return;
   const state=current.current,epoch=generation.current;
   const assistId=state.assistId,expectedRevision=state.revision;
   if(action!=='start'&&(!isLive(state,Date.now())||expectedRevision===undefined)){void stop(false,'协作已过期，请重新选择窗口。');return;}
-  if(!['start','extend'].includes(action)&&(!state.preview||state.preview.expiresAt<=Date.now()||sent))return;
-  lock.current=action;setPending(action);setError('');
+  if(action==='followup'&&!sent)return;
+  if(!['start','extend','followup'].includes(action)&&(!state.preview||state.preview.expiresAt<=Date.now()||sent))return;
+  const attempt=++operation.current;
+  lock.current=action;setPending(action);setError('');setNotice('');
   try{
    if(action==='start'){
     const next=await api.screenAssist({action,roomId,botId,windowId:target});
@@ -178,17 +199,24 @@ export function ScreenAssist(props:Props){
    const next=await api.screenAssist(
     action==='mask'?{action,...session,...(edit==='crop'?{crop:box}:{}),masks:edit==='mask'&&box?[box]:[]}:
     action==='ask'?{action,...session,question:question.trim(),context:context.trim()||undefined,confirmed:true}:
+    action==='followup'?{action,...session,question:question.trim(),confirmed:true,
+     previous:{suggestion:state.answer?.suggestion??'',tradeoff:state.answer?.tradeoff??'',draft}}:
     {action,...session});
-   if(generation.current!==epoch)return;
+   if(generation.current!==epoch||operation.current!==attempt)return;
    merge(next);
-   if(action==='ask'){setDraft(next.answer?.draft??'');setQuestion('');setContext('');}
+   if(next.turnError){setError(next.turnError==='assist_timeout'?'等待超时，未自动重发。可修改后再问文字。':'未获得有效回答，可修改后再问文字。');return;}
+   if(action==='ask'||action==='followup'){
+    const revised=next.answer?.draft;
+    if(revised&&revised!==draft){if(draft)setPriorDraft(draft);setDraft(revised);setCopyPublished('');}
+    setQuestion('');setContext('');
+   }
    if(action==='mask')setEdit(undefined);
   }catch(e){
-   if(generation.current!==epoch)return;
+   if(generation.current!==epoch||operation.current!==attempt)return;
    const message=assistErrorMessage(e);
    if(action!=='start'&&/assist_(?:changed|expired|cancelled|permission|unsupported|disabled)/.test(String(e))){void stop(false,message);return;}
    setError(message);setPermission(String(e).includes('assist_permission'));
-  }finally{if(generation.current===epoch){lock.current=undefined;setPending(undefined);}}
+  }finally{if(generation.current===epoch&&operation.current===attempt){lock.current=undefined;setPending(undefined);}}
  }
  async function copy(){
   const epoch=generation.current;
@@ -197,7 +225,7 @@ export function ScreenAssist(props:Props){
   catch{if(generation.current===epoch)setCopyPublished('复制失败，请选中文字手动复制');}
  }
  const recipient=[view.provider,view.model].filter(Boolean).join(' · ');
- const reading=pending==='ask'||!!view.answer;
+ const waiting=pending==='ask'||pending==='followup';
  const canAsk=active&&!!preview&&(view.vision!==false||textOnly)&&!busy&&!edit&&!sent&&!!question.trim()&&question.length<=2000&&context.length<=4000&&(!textOnly||!!view.ocr?.trim());
  const showLive=!!id&&view.local===true&&!sent&&!textOnly&&!edit&&(!!preview||liveBusy)&&!question&&!context;
  return <Modal title="协作此窗口" className="screen-assist" onClose={()=>void stop()}>
@@ -243,12 +271,17 @@ export function ScreenAssist(props:Props){
       apply={(_,box)=>void run('mask',box)}/>}</>:<p role="status">画面已清除。再次查看需要重新选窗。</p>}
     <div className="assist-actions">
      {preview&&!sent&&!edit&&!textOnly&&<button className="text-button" disabled={busy} onClick={()=>void run('ocr')}><ScanText size={15}/>{pending==='ocr'?'正在本机识别…':'仅发送识别文字'}</button>}
-     <button className="text-button" disabled={busy} onClick={()=>void list()}><RefreshCw size={14}/>重新选窗</button>
+     <button className="text-button" disabled={busy} onClick={()=>void list(true)}><RefreshCw size={14}/>重新选窗</button>
     </div>
    </div>}
    <div className="assist-fields">
     {showLive&&<AssistLive view={view} disabled={!!pending&&pending!=='extend'||voiceBusy||noteBusy} onBusy={setLiveBusy} onChange={next=>merge(next.preview?{...next,answer:undefined}:next)} onError={(e:unknown)=>{liveError.current=String(e).includes('voice_recorder')?'麦克风不可用，请检查权限。':assistErrorMessage(e);}} onStop={()=>void stop(false,liveError.current)}/>}
     {!liveBusy&&!sent&&<>
+     {priorDraft&&<details><summary>上次草稿 · 未加入本次提问</summary>
+      <p className="assist-prior">{priorDraft}</p>
+      <button className="text-button" disabled={busy||context.length+priorDraft.length+1>4000}
+       onClick={()=>{setContext([context,priorDraft].filter(Boolean).join('\n'));setPriorDraft('');}}>加入补充摘录</button>
+     </details>}
      <label>要问什么<textarea rows={3} spellCheck={false} placeholder="例如，帮我找出这里还缺哪些资料" value={question} disabled={busy} maxLength={2000} onChange={e=>setQuestion(e.target.value)}/></label>
      {id&&preview&&!edit&&<AssistVoice assistId={id} revision={view.revision!} busy={setVoiceBusy} disabled={!!pending||noteBusy}
       onTranscribed={next=>{merge(next);setQuestion(previous=>[previous.trim(),next.transcript].filter(Boolean).join(' '));}}/>}
@@ -261,16 +294,35 @@ export function ScreenAssist(props:Props){
       <button className="primary" disabled={!canAsk} onClick={()=>void run('ask')}>确认并提问<ArrowRight size={15}/></button>
      </div>}
     </>}
-    {pending==='ask'&&<p role="status">已提交，等待建议…</p>}
-    {sent&&!reading&&<small>本轮不会重发。需要再次提问时，请重新选窗。</small>}
+    {waiting&&<div className="assist-actions" role="status">
+     <span>{pending==='ask'?'已提交，等待建议…':'正在处理文字追问…'}</span>
+     <button className="secondary" onClick={()=>void interrupt()}>打断并修改</button>
+    </div>}
+    {pending==='interrupt'&&<p role="status">正在打断本轮…</p>}
+    {notice&&<small role="status">{notice}</small>}
     {!liveBusy&&view.answer&&<>
      <div className="assist-suggestion"><strong>建议 · 请核实后采用</strong><p>{view.answer.suggestion}</p>
       {view.answer.tradeoff&&<p>{view.answer.tradeoff}</p>}</div>
      <label>可编辑草稿 · 未发送<textarea spellCheck={false} value={draft} disabled={busy} onChange={e=>{setDraft(e.target.value);setCopyPublished('');}}/></label>
+     {priorDraft&&<details><summary>查看上一版草稿</summary><p className="assist-prior">{priorDraft}</p>
+      <button className="text-button" disabled={busy} onClick={()=>{setDraft(priorDraft);setPriorDraft(draft);setCopyPublished('');}}>换回此版</button>
+     </details>}
      <div className="assist-actions">
       <button className="secondary" disabled={busy||!draft.trim()} onClick={()=>void copy()}><Copy size={14}/>复制草稿</button>
       <small role="status">{copyPublished||'系统剪贴板可能同步到其他设备。'}</small>
      </div>
+    </>}
+    {sent&&!waiting&&pending!=='interrupt'&&<div className="assist-fields assist-follow">
+     <label>继续问文字<textarea rows={2} placeholder="例如，周五只演示一期，先别提上线" value={question}
+      onChange={e=>setQuestion(e.target.value)} maxLength={2000} disabled={busy}/></label>
+     <div className="assist-submit">
+      <small>{draft.length>2400?'草稿超过 2400 字，缩短后可继续追问。':
+       view.answer?'仅提供上方建议、当前草稿和新问题。不重传画面或原摘录。':'仅提供本次问题，不重传画面或原摘录。'}</small>
+      <button className="primary" disabled={!active||busy||!question.trim()||question.length>2000||draft.length>2400}
+       onClick={()=>void run('followup')}>确认追问<ArrowRight size={15}/></button>
+     </div>
+    </div>}
+    {!liveBusy&&view.answer&&<>
      {props.onGoal&&<AssistGoal roomId={roomId} messages={props.messages} disabled={busy} begin={(messageId,title)=>void stop(true,undefined,()=>callbacks.current.onGoal?.(messageId,title))}/>}
      {props.onGoal&&id&&view.notes===true&&<div className="assist-note"><AssistNote roomId={roomId} assistId={id} draft={draft} disabled={!!pending&&pending!=='extend'||!active} onBusy={setNoteBusy}/></div>}
     </>}

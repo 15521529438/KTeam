@@ -73,7 +73,7 @@ export class PointSession {
  private closed=false;
  private uncertain=false;
  private timer?:NodeJS.Timeout;
- constructor(private api:API,private emit:(event:Event)=>void,private navigate:(room?:string,screenAssist?:boolean)=>void){}
+ constructor(private api:API,private emit:(event:Event)=>void,private navigate:(room?:string,member?:{botId:string;name:string})=>void){}
  close(){this.closed=true;clearTimeout(this.timer);}
  private post(event:Event){if(!this.closed)this.emit(event);}
  async receive(event:Event){
@@ -96,8 +96,12 @@ export class PointSession {
     if(!current||current.revision!==chosen.revision||current.name!==chosen.name||current.assistant!==chosen.assistant)throw Error('member_changed');
     if(this.closed)return;
     const room=this.room??await privateRoom(this.api,chosen);
-    if(!this.closed){this.navigate(room,true);this.post({type:'dismiss'});}
-   }catch{this.post({type:'error',text:'暂时无法打开窗口协作，请在原单聊中重试。'});}
+    if(!this.closed){this.navigate(room,{botId:chosen.id,name:chosen.name});this.post({type:'dismiss'});}
+   }catch(error){
+    const reason=error instanceof Error?error.message:'';
+    this.post({type:'error',text:reason==='voice_busy'?'请先结束 KTeam 中的通话或录音。':
+     reason==='assist_busy'?'请先停止已有的窗口协作。':'暂时无法打开窗口协作，请在原单聊中重试。'});
+   }
    finally{this.busy=false;}
    return;
   }

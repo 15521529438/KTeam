@@ -20,6 +20,9 @@ const change=z.strictObject({...flags,expectedRevision:z.number().int().nonnegat
 const seq=z.number().int().positive();
 const audio=z.string().min(60).max(1280060);
 const question=z.string().trim().min(1).max(2000);
+const str=z.string().trim().max(2400);
+const previous=z.strictObject({suggestion:str,tradeoff:str,draft:str});
+const turnKind=z.enum(['ask','live','followup']);
 const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.literal('inspect'),...target}),
  z.strictObject({action:z.literal('checkTarget'),...target,stamp:id}),
@@ -29,9 +32,12 @@ const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.literal('transcribe'),...authorize,sequence:seq,audioBase64:audio,revision:id,confirmed:z.literal(true)}),
  z.strictObject({action:z.literal('ask'),...authorize,sequence:seq,question,context:z.string().max(4000).optional(),
   png:z.string().max(5592408).optional(),ocr:z.string().max(16000).optional(),confirmed:z.literal(true)}),
- z.strictObject({action:z.literal('live'),...authorize,sequence:seq,audioBase64:audio,png:z.string().max(5592408)}),
+ z.strictObject({action:z.literal('live'),...authorize,sequence:seq,audioBase64:audio,png:z.string().max(5592408),
+  previous:previous.extend({question}).optional()}),
+ z.strictObject({action:z.literal('followup'),...authorize,sequence:seq,question,previous,confirmed:z.literal(true)}),
+ z.strictObject({action:z.literal('interrupt'),...authorize,sequence:seq,kind:turnKind}),
 ]);
-const str=z.string().trim().max(2400),coord=z.number().min(0).max(1);
+const coord=z.number().min(0).max(1);
 const answer=z.strictObject({suggestion:str.min(1),tradeoff:str,draft:str,
  anchor:z.string().trim().max(128).nullable().optional(),box:z.strictObject({x:coord,y:coord,w:coord,h:coord}).refine(b=>b.w>0&&b.h>0&&b.x+b.w<=1&&b.y+b.h<=1).nullable().optional()});
 const system=[
@@ -45,6 +51,7 @@ const local=(url?:string)=>{
 };
 type Target={roomId:string;botId:string};
 type Lease=Target&{assistId:string;key:string;stamp:string;continuous:boolean;liveStarted:boolean;controller:AbortController;
+ turn?:{kind:z.infer<typeof turnKind>;controller:AbortController};
  hard:number;idle:number;beat:number;sequence:number;busy:boolean;sent:boolean;binding:number;roomRevision:number};
 export function parseAssistAnswer(text:string,hasImage:boolean){
  try{
@@ -186,15 +193,28 @@ export class ScreenAssistHost{
    }finally{l.busy=false;}
   }
   if(input.action==='extend'){l.idle=this.now()+60000;return {ok:true};}
-  if(!('sequence' in input)||input.sequence!==l.sequence+1||l.busy||l.sent)throw new KTeamError('assist_stale',409);
+  if(input.action==='interrupt'){
+   // Independent IPC requests can arrive out of order. Consume the cancelled sequence
+   // even if its larger image request is still in transit.
+   if(input.sequence===l.sequence+1&&!l.busy&&this.allowed(l,input.kind)){
+    l.sequence=input.sequence;
+    if(input.kind==='ask')l.sent=true;
+   }else if(input.sequence!==l.sequence||l.turn?.kind!==input.kind)throw new KTeamError('assist_stale',409);
+   l.turn?.controller.abort();
+   l.turn=undefined;l.busy=false;l.idle=this.now()+60000;
+   return {ok:true};
+  }
+  if(!('sequence' in input)||input.sequence!==l.sequence+1||l.busy||!this.allowed(l,input.action))throw new KTeamError('assist_stale',409);
   if((input.action==='live')!==l.liveStarted)throw invalid();
   l.sequence=input.sequence;
   l.busy=true;
   if(input.action!=='live')l.idle=this.now()+60000;
   if(input.action==='ask')l.sent=true;
-  const signal=AbortSignal.any([l.controller.signal,AbortSignal.timeout(45000)]);
+  const turn=l.turn=input.action==='transcribe'?undefined:{kind:input.action,controller:new AbortController()};
+  const signal=AbortSignal.any([l.controller.signal,AbortSignal.timeout(45000),...(turn?[turn.controller.signal]:[])]);
   try{
    const s=await this.revalidate(l);
+   signal.throwIfAborted();
    let transcript:string|undefined;
    if(input.action==='live'||input.action==='transcribe'){
     if(input.action==='live'&&(!s.live||input.audioBase64.length>213396)||input.action==='transcribe'&&input.revision!==s.revision)throw changed();
@@ -202,34 +222,46 @@ export class ScreenAssistHost{
     if(audioBytes.toString('ascii',0,4)!=='RIFF'||audioBytes.toString('ascii',8,12)!=='WAVE')throw invalid();
     const result=await transcribeAudio({audioBase64:input.audioBase64,mimeType:'audio/wav',expectedRevision:s.revision},signal);
     await this.revalidate(l);
+    signal.throwIfAborted();
     transcript=result.text.trim().slice(0,2000);
     if(input.action==='transcribe')return {ok:true,transcript};
    }
    const ocr=input.action==='ask'?input.ocr:undefined;
-   if(!!input.png===!!ocr)throw invalid();
+   const png=input.action==='followup'?undefined:input.png;
+   if(input.action!=='followup'&&!!png===!!ocr)throw invalid();
    let images;
-   if(input.png){
+   if(png){
     if(!s.vision)throw new KTeamError('assist_no_vision',409);
-    const bytes=Buffer.from(input.png,'base64');
+    const bytes=Buffer.from(png,'base64');
     const image=await s.model.core.prepareConversationImage(bytes,'image/png').catch(()=>undefined);
-    if(!image||image.resized||image.image.source.data!==input.png)throw invalid();
+    if(!image||image.resized||image.image.source.data!==png)throw invalid();
     images=[image.image];
    }
-   const prompt=JSON.stringify({question:input.action==='ask'?input.question:transcript,context:input.action==='ask'?input.context:undefined,ocr});
+   signal.throwIfAborted();
+   const prompt=JSON.stringify({question:input.action==='live'?transcript:input.question,
+    context:input.action==='ask'?input.context:undefined,ocr,
+    previous:input.action==='ask'?undefined:input.previous});
+   const extra=input.action==='followup'?'\n本轮只根据可见的上轮文字和当前草稿回答新问题。未提供新画面，不推测当前窗口内容，保留用户未要求修改的内容。':
+    input.action==='live'&&input.previous?'\n上轮文字只供理解追问，以当前画面和新问题为准。':'';
    const budget={id:'assist:'+randomUUID(),calls:0};
-   const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,system,prompt,images,
+   const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,system:system+extra,prompt,images,
     tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',onRequest:async witness=>{
      await this.revalidate(l);signal.throwIfAborted();
      if(budget.calls)throw new KTeamError('assist_sent',409);
      this.store.reserveCall(budget,s.settings,false,witness);
     }});
    await this.revalidate(l);
+   signal.throwIfAborted();
    return {ok:true,transcript,answer:parseAssistAnswer(result.text,!!images)};
   }catch(error){
    if(error instanceof KTeamError&&error.code==='assist_changed')throw error;
-   if(signal.aborted)throw new KTeamError(l.controller.signal.aborted?'assist_cancelled':'assist_timeout',409);
+   if(signal.aborted)throw new KTeamError(l.controller.signal.aborted||turn?.controller.signal.aborted?'assist_cancelled':'assist_timeout',409);
    if(error instanceof KTeamError&&(/^(assist_|voice_)/.test(error.code)))throw error;
    throw new KTeamError('assist_model',502);
-  }finally{l.busy=false;}
+  }finally{if(l.turn===turn)l.busy=false;}
+ }
+ private allowed(l:Lease,action:'transcribe'|'ask'|'live'|'followup'){
+  if(l.liveStarted)return action==='live';
+  return l.sent?action==='followup':action==='ask'||action==='transcribe';
  }
 }

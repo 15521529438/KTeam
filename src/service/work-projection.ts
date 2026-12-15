@@ -49,5 +49,22 @@ export function projectWorkEvent(event:any){return {id:string(event.id,256),type
 /** Latest saved version per host/path in this work; original receipts remain intact.
  * Metadata survives trace eviction; paths and file bytes stay in main. */
 export function projectGeneratedFiles(db:DatabaseSync,roomId:string,jobId:string){
- return db.prepare("SELECT json_extract(value_json,'$.toolCallId') AS id,json_extract(value_json,'$.botId') AS botId,json_extract(value_json,'$.facts.file.name') AS name,json_extract(value_json,'$.facts.file.bytes') AS bytes FROM (SELECT id,value_json,row_number() OVER (PARTITION BY json_extract(value_json,'$.facts.file.hostId'),json_extract(value_json,'$.facts.file.path') ORDER BY json_extract(value_json,'$.createdAt') DESC,revision DESC,id DESC) AS file_rank FROM product_operations WHERE id GLOB 'generated-file:*' AND json_extract(value_json,'$.roomId')=? AND json_extract(value_json,'$.facts.jobId')=?) WHERE file_rank=1 ORDER BY json_extract(value_json,'$.createdAt'),id").all(roomId,jobId).map(row=>({id:row.id,botId:row.botId,state:'completed',file:{name:row.name,bytes:row.bytes,roomId}}));
+ return db.prepare(`
+  SELECT json_extract(value_json,'$.toolCallId') AS id,json_extract(value_json,'$.botId') AS botId,
+   json_extract(value_json,'$.facts.file.name') AS name,json_extract(value_json,'$.facts.file.bytes') AS bytes,
+   json_extract(value_json,'$.facts.file.hostId') AS host,json_extract(value_json,'$.facts.file.path') AS path,
+   json_extract(value_json,'$.facts.file.sha256') AS sha256,json_extract(value_json,'$.createdAt') AS savedAt
+  FROM (SELECT id,value_json,row_number() OVER (
+    PARTITION BY json_extract(value_json,'$.facts.file.hostId'),json_extract(value_json,'$.facts.file.path')
+    ORDER BY json_extract(value_json,'$.createdAt') DESC,revision DESC,id DESC) AS file_rank
+   FROM product_operations WHERE id GLOB 'generated-file:*' AND json_extract(value_json,'$.roomId')=? AND json_extract(value_json,'$.facts.jobId')=?)
+  WHERE file_rank=1 ORDER BY json_extract(value_json,'$.createdAt'),id
+ `).all(roomId,jobId).map(row=>({
+  id:row.id,botId:row.botId,state:'completed',file:{name:row.name,bytes:row.bytes,roomId,
+   ...(typeof row.name==='string'&&/\.html$/i.test(row.name)&&row.path&&row.host?{
+    htmlSeries:createHash('sha256').update(JSON.stringify([roomId,row.botId,row.host,row.path])).digest('hex'),
+    sha256:row.sha256,savedAt:row.savedAt
+   }:{})
+  }
+ }));
 }

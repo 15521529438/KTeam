@@ -19,6 +19,7 @@ async function buildUI(t:TestContext){
  const output=await build({
   stdin:{resolveDir:join(process.cwd(),'desktop/renderer/src'),contents:[
    "export {MessageRow} from './components';",
+   "export {htmlVersions} from './artifact-history';",
    "export {RuntimeMessageContent} from './harness-status';",
    "export {api} from './api';",
    "export {ArtifactViewer,showGeneratedFile,showMessageHtml,showMessageAttachment} from './artifact-viewer';"
@@ -190,5 +191,120 @@ test('网页预览只在点击后使用本次房间的临时地址，异常、�
   verify('b');
   assert.equal(calls.length,count+1);
   assert.deepEqual(calls.at(-1),target);
+ });
+});
+
+test('同名网页按原作者与房间分组，刷新只提示新版，比较和换版各自校验原件',async t=>{
+ const bundle=await buildUI(t);
+ await withClickDom(async dom=>{
+  const events=new EventTarget();
+  window.addEventListener=events.addEventListener.bind(events);
+  window.removeEventListener=events.removeEventListener.bind(events);
+  window.dispatchEvent=events.dispatchEvent.bind(events);
+  const {ArtifactViewer,showMessageHtml,api,htmlVersions}=await import(bundle);
+  const original={...agent,text:block},source={...id,htmlIndex:0};
+  const fileId='b'.repeat(64),file={fileId,sha256:'c'.repeat(64),hostId:'host',name:'进度.html',bytes:128,extension:'html'};
+  const attachment={...agent,attachmentView:true,messageId:'attachment',roomSequence:7,
+   text:JSON.stringify({kind:'kteam_message_with_attachments',version:1,text:'',attachments:[file]})};
+  const next={...original,messageId:'new',roomSequence:8};
+  const unrelated=[
+   {...attachment,messageId:'unrelated',roomId:'other'},
+   {...next,messageId:'other',sender:{kind:'agent',logicalAgentId:'another'}},
+   {...attachment,messageId:'unknown',sender:{kind:'user',userId:'designer'}},
+   {...next,messageId:'other-name',text:block.replace('进度','财务')},
+   {...next,messageId:'private',sourceRef:{kind:'bot_private_message'}},
+  ];
+  assert.equal(htmlVersions(source,[...unrelated,original,original],[]).length,1);
+  const calls:any[]=[],url=(digit:string)=>'kteam-preview://page/'+digit.repeat(64);
+  api.conversationMessage=async({messageId}:{messageId:string})=>({message:{...original,messageId}});
+  api.previewMessageAttachment=async()=>({ok:true,file,preview:page});
+  let delay=false,finish!:()=>void;
+  api.prepareHtmlPreview=async(input:any)=>{
+   calls.push(input);
+   if(delay)await new Promise<void>(done=>{finish=done;});
+   return {ok:true,name:file.name,url:url(input.fileId?'b':input.messageId==='new'?'c':'a'),bytes:128};
+  };
+  let update!:(items:unknown[])=>void;
+  function Preview(){
+   const [messages,setMessages]=useState<unknown[]>([original,...unrelated]);update=setMessages;
+   return createElement(ArtifactViewer,{roomId:id.roomId,messages});
+  }
+  await dom.mount(createElement(Preview));
+  assert.deepEqual(calls,[]);
+  await act(async()=>showMessageHtml(source));
+  assert.deepEqual(calls,[source]);
+  assert.doesNotMatch(dom.markup(),/并排比较|查看最新版/);
+  await act(async()=>update([attachment,original,...unrelated]));
+  assert.match(dom.markup(),/版本 1 \/ 2[\s\S]*查看最新版/);
+  assert.deepEqual(calls,[source]);
+  await dom.click('并排比较');
+  const attached={roomId:id.roomId,messageId:attachment.messageId,fileId};
+  assert.deepEqual(calls,[source,attached]);
+  assert.equal(dom.markup().match(/sandbox="allow-scripts"/g)?.length,2);
+  assert.doesNotMatch(dom.markup(),/allow-same-origin|srcdoc|secretMarker/);
+  await act(async()=>update([next,attachment,original]));
+  assert.match(dom.markup(),/版本 1 \/ 3/);
+  assert.equal(calls.length,2);
+  await dom.click('仅看此版');
+  assert.equal(calls.length,2);
+  assert.ok(dom.markup().includes(url('a'))&&!dom.markup().includes(url('b')));
+  delay=true;
+  await dom.click('下一版');
+  assert.deepEqual(calls.at(-1),attached);
+  delay=false;
+  await dom.click('查看最新版');
+  assert.deepEqual(calls.at(-1),{...source,messageId:'new'});
+  await act(async()=>finish());
+  assert.ok(dom.markup().includes(url('c'))&&!dom.markup().includes(url('b')));
+  await dom.click('上一版');
+  assert.deepEqual(calls.at(-1),attached);
+  assert.match(dom.markup(),/版本 2 \/ 3/);
+  await dom.click('并排比较');
+  assert.deepEqual(calls.at(-1),source);
+  const count=calls.length;
+  await act(async()=>update([next,attachment]));
+  assert.equal(calls.length,count);
+  assert.equal(dom.markup().match(/<iframe/g)?.length,1);
+  assert.ok(dom.markup().includes(url('b')));
+ });
+});
+
+test('生成网页按本机来源区分，旧文件变化时仅允许手动选择同答复且同摘要的副本',async t=>{
+ const bundle=await buildUI(t);
+ await withClickDom(async dom=>{
+  const events=new EventTarget();
+  window.addEventListener=events.addEventListener.bind(events);
+  window.removeEventListener=events.removeEventListener.bind(events);
+  window.dispatchEvent=events.dispatchEvent.bind(events);
+  const {ArtifactViewer,showGeneratedFile,api,htmlVersions}=await import(bundle);
+  const {roomId}=id,botId=agent.sender.logicalAgentId;
+  const fileId='e'.repeat(64),file={fileId,sha256:'c'.repeat(64),hostId:'host',name:'进度.html',bytes:128,extension:'html'};
+  const published={...agent,attachmentView:true,messageId:'posted',artifactReplyMessageId:id.messageId,
+   text:JSON.stringify({kind:'kteam_message_with_attachments',version:1,text:'',attachments:[file]})};
+  const source={roomId,toolCallId:'first'},job=(toolCallId:string,htmlSeries:string,savedAt:number)=>({
+   roomId,results:[{botId,messageId:id.messageId}],generatedFiles:[
+    {id:toolCallId,state:'completed',botId,file:{name:file.name,roomId,sha256:file.sha256,savedAt,htmlSeries}}]
+  });
+  const jobs=[job('second','project',20),job('first','project',10),job('unrelated','other',30)];
+  assert.deepEqual(htmlVersions({...source,review:true},[published],jobs),[]);
+  const match=htmlVersions(source,[published],jobs);
+  assert.equal(match.length,2);assert.equal(match[0].copy.fileId,fileId);
+  for(const changed of [{roomId:'another'},{artifactReplyMessageId:'another'},{sender:{kind:'agent',logicalAgentId:'someone'}},
+   {text:published.text.replace(file.sha256,'a'.repeat(64))}]){
+   assert.equal(htmlVersions(source,[{...published,...changed}],jobs)[0].copy,undefined);
+  }
+  const calls:any[]=[];
+  api.previewGeneratedFile=async(input:unknown)=>{calls.push(input);throw Error('generated_file_changed');};
+  api.previewMessageAttachment=async()=>({ok:true,file,preview:page});
+  api.prepareHtmlPreview=async(input:unknown)=>{
+   calls.push(input);return {ok:true,name:file.name,url:'kteam-preview://page/'+'f'.repeat(64),bytes:128};
+  };
+  await dom.mount(createElement(ArtifactViewer,{roomId,messages:[published],jobs}));
+  await act(async()=>{await showGeneratedFile(source);});
+  assert.deepEqual(calls,[source]);
+  assert.doesNotMatch(dom.markup(),/<iframe/);
+  await dom.click('查看会话副本');
+  assert.deepEqual(calls.at(-1),{roomId,messageId:'posted',fileId});
+  assert.match(dom.markup(),/会话副本[\s\S]*sandbox="allow-scripts"/);
  });
 });

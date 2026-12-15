@@ -8,6 +8,20 @@ export function base64(bytes:Uint8Array){
 }
 
 export async function microphone(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void){
+ const reserve=window.kteam&&Object.hasOwn(window.kteam,'mainMicrophone')?window.kteam.mainMicrophone:undefined;
+ if(!reserve)return capture(signal,receive,onFailure);
+ const token=await reserve();
+ if(!token)throw Error('voice_panel_busy');
+ const release=()=>{void reserve(token).catch(()=>{});};
+ try{
+  signal.throwIfAborted();
+  await capture(signal,receive,onFailure);
+  if(signal.aborted)release();
+  else signal.addEventListener('abort',release,{once:true});
+ }catch(error){release();throw error;}
+}
+
+async function capture(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void){
  const audio=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
  let context:AudioContext|undefined,node:AudioWorkletNode|undefined;
  const release=()=>{

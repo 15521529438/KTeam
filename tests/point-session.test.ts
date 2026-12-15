@@ -221,7 +221,7 @@ test('随处问协作只导航到已复核的单聊，不接受外部指定房�
  await f.session.receive({...request,bot:'hidden'});
  assert.deepEqual(f.opened,[]);
  await f.session.receive(request);
- assert.deepEqual(f.opened,[['private',true]]);
+ assert.deepEqual(f.opened,[['private',{botId:'a',name:'助理'}]]);
  assert.equal(f.events.at(-1).type,'dismiss');
  f.change();
  await f.session.receive(request);
