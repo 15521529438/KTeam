@@ -1,0 +1,202 @@
+import type {VoicePacket} from '../../../src/protocol/assist-voice.js';
+import type {AssistText} from '../../../src/protocol/screen-assist.js';
+import {encodeMonoWav,PauseDetector} from './voice-audio.js';
+
+export type VoiceBarState={
+ phase:'listening'|'speaking'|'drafting'|'preview'|'ready'|'interrupted';
+ text:string;answer?:AssistText;
+};
+type Input={action:'audio';packet:VoicePacket}|{action:'draft';sequence:number;question:string}|
+ {action:'interrupt'|'accept';sequence:number};
+type Options={
+ signal:AbortSignal;streaming:boolean;
+ request:(input:Input)=>Promise<{id?:string;text?:string;answer?:AssistText;ok?:boolean}>;
+ update:(state:VoiceBarState)=>void;fail:(error:unknown)=>void;
+};
+type Draft={sequence?:number;answer?:AssistText};
+type Turn={
+ frames:Int16Array[];count:number;ended:boolean;id?:string;next:number;sending:boolean;
+ text:string;stable:number;prepared:boolean;final:boolean;draft?:Draft;
+};
+
+// ASR commonly adds a sentence stop in its final packet. Question marks,
+// negations, numeric punctuation and other edits must invalidate a preview.
+function comparable(text:string){
+ return text.replace(/(\p{L})[。.]$/u,'$1');
+}
+function clear(frames:Int16Array[]){
+ for(const frame of frames)frame.fill(0);
+ frames.length=0;
+}
+function encode(frames:Int16Array[],wave:boolean){
+ const samples=new Int16Array(frames.length*320);
+ frames.forEach((frame,index)=>samples.set(frame,index*320));
+ clear(frames);
+ const floats=wave?Float32Array.from(samples,x=>x/32768):undefined;
+ const bytes=new Uint8Array(floats?encodeMonoWav(floats):samples.buffer);
+ floats?.fill(0);
+ let binary='';
+ for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
+ samples.fill(0);bytes.fill(0);
+ return btoa(binary);
+}
+
+/** Audio keeps flowing while a provisional draft is in flight. Each lane has
+ * its own handoff so a slow model can never hold up the next microphone frame. */
+export function voiceBarTurns({signal,streaming,request,update,fail}:Options){
+ let detector=new PauseDetector(650),current:Turn|undefined,running=!signal.aborted;
+ const lead:Int16Array[]=[];
+ let audioGate=Promise.resolve(),modelGate=Promise.resolve(),sequence=0;
+ function stop(){
+  running=false;clear(lead);
+  if(current)clear(current.frames);
+  current=undefined;
+ }
+ function failed(error:unknown){
+  if(!running)return;
+  stop();fail(error);
+ }
+ signal.addEventListener('abort',stop,{once:true});
+ if(running)update({phase:'listening',text:''});
+
+ function discardDraft(turn:Turn){
+  const number=turn.draft?.sequence;
+  turn.draft=undefined;
+  if(number!==undefined)modelGate=request({action:'interrupt',sequence:number}).then(()=>{}).catch(failed);
+ }
+ function discard(){
+  const old=current;
+  if(!old)return;
+  current=undefined;
+  clear(old.frames);discardDraft(old);
+  // A delayed start still owns a socket. Cancel it before opening its successor,
+  // without waiting for any in-flight audio or final transcript to return.
+  if(streaming||old.id)audioGate=audioGate.then(async()=>{
+   if(running&&old.id)await request({action:'audio',packet:{action:'cancel',id:old.id}});
+  }).catch(failed);
+ }
+ function interrupt(){
+  if(!running)return;
+  clear(lead);detector=new PauseDetector(650);
+  discard();update({phase:'interrupted',text:''});
+ }
+
+ function publish(turn:Turn){
+  const {answer,sequence:number}=turn.draft??{};
+  if(!answer||number===undefined)return;
+  if(!turn.final){update({phase:'preview',text:turn.text,answer});return;}
+  // Only the final transcript can make an answer context for the next turn.
+  turn.draft=undefined;
+  modelGate=request({action:'accept',sequence:number}).then(()=>{
+   if(current!==turn)return;
+   current=undefined;update({phase:'ready',text:turn.text,answer});
+  }).catch(failed);
+ }
+ async function draft(turn:Turn){
+  const job:Draft={};
+  turn.draft=job;
+  update({phase:'drafting',text:turn.text});
+  await modelGate;
+  if(current!==turn||turn.draft!==job)return;
+  try{
+   job.sequence=++sequence;
+   const result=await request({action:'draft',sequence,question:turn.text});
+   if(current!==turn||turn.draft!==job)return;
+   if(!result.answer)throw Error('assist_model');
+   job.answer=result.answer;
+   publish(turn);
+  }catch(error){if(current===turn&&turn.draft===job)failed(error);}
+ }
+ function transcript(turn:Turn,value:string|undefined,final:boolean){
+  if(current!==turn)return;
+  const text=value?.trim();
+  if(!text){
+   if(final){discard();update({phase:'listening',text:''});}
+   return;
+  }
+  if(text.length>2000)throw Error('voice_transcript_too_long');
+  if(comparable(turn.text)!==comparable(text)){
+   discardDraft(turn);
+   turn.text=text;turn.stable=0;
+   if(!final)update({phase:'speaking',text});
+  }else{turn.text=text;turn.stable++;}
+  if(final){
+   turn.final=true;
+   if(turn.draft)publish(turn);
+   else void draft(turn);
+  }else if(!turn.ended&&!turn.prepared&&turn.stable>=3&&text.replace(/[^\p{L}\p{N}]/gu,'').length>=4){
+   // Three unchanged 100 ms packets. Never speculate twice in one utterance.
+   turn.prepared=true;void draft(turn);
+  }
+ }
+ function audioError(turn:Turn,error:unknown){
+  if(current!==turn)return;
+  if(error instanceof Error&&error.message==='voice_no_speech'){
+   if(!turn.ended)detector=new PauseDetector(650);
+   transcript(turn,undefined,true);
+  }
+  else failed(error);
+ }
+ async function drain(turn:Turn){
+  const id=turn.id;
+  if(turn.sending||!id)return;
+  turn.sending=true;
+  try{
+   while(current===turn&&(turn.frames.length>=5||turn.ended)){
+    const final=turn.ended&&turn.frames.length<=5;
+    const result=await request({action:'audio',packet:{
+     action:final?'finish':'audio',id,sequence:turn.next++,pcm:encode(turn.frames.splice(0,5),false)
+    }});
+    if(final)turn.id=undefined;
+    transcript(turn,result.text,final);
+    if(final)return;
+   }
+  }catch(error){audioError(turn,error);}
+  finally{turn.sending=false;}
+ }
+ function startStream(turn:Turn){
+  audioGate=audioGate.then(async()=>{
+   if(current!==turn)return;
+   const {id}=await request({action:'audio',packet:{action:'start'}});
+   if(!id)throw Error('voice_stream_closed');
+   turn.id=id;
+   if(current===turn)void drain(turn);
+  }).catch(error=>{if(current===turn)failed(error);});
+ }
+ async function submitWave(turn:Turn){
+  await audioGate;
+  if(current!==turn)return;
+  try{
+   const id=turn.id=crypto.randomUUID();
+   const audioBase64=encode(turn.frames,true);
+   const {text}=await request({action:'audio',packet:{action:'transcribe',id,audioBase64}});
+   turn.id=undefined;
+   transcript(turn,text,true);
+  }catch(error){audioError(turn,error);}
+ }
+ function receive(pcm:Int16Array){
+  if(!running){pcm.fill(0);return;}
+  if(pcm.length!==320){pcm.fill(0);failed(Error('voice_audio_invalid'));return;}
+  const started=detector.started,ended=detector.push(pcm);
+  if(!detector.started){
+   lead.push(pcm);
+   if(lead.length>12)lead.shift()!.fill(0);
+   return;
+  }
+  if(!started){
+   discard();
+   const frames=lead.splice(0);
+   current={frames,count:frames.length,ended:false,next:0,sending:false,text:'',stable:0,prepared:false,final:false};
+   if(streaming)startStream(current);
+   update({phase:'speaking',text:''});
+  }
+  const turn=current;
+  if(!turn){pcm.fill(0);return;}
+  turn.frames.push(pcm);
+  if(++turn.count>1500){failed(Error('voice_audio_too_long'));return;}
+  if(ended){turn.ended=true;detector=new PauseDetector(650);}
+  if(streaming)void drain(turn);
+  else if(ended)void submitWave(turn);
+ }
+ return {receive,interrupt};
+}

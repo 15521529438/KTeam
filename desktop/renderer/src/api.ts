@@ -23,7 +23,7 @@ export interface Message {mentions?:string[];introductionSuggestions?:string[];i
 import type {AssistPreferences,AssistRequest,AssistView} from '../../../src/protocol/screen-assist';
 import type {AssistWriteRequest,AssistWriteResult} from '../../../src/protocol/assist-write';
 export interface KTeamAPI {
- openVoiceAssist?():Promise<{ok:boolean;code?:string}>;
+ openVoiceAssist?(roomId?:string):Promise<{ok:boolean;code?:string}>;
  assistVisible?(visible:boolean):void;
  mainMicrophone?(token?:string):Promise<string|undefined>;
  assistPreferences(input?:Omit<AssistPreferences,'ok'|'revision'>&{expectedRevision:number}):Promise<AssistPreferences>;

@@ -28,7 +28,8 @@ test('语音入口只显示图标，提示当前快捷键，单聊与浮窗各�
    mainMicrophone:async()=>actions.push('microphone'),
    screenAssist:async()=>actions.push('capture'),
    openVoiceAssist:async(...args:unknown[])=>{
-    assert.deepEqual(args,[]);actions.push('panel');
+    if(args.length){assert.deepEqual(args,['r']);actions.push('direct-panel');return {ok:true};}
+    actions.push('panel');
     return busy?{ok:false,code:'voice_busy'}:{ok:true};
    },
   }});
@@ -39,6 +40,8 @@ test('语音入口只显示图标，提示当前快捷键，单聊与浮窗各�
   assert.match(header,/<button[^>]*aria-label="语音协作"[^>]*><svg[^>]*aria-hidden="true"/);
   assert.match(header,/<button[^>]*title="语音通话"[^>]*aria-label="语音通话"[^>]*><svg[^>]*aria-hidden="true"/);
   assert.equal(header.replace(/<[^>]*>/g,''),'');
+  await dom.click('语音协作');
+  assert.deepEqual(actions.splice(0),['direct-panel']);
   await dom.mount(createElement(VoiceAssistEntry,{notice,open:()=>actions.push('direct')}));
   assert.match(dom.markup(),/title="语音协作 · 全局快捷键 轻按 ⌥ Option"/);
   assert.match(dom.markup(),/aria-keyshortcuts="Alt"/);

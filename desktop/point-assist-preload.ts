@@ -12,6 +12,8 @@ contextBridge.exposeInMainWorld('kteam',Object.freeze({
 }));
 contextBridge.exposeInMainWorld('pointAssist',Object.freeze({
  target:()=>invoke('target'),
+ voiceBar:(input:unknown)=>invoke('voiceBar',input),
+ screenInChat:()=>invoke('screenInChat'),
  onToggle:(callback:()=>void)=>{
   const trigger=()=>callback();
   ipcRenderer.on('kteam:voice-toggle',trigger);

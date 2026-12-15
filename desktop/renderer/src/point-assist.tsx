@@ -4,14 +4,17 @@ import type {AssistSettingsPage,PointAssistTarget} from '../../point-assist-acce
 import './styles.css';
 import './settings.css';
 import './interaction.css';
+import {VoiceStrip} from './voice-strip';
 import {ScreenAssist} from './screen-assist';
 import './point-assist.css';
 
-type Selection={target?:PointAssistTarget;choices?:PointAssistTarget[]};
+type Selection={fromChat?:boolean;target?:PointAssistTarget;choices?:PointAssistTarget[]};
 declare global{
  interface Window{
   pointAssist:{
    target():Promise<Selection>;
+   voiceBar(input:unknown):Promise<any>;
+   screenInChat():Promise<void>;
    onToggle(callback:()=>void):()=>void;
    choose(roomId:string):Promise<PointAssistTarget>;
    finish(settings:AssistSettingsPage|false):Promise<void>;
@@ -37,32 +40,33 @@ function memberLabels(choices:PointAssistTarget[]){
 }
 function Panel(){
  const [state,setState]=useState<Selection>(),[notice,setNotice]=useState('');
- const [choosing,setChoosing]=useState(false);
+ const [choosing,setChoosing]=useState(false),[screen,setScreen]=useState(false);
  const switching=useRef(false),openingSettings=useRef(false),loading=useRef(false);
  const {target,choices}=state??{};
  function load(){
   if(loading.current)return;
   loading.current=true;setNotice('');setState(undefined);
-  void panel.target().then(({target,choices})=>{
-   setState({target,choices:choices&&memberLabels(choices)});
+  void panel.target().then(({target,choices,fromChat})=>{
+   setState({target,fromChat,choices:choices&&memberLabels(choices)});
   },()=>setNotice('暂时无法读取协作成员，请重试。')).finally(()=>{loading.current=false;});
  }
  useEffect(load,[]);
  useEffect(()=>{
-  if(state&&!target)return panel.onToggle?.(()=>void panel.finish(false));
+  if(!target)return panel.onToggle?.(()=>void panel.finish(false));
  },[state,target]);
  useLayoutEffect(()=>{
-  const content=document.querySelector('.modal.screen-assist,.point-assist-notice');
+  const content=document.querySelector('.voice-strip,.modal.screen-assist,.point-assist-notice');
   if(!content)return;
   const observer=new ResizeObserver(()=>{
    void panel.fit(Math.ceil(content.getBoundingClientRect().height)).catch(()=>{});
   });
   observer.observe(content);
   return ()=>observer.disconnect();
- },[notice,target]);
+ },[notice,state,screen]);
+ if(!state&&!notice)return <div className="strip-loading" role="status" aria-label="读取协作成员"><i/><i/><i/></div>;
  if(!target||notice)return <div className="point-assist-notice">
   <strong>语音协作</strong>
-  <p role="status">{notice||(!state?'正在读取协作成员…':'没有可用的内置成员。请先在 KTeam 配置小K助理，或打开一位内置成员的单聊。')}</p>
+  <p role="status">{notice||'没有可用的内置成员。请先在 KTeam 配置小K助理，或打开一位内置成员的单聊。'}</p>
   <div>{!target&&(notice||state)&&<button className="text-button" onClick={load}>重新读取</button>}
    <button className="secondary" onClick={()=>void panel.finish(false)}>关闭</button></div>
  </div>;
@@ -77,12 +81,17 @@ function Panel(){
   openingSettings.current=true;
   void panel.finish(page);
  }
+ if(!screen)return <VoiceStrip key={target.roomId} target={target} choices={choices} choosing={choosing} choose={choose}
+  settings={settings} screen={()=>{
+   if(!state?.fromChat)setScreen(true);
+   else void panel.screenInChat().catch(()=>setNotice('无法返回原会话，请关闭后重试。'));
+  }}/>;
  return <ScreenAssist key={target.roomId} {...target} messages={[]} fromCall={false}
   choices={choices} onChoose={choose} choosing={choosing} onToggle={panel.onToggle}
   onClose={(_,message)=>{
    if(message){setNotice(message);return;}
    // The settings redirect follows the successful stop in this same callback.
-   queueMicrotask(()=>{if(!openingSettings.current)void panel.finish(false);});
+   queueMicrotask(()=>{if(!openingSettings.current)setScreen(false);});
   }}
   openVoiceSettings={()=>settings('voice')} openModelSettings={()=>settings('models')} openComputerSettings={()=>settings('computer')}/>;
 }

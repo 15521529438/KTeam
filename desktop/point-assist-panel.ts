@@ -1,15 +1,17 @@
 import {app,BrowserWindow,ipcMain,screen} from 'electron';
 import {join} from 'node:path';
+import {VoiceBar} from './voice-bar.js';
 import {ScreenAssist} from './screen-assist.js';
 import {trustedFrame,type createDesktopAPI} from './semantic-api.js';
 import {MainMicrophone,panelRequest,panelVoice,sameTarget,voiceAssistChoices,assistSettingsPage,type AssistSettingsPage,type PointAssistTarget} from './point-assist-access.js';
 
-type Panel={window:BrowserWindow;session:ScreenAssist;target?:PointAssistTarget;choices?:PointAssistTarget[]};
+type Panel={window:BrowserWindow;session:ScreenAssist;voice:VoiceBar;fromChat:boolean;target?:PointAssistTarget;choices?:PointAssistTarget[]};
 type Dependencies={
  controller:ScreenAssist;
  call:(route:string,input:unknown)=>Promise<any>;
  main:()=>BrowserWindow|undefined;
  api:()=>Pick<ReturnType<typeof createDesktopAPI>,'openComputerPermissionSettings'|'integrationSettings'|'bots'|'teams'>;
+ screenInChat:(roomId:string)=>void;
  settings:(page:AssistSettingsPage)=>void;
 };
 
@@ -30,17 +32,17 @@ export function installPointAssistPanel(options:Dependencies){
   const active=panel;
   if(!active)return;
   panel=undefined;
-  active.session.close();
+  active.voice.close();active.session.close();
   if(!active.window.isDestroyed())active.window.destroy();
  };
  ipcMain.handle('kteam:point-assist',async(event,method,input)=>{
   const active=panel;
   if(!active||!trustedFrame(event.senderFrame,active.window.webContents.mainFrame))return deny;
-  const {window,target,session}=active;
+  const {window,target,session,voice}=active;
   try{
    switch(method){
     case 'target':{
-     if(target)return {target,choices:active.choices};
+     if(target)return {target,choices:active.choices,fromChat:active.fromChat};
      const api=options.api();
      const [{rooms},{bots}]=await Promise.all([api.teams(),api.bots()]);
      if(panel!==active||active.target)return deny;
@@ -51,8 +53,9 @@ export function installPointAssistPanel(options:Dependencies){
     }
     case 'choose':{
      const chosen=active.choices?.find(choice=>choice.roomId===input);
-     if(!chosen||session.occupied)return deny;
+     if(!chosen||session.occupied||voice.occupied)return deny;
      if(chosen!==target){
+      voice.close();active.voice=new VoiceBar(options.call);
       session.close();
       active.session=new ScreenAssist(options.call);
       active.target=chosen;
@@ -60,7 +63,16 @@ export function installPointAssistPanel(options:Dependencies){
      return chosen;
     }
     case 'voice':return panelVoice(await options.api().integrationSettings());
-    case 'screenAssist':if(!target)return deny;return await session.invoke(panelRequest(target,input));
+    case 'voiceBar':
+     if(!target||session.occupied)return deny;
+     return await voice.invoke(target,input);
+    case 'screenInChat':
+     if(!target||!active.fromChat||voice.occupied||session.occupied)return deny;
+     close();options.screenInChat(target.roomId);
+     return {ok:true};
+    case 'screenAssist':
+     if(!target||voice.occupied)return deny;
+     return await session.invoke(panelRequest(target,input));
     case 'permission':
      if(input?.permission!=='screen-recording'&&input?.permission!=='accessibility')return deny;
      return await options.api().openComputerPermissionSettings({permission:input.permission});
@@ -74,7 +86,7 @@ export function installPointAssistPanel(options:Dependencies){
     case 'fit':{
      if(!Number.isSafeInteger(input)||input<1)return deny;
      const bounds=window.getBounds(),area=screen.getDisplayMatching(bounds).workArea;
-     const height=Math.min(Math.max(input,175),area.height-24,790);
+     const height=Math.min(Math.max(input,54),area.height-24,790);
      const y=Math.max(area.y,Math.min(bounds.y,area.y+area.height-height-8));
      if(bounds.height!==height||bounds.y!==y)window.setBounds({...bounds,height,y});
      return {ok:true};
@@ -85,7 +97,7 @@ export function installPointAssistPanel(options:Dependencies){
    return {ok:false,code:(error as {code?:string}).code??'assist_unavailable'};
   }
  });
- function open(target?:PointAssistTarget){
+ function open(target?:PointAssistTarget,fromChat=false){
   if(panel){
    if(target&&(!panel.target||!sameTarget(panel.target,target)))throw Error('assist_busy');
    if(target)panel.window.showInactive();else panel.window.show();return;
@@ -93,15 +105,15 @@ export function installPointAssistPanel(options:Dependencies){
   if(microphone.active)throw Error('voice_busy');
   if(mainVisible||options.controller.occupied)throw Error('assist_busy');
   const area=screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
-  const width=Math.min(432,area.width-24);
+  const width=Math.min(384,area.width-24);
   const window=new BrowserWindow({
    type:'panel',frame:false,show:false,alwaysOnTop:true,skipTaskbar:true,resizable:false,
    maximizable:false,minimizable:false,fullscreenable:false,title:'KTeam · 语音协作',
-   width,height:328,x:area.x+(target?area.width-width-12:Math.round((area.width-width)/2)),y:area.y+12,
+   width,height:54,x:area.x+Math.round((area.width-width)/2),y:area.y+12,
    webPreferences:{preload:join(app.getAppPath(),'build','point-assist-preload.cjs'),
     sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true,devTools:false},
   });
-  panel={window,target,session:new ScreenAssist(options.call)};
+  panel={window,target,fromChat,voice:new VoiceBar(options.call),session:new ScreenAssist(options.call)};
   const release=()=>{if(panel?.window===window)close();};
   const contents=window.webContents;
   window.setContentProtection(true);
@@ -110,7 +122,11 @@ export function installPointAssistPanel(options:Dependencies){
   contents.on('will-navigate',event=>event.preventDefault());
   contents.on('will-frame-navigate',event=>event.preventDefault());
   contents.on('before-input-event',(event,input)=>{
-   if(input.type==='keyDown'&&input.key==='Escape'&&!input.isComposing){event.preventDefault();release();}
+   if(input.type!=='keyDown'||input.key!=='Escape'||input.isComposing)return;
+   event.preventDefault();
+   if(input.isAutoRepeat)return;
+   if(panel?.window===window&&panel.voice.occupied)contents.send('kteam:voice-toggle');
+   else release();
   });
   contents.once('render-process-gone',release);
   contents.once('did-finish-load',()=>contents.once('did-start-navigation',release));
@@ -120,12 +136,24 @@ export function installPointAssistPanel(options:Dependencies){
   window.once('ready-to-show',()=>{if(panel?.window===window){if(target)window.showInactive();else window.show();}});
   void window.loadFile(join(app.getAppPath(),'build','renderer','point-assist.html')).catch(release);
  }
- ipcMain.handle('kteam:open-voice-assist',event=>{
+ ipcMain.handle('kteam:open-voice-assist',async(event,roomId)=>{
   if(!trustedFrame(event.senderFrame,options.main()?.webContents.mainFrame))return deny;
-  try{open();return {ok:true};}catch(error){return {ok:false,code:error instanceof Error?error.message:'assist_unavailable'};}
+  try{
+   if(roomId===undefined)open();
+   else{
+    if(typeof roomId!=='string'||!roomId||roomId.length>256)return deny;
+    const api=options.api();
+    const [{rooms},{bots}]=await Promise.all([api.teams(),api.bots()]);
+    if(!trustedFrame(event.senderFrame,options.main()?.webContents.mainFrame))return deny;
+    const choice=voiceAssistChoices(rooms.filter((room:{roomId:string})=>room.roomId===roomId),bots)[0];
+    if(!choice)return {ok:false,code:'assist_unsupported'};
+    open(choice,true);
+   }
+   return {ok:true};
+  }catch(error){return {ok:false,code:error instanceof Error?error.message:'assist_unavailable'};}
  });
  function shortcut(){
-  if(panel?.choices&&panel.window.isFocused()&&!panel.session.occupied){
+  if(panel&&(panel.voice.occupied||panel.window.isFocused()&&!panel.session.occupied)){
    panel.window.webContents.send('kteam:voice-toggle');
    return;
   }

@@ -217,7 +217,7 @@ export function VoiceCall(props:Props){
  }
  const name=props.name;
  return <>
-  {supported&&<VoiceAssistEntry notice={props.notice} open={props.external?undefined:()=>void collaborate()}/>}
+  {supported&&<VoiceAssistEntry notice={props.notice} roomId={props.external?undefined:props.roomId} open={!props.external&&!window.kteam?.openVoiceAssist?()=>void collaborate():undefined}/>}
   {assist&&<ScreenAssist roomId={props.roomId} botId={props.botId} name={name} messages={props.messages} fromCall={open} openComputerSettings={props.openComputerSettings} openVoiceSettings={props.openVoiceSettings} openModelSettings={props.openModelSettings} onGoal={props.onGoal}
    onClose={(hangup,message)=>{
     setAssist(false);

@@ -9,7 +9,7 @@ function listen(channel:string){
 }
 contextBridge.exposeInMainWorld('kteam',Object.freeze({
  ...(process.argv.includes('--kteam-point-assist')?{
-  openVoiceAssist:()=>ipcRenderer.invoke('kteam:open-voice-assist'),
+  openVoiceAssist:(roomId?:string)=>ipcRenderer.invoke('kteam:open-voice-assist',roomId),
   assistVisible:(visible:boolean)=>ipcRenderer.send('kteam:assist-visible',visible),
   mainMicrophone:(token?:string)=>ipcRenderer.invoke('kteam:main-microphone',token)}:{}),
  ...Object.fromEntries(methods.map(method=>[method,async(...args:unknown[])=>{

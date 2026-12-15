@@ -1,4 +1,6 @@
 import {test} from 'node:test';
+import {randomUUID} from 'node:crypto';
+import {WebSocketServer} from 'ws';
 import assert from 'node:assert/strict';
 import {mkdirSync,writeFileSync} from 'node:fs';
 import {createServer} from 'node:http';
@@ -8,10 +10,13 @@ import type {AssistView} from '../src/protocol/screen-assist.js';
 import {createDesktopAPI,dispatchDesktop} from '../desktop/semantic-api.js';
 import {matchAssistAnchor} from '../desktop/assist-capture.js';
 import {ScreenAssist} from '../desktop/screen-assist.js';
+import {VoiceBar} from '../desktop/voice-bar.js';
+import {encodeMonoWav} from '../desktop/renderer/src/voice-audio.js';
 import {sharedRuntime} from '../src/runtime/native.js';
 import {hostRequest} from '../src/service/client.js';
 import {initConfig} from '../src/service/config.js';
 import {TeamCoordinator} from '../src/service/coordination.js';
+import {integrationDefaults} from '../src/service/integration-settings.js';
 import {TeamStore} from '../src/service/team-store.js';
 import {startHost} from '../src/service/server.js';
 import {parseAssistAnswer} from '../src/service/screen-assist.js';
@@ -32,7 +37,7 @@ test('screen advice refuses executable suggestions, invalid locations and invisi
   assert.throws(()=>parseAssistAnswer(JSON.stringify(payload),true),/assist_model/);
 });
 
-test('isolated screen turn sends just the preview once, refuses the other client, discards late results and never publishes chat',async()=>{
+test('isolated screen and voice turns refuse the other client, discard late results and never publish chat',async t=>{
  const f=await realUpstreams(),root=join(f.root,'host'),modelRoot=join(f.root,'model');
  mkdirSync(modelRoot,{mode:0o700});
  process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');
@@ -41,11 +46,13 @@ test('isolated screen turn sends just the preview once, refuses the other client
  const answer={suggestion:'核实范围',tradeoff:'有分歧',draft:'请确认模块',box:{x:.3,y:.2,w:.2,h:.4}};
  const calls:any[]=[];
  let beforeReply:()=>Promise<void>=async()=>{};
+ let beforeRecognition:()=>Promise<void>=async()=>{};
  let badReply=false;
  const provider=createServer(async(req,res)=>{
   let raw='';
   for await(const chunk of req)raw+=chunk;
   if(req.url?.endsWith('/audio/transcriptions')){
+   await beforeRecognition();
    res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({text:'核实范围'}));return;
   }
   calls.push(JSON.parse(raw));await beforeReply();
@@ -268,6 +275,200 @@ test('isolated screen turn sends just the preview once, refuses the other client
   integrations(false);
   await assert.rejects(run({...ask,assistId:last.assistId}),/assist_changed/);
   assert.equal(calls.length,count);assert.deepEqual(await history(),before);
+
+  const voiceTarget={action:'inspectVoice',...target},route='/v1/screen-assist';
+  const authorize=()=>({assistId:randomUUID(),key:randomUUID()});
+  const launch=async()=>{
+   const {stamp}=await call(route,voiceTarget);
+   const auth=authorize();
+   await call(route,{action:'beginVoice',...target,...auth,stamp,confirmed:true});
+   return (request:object)=>call(route,{...auth,...request});
+  };
+  const recordingPacket={action:'voiceAudio',packet:{action:'transcribe',id:randomUUID(),
+   audioBase64:Buffer.from(encodeMonoWav(new Float32Array(1600))).toString('base64')}};
+  const draft={action:'voiceDraft',sequence:1,question:'请起草简短回复'};
+  const interrupt={action:'interrupt',sequence:1,kind:'voiceDraft'};
+
+  await t.test('voice and screen leases cannot be interchanged or extended by guessed identities',async()=>{
+   integrations(true);
+   await assert.rejects(hostRequest(root,'kteam-companion',route,voiceTarget),/user_action_required/);
+   await assert.rejects(call(route,{...voiceTarget,botId:'unknown'}),/assist_unsupported/);
+   const screen=await call(route,{action:'inspect',...target}),speech=await call(route,voiceTarget);
+   const auth=authorize(),open={action:'beginVoice',...target,...auth,stamp:speech.stamp,confirmed:true};
+   await assert.rejects(call(route,{...open,confirmed:false}),/assist_invalid/);
+   await assert.rejects(call(route,{...open,stamp:screen.stamp}),/assist_changed/);
+   await assert.rejects(call(route,{...open,requestSource:'user'}),/assist_invalid/);
+   await assert.rejects(call(route,{action:'begin',...target,...auth,stamp:speech.stamp,continuous:false}),/assist_changed/);
+   await call(route,{action:'begin',...target,...auth,stamp:screen.stamp,continuous:false});
+   await assert.rejects(call(route,{...auth,...draft}),/assist_stale/);
+   await assert.rejects(call(route,{...auth,...recordingPacket}),/assist_invalid/);
+   await call(route,{action:'stop',...auth});
+   await call(route,open);
+   await assert.rejects(call(route,open),/assist_busy/);
+   await assert.rejects(call(route,{...auth,...draft,key:randomUUID()}),/assist_expired/);
+   await assert.rejects(call(route,{...auth,...draft,png:png.toString('base64')}),/assist_invalid/);
+   await assert.rejects(call(route,{...auth,...draft,previous:{...answer,box:undefined,question:'上轮',hidden:'其他内容'}}),/assist_invalid/);
+   await assert.rejects(call(route,{...auth,action:'liveStart',confirmed:true}),/assist_invalid/);
+   await assert.rejects(call(route,{...auth,...interrupt,kind:'ask'}),/assist_stale/);
+   await assert.rejects(call(route,{...auth,action:'extend'}),/assist_invalid/);
+   await assert.rejects(call(route,{...auth,action:'ask',sequence:1,question:'发图',confirmed:true,ocr:'隐藏文字'}),/assist_invalid/);
+   integrations(false,{asrEnabled:false});
+   await assert.rejects(call(route,{...auth,...recordingPacket}),/assist_changed/);
+   await assert.rejects(call(route,{...auth,...draft}),/assist_expired/);
+   await assert.rejects(call(route,voiceTarget),/voice_asr_unconfigured/);
+   integrations(false,{defaultProfileId:'speech',profiles:{speech:{provider:'whisper',model:'test',baseUrl:'https://speech.example.invalid/private'}}});
+   const remote=await call(route,{action:'inspectVoice',roomId:other.roomId,botId:other.bot.id});
+   assert.equal(remote.asr,'https://speech.example.invalid');
+   assert.equal(remote.provider,'https://text.example.invalid');
+   assert.doesNotMatch(JSON.stringify(remote),/private|fixture-key/);
+   assert.equal(calls.length,count);
+  });
+
+  await t.test('voice drafting without screen permission fences late and early interrupts and stays out of the chat',async()=>{
+   await api.assistPreferences({...enable,expectedRevision:2,enabled:false,continuous:false,notes:false});
+   integrations(false);
+   await assert.rejects(call(route,{action:'inspect',...target}),/assist_opt_in/);
+   const view=await call(route,voiceTarget);
+   assert.deepEqual(view,{ok:true,asr:new URL(baseUrl).origin,provider:new URL(baseUrl).origin,model:'fixture',streaming:false,stamp:view.stamp});
+   const voice=await launch();
+   await assert.rejects(voice({action:'voiceAudio',packet:{action:'start'}}),/assist_invalid/);
+   await assert.rejects(voice({...recordingPacket,packet:{...recordingPacket.packet,id:randomUUID(),
+    audioBase64:Buffer.alloc(46).toString('base64')}}),/voice_audio_invalid/);
+   assert.deepEqual(await voice(recordingPacket),{ok:true,text:'核实范围'});
+   await assert.rejects(voice(recordingPacket),/voice_stream_closed/);
+   await voice(interrupt);
+   await assert.rejects(voice(draft),/assist_stale/);
+   await assert.rejects(voice(interrupt),/assist_stale/);
+   const initial=await voice({...draft,sequence:2});
+   assert.equal((initial.answer as any).draft,answer.draft);
+   await voice({...interrupt,sequence:2});
+   badReply=true;
+   await assert.rejects(voice({...draft,sequence:3}),/assist_model/);
+   badReply=false;
+   await voice({...interrupt,sequence:3});
+   const previous={suggestion:'仅给建议',tradeoff:'待客户确认',draft:'保留的上轮草稿',question:draft.question};
+   await voice({...draft,sequence:4,question:'改成明天',previous});
+   assert.equal(calls.at(-1).tools?.length??0,0);
+   assert.match(JSON.stringify(calls.at(-1)),/保留的上轮草稿/);
+   assert.doesNotMatch(JSON.stringify(calls.at(-1)),/data:image|仅可见的文字|fixture-key/);
+   await voice({action:'stop'});
+   await assert.rejects(voice({...draft,sequence:5}),/assist_expired/);
+   assert.deepEqual(await history(),before);
+  });
+
+  await t.test('cancelling a WAV before or during transcription never delays its replacement',async()=>{
+   const voice=await launch();
+   const clip=()=>({action:'voiceAudio',packet:{...recordingPacket.packet,id:randomUUID()}});
+   const cancel=(input:ReturnType<typeof clip>)=>voice({action:'voiceAudio',packet:{action:'cancel',id:input.packet.id}});
+   const early=clip(),active=clip();
+   await cancel(early);
+   await assert.rejects(voice(early),/voice_stream_closed/);
+   let resume!:()=>void,ready!:()=>void;
+   const pending=new Promise<void>(done=>{resume=done;}),started=new Promise<void>(done=>{ready=done;});
+   beforeRecognition=async()=>{ready();await pending;};
+   const old=assert.rejects(voice(active),/assist_cancelled/);
+   try{
+    await started;
+    await cancel(early);
+    await assert.rejects(voice(clip()),/voice_stream_busy/);
+    await cancel(active);
+    beforeRecognition=async()=>{};
+    await old;
+    assert.deepEqual(await voice(clip()),{ok:true,text:'核实范围'});
+    await assert.rejects(voice(active),/voice_stream_closed/);
+   }finally{resume();await voice({action:'stop'});}
+  });
+
+  await t.test('the desktop voice bar carries only accepted drafts through the authenticated host',async()=>{
+   const bar=new VoiceBar(call);
+   const invoke=(request:object):Promise<any>=>bar.invoke(target,request);
+   try{
+    const {stamp}=await invoke({action:'inspect'});
+    const {id}=await invoke({action:'begin',stamp,confirmed:true});
+    await invoke({action:'heartbeat',id});
+    const {text}=await invoke({action:'audio',id,packet:recordingPacket.packet});
+    assert.equal(text,'核实范围');
+    const first=await invoke({action:'draft',id,sequence:1,question:text});
+    assert.equal(first.answer.draft,answer.draft);
+    await invoke({action:'accept',id,sequence:1});
+    await invoke({action:'draft',id,sequence:2,question:'作废的口述'});
+    await invoke({action:'interrupt',id,sequence:2});
+    await invoke({action:'draft',id,sequence:3,question:'改成周四'});
+    const message=JSON.stringify(calls.at(-1));
+    assert.match(message,/请确认模块/);assert.match(message,/改成周四/);
+    assert.doesNotMatch(message,/作废的口述|data:image|仅可见的文字/);
+    await invoke({action:'stop',id});
+    assert.equal(bar.occupied,false);
+    await assert.rejects(invoke({action:'accept',id,sequence:3}),/assist_expired/);
+    assert.deepEqual(await history(),before);
+   }finally{bar.close();}
+  });
+
+  await t.test('an in-flight voice draft does not block ASR, cancellation or the corrected draft',async()=>{
+   const server=new WebSocketServer({server:provider});
+   const endpoint=baseUrl.replace('http:','ws:');
+   await api.saveIntegrationSettings({section:'voice',expectedRevision:(await api.integrationSettings()).revision,
+    value:{...integrationDefaults().voice,asrEnabled:true,defaultProfileId:'live',profiles:{live:{name:'测试',provider:'volcengine',
+     model:'bigmodel',resourceId:'fixture',apiKey:'FICTIONAL_VOICE_KEY',baseUrl:endpoint+'/private'}}}});
+   let holdFinal=false,received!:()=>void;
+   const held=new Promise<void>(done=>{received=done;});
+   server.on('connection',socket=>socket.on('message',(data:Buffer)=>{
+    if(data[1]!>>4!==2)return;
+    const final=!!(data[1]!&2);
+    if(final&&holdFinal){received();return;}
+    const payload=Buffer.from(JSON.stringify({result:{text:final?'最终修改':'提早起草'}})),header=Buffer.alloc(8);
+    header.set([0x11,final?0x92:0x90,0x10,0]);header.writeUInt32BE(payload.length,4);
+    socket.send(Buffer.concat([header,payload]));
+   }));
+   const view=await call(route,voiceTarget);
+   assert.equal(view.asr,new URL(endpoint).origin);assert.equal(view.streaming,true);
+   assert.doesNotMatch(JSON.stringify(view),/FICTIONAL|private/);
+   const voice=await launch();
+   const audio=(packet:object)=>voice({action:'voiceAudio',packet});
+   try{
+    await assert.rejects(audio({action:'start',expectedRevision:'fake'}),/assist_invalid/);
+    await assert.rejects(voice(recordingPacket),/assist_invalid/);
+    const {id}=await audio({action:'start'}),pcm=Buffer.alloc(3200).toString('base64');
+    await assert.rejects(audio({action:'start'}),/voice_stream_busy/);
+    const chunk={action:'audio',id,sequence:0,pcm};
+    await audio(chunk);
+    await assert.rejects(audio(chunk),/voice_stream_closed/);
+    let sequence=1,partial:unknown;
+    for(;!partial&&sequence<50;){
+     await new Promise(r=>setTimeout(r,10));
+     partial=(await audio({...chunk,sequence:sequence++})).text;
+    }
+    assert.equal(partial,'提早起草');
+    let resume!:()=>void,ready!:()=>void;
+    const pending=new Promise<void>(done=>{resume=done;}),started=new Promise<void>(done=>{ready=done;});
+    beforeReply=async()=>{ready();await pending;};
+    const old=assert.rejects(voice({...draft,question:partial}),/assist_cancelled/);
+    try{
+     await started;
+     assert.equal((await audio({...chunk,action:'finish',sequence})).text,'最终修改');
+     await voice(interrupt);
+     beforeReply=async()=>{};
+     const next=await voice({...draft,sequence:2,question:'最终修改'});
+     assert.equal((next.answer as any).draft,answer.draft);
+    }finally{resume();await old;}
+    holdFinal=true;
+    const second=await audio({action:'start'});
+    const blocked=assert.rejects(audio({...chunk,action:'finish',id:second.id}),/voice_stream_closed/);
+    await held;
+    await audio({action:'cancel',id:second.id});
+    await blocked;
+    const third=await audio({action:'start'});
+    await assert.rejects(audio({...chunk,id:second.id}),/voice_stream_closed/);
+    await audio({...chunk,id:third.id});
+    await voice({action:'stop'});
+    await assert.rejects(audio({...chunk,id:third.id,sequence:1}),/assist_expired/);
+    assert.deepEqual(await history(),before);
+   }finally{
+    await voice({action:'stop'});
+    for(const client of server.clients)client.terminate();
+    await new Promise<void>(done=>server.close(()=>done()));
+   }
+  });
  }finally{await assist?.stop().catch(()=>{});provider.closeAllConnections();provider.close();await host?.close();await f.close();}
 });
 
