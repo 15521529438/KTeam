@@ -85,7 +85,10 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
  useLayoutEffect(()=>panel.onToggle(()=>{
   if(current.current?.interrupt&&pending)current.current.interrupt();
   else if(current.current||stage==='confirm'||stage==='checking')cancel();
-  else if(stage==='idle'&&!answer&&!choosing)dismiss();
+  else if(stage==='idle'&&!choosing){
+   if(answer)setExpanded(value=>!value);
+   else dismiss();
+  }
  }),[panel,stage,pending,answer,choosing,stop,destination]);
  async function inspect(){
   if(stage!=='idle'||choosing||current.current)return;

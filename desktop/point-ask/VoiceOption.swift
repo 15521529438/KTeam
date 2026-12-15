@@ -1,65 +1,80 @@
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
+import IOKit.hidsystem
 
-// The idle path reads one aggregate counter. No event tap, keystroke or
-// application content enters the helper or crosses the pipe.
+// Only modifier state is observed. Ordinary keys, clicks and scrolling are
+// aggregate activity counters, never key codes, event contents or text.
 struct VoiceOption {
+    private static let sides = CGEventFlags(rawValue:UInt64(NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK))
     private static let modifiers:CGEventFlags = [.maskAlternate,.maskCommand,.maskControl,.maskShift,.maskSecondaryFn]
     private static let conflicts:[CGEventType] = [
         .keyDown,.keyUp,.leftMouseDown,.leftMouseUp,.rightMouseDown,.rightMouseUp,
         .otherMouseDown,.otherMouseUp,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged,.scrollWheel
     ]
+    private static let source = CGEventSourceStateID.combinedSessionState
+    private static let maxHold:TimeInterval = 1.6
     private var changes:UInt32?
     private var lastSample:TimeInterval = 0
-    private var neutral = false
-    private var pressed:TimeInterval?
+    private var previous:CGEventFlags?
+    private var pressed:(time:TimeInterval,activity:UInt32)?
     private var cooldown:TimeInterval = 0
 
-    // Called on every timer tick. A missed modifier transition, pause or
-    // already-held Option invalidates the gesture until all modifiers clear.
+    // A physical transition and the global modifier counter need not be
+    // visible in the same tick. The observed flags determine the edges.
     mutating func sample(at now:TimeInterval, changes count:UInt32,
-                         flags:@autoclosure () -> CGEventFlags,
+                         flags:CGEventFlags,
                          blocked:@autoclosure () -> Bool,
+                         activity:@autoclosure () -> UInt32,
                          idle:@autoclosure () -> TimeInterval) -> Bool {
-        let previous = changes
         let before = lastSample
+        let delta = count &- (changes ?? count)
+        let prior = previous
+        let current = flags.intersection(Self.modifiers.union(Self.sides))
+        previous = current
         changes = count
         lastSample = now
-        let continuous = now >= before && now - before < 0.12
-        if previous == count {
-            if let start = pressed, !continuous || now - start > 0.35 || blocked() {
+        guard let prior, now >= before, now-before < 0.12, delta <= 2 else {
+            pressed = nil
+            return false
+        }
+        if prior == current {
+            if let start = pressed, delta == 2 || now-start.time > Self.maxHold || blocked() {
                 pressed = nil
             }
             return false
         }
-
-        let current = flags().intersection(Self.modifiers)
-        let wasNeutral = neutral
-        neutral = current.isEmpty
         let start = pressed
         pressed = nil
-        guard let previous, count &- previous == 1, continuous, now >= cooldown, !blocked() else { return false }
-        if wasNeutral && current == .maskAlternate {
-            // Use the preceding neutral sample as a conservative lower bound
-            // so even Option+Space fully inside a single tick cancels the tap.
-            pressed = before
+        guard now >= cooldown, !blocked() else { return false }
+        if prior.isEmpty && current.subtracting(Self.sides) == .maskAlternate && !current.contains(Self.sides) {
+            // A chord can begin inside the tick before the down edge. Check
+            // that interval once, then compare activity across the hold.
+            let baseline = activity()
+            if idle() > now-before { pressed = (now,baseline) }
             return false
         }
-        guard neutral, let start, now - start <= 0.35, idle() > now - start else { return false }
+        guard current.isEmpty, let start, now-start.time <= Self.maxHold,
+              activity() == start.activity else { return false }
         cooldown = now + 0.35
         return true
     }
 
+    private static func activity() -> UInt32 {
+        conflicts.reduce(0) { $0 &+ CGEventSource.counterForEventType(source,eventType:$1) }
+    }
+
     private mutating func poll() -> Bool {
-        let source = CGEventSourceStateID.hidSystemState
+        let source = Self.source
+        let flags = CGEventSource.flagsState(source).union(CGEventSource.flagsState(.hidSystemState))
         return sample(at:ProcessInfo.processInfo.systemUptime,
             changes:CGEventSource.counterForEventType(source,eventType:.flagsChanged),
-            flags:CGEventSource.flagsState(source),
+            flags:flags,
             blocked:IsSecureEventInputEnabled() ||
                 CGEventSource.buttonState(source,button:.left) ||
                 CGEventSource.buttonState(source,button:.right) ||
                 CGEventSource.buttonState(source,button:.center),
+            activity:Self.activity(),
             idle:Self.conflicts.map { CGEventSource.secondsSinceLastEventType(source,eventType:$0) }.min() ?? 0)
     }
 
@@ -67,7 +82,7 @@ struct VoiceOption {
         var gesture = VoiceOption()
         _ = gesture.poll()
         let timer = DispatchSource.makeTimerSource(queue:DispatchQueue(label:"com.kteam.voice-option"))
-        timer.schedule(deadline:.now() + .milliseconds(30), repeating:.milliseconds(30), leeway:.milliseconds(5))
+        timer.schedule(deadline:.now() + .milliseconds(15), repeating:.milliseconds(15), leeway:.milliseconds(1))
         timer.setEventHandler {
             if gesture.poll() {
                 print("open")

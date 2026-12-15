@@ -97,6 +97,9 @@ export function installPointAssistPanel(options:Dependencies){
    return {ok:false,code:(error as {code?:string}).code??'assist_unavailable'};
   }
  });
+ function currentDisplay(){
+  return screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+ }
  function open(target?:PointAssistTarget,fromChat=false){
   if(panel){
    if(target&&(!panel.target||!sameTarget(panel.target,target)))throw Error('assist_busy');
@@ -104,7 +107,7 @@ export function installPointAssistPanel(options:Dependencies){
   }
   if(microphone.active)throw Error('voice_busy');
   if(mainVisible||options.controller.occupied)throw Error('assist_busy');
-  const area=screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  const area=currentDisplay().workArea;
   const width=Math.min(384,area.width-24);
   const window=new BrowserWindow({
    type:'panel',frame:false,show:false,alwaysOnTop:true,skipTaskbar:true,resizable:false,
@@ -153,8 +156,20 @@ export function installPointAssistPanel(options:Dependencies){
   }catch(error){return {ok:false,code:error instanceof Error?error.message:'assist_unavailable'};}
  });
  function shortcut(){
-  if(panel&&(panel.voice.occupied||panel.window.isFocused()&&!panel.session.occupied)){
-   panel.window.webContents.send('kteam:voice-toggle');
+  if(!panel){open();return;}
+  const {window,session,voice}=panel;
+  // A floating panel can stay visible while another app has keyboard focus.
+  // Never turn an interrupt into a show-only operation.
+  if(voice.occupied){window.webContents.send('kteam:voice-toggle');return;}
+  const display=currentDisplay(),bounds=window.getBounds();
+  if(screen.getDisplayMatching(bounds).id!==display.id){
+   const area=display.workArea;
+   window.setBounds({...bounds,x:area.x+Math.round((area.width-bounds.width)/2),y:area.y+12});
+   window.showInactive();
+   return;
+  }
+  if(window.isVisible()&&!session.occupied){
+   window.webContents.send('kteam:voice-toggle');
    return;
   }
   open();

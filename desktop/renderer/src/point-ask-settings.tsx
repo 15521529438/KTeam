@@ -169,7 +169,7 @@ export function VoiceShortcutField({settings, busy, error, onSave}: {
 }) {
   return <>
     <label className="settings-field">
-      <span>语音协作快捷键<small>在任意应用中打开协作面板。{settings.shortcut === 'OptionTap' && '单独轻按并松开 Option，组合键不触发。再次轻按可收起空白浮窗。'}不会自动开麦或共享画面。</small></span>
+      <span>语音协作快捷键<small>在任意应用中打开协作面板。{settings.shortcut === 'OptionTap' && '单独按下左或右 Option，松开时触发，组合键不触发。再次轻按可收起空白语音条或打断当前一轮。'}不会自动开麦或共享画面。</small></span>
       <select aria-label="语音协作快捷键" disabled={busy} value={settings.shortcut}
         onChange={event => onSave(event.target.value as VoiceShortcut)}>
         {voiceShortcuts.map(([key, title]) => <option key={key} value={key}>{title}</option>)}
