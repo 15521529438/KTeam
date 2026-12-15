@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {Upstreams} from '../adapters/upstream.js';
 import {TeamStore} from './team-store.js';
 import {KTeamError,fields,record,text} from '../errors.js';
+import {groupTopicRoot,listGroupTopics} from './group-topics.js';
 
 /** Broker owns membership. This service only persists mutation intents and receipts. */
 export class GroupMembers {
@@ -33,7 +34,7 @@ export class GroupMembers {
   if(prior?.receipt)return prior.receipt;
   if(prior){
    // A lost write receipt is reconciled by exact membership + revision, never a second mutation.
-   if(roomRevision===revision+1&&JSON.stringify(ids)===JSON.stringify(prior.expectedIds))return this.finish(key,fingerprint,roomId,roomRevision);
+   if(roomRevision===revision+1&&JSON.stringify(ids)===JSON.stringify(prior.expectedIds)){await this.syncTopics(roomId,action,botIds);return this.finish(key,fingerprint,roomId,roomRevision);}
    throw new KTeamError('operation_result_unknown',409);
   }
   if(roomRevision!==revision)throw new KTeamError('group_members_changed',409);
@@ -48,7 +49,18 @@ export class GroupMembers {
   try{await this.upstream.updateMembers(roomId,{expectedRoomRevision:revision,...(action==='add'?{addAgentIds:botIds}:{removeAgentIds:botIds})});}
   catch{throw new KTeamError('operation_result_unknown',503);}
   const after=await this.scope(roomId);if(Number((after.room as any).revision)!==revision+1||JSON.stringify(this.ids(after))!==JSON.stringify(expectedIds))throw new KTeamError('operation_result_unknown',409);
+  await this.syncTopics(roomId,action,botIds);
   return this.finish(key,fingerprint,roomId,revision+1);
+ }
+ private async syncTopics(roomId:string,action:string,botIds:string[]){
+  const root=groupTopicRoot(this.store,roomId),siblings=[root,...listGroupTopics(this.store,root).map(topic=>topic.roomId)].filter(id=>id!==roomId);
+  for(const sibling of siblings){
+   let snapshot;try{snapshot=await this.upstream.membership(sibling);}catch(error){if(error instanceof KTeamError&&error.code==='room_not_found')continue;throw error;}
+   if((snapshot.room as any).status!=='active')continue;
+   const ids=this.ids(snapshot),revision=Number((snapshot.room as any).revision);
+   if(action==='add'){const missing=botIds.filter(id=>!ids.includes(id));if(missing.length)await this.upstream.updateMembers(sibling,{expectedRoomRevision:revision,addAgentIds:missing.sort()});}
+   else{const present=botIds.filter(id=>ids.includes(id));if(present.length)await this.upstream.updateMembers(sibling,{expectedRoomRevision:revision,removeAgentIds:present.sort()});}
+  }
  }
  private finish(key:string,fingerprint:string,roomId:string,roomRevision:number){const receipt={ok:true,roomId,roomRevision};this.store.setState(key,{fingerprint,receipt});return receipt;}
 }

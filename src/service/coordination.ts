@@ -7,6 +7,7 @@ import {modelCatalog,modelIdentity} from '../runtime/native.js';
 import {CollaborationService,LOCAL_HUMAN} from './collaboration.js';
 import {intentHash} from '../protocol/aimp.js';
 import {planReviewPreset,type PlanReviewSetup} from '../protocol/member-presets.js';
+import {addGroupTopic,groupTopicRoot,listGroupTopics} from './group-topics.js';
 
 export function normalizeTeamTitle(value:string){return value.trim().replace(/^(?:请)?(?:帮我|给我)?(?:创建|组建|建立|新建)(?:一[个支])?\s*/,'').replace(/(?:的)?(?:创建|组建)$/,'').trim()||value.trim();}
 const hash=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -245,6 +246,28 @@ export class TeamCoordinator{
   const operationId='manual-group:'+requestId,requestHash=hash({title,goal,members:[...input.memberAgentIds].sort()});return this.single(operationId,async()=>{let op=this.store.operation(operationId);if(op&&op.data.requestHash!==requestHash)throw new KTeamError('room_create_request_conflict',409);if(op?.status==='complete')return op.receipt;
    if(!op){const bots=(await this.upstream.listBots()).agents as any[],members=memberIds.map(id=>{const b=this.store.binding(id as string),agent=bots.find(a=>a.id===id&&!a.archivedAt);if(!agent)throw new KTeamError('agent_not_found',404);return b?{...b,name:agent.name,existing:true,bindingRevision:b.revision}:{botId:agent.id,name:agent.name,modelId:'',model:'未绑定',fingerprint:'none',existing:true,unbound:true,...(this.store.state<any>('external-bot:'+agent.id)?{external:{driver:this.store.state<any>('external-bot:'+agent.id).driver}}:{})};});op=this.claim(operationId,{requestHash,title,goal,members});}else op=this.claim(operationId,op.data);
    const members:Member[]=op.data.members,validate=async()=>{for(const member of members)await this.frozen(member);};for(const [index,member] of members.entries())await this.ensureMember(op,member,index,validate);const roomId=await this.room(op,title,goal,members,'group',validate);op.status='complete';op.receipt={ok:true,room:{roomId,title,description:goal}};this.save(op);return op.receipt;
+  });
+ }
+ async createGroupTopic(value:unknown,ctx:{requestSource:string}){
+  this.user(ctx);const input=record(value);fields(input,['roomId','requestId']);const roomId=text(input.roomId,'room_id'),requestId=text(input.requestId,'request_id');const operationId='group-topic:'+requestId;
+  return this.single(operationId,async()=>{
+   let op=this.store.operation(operationId);
+   if(op){if(op.data.rootId!==groupTopicRoot(this.store,roomId))throw new KTeamError('room_create_request_conflict',409);if(op.status==='complete')return op.receipt;}
+   else{
+    const rootId=groupTopicRoot(this.store,roomId),rootSettings=this.store.settings(rootId);if(!rootSettings||rootSettings.kind!=='group')throw new KTeamError('group_required');
+    const snapshot=await this.upstream.membership(rootId),room=snapshot.room as any,active=(snapshot.members as any[]).filter(member=>member.status==='active');
+    if(room?.status!=='active'||!active.some(member=>member.role==='owner'&&member.subject?.kind==='user'&&member.subject.userId==='user.local'))throw new KTeamError('room_actor_forbidden',403);
+    const memberIds=[...new Set(active.filter(member=>member.subject?.kind==='agent').map((member:any)=>String(member.subject.logicalAgentId)))].sort();if(!memberIds.length||memberIds.length>5)throw new KTeamError('invalid_members');
+    const used=new Set([String(room.title??''),...listGroupTopics(this.store,rootId).map(topic=>topic.title)]);let title='新话题',index=2;while(used.has(title)){title='新话题 '+index;index++;}
+    const bots=(await this.upstream.listBots()).agents as any[],members=memberIds.map(id=>{const b=this.store.binding(id),agent=bots.find(candidate=>candidate.id===id&&!candidate.archivedAt);if(!agent)throw new KTeamError('agent_not_found',404);return b?{...b,name:agent.name,existing:true,bindingRevision:b.revision}:{botId:agent.id,name:agent.name,modelId:'',model:'未绑定',fingerprint:'none',existing:true,unbound:true,...(this.store.state<any>('external-bot:'+agent.id)?{external:{driver:this.store.state<any>('external-bot:'+agent.id).driver}}:{})};});
+    op=this.claim(operationId,{requestHash:hash({rootId,title,members:memberIds}),rootId,title,goal:rootSettings.goal,members,mode:rootSettings.mode,quiet:rootSettings.quiet,maxRuns:rootSettings.maxRuns,dailyCalls:rootSettings.dailyCalls});
+   }
+   const {rootId,title,goal,mode,quiet,maxRuns,dailyCalls}=op.data,members:Member[]=op.data.members,validate=async()=>{for(const member of members)await this.frozen(member);};
+   for(const [index,member] of members.entries())await this.ensureMember(op,member,index,validate);
+   const newRoomId=await this.room(op,title,goal,members,'group',validate),created=this.store.settings(newRoomId);
+   if(created)this.store.configure({...created,mode:mode??created.mode,quiet:quiet??created.quiet,maxRuns:maxRuns??created.maxRuns,dailyCalls:dailyCalls??created.dailyCalls},created.revision);
+   addGroupTopic(this.store,rootId,{roomId:newRoomId,title,createdAt:new Date().toISOString()});
+   op.status='complete';op.receipt={ok:true,rootId,topic:{roomId:newRoomId,title},room:{roomId:newRoomId,title,description:goal}};this.save(op);return op.receipt;
   });
  }
  async createExternalMember(input:{name:string;driver:string;requestId:string;existingBotId?:string},assertCurrent:()=>Promise<void>){

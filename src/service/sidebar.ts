@@ -4,6 +4,7 @@ import {KTeamError,fields,record,text} from '../errors.js';
 import {Upstreams} from '../adapters/upstream.js';
 import {TeamStore} from './team-store.js';
 import {CollaborationService} from './collaboration.js';
+import {groupTopicRoot,listGroupTopics,removeGroupTopic} from './group-topics.js';
 
 type SidebarState={revision:number;pinnedAt:string|null;manualUnread:boolean;readThrough:number};
 /** Personal presentation state only; rooms and message content remain broker-owned. */
@@ -78,6 +79,13 @@ export class ConversationSidebar{
    await this.upstream.updateTeam(roomId,{title,description:room.description??'',expectedRoomRevision:room.revision});
    return this.finishRename(roomId,key,fingerprint,title!);
   }
+  if(action==='delete'&&groupTopicRoot(this.store,roomId)===roomId)for(const topic of listGroupTopics(this.store,roomId)){
+   let snapshot;try{snapshot=await this.upstream.membership(topic.roomId);}catch(error){if(error instanceof KTeamError&&error.code==='room_not_found')continue;throw error;}
+   if((snapshot.room as any).status!=='active')continue;
+   await this.pause(topic.roomId);
+   try{await this.upstream.deleteTeam(topic.roomId,Number((snapshot.room as any).revision));}
+   catch(error){if(error instanceof KTeamError&&error.code==='room_not_found')continue;throw error;}
+  }
   await this.pause(roomId);
   try{return this.deleted(roomId,key,fingerprint,await this.upstream.deleteTeam(roomId,room.revision));}
   catch(error){if(error instanceof KTeamError&&error.code==='room_delete_pending')this.store.setState(key,{fingerprint,roomId,action,retryable:true});throw error;}
@@ -103,5 +111,5 @@ export class ConversationSidebar{
   }
   const receipt={ok:true,roomId,title};this.store.setState(key,{fingerprint,receipt});return receipt;
  }
- private deleted(roomId:string,key:string,fingerprint:string,result:any){this.store.setState('deleted-conversation:'+roomId,true);const receipt={...result,ok:true,roomId};this.store.setState(key,{fingerprint,receipt});return receipt;}
+ private deleted(roomId:string,key:string,fingerprint:string,result:any){this.store.setState('deleted-conversation:'+roomId,true);removeGroupTopic(this.store,roomId);const receipt={...result,ok:true,roomId};this.store.setState(key,{fingerprint,receipt});return receipt;}
 }

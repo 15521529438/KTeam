@@ -117,6 +117,7 @@ export function createDesktopAPI(call:Call,options:{agentLauncher?:string[];agen
  pinConversation:(input:any)=>call(`/v1/teams/${room(input.roomId)}/sidebar`,{pinned:input.pinned}),
  peerExchanges:(input:any)=>call(`/v1/teams/${room(input.roomId)}/peer-exchanges`,{originIds:input.originIds}),peerExchangeMessages:(input:any)=>call(`/v1/teams/${room(input.roomId)}/peer-exchanges/${room(input.exchangeId)}`),status:()=>call('/v1/status'),bots:()=>call('/v1/bots'),teams:()=>call('/v1/teams'),models:()=>call('/v1/models'),runtimes:()=>call('/v1/runtimes'),
  createBot:(input:unknown)=>call('/v1/bot-create',input),createTeam:(input:unknown)=>call('/v1/teams',input),
+ createGroupTopic:(input:any)=>{const{roomId,...value}=input;return call(`/v1/teams/${room(roomId)}/topics`,value);},
  messageReference:(input:unknown)=>call('/v1/message-reference',input),
  send:(input:any)=>call('/v1/messages',messageEnvelope(input)),
  codexWriteGrant:(botId:string)=>call('/v1/codex/write-grant?botId='+room(botId)),

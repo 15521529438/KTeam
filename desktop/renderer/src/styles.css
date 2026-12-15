@@ -481,3 +481,19 @@ button.artifact-review-number[aria-disabled="false"]:hover{text-decoration:under
 .send-button.stop-button{background:#3f4d3b;color:#fff}
 .send-button.stop-button:hover{background:#34402f}
 .send-button.stop-button:disabled{background:var(--surface-panel,#dfe5d7);color:var(--text-secondary,#95a48a)}
+.group-topics{display:flex;align-items:center;gap:6px;padding:0 25px 8px;flex-shrink:0;min-width:0}
+.group-topic-tabs{display:flex;align-items:center;gap:5px;min-width:0;overflow-x:auto;scrollbar-width:none}
+.group-topic-tabs::-webkit-scrollbar{display:none}
+.group-topic-tab{padding:6px 13px;border-radius:16px;font-size:12px;color:var(--text-secondary,#7d8872);border:1px solid transparent;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis}
+.group-topic-tab:hover{background:var(--surface-panel,#f0f3eb);color:var(--text-primary,#5c6856)}
+.group-topic-tab.active{background:var(--surface-panel,#edf3e6);border-color:var(--line,#dce5d4);color:var(--text-primary,#3f5932);font-weight:550}
+.group-topic-add{position:relative;flex-shrink:0}
+.group-topic-add-button{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:8px;color:var(--text-secondary,#7d8872)}
+.group-topic-add-button:hover,.group-topic-add-button[aria-expanded=true]{background:var(--surface-panel,#edf3e6);color:var(--text-primary,#3f5932)}
+.group-topic-menu{position:absolute;left:0;top:34px;z-index:9;min-width:230px;padding:6px;border:1px solid var(--line,#dfe5d7);border-radius:12px;background:var(--surface-panel,#fff);box-shadow:0 9px 34px #1727111f}
+.group-topic-create{display:flex;align-items:center;gap:9px;width:100%;padding:10px;border-radius:8px;text-align:left}
+.group-topic-create:hover:not(:disabled){background:var(--surface-panel,#f1f5eb)}
+.group-topic-create-copy{display:flex;flex-direction:column;gap:4px;min-width:0}
+.group-topic-create-copy strong{font-size:12px;font-weight:550;color:var(--text-primary,#445737)}
+.group-topic-create-copy small{font-size:11px;color:var(--text-secondary,#89967a)}
+@media(max-width:650px){.group-topics{padding:0 12px 6px}.group-topic-menu{min-width:200px}}
