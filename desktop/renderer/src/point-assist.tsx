@@ -12,6 +12,7 @@ declare global{
  interface Window{
   pointAssist:{
    target():Promise<Selection>;
+   onToggle(callback:()=>void):()=>void;
    choose(roomId:string):Promise<PointAssistTarget>;
    finish(settings:AssistSettingsPage|false):Promise<void>;
    fit(height:number):Promise<void>;
@@ -47,6 +48,9 @@ function Panel(){
   },()=>setNotice('暂时无法读取协作成员，请重试。')).finally(()=>{loading.current=false;});
  }
  useEffect(load,[]);
+ useEffect(()=>{
+  if(state&&!target)return panel.onToggle?.(()=>void panel.finish(false));
+ },[state,target]);
  useLayoutEffect(()=>{
   const content=document.querySelector('.modal.screen-assist,.point-assist-notice');
   if(!content)return;
@@ -74,7 +78,7 @@ function Panel(){
   void panel.finish(page);
  }
  return <ScreenAssist key={target.roomId} {...target} messages={[]} fromCall={false}
-  choices={choices} onChoose={choose} choosing={choosing}
+  choices={choices} onChoose={choose} choosing={choosing} onToggle={panel.onToggle}
   onClose={(_,message)=>{
    if(message){setNotice(message);return;}
    // The settings redirect follows the successful stop in this same callback.

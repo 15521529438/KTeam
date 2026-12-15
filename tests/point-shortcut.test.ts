@@ -124,7 +124,8 @@ test('语音协作快捷键只打开面板，两种快捷键独立保存、关�
  }});
  const current=await dispatchDesktop(api,'pointAskSettings',[]) as PointAskSettings;
  assert.deepEqual(current.voice,{shortcut:voicePrimary,revision:1});
- assert.equal(voiceShortcutLabel(voicePrimary),'⇧⌥⌘ 空格');
+ assert.equal(voicePrimary,'OptionTap');
+ assert.equal(voiceShortcutLabel(voicePrimary),'轻按 ⌥ Option');
  assert.equal(held.get(primary),toggle);
  assert.equal(held.get(voicePrimary),open);
  assert.equal(opened,0);
@@ -184,6 +185,7 @@ test('语音快捷键冲突时回读真实生效值，偏好写入失败后可�
  assert.equal(held.get(voiceAlternate),open);
  first.close();
  occupied.add(voiceAlternate);
+ occupied.add('Command+Shift+Alt+Space');
  const second=start(open);
  assert.deepEqual(second.read().voice,{shortcut:'off',revision:1,conflict:true});
  assert.equal(held.get(primary),toggle);
@@ -196,4 +198,36 @@ test('语音快捷键冲突时回读真实生效值，偏好写入失败后可�
  assert.deepEqual(second.save(patch).voice,{shortcut:voicePrimary,revision:2});
  assert.equal(held.get(voicePrimary),open);
  second.close();
+});
+
+test('单键监听退出时回退到已注册组合，恢复后可重选，不改随处问和已保存偏好',t=>{
+ const {start,held,occupied,voiceFile,toggle}=fixture(t);
+ const open=()=>{};
+ const initial=start(open);
+ assert.equal(initial.optionFailed(),true);
+ assert.equal(initial.optionFailed(),false);
+ assert.deepEqual(initial.read().voice,{shortcut:voiceAlternate,revision:2,conflict:true});
+ assert.equal(held.get(primary),toggle);
+ assert.equal(held.get(voiceAlternate),open);
+ assert(!held.has(voicePrimary));
+ assert.throws(()=>initial.save({voiceShortcut:'off',expectedRevision:1}),{code:'point_settings_changed'});
+ initial.save({voiceShortcut:voicePrimary,expectedRevision:2});
+ assert.equal(held.get(voicePrimary),open);
+ assert(!held.has(voiceAlternate));
+ initial.close();
+ assert.equal(initial.optionFailed(),false);
+ assert.equal(held.size,0);
+ const old='Command+Shift+Alt+Space';
+ writeFileSync(voiceFile,old);
+ const explicit=start(open);
+ assert.equal(explicit.read().voice?.shortcut,old);
+ assert.equal(held.get(old),open);
+ assert(!held.has(voicePrimary));
+ explicit.close();
+ occupied.add(old);occupied.add(voiceAlternate);
+ const blocked=start(open);
+ assert.deepEqual(blocked.read().voice,{shortcut:'off',revision:1,conflict:true});
+ assert(!held.has(voicePrimary));
+ assert.equal(readFileSync(voiceFile,'utf8'),old);
+ blocked.close();
 });

@@ -1,6 +1,7 @@
 export const voiceShortcuts = [
- ['Command+Shift+Alt+Space','⇧⌥⌘ 空格'],
+ ['OptionTap','轻按 ⌥ Option'],
  ['Control+Shift+Space','⌃⇧ 空格'],
+ ['Command+Shift+Alt+Space','⇧⌥⌘ 空格'],
  ['off','关闭全局快捷键'],
 ] as const;
 

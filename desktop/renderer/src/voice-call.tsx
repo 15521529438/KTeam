@@ -224,7 +224,7 @@ export function VoiceCall(props:Props){
     if(hangup||!open)close();else setPaused(true);
     if(message)props.notice(message);
    }}/>}
-  <button className="voice-call-entry" title="语音通话" aria-label="语音通话" onClick={()=>void start()}><Phone size={16}/><span>语音通话</span></button>
+  <button type="button" className="icon-button voice-call-entry" title="语音通话" aria-label="语音通话" onClick={()=>void start()}><Phone size={18} aria-hidden="true"/></button>
   {open&&!assist&&<Modal title="语音通话" className="voice-call" onClose={close}>
    <div className="call-center"><AudioLines size={30}/><h3>{name}</h3>
     {paused&&<p role="status">屏幕协作已关闭。点击继续语音可重新接通，原画面不会带入通话。</p>}

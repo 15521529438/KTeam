@@ -1,6 +1,7 @@
 import {pointShortcuts,pointShortcutSettings,type PointAskSettings} from './point-shortcut.js';
 import {voiceShortcuts,voiceShortcutLabel} from './voice-shortcut.js';
-import {app,globalShortcut,dialog,Menu,systemPreferences,type MenuItemConstructorOptions} from 'electron';
+import {voiceOption} from './voice-option.js';
+import {app,globalShortcut,powerMonitor,dialog,Menu,systemPreferences,type MenuItemConstructorOptions} from 'electron';
 import {join} from 'node:path';
 import {pointHelper,pointPermissions} from './point-helper.js';
 import {PointSession} from './point-session.js';
@@ -15,17 +16,35 @@ type PointInstall={
  };
 };
 export function installPointAsk(getAPI:()=>ReturnType<typeof createDesktopAPI>,navigate:(room?:string,member?:{botId:string;name:string})=>void,
- changed:()=>void,openVoiceAssist?:()=>void):PointInstall{
+ changed:()=>void,openVoiceAssist?:(shortcut:boolean)=>void):PointInstall{
  if(process.platform!=='darwin'||!app.isPackaged)return {menu:[],nativeActions:{}};
+ const program=join(process.resourcesPath,'..','Helpers','KTeamPoint');
  const {toggle,openPermission,close}=pointHelper({
-  program:join(process.resourcesPath,'..','Helpers','KTeamPoint'),home:app.getPath('home'),changed,
+  program,home:app.getPath('home'),changed,
   session:post=>new PointSession(getAPI(),post,navigate),
   failed:()=>dialog.showErrorBox('随处问暂不可用','请重新打开 KTeam 后再试。已发送的问题可以在会话中查看。')
  });
  const directory=app.getPath('userData');
- const settings=pointShortcutSettings(join(directory,'point-shortcut'),globalShortcut,toggle,
-  openVoiceAssist&&{file:join(directory,'voice-assist-shortcut'),open:openVoiceAssist});
+ const option=voiceOption(program,()=>{
+  if(settings.optionFailed()){syncMenu();changed();}
+ });
+ const pause=()=>option.pause();
+ const resume=()=>{if(powerMonitor.getSystemIdleState(1)!=='locked')option.resume();};
+ if(powerMonitor.getSystemIdleState(1)==='locked')pause();
+ powerMonitor.on('lock-screen',pause);
+ powerMonitor.on('suspend',pause);
+ powerMonitor.on('unlock-screen',option.resume);
+ powerMonitor.on('resume',resume);
+ const settings=pointShortcutSettings(join(directory,'point-shortcut'),{
+  register:(key,action)=>key==='OptionTap'?option.register(action):globalShortcut.register(key,action),
+  unregister:key=>key==='OptionTap'?option.unregister():globalShortcut.unregister(key)
+ },toggle,
+  openVoiceAssist&&{file:join(directory,'voice-assist-shortcut'),open:()=>openVoiceAssist(true)});
  app.once('before-quit',()=>{
+  powerMonitor.off('lock-screen',pause);
+  powerMonitor.off('suspend',pause);
+  powerMonitor.off('unlock-screen',option.resume);
+  powerMonitor.off('resume',resume);
   settings.close();
   close();
  });
@@ -71,7 +90,7 @@ export function installPointAsk(getAPI:()=>ReturnType<typeof createDesktopAPI>,n
  const menu:MenuItemConstructorOptions[]=[
   {id:'point-open',label:label('point'),click:toggle},{label:'随处问快捷键',submenu:submenu('point')},
  ];
- if(openVoiceAssist)menu.push({id:'voice-open',label:label('voice'),click:openVoiceAssist},
+ if(openVoiceAssist)menu.push({id:'voice-open',label:label('voice'),click:()=>openVoiceAssist(false)},
   {label:'语音协作快捷键',submenu:submenu('voice')});
  menu.push({type:'separator'});
  return {

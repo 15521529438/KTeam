@@ -33,11 +33,14 @@ test('随处问快捷键紧跟通用设置中的发送消息，按实际快捷�
   assert.match(render(settings, false, '保存失败'), /value="Alt\+Space" selected="".*role="alert".*保存失败/);
   const voice = (shortcut: string, conflict = false, busy = false) => renderToStaticMarkup(
     VoiceShortcutField({settings: {shortcut, conflict, revision: 3}, busy, error: ''}));
+  const tap = voice('OptionTap');
+  assert.match(tap, /单独轻按并松开 Option，组合键不触发/);
+  assert.match(tap, /value="OptionTap" selected="">轻按 ⌥ Option/);
   const primary = voice('Command+Shift+Alt+Space');
   assert.match(primary, /语音协作快捷键.*不会自动开麦或共享画面/);
   assert.match(primary, /value="Command\+Shift\+Alt\+Space" selected="">⇧⌥⌘ 空格/);
   assert.doesNotMatch(primary, /disabled|role="alert"/);
-  assert.match(voice('Control+Shift+Space', true), /selected="">⌃⇧ 空格.*已被占用.*保留当前设置/);
+  assert.match(voice('Control+Shift+Space', true), /selected="">⌃⇧ 空格.*不可用.*保留当前设置/);
   assert.match(voice('off', true, true), /disabled.*value="off" selected="".*<button[^>]*disabled/);
   const permissionRows = (accessibility: string, screen: string, opening?: string) => renderToStaticMarkup(
     PointAskPermissions({permissions: {accessibility, 'screen-recording': screen}, opening}));

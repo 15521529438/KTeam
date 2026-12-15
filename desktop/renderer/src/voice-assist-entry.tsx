@@ -25,7 +25,7 @@ export function VoiceAssistEntry({open,notice}:Props){
  },[supported,desktop]);
  if(!supported||(!open&&!desktop?.openVoiceAssist))return null;
  const label=voiceShortcutLabel(shortcut);
- const hotkey=shortcut==='Command+Shift+Alt+Space'?'Meta+Shift+Alt+Space':shortcut==='Control+Shift+Space'?'Control+Shift+Space':undefined;
+ const hotkey=shortcut==='OptionTap'?'Alt':shortcut==='Command+Shift+Alt+Space'?'Meta+Shift+Alt+Space':shortcut==='Control+Shift+Space'?'Control+Shift+Space':undefined;
  async function choose(){
   if(open){open();return;}
   try{
@@ -36,9 +36,9 @@ export function VoiceAssistEntry({open,notice}:Props){
   }catch{/* The panel did not acknowledge this request. */}
   notice('暂时无法打开语音协作，请重试。');
  }
- const hint=open?'协作此窗口':'选择内置成员，不带入此会话内容';
- return <button type="button" className="voice-assist-entry" aria-haspopup="dialog" aria-label="语音协作"
+ const hint=open?'语音协作':'语音协作 · 选择内置成员，不带入此会话内容';
+ return <button type="button" className="icon-button voice-assist-entry" aria-haspopup="dialog" aria-label="语音协作"
   aria-keyshortcuts={hotkey} title={hint+(label?' · 全局快捷键 '+label:'')} onClick={()=>void choose()}>
-  <AudioLines size={17} aria-hidden="true"/><span>语音协作</span>
+  <AudioLines size={18} aria-hidden="true"/>
  </button>;
 }

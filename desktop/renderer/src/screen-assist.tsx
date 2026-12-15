@@ -1,4 +1,4 @@
-import {useCallback,useEffect,useRef,useState} from 'react';
+import {useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {ArrowRight,Copy,Monitor,PhoneOff,RefreshCw,ScanText,ShieldCheck,Square} from 'lucide-react';
 import {assistErrorMessage,type AssistBox,type AssistView} from '../../../src/protocol/screen-assist';
 import {messagePreviewText} from '../../../src/protocol/message-attachments';
@@ -16,6 +16,7 @@ type Props={
  roomId:string;botId:string;name:string;messages:Message[];fromCall:boolean;
  onClose:(hangup:boolean,notice?:string)=>void;
  choices?:{roomId:string;name:string}[];onChoose?:(roomId:string)=>void;choosing?:boolean;
+ onToggle?:(callback:()=>void)=>()=>void;
  openVoiceSettings?:()=>void;openModelSettings?:()=>void;
  openComputerSettings:()=>void;onGoal?:(messageId:string,title:string)=>void;
 };
@@ -107,6 +108,14 @@ export function ScreenAssist(props:Props){
   callbacks.current.onClose(hangup,acknowledged?message:unconfirmed);
   if(acknowledged)afterClose?.();
  },[]);
+ // A repeated shortcut can only dismiss an untouched picker. Never discard
+ // a selected window, a draft, an active recording or an in-flight operation.
+ const emptyPicker=!id&&!busy&&!target&&!question&&!context&&!draft&&!priorDraft;
+ useLayoutEffect(()=>{
+  if(emptyPicker)return props.onToggle?.(()=>{
+   if(!lock.current&&!windowId.current&&!current.current.assistId)void stop();
+  });
+ },[emptyPicker,props.onToggle,stop]);
  async function list(keepDraft=false){
   if(lock.current)return;
   const retained=keepDraft?draft:!current.current.assistId?priorDraft:'';

@@ -15,7 +15,7 @@ function markup(node:HostNode):string{
 }
 
 function findButton(node:HostNode,label:string):HostNode|undefined{
- if(node.localName==='button'&&String(node.textContent??'').includes(label))return node;
+ if(node.localName==='button'&&String(node.attributes['aria-label']??node.textContent??'').includes(label))return node;
  for(const child of node.childNodes){const found=findButton(child,label);if(found)return found;}
 }
 

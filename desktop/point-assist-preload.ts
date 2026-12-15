@@ -12,6 +12,11 @@ contextBridge.exposeInMainWorld('kteam',Object.freeze({
 }));
 contextBridge.exposeInMainWorld('pointAssist',Object.freeze({
  target:()=>invoke('target'),
+ onToggle:(callback:()=>void)=>{
+  const trigger=()=>callback();
+  ipcRenderer.on('kteam:voice-toggle',trigger);
+  return ()=>{ipcRenderer.removeListener('kteam:voice-toggle',trigger);};
+ },
  choose:(roomId:string)=>invoke('choose',roomId),
  fit:(height:number)=>invoke('fit',height),
  finish:(settings:unknown)=>invoke('finish',settings),

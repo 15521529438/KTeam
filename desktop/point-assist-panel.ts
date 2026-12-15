@@ -97,7 +97,7 @@ export function installPointAssistPanel(options:Dependencies){
   const window=new BrowserWindow({
    type:'panel',frame:false,show:false,alwaysOnTop:true,skipTaskbar:true,resizable:false,
    maximizable:false,minimizable:false,fullscreenable:false,title:'KTeam · 语音协作',
-   width,height:328,x:area.x+area.width-width-12,y:area.y+12,
+   width,height:328,x:area.x+(target?area.width-width-12:Math.round((area.width-width)/2)),y:area.y+12,
    webPreferences:{preload:join(app.getAppPath(),'build','point-assist-preload.cjs'),
     sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true,devTools:false},
   });
@@ -124,5 +124,12 @@ export function installPointAssistPanel(options:Dependencies){
   if(!trustedFrame(event.senderFrame,options.main()?.webContents.mainFrame))return deny;
   try{open();return {ok:true};}catch(error){return {ok:false,code:error instanceof Error?error.message:'assist_unavailable'};}
  });
- return {open,close,resetMain:()=>{microphone.clear();mainVisible=false;},get active(){return !!panel;}};
+ function shortcut(){
+  if(panel?.choices&&panel.window.isFocused()&&!panel.session.occupied){
+   panel.window.webContents.send('kteam:voice-toggle');
+   return;
+  }
+  open();
+ }
+ return {open,shortcut,close,resetMain:()=>{microphone.clear();mainVisible=false;},get active(){return !!panel;}};
 }

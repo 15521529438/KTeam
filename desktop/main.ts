@@ -190,8 +190,8 @@ if(locked){
    }
    if(roomId)pendingNotificationNavigation={roomId};
    void show().then(()=>{if(roomId)window?.webContents.send('kteam:notification-open');});
-  },()=>window?.webContents.send('kteam:point-settings-changed'),()=>{
-   try{floating?.open();}
+  },()=>window?.webContents.send('kteam:point-settings-changed'),shortcut=>{
+   try{if(shortcut)floating?.shortcut();else floating?.open();}
    catch(error){
     if(error instanceof Error&&error.message==='assist_busy'){void show();return;}
     pendingNotificationNavigation={voiceAssistError:error instanceof Error&&error.message==='voice_busy'?'voice_busy':'assist_unavailable'};

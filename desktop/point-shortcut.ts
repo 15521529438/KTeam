@@ -19,7 +19,7 @@ type Registry = {register(key:string,action:()=>void):boolean;unregister(key:str
 function fail(code:string):never {throw Object.assign(Error(code),{code});}
 
 function registration<Key extends string>(file:string,registry:Registry,open:()=>void,
-  choices:readonly [readonly [Key,string],readonly [Key,string],readonly ['off',string]]) {
+  choices:readonly [readonly [Key,string],...ReadonlyArray<readonly [Key,string]>]) {
  type Shortcut=Key|'off';
  const valid=(key:unknown):key is Shortcut=>choices.some(([value])=>key===value);
  function register(key:Shortcut){
@@ -30,8 +30,19 @@ function registration<Key extends string>(file:string,registry:Registry,open:()=
   const saved=readFileSync(file,'utf8');
   if(valid(saved))preferred=saved;
  }catch{/* First launch uses the default shortcut. */}
- const alternate=preferred===choices[0][0]?choices[1][0]:choices[0][0];
- let active:Shortcut=register(preferred)?preferred:register(alternate)?alternate:'off';
+ function fallback():Shortcut{
+  // A combination chosen by the user must never silently become a single tap.
+  for(const [key] of choices)if(key!==preferred&&key!=='OptionTap'&&register(key))return key;
+  return 'off';
+ }
+ let active:Shortcut=register(preferred)?preferred:fallback();
+ function unavailable(key:Shortcut){
+  if(active!==key||key==='off')return false;
+  registry.unregister(key);
+  active=fallback();
+  revision++;
+  return true;
+ }
  let revision=1;
  function read():ShortcutState<Shortcut>{
   return {shortcut:active,revision,...(preferred!==active?{conflict:true}:{})};
@@ -54,8 +65,8 @@ function registration<Key extends string>(file:string,registry:Registry,open:()=
   active=preferred=shortcut;
   revision++;
  }
- function close(){if(active!=='off')registry.unregister(active);}
- return {read,save,close};
+ function close(){if(active!=='off')registry.unregister(active);active='off';}
+ return {read,save,close,unavailable};
 }
 
 // Each shortcut keeps its own file, registration and revision. Older clients can
@@ -75,5 +86,5 @@ export function pointShortcutSettings(file:string,registry:Registry,toggle:()=>v
   else fail('point_settings_invalid');
   return read();
  }
- return {read,save,close(){point.close();assist?.close();}};
+ return {read,save,optionFailed:()=>assist?.unavailable('OptionTap')??false,close(){point.close();assist?.close();}};
 }
