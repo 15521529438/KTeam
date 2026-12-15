@@ -16,6 +16,7 @@ export function AssistLive(props:Props){
  const active=useRef<AbortController|undefined>(undefined);
  const [status,setStatus]=useState('');
  const [result,setResult]=useState<AssistView>();
+ const [changed,setChanged]=useState(false);
  useEffect(()=>()=>{active.current?.abort();active.current=undefined;},[]);
  useEffect(()=>{if(disabled&&active.current){active.current.abort();callbacks.current.onStop();}},[disabled]);
  if(!view.liveAvailable&&!status)return null;
@@ -39,7 +40,7 @@ export function AssistLive(props:Props){
    signal.throwIfAborted();
    if(!next.revision||next.assistId!==assistId)throw Error('assist_changed');
    revision=next.revision;
-   if(next.preview)setResult(undefined);
+   if(next.preview)setChanged(true);
    callbacks.current.onChange(next);
   };
   const refresh=()=>{
@@ -55,7 +56,7 @@ export function AssistLive(props:Props){
    await frame;
    signal.throwIfAborted();
    const next=await api.screenAssist({action:'liveAsk',assistId,expectedRevision:revision,audioBase64});
-   apply(next);setResult(next);
+   apply(next);setChanged(false);setResult(next);
    reset();responding=false;setStatus('请继续说…');
   };
   try{
@@ -76,6 +77,7 @@ export function AssistLive(props:Props){
   {!status?<><small>仅本机处理语音和当前文稿。说话时更新画面，每段最长 5 秒。只给建议，不会填写或发送。</small>
    <button className="secondary" disabled={disabled} onClick={()=>void start()}><AudioLines size={16}/>开启本机连续协作</button></>:
    <><strong role="status">{status}</strong>
+    {result&&changed&&<small>上一轮建议 · 画面已更新</small>}
     {result?.transcript&&<p>{result.transcript}</p>}
     {result?.answer&&<><p>{result.answer.suggestion}</p><small>{result.answer.tradeoff}</small><p>{result.answer.draft}</p></>}
     <button className="secondary" onClick={()=>{active.current?.abort();props.onStop();}}>停止连续协作</button></>}

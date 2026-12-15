@@ -247,7 +247,7 @@ export function ScreenAssist(props:Props){
     </div>
    </div>}
    <div className="assist-fields">
-    {showLive&&<AssistLive view={view} disabled={!!pending&&pending!=='extend'||voiceBusy||noteBusy} onBusy={setLiveBusy} onChange={next=>merge({...next,answer:next.answer})} onError={(e:unknown)=>{liveError.current=String(e).includes('voice_recorder')?'麦克风不可用，请检查权限。':assistErrorMessage(e);}} onStop={()=>void stop(false,liveError.current)}/>}
+    {showLive&&<AssistLive view={view} disabled={!!pending&&pending!=='extend'||voiceBusy||noteBusy} onBusy={setLiveBusy} onChange={next=>merge(next.preview?{...next,answer:undefined}:next)} onError={(e:unknown)=>{liveError.current=String(e).includes('voice_recorder')?'麦克风不可用，请检查权限。':assistErrorMessage(e);}} onStop={()=>void stop(false,liveError.current)}/>}
     {!liveBusy&&!sent&&<>
      <label>要问什么<textarea rows={3} spellCheck={false} placeholder="例如，帮我找出这里还缺哪些资料" value={question} disabled={busy} maxLength={2000} onChange={e=>setQuestion(e.target.value)}/></label>
      {id&&preview&&!edit&&<AssistVoice assistId={id} revision={view.revision!} busy={setVoiceBusy} disabled={!!pending||noteBusy}
