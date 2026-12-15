@@ -173,7 +173,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
   {stage==='confirm'&&destination?<div className="strip-detail strip-confirm">
    <div><strong>语音识别</strong><span>{destination.asr}</span></div>
    <div><strong>起草</strong><span>{destination.model} · {destination.provider}</span></div>
-   <div><p>{destination.streaming?'说话时就会提交转写片段起草，改口可能再次调用模型。':'停顿后提交本段录音，识别完再起草。'}仅使用本次语音和上一轮文字，不读屏、不发消息。</p>
+   <div><p>{destination.streaming?'说话时就会提交转写片段起草，改口可能再次调用模型。':'停顿后提交本段录音，识别完再起草。'}起草可参考上一轮文字。询问当前应用时，只在本机识别应用名。不读屏、不发消息。</p>
     <button className="strip-mic" {...caption('确认并开始聆听')} onClick={()=>void start()}><Check size={18}/></button></div>
   </div>:<>
    {error&&<div className="strip-detail strip-error" role="alert">{error}

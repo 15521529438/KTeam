@@ -103,7 +103,7 @@ export function installPointAssistPanel(options:Dependencies){
  function open(target?:PointAssistTarget,fromChat=false){
   if(panel){
    if(target&&(!panel.target||!sameTarget(panel.target,target)))throw Error('assist_busy');
-   if(target)panel.window.showInactive();else panel.window.show();return;
+   panel.window.showInactive();return;
   }
   if(microphone.active)throw Error('voice_busy');
   if(mainVisible||options.controller.occupied)throw Error('assist_busy');
@@ -136,7 +136,8 @@ export function installPointAssistPanel(options:Dependencies){
   window.once('closed',release);
   window.once('hide',release);
   window.once('unresponsive',release);
-  window.once('ready-to-show',()=>{if(panel?.window===window){if(target)window.showInactive();else window.show();}});
+  // Keep the user's working app in front when Option opens the floating panel.
+  window.once('ready-to-show',()=>{if(panel?.window===window)window.showInactive();});
   void window.loadFile(join(app.getAppPath(),'build','renderer','point-assist.html')).catch(release);
  }
  ipcMain.handle('kteam:open-voice-assist',async(event,roomId)=>{

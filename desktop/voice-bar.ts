@@ -1,5 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
+import {readVoiceApp} from './assist-capture.js';
+import {answerCurrentApp,asksForCurrentApp} from './voice-foreground.js';
 import {KTeamError} from '../src/errors.js';
 import {voicePacket,voiceSegmentLimit,type VoicePacket} from '../src/protocol/assist-voice.js';
 import type {AssistText} from '../src/protocol/screen-assist.js';
@@ -24,7 +26,7 @@ type Context=AssistText&{question:string};
 type Session=Target&{
  assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;idle:number;hard:number;
  sequence:number;turn?:{question:string;answer?:AssistText};previous?:Context;interrupting:boolean;
- stream?:{id?:string;next:number;pending:boolean};segments:Set<string>;
+ stream?:{id?:string;next:number;pending:boolean;lookup?:AbortController};segments:Set<string>;
 };
 const fail=(code:string)=>new KTeamError(code,409);
 const same=(a:Target,b:Target)=>a.roomId===b.roomId&&a.botId===b.botId;
@@ -36,7 +38,7 @@ export class VoiceBar{
  private inspection=0;
  private current?:Session;
  private timer?:NodeJS.Timeout;
- constructor(private call:(route:string,input:unknown)=>Promise<any>,private now=()=>performance.now()){}
+ constructor(private call:(route:string,input:unknown)=>Promise<any>,private now=()=>performance.now(),private readApp=readVoiceApp){}
  get occupied(){return !!this.current;}
  private async remote(s:Session,action:string,payload:Record<string,unknown>={}){
   const result=await this.call(route,{...payload,action,assistId:s.assistId,key:s.key});
@@ -47,7 +49,7 @@ export class VoiceBar{
   this.inspection++;this.candidate=undefined;
   const s=this.current;
   this.current=undefined;clearInterval(this.timer);
-  if(s){s.turn=undefined;s.previous=undefined;s.stream=undefined;s.segments.clear();}
+  if(s){s.turn=undefined;s.previous=undefined;s.stream?.lookup?.abort();s.stream=undefined;s.segments.clear();}
   return s;
  }
  private async stop(){
@@ -100,13 +102,25 @@ export class VoiceBar{
    this.check(s);
    return result;
   };
+  // Only host ASR responses can request local context. Do not turn the answer
+  // into a draft or a previous turn that could reach a model.
+  const transcript=async(text:string,capture:NonNullable<Session['stream']>)=>{
+   if(s.stream!==capture)throw fail('assist_cancelled');
+   if(!asksForCurrentApp(text))return {...ok,text};
+   if(packet.action==='audio')return {...ok,text,localPending:true};
+   const lookup=capture.lookup=new AbortController();
+   const localAnswer=await answerCurrentApp(this.readApp,lookup.signal);
+   this.check(s);
+   if(s.stream!==capture)throw fail('assist_cancelled');
+   return {...ok,text,localAnswer};
+  };
   const stream=s.stream;
   if(!s.streaming&&(packet.action==='cancel'||packet.action==='transcribe')&&
    !s.segments.has(packet.id)&&s.segments.size>=voiceSegmentLimit)throw fail('voice_stream_closed');
   if(packet.action==='cancel'){
    if(!s.streaming)s.segments.add(packet.id);
    if(stream?.id===packet.id){
-    s.stream=undefined;
+    stream.lookup?.abort();s.stream=undefined;
     await send();
    }
    return ok;
@@ -119,8 +133,7 @@ export class VoiceBar{
    const recording=s.stream={id:packet.id,next:0,pending:true};
    try{
     const result=await send();
-    if(s.stream!==recording)throw fail('assist_cancelled');
-    return {...ok,text:result.text};
+    return await transcript(result.text,recording);
    }finally{if(s.stream===recording)s.stream=undefined;}
   }
   if(!s.streaming)throw fail('assist_invalid');
@@ -139,9 +152,9 @@ export class VoiceBar{
   stream.pending=true;
   try{
    const result=await send();
-   if(s.stream!==stream)throw fail('assist_cancelled');
+   const reply=await transcript(result.text,stream);
    stream.next++;
-   return {...ok,text:result.text};
+   return reply;
   }finally{
    stream.pending=false;
    if(s.stream===stream&&packet.action==='finish')s.stream=undefined;

@@ -50,6 +50,11 @@ test('Option 在其他应用有焦点时仍能收起可见语音条，换显示�
   input.action==='inspectVoice'?{ok:true,stamp:'host',asr:'https://audio.test',provider:'https://model.test',model:'fixture',streaming:true}:{ok:true}
  });
  t.after(()=>panel.close());
+ panel.shortcut();
+ assert.deepEqual(actions.splice(0),['inactive']);
+ panel.shortcut();
+ assert.deepEqual(actions.splice(0),['kteam:voice-toggle']);
+ panel.close();
  panel.open({roomId:'room',botId:'bot',name:'助理'});
  assert.deepEqual(actions.splice(0),['inactive']);
  panel.shortcut();

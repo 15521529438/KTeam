@@ -216,3 +216,80 @@ test('a new sentence can be recorded during acceptance, and stopping suppresses 
  assert.equal(f.states.some(s=>s.answer),false);
  assert.deepEqual(f.errors,[]);
 });
+
+const local={text:'现在打开的是哪个应用？',localAnswer:{suggestion:'当前应用是计算器。',draft:'',tradeoff:''}};
+
+test('流式与普通语音的本机答复只在最终转写后显示，下一轮模型从原序号开始',async()=>{
+ for(const streaming of [true,false]){
+  let ask=true;
+  const f=fixture(streaming,input=>{
+   if(!ask||input.action!=='audio')return;
+   const p=input.packet;
+   if(p.action==='audio')return Promise.resolve({text:local.text,localPending:true});
+   if(p.action==='finish'||p.action==='transcribe')return Promise.resolve(local);
+  });
+  f.frames(30);await flush();
+  assert.equal(f.last()?.phase,'speaking');
+  if(streaming)assert.equal(f.last()?.text,local.text);
+  f.pause();await flush();
+  assert.deepEqual(f.last(),{phase:'ready',text:local.text,answer:local.localAnswer});
+  assert.deepEqual(f.model(),[]);
+  ask=false;f.frames(10);f.pause();await flush();
+  assert.deepEqual(f.model(),[{action:'draft',sequence:1,question:text},{action:'accept',sequence:1}]);
+  assert.equal(f.last()?.answer?.draft,text);
+  assert.deepEqual(f.errors,[]);
+ }
+});
+
+test('识别出本机问题后立即撤销同文预起草，迟到结果不覆盖答复，下一轮等待打断回执',async()=>{
+ for(const pending of [true,false]){
+  const model=deferred(),fence=deferred();
+  let recognized=false;
+  const f=fixture(true,input=>{
+   if(input.action==='draft'&&input.sequence===1)return model.promise;
+   if(input.action==='interrupt')return fence.promise;
+   if(input.action!=='audio')return;
+   const p=input.packet;
+   if(p.action==='audio'&&p.id==='stream-1')return Promise.resolve({text:local.text,localPending:recognized&&pending});
+   if(p.action==='finish'&&p.id==='stream-1')return Promise.resolve(local);
+  });
+  f.frames(20);await flush();assert.equal(f.last()?.phase,'drafting');
+  recognized=true;f.frames(10);await flush();
+  assert.deepEqual(f.model().map(i=>i.action),pending?['draft','interrupt']:['draft']);
+  f.pause();await flush();
+  assert.deepEqual(f.model(),[{action:'draft',sequence:1,question:local.text},{action:'interrupt',sequence:1}]);
+  model.resolve(answer('过时的回复'));await flush();
+  assert.deepEqual(f.last(),{phase:'ready',text:local.text,answer:local.localAnswer});
+  f.frames(10);f.pause();await flush();
+  assert.equal(f.model().length,2);
+  fence.resolve({ok:true});await flush();
+  assert.deepEqual(f.model().slice(2),[{action:'draft',sequence:2,question:text},{action:'accept',sequence:2}]);
+  assert.deepEqual(f.errors,[]);
+ }
+});
+
+test('忽略非最终、已打断和停止后迟到的本机答复，改口后仍能正常起草',async()=>{
+ for(const streaming of [true,false]){
+  const finish=deferred();
+  let first=true;
+  const f=fixture(streaming,input=>{
+   if(input.action!=='audio')return;
+   const p=input.packet;
+   if(p.action==='audio')return Promise.resolve(local);
+   if(first&&(p.action==='finish'||p.action==='transcribe'))return finish.promise;
+  });
+  f.frames(25);await flush();f.pause();await flush();
+  assert.deepEqual(f.model(),[]);
+  if(streaming)f.interrupt();else f.control.abort();
+  const before=f.states.length;
+  finish.resolve(local);await flush();
+  assert.equal(f.states.length,before);
+  assert.equal(f.states.some(s=>s.answer),false);
+  if(streaming){
+   first=false;f.frames(25);await flush();f.pause();await flush();
+   assert.deepEqual(f.model(),[{action:'draft',sequence:1,question:text},{action:'accept',sequence:1}]);
+   assert.equal(f.last()?.answer?.draft,text);
+  }
+  assert.deepEqual(f.errors,[]);
+ }
+});

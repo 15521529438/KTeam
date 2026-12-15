@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CryptoKit
 import Security
 import Vision
@@ -59,6 +60,34 @@ enum AssistCapture {
         return Data(SHA256.hash(data:Data(value.utf8))).base64EncodedString()
     }
 
+    private static func allowedApp(_ bundle:String, _ name:String) -> Bool {
+        let identifier = bundle.lowercased()
+        return !identifier.hasPrefix("com.kteam.") &&
+            !["password","securityagent","authenticator","loginwindow","keychain","wallet","systempreferences","systemsettings","notificationcenter","passkey","bitwarden","keepass","lastpass","dashlane","com.trycua.driver"].contains(where:identifier.contains) &&
+            !["kteam","密码","钥匙串","系统设置"].contains(where:name.lowercased().contains)
+    }
+
+    static func voiceApp(bundle:String, name:String, parent:Bool, regular:Bool) -> [String:String] {
+        if parent && bundle == "com.kteam.desktop" { return ["kind":"self"] }
+        guard regular, !bundle.isEmpty, !name.isEmpty, name.utf16.count <= 128,
+              name == name.trimmingCharacters(in:.whitespacesAndNewlines),
+              name.rangeOfCharacter(from:.controlCharacters.union(.newlines)) == nil,
+              !name.contains("/"), !name.contains("\\"), allowedApp(bundle,name),
+              !["authorizationhost","coreauth","coreservicesuiagent","usernotification","systemuiserver","controlcenter","screensaver","authenticationservices","securityui","tcc.ui"].contains(where:bundle.lowercased().contains)
+        else { return ["kind":"unavailable"] }
+        return ["kind":"app","name":name]
+    }
+
+    // Ask only for the application receiving key events. Never enumerate
+    // windows or look behind a secure prompt to infer a different app.
+    private static func frontmost() -> [String:String] {
+        guard !IsSecureEventInputEnabled(), let app = NSWorkspace.shared.frontmostApplication,
+              !app.isTerminated, !app.isHidden, app.isFinishedLaunching,
+              let bundle = app.bundleIdentifier, let name = app.localizedName
+        else { return ["kind":"unavailable"] }
+        return voiceApp(bundle:bundle,name:name,parent:app.processIdentifier == getppid(),regular:app.activationPolicy == .regular)
+    }
+
     private static func windows(target:CGWindowID?, pid:pid_t?, bind:Bool) -> [[String:Any]] {
         // Never request an AX tree or read kCGWindowName during enumeration.
         let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
@@ -73,9 +102,7 @@ enum AssistCapture {
                   let frame = CGRect(dictionaryRepresentation:bounds), frame.width >= 100, frame.height >= 64,
                   let app = NSRunningApplication(processIdentifier:owner), app.activationPolicy == .regular,
                   let bundle = app.bundleIdentifier, let name = app.localizedName, !name.isEmpty,
-                  !bundle.lowercased().hasPrefix("com.kteam."),
-                  !["password","securityagent","authenticator","loginwindow","keychain","wallet","systempreferences","systemsettings","notificationcenter","passkey","bitwarden","keepass","lastpass","dashlane","com.trycua.driver"].contains(where:bundle.lowercased().contains),
-                  !["kteam","密码","钥匙串","系统设置"].contains(where:name.lowercased().contains),
+                  allowedApp(bundle,name),
                   let stamp = identities[owner] ?? identity(owner,bundle) else { continue }
             identities[owner] = stamp
             var entry:[String:Any] = ["pid":owner,"window":id,"app":name,"bundle":bundle,"stamp":stamp,
@@ -110,6 +137,7 @@ enum AssistCapture {
     }
 
     static func run(_ arguments:[String]) -> [String:Any] {
+        if arguments == ["frontmost"] { return frontmost() }
         if arguments == ["list"] { return ["windows":windows(target:nil,pid:nil,bind:false)] }
         if arguments == ["ocr"] {
             if let result = recognize(FileHandle.standardInput.readDataToEndOfFile()) { return result }

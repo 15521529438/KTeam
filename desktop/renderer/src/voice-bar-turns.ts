@@ -8,15 +8,16 @@ export type VoiceBarState={
 };
 type Input={action:'audio';packet:VoicePacket}|{action:'draft';sequence:number;question:string}|
  {action:'interrupt'|'accept';sequence:number};
+type Transcript={text?:string;localPending?:boolean;localAnswer?:AssistText};
 type Options={
  signal:AbortSignal;streaming:boolean;
- request:(input:Input)=>Promise<{id?:string;text?:string;answer?:AssistText;ok?:boolean}>;
+ request:(input:Input)=>Promise<Transcript&{id?:string;answer?:AssistText;ok?:boolean}>;
  update:(state:VoiceBarState)=>void;fail:(error:unknown)=>void;
 };
 type Draft={sequence?:number;answer?:AssistText};
 type Turn={
  frames:Int16Array[];count:number;ended:boolean;id?:string;next:number;sending:boolean;
- text:string;stable:number;prepared:boolean;final:boolean;draft?:Draft;
+ text:string;stable:number;previewClosed:boolean;final:boolean;draft?:Draft;
 };
 
 // ASR commonly adds a sentence stop in its final packet. Question marks,
@@ -107,14 +108,30 @@ export function voiceBarTurns({signal,streaming,request,update,fail}:Options){
    publish(turn);
   }catch(error){if(current===turn&&turn.draft===job)failed(error);}
  }
- function transcript(turn:Turn,value:string|undefined,final:boolean){
+ function transcript(turn:Turn,result:Transcript,final:boolean){
   if(current!==turn)return;
-  const text=value?.trim();
+  const text=result.text?.trim()??'';
+  if(text.length>2000)throw Error('voice_transcript_too_long');
+  if(!final&&(result.localPending||result.localAnswer)){
+   // A local question may still be corrected. Wait for the final ASR packet.
+   const changed=turn.text!==text||!!turn.draft;
+   discardDraft(turn);
+   turn.previewClosed=true;turn.text=text;
+   if(changed)update({phase:'speaking',text});
+   return;
+  }
   if(!text){
    if(final){discard();update({phase:'listening',text:''});}
    return;
   }
-  if(text.length>2000)throw Error('voice_transcript_too_long');
+  if(final&&result.localAnswer){
+   // Local answers stay in the panel. They never consume a model sequence
+   // or become accepted context for a later request.
+   discardDraft(turn);
+   current=undefined;
+   update({phase:'ready',text,answer:result.localAnswer});
+   return;
+  }
   if(comparable(turn.text)!==comparable(text)){
    discardDraft(turn);
    turn.text=text;turn.stable=0;
@@ -124,16 +141,16 @@ export function voiceBarTurns({signal,streaming,request,update,fail}:Options){
    turn.final=true;
    if(turn.draft)publish(turn);
    else void draft(turn);
-  }else if(!turn.ended&&!turn.prepared&&turn.stable>=3&&text.replace(/[^\p{L}\p{N}]/gu,'').length>=4){
+  }else if(!turn.ended&&!turn.previewClosed&&turn.stable>=3&&text.replace(/[^\p{L}\p{N}]/gu,'').length>=4){
    // Three unchanged 100 ms packets. Never speculate twice in one utterance.
-   turn.prepared=true;void draft(turn);
+   turn.previewClosed=true;void draft(turn);
   }
  }
  function audioError(turn:Turn,error:unknown){
   if(current!==turn)return;
   if(error instanceof Error&&error.message==='voice_no_speech'){
    if(!turn.ended)detector=new PauseDetector(650);
-   transcript(turn,undefined,true);
+   transcript(turn,{},true);
   }
   else failed(error);
  }
@@ -148,7 +165,7 @@ export function voiceBarTurns({signal,streaming,request,update,fail}:Options){
      action:final?'finish':'audio',id,sequence:turn.next++,pcm:encode(turn.frames.splice(0,5),false)
     }});
     if(final)turn.id=undefined;
-    transcript(turn,result.text,final);
+    transcript(turn,result,final);
     if(final)return;
    }
   }catch(error){audioError(turn,error);}
@@ -169,9 +186,9 @@ export function voiceBarTurns({signal,streaming,request,update,fail}:Options){
   try{
    const id=turn.id=crypto.randomUUID();
    const audioBase64=encode(turn.frames,true);
-   const {text}=await request({action:'audio',packet:{action:'transcribe',id,audioBase64}});
+   const result=await request({action:'audio',packet:{action:'transcribe',id,audioBase64}});
    turn.id=undefined;
-   transcript(turn,text,true);
+   transcript(turn,result,true);
   }catch(error){audioError(turn,error);}
  }
  function receive(pcm:Int16Array){
@@ -186,7 +203,7 @@ export function voiceBarTurns({signal,streaming,request,update,fail}:Options){
   if(!started){
    discard();
    const frames=lead.splice(0);
-   current={frames,count:frames.length,ended:false,next:0,sending:false,text:'',stable:0,prepared:false,final:false};
+   current={frames,count:frames.length,ended:false,next:0,sending:false,text:'',stable:0,previewClosed:false,final:false};
    if(streaming)startStream(current);
    update({phase:'speaking',text:''});
   }

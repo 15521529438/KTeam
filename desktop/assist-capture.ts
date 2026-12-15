@@ -93,6 +93,20 @@ function sensitiveText(value:unknown){
  return sensitive.test(normalized)||sensitive.test(normalized.replace(/(\p{Script=Han}) (?=\p{Script=Han})/gu,'$1'));
 }
 
+export type VoiceApp={kind:'app';name:string}|{kind:'self'}|{kind:'unavailable'};
+export async function readVoiceApp(signal:AbortSignal):Promise<VoiceApp>{
+ const unavailable={kind:'unavailable'} as const;
+ const active=AbortSignal.any([signal,AbortSignal.timeout(1000)]);
+ const result=await point(pointProgram(),['frontmost'],active).catch(()=>undefined);
+ if(!result||active.aborted)return unavailable;
+ const fields=Object.keys(result).length;
+ if(result.kind==='self'&&fields===1)return {kind:'self'};
+ const {name}=result;
+ if(result.kind!=='app'||fields!==2||typeof name!=='string'||!name||name!==name.trim()||name.length>128||
+    /[\p{C}\p{Zl}\p{Zp}/\\]/u.test(name)||sensitiveText(name))return unavailable;
+ return {kind:'app',name};
+}
+
 async function recognized(frame:AssistFrame,signal?:AbortSignal){
  const {text}=await point(pointProgram(),['ocr'],signal,frame.png);
  if(typeof text!=='string')return fail('assist_ocr');
