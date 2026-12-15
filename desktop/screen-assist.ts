@@ -1,10 +1,11 @@
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {KTeamError} from '../src/errors.js';
-import type {AssistText,AssistView} from '../src/protocol/screen-assist.js';
+import {assistLiveConfigReasons,type AssistLiveReason,type AssistText,type AssistView} from '../src/protocol/screen-assist.js';
 import {createAssistCapture,getAssistAnchor,getAssistText,redactAssistFrame,type AssistFrame} from './assist-capture.js';
 
 const id=z.string().min(1).max(256);
+const configReasons=z.array(z.enum(assistLiveConfigReasons)).max(assistLiveConfigReasons.length);
 const target={roomId:id,botId:id},ref={assistId:z.string().uuid()},active={...ref,expectedRevision:z.number().int().positive()};
 const unit=z.number().min(0).max(1),box=z.strictObject({x:unit,y:unit,w:unit,h:unit});
 const request=z.discriminatedUnion('action',[
@@ -26,10 +27,10 @@ type Input=z.infer<typeof request>;
 type Question=Extract<Input,{action:'ask'|'followup'|'liveAsk'}>;
 type LiveText=AssistText&{question:string};
 type Turn={revision:number;kind:'ask'|'followup'|'live';sequence?:number;prior?:LiveText;controller:AbortController};
-type Candidate={roomId:string;botId:string;stamp:string;expires:number;windows:Set<string>;live:boolean;vision:boolean};
+type Candidate={roomId:string;botId:string;stamp:string;expires:number;windows:Set<string>;live:boolean;liveReasons?:AssistLiveReason[]};
 type Session={controller:AbortController;windowId:string;assistId:string;key:string;revision:number;sequence:number;sent:boolean;busy:boolean;live:boolean;
  turn?:Turn;previous?:LiveText;
- liveAvailable:boolean;stable:boolean;lastFrame:number;frame?:AssistFrame;ocr?:string;expires:number;idle:number;hard:number;beat:number};
+ liveAvailable:boolean;liveReasons?:AssistLiveReason[];stable:boolean;lastFrame:number;frame?:AssistFrame;ocr?:string;expires:number;idle:number;hard:number;beat:number};
 const fail=(code:string)=>new KTeamError(code,409);
 const route='/v1/screen-assist';
 const screenError=(error:unknown)=>{
@@ -51,6 +52,10 @@ export class ScreenAssist{
   private create=createAssistCapture,private now=()=>performance.now(),private ocr=getAssistText,private locate=getAssistAnchor){}
  get occupied(){return !!this.current||!!this.opening;}
  private clearFrame(s:Session){s.frame?.png.fill(0);s.frame=undefined;s.ocr=undefined;}
+ private singleTurn(s:Session){
+  s.liveAvailable=false;
+  if(!s.liveReasons?.includes('frame_edited'))s.liveReasons=[...(s.liveReasons??[]),'frame_edited'];
+ }
  private invalidate(){
   this.serial++;
   clearTimeout(this.deadline);
@@ -78,7 +83,7 @@ export class ScreenAssist{
  private view(s:Session,preview=false):AssistView{
   this.valid(s);
   const epoch=(time:number)=>Date.now()+Math.floor(time-this.now());
-  return {ok:true,assistId:s.assistId,revision:s.revision,liveAvailable:s.liveAvailable,
+  return {ok:true,assistId:s.assistId,revision:s.revision,liveAvailable:s.liveAvailable&&!s.sent&&(s.live||!!s.frame),liveReasons:s.liveReasons,
    idleUntil:epoch(s.idle),hardUntil:epoch(s.hard),...(preview&&s.frame?{
     preview:{png:s.frame.png.toString('base64'),width:s.frame.width,height:s.frame.height,expiresAt:epoch(s.expires)}
    }:{})};
@@ -93,10 +98,13 @@ export class ScreenAssist{
    if(serial!==this.serial)throw fail('assist_cancelled');
    const rows=await capture.list();
    if(serial!==this.serial)throw fail('assist_cancelled');
-   this.picker={roomId,botId,stamp:info.stamp,expires:this.now()+60000,windows:new Set(rows.map(r=>r.id)),live:info.live,vision:info.vision};
+   // Older hosts return only live. Missing reasons never grant continuous access.
+   const liveReasons=configReasons.safeParse(info.liveReasons).data;
+   this.picker={roomId,botId,stamp:info.stamp,expires:this.now()+60000,windows:new Set(rows.map(r=>r.id)),
+    live:info.live===true&&(info.liveReasons===undefined||liveReasons?.length===0),liveReasons};
    this.deadline=setTimeout(()=>{if(serial===this.serial)this.close();},60000).unref();
    return {ok:true,windows:rows.map(r=>({id:r.id,label:r.app+' · '+r.ordinal})),provider:info.provider,model:info.model,
-    local:info.local,notes:info.notes,vision:info.vision,canWrite:false,writeReason:info.writeReason};
+    local:info.local,notes:info.notes,vision:info.vision,liveReasons,canWrite:false,writeReason:info.writeReason};
   }catch(error){if(serial===this.serial)this.invalidate();throw error;}
  }
  private async start({roomId,botId,windowId}:Extract<Input,{action:'start'}>){
@@ -115,7 +123,8 @@ export class ScreenAssist{
    if(serial!==this.serial||this.now()>=sampled+30000)throw fail('assist_cancelled');
    const now=this.now();
    const s:Session={controller:new AbortController(),windowId,assistId:randomUUID(),key:randomUUID(),revision:1,sequence:0,busy:false,live:false,stable,
-    liveAvailable:stable&&picker.live,lastFrame:sampled,frame,sent:false,expires:sampled+30000,idle:now+60000,hard:now+600000,beat:now+3000};
+    liveAvailable:stable&&picker.live,liveReasons:picker.live&&!stable?['document_unverified']:picker.liveReasons,
+    lastFrame:sampled,frame,sent:false,expires:sampled+30000,idle:now+60000,hard:now+600000,beat:now+3000};
    await this.remote(s,'begin',{roomId,botId,stamp:picker.stamp,continuous:s.liveAvailable});
    if(serial!==this.serial||this.now()>=s.expires){
     await this.remote(s,'stop').catch(()=>{});throw fail('assist_cancelled');
@@ -260,14 +269,15 @@ export class ScreenAssist{
      }catch(error){if(typeof result!=='string')result.png.fill(0);throw error;}
      if(typeof result==='string')s.ocr=result.slice(0,16000);
      else {this.clearFrame(s);s.frame=result;}
-     s.liveAvailable=false;
+     this.singleTurn(s);
      s.idle=this.now()+60000;s.revision++;
      return {...this.view(s,true),ocr:s.ocr};
     }
     if(input.action==='transcribe'){
+     this.singleTurn(s);
      const {transcript}=await this.remote(s,'transcribe',{audioBase64:input.audioBase64,confirmed:true,
       revision:input.expectedIntegrationRevision,sequence:++s.sequence});
-     this.valid(s);s.idle=this.now()+60000;s.revision++;s.liveAvailable=false;
+     this.valid(s);s.idle=this.now()+60000;s.revision++;
      return {...this.view(s),transcript};
     }
     throw fail('assist_invalid');

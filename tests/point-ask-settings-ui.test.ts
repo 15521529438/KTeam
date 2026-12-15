@@ -8,14 +8,14 @@ test('随处问快捷键紧跟通用设置中的发送消息，按实际快捷�
   const page = readFileSync('desktop/renderer/src/settings.tsx', 'utf8');
   assert.match(page, /kind==='general'\?<>\s*<label[^>]*><span>发送消息[^\n]*<\/label>\s*<PointAskSettings\s*\/>/);
   const output = await build({
-    stdin: {contents: "export {PointAskShortcutField, PointAskPermissions} from './desktop/renderer/src/point-ask-settings';", resolveDir: process.cwd(), loader: 'tsx'},
+    stdin: {contents: "export {PointAskShortcutField, PointAskPermissions, VoiceShortcutField} from './desktop/renderer/src/point-ask-settings';", resolveDir: process.cwd(), loader: 'tsx'},
     bundle: true, platform: 'browser', format: 'esm', write: false, jsx: 'automatic', define: {window: '{}'},
     plugins: [{name: 'shared-react', setup(builder) {
       builder.onResolve({filter: /^react($|\/)/}, args => ({path: import.meta.resolve(args.path), external: true}));
     }}],
   });
   const source = Buffer.from(output.outputFiles[0]!.contents).toString('base64');
-  const {PointAskShortcutField, PointAskPermissions} = await import('data:text/javascript;base64,' + source);
+  const {PointAskShortcutField, PointAskPermissions, VoiceShortcutField} = await import('data:text/javascript;base64,' + source);
   const render = (settings?: object, busy = false, error = '') => renderToStaticMarkup(PointAskShortcutField({settings, busy, error}));
   const settings = {supported: true, shortcut: 'Alt+Space', revision: 4};
   assert.equal(render({...settings, supported: false}), '');
@@ -31,6 +31,14 @@ test('随处问快捷键紧跟通用设置中的发送消息，按实际快捷�
   assert.match(render(undefined, true), /disabled.*正在读取/);
   assert.match(render(undefined, false, '读取失败'), /role="alert".*读取失败.*重新读取/);
   assert.match(render(settings, false, '保存失败'), /value="Alt\+Space" selected="".*role="alert".*保存失败/);
+  const voice = (shortcut: string, conflict = false, busy = false) => renderToStaticMarkup(
+    VoiceShortcutField({settings: {shortcut, conflict, revision: 3}, busy, error: ''}));
+  const primary = voice('Command+Shift+Alt+Space');
+  assert.match(primary, /语音协作快捷键.*不会自动开麦或共享画面/);
+  assert.match(primary, /value="Command\+Shift\+Alt\+Space" selected="">⇧⌥⌘ 空格/);
+  assert.doesNotMatch(primary, /disabled|role="alert"/);
+  assert.match(voice('Control+Shift+Space', true), /selected="">⌃⇧ 空格.*已被占用.*保留当前设置/);
+  assert.match(voice('off', true, true), /disabled.*value="off" selected="".*<button[^>]*disabled/);
   const permissionRows = (accessibility: string, screen: string, opening?: string) => renderToStaticMarkup(
     PointAskPermissions({permissions: {accessibility, 'screen-recording': screen}, opening}));
   const first = permissionRows('denied', 'not-determined');

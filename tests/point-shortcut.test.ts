@@ -4,6 +4,7 @@ import {mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,statSync,writeFile
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pointShortcutSettings,type PointAskSettings} from '../desktop/point-shortcut.js';
+import {voiceShortcuts,voiceShortcutLabel} from '../desktop/voice-shortcut.js';
 import {createDesktopAPI,dispatchDesktop} from '../desktop/semantic-api.js';
 
 const primary='Command+Shift+Space',alternate='Alt+Space';
@@ -21,7 +22,9 @@ function fixture(t:TestContext){
   unregister(key:string){assert(held.delete(key));}
  };
  const toggle=()=>{};
- return {file,dir,held,occupied,toggle,start:()=>pointShortcutSettings(file,registry,toggle)};
+ const voiceFile=join(dir,'voice-assist-shortcut');
+ return {file,dir,held,occupied,toggle,voiceFile,start:(open?:()=>void)=>pointShortcutSettings(file,registry,toggle,
+  open&&{file:voiceFile,open})};
 }
 
 test('随处问从原有偏好启动，菜单和设置共用版本，重复保存不重复注册，关闭后重启仍生效',async t=>{
@@ -106,4 +109,91 @@ test('写入失败时释放刚注册的组合并保留旧快捷键，恢复后�
  assert.deepEqual([...held.keys()],[alternate]);
  settings.close();
  assert.equal(held.size,0);
+});
+
+
+const voicePrimary=voiceShortcuts[0][0],voiceAlternate=voiceShortcuts[1][0];
+
+test('语音协作快捷键只打开面板，两种快捷键独立保存、关闭和恢复',async t=>{
+ const {start,held,file,voiceFile,toggle}=fixture(t);
+ let opened=0;
+ const open=()=>{opened++;};
+ const menu=start(open);
+ const api=createDesktopAPI(async()=>assert.fail('no host request'),{nativeActions:{
+  pointAskSettings:async()=>menu.read(),savePointAskSettings:async input=>menu.save(input)
+ }});
+ const current=await dispatchDesktop(api,'pointAskSettings',[]) as PointAskSettings;
+ assert.deepEqual(current.voice,{shortcut:voicePrimary,revision:1});
+ assert.equal(voiceShortcutLabel(voicePrimary),'⇧⌥⌘ 空格');
+ assert.equal(held.get(primary),toggle);
+ assert.equal(held.get(voicePrimary),open);
+ assert.equal(opened,0);
+ held.get(voicePrimary)!();
+ assert.equal(opened,1);
+ const patch={voiceShortcut:voiceAlternate,expectedRevision:1};
+ const next=await dispatchDesktop(api,'savePointAskSettings',[patch]) as PointAskSettings;
+ assert.equal(next.revision,current.revision);
+ assert.deepEqual(next.voice,{shortcut:voiceAlternate,revision:2});
+ assert.equal(readFileSync(voiceFile,'utf8'),voiceAlternate);
+ if(process.platform!=='win32')assert.equal(statSync(voiceFile).mode&0o777,0o600);
+ assert(!held.has(voicePrimary));
+ assert.equal(held.get(voiceAlternate),open);
+ assert.deepEqual(menu.save({...patch,expectedRevision:2}),next);
+ assert.throws(()=>menu.save({...patch,voiceShortcut:'off'}),{code:'point_settings_changed'});
+ assert.deepEqual(menu.save({shortcut:alternate,expectedRevision:1}).voice,next.voice);
+ assert.equal(readFileSync(file,'utf8'),alternate);
+ menu.close();
+ assert.equal(held.size,0);
+ const second=start(open);
+ assert.equal(second.read().voice?.shortcut,voiceAlternate);
+ assert.equal(second.read().shortcut,alternate);
+ second.save({voiceShortcut:'off',expectedRevision:1});
+ assert.equal(voiceShortcutLabel('off'),'');
+ assert.deepEqual([...held.keys()],[alternate]);
+ second.close();
+ const third=start(open);
+ assert.deepEqual(third.read().voice,{shortcut:'off',revision:1});
+ assert.deepEqual([...held.keys()],[alternate]);
+ assert.equal(opened,1);
+ third.close();
+});
+
+test('语音协作仅接受预设的独立快捷键，不支持时拒绝更改',t=>{
+ const {start,held,voiceFile}=fixture(t);
+ const menu=start();
+ assert.equal(menu.read().voice,undefined);
+ assert.throws(()=>menu.save({voiceShortcut:voicePrimary,expectedRevision:1}),{code:'point_settings_invalid'});
+ menu.close();
+ writeFileSync(voiceFile,primary);
+ const two=start(()=>{});
+ for(const patch of [{voiceShortcut:primary},{voiceShortcut:'Command+Q'},{shortcut:voicePrimary},
+  {voiceShortcut:'off',shortcut:'off'},{voiceShortcut:'off',requestSource:'user'}]){
+  assert.throws(()=>two.save({...patch,expectedRevision:1}),{code:'point_settings_invalid'});
+ }
+ assert.deepEqual([...held.keys()],[primary,voicePrimary]);
+ two.close();
+});
+
+test('语音快捷键冲突时回读真实生效值，偏好写入失败后可重试',t=>{
+ const {held,start,occupied,voiceFile,toggle}=fixture(t);
+ const open=()=>{};
+ occupied.add(voicePrimary);
+ const first=start(open);
+ assert.deepEqual(first.read().voice,{shortcut:voiceAlternate,revision:1,conflict:true});
+ assert.throws(()=>first.save({voiceShortcut:voicePrimary,expectedRevision:1}),{code:'point_shortcut_taken'});
+ assert.equal(held.get(voiceAlternate),open);
+ first.close();
+ occupied.add(voiceAlternate);
+ const second=start(open);
+ assert.deepEqual(second.read().voice,{shortcut:'off',revision:1,conflict:true});
+ assert.equal(held.get(primary),toggle);
+ occupied.clear();
+ mkdirSync(voiceFile);
+ const patch={voiceShortcut:voicePrimary,expectedRevision:1};
+ assert.throws(()=>second.save(patch),{code:'point_settings_save_failed'});
+ assert.deepEqual([...held.keys()],[primary]);
+ rmSync(voiceFile,{recursive:true});
+ assert.deepEqual(second.save(patch).voice,{shortcut:voicePrimary,revision:2});
+ assert.equal(held.get(voicePrimary),open);
+ second.close();
 });

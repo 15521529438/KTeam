@@ -60,21 +60,23 @@ test('isolated screen turn sends just the preview once, refuses the other client
   const baseUrl='http://127.0.0.1:'+port+'/v1';
   config.providers.fixture={protocol:'openai_legacy',apiKey:'fixture-key',baseUrl};
   config.models.fixture={provider:'fixture',model:'fixture',capabilities:['image_in','tools']};
+  config.providers.remote={protocol:'openai_legacy',apiKey:'fixture-key',baseUrl:'https://text.example.invalid/v1'};
+  config.models.remote={provider:'remote',model:'text-only',capabilities:['tools']};
   config.defaultModelId='fixture';
   writeFileSync(join(modelRoot,'config.json'),JSON.stringify(config),{mode:0o600});
-  const integrations=(enabled:boolean)=>writeFileSync(join(modelRoot,'integrations.json'),JSON.stringify({
-   cua:{enabled,command:'cua-driver',args:['mcp']},voice:{asrEnabled:true,model:'fixture',baseUrl,provider:'whisper'}
+  const integrations=(enabled:boolean,voice={})=>writeFileSync(join(modelRoot,'integrations.json'),JSON.stringify({
+   cua:{enabled,command:'cua-driver',args:['mcp']},voice:{asrEnabled:true,model:'fixture',baseUrl,provider:'whisper',...voice}
   }),{mode:0o600});
   integrations(true);
   const options=f.upstream.options;
   initConfig(root,{version:1,brokerUrl:options.brokerUrl,kswarmUrl:options.kswarmUrl});
   host=await startHost({root,upstream:options});
   const call=(url:string,input?:unknown)=>hostRequest(root,'kteam-main',url,input);
-  let now=1000,stable=false,same=true;
+  let now=1000,stable=false,same=true,documentChecks=0;
   const png=await sharp({create:{width:64,height:32,channels:3,background:'#f6edd4'}}).png().toBuffer();
   // Only the source of pixels is synthetic here. The opt-in macOS probe exercises the signed driver.
   const source=()=>({
-   list:async()=>[{app:'Fixture',ordinal:1,id:'single'}],check:async()=>same,stable:async()=>stable,
+   list:async()=>[{app:'Fixture',ordinal:1,id:'single'}],check:async()=>same,stable:async()=>{documentChecks++;return stable;},
    capture:async()=>({png:Buffer.from(png),width:64,height:32}),close:()=>{}
   });
   let beforeSend:((input:any)=>Promise<void>)|undefined;
@@ -93,25 +95,46 @@ test('isolated screen turn sends just the preview once, refuses the other client
   await api.ensureAssistant();
   const store=new TeamStore(root);
   const coordinator=new TeamCoordinator(f.upstream,store,host.epoch);
-  const bot=await coordinator.createMember({name:'协作测试',modelId:'fixture',requestId:'assist-fixture'},{requestSource:'user'}).finally(()=>store.close());
+  const create=(modelId:string)=>coordinator.createMember({name:'协作测试'+modelId,modelId,requestId:'assist-'+modelId},{requestSource:'user'});
+  let bot,other;
+  try{bot=await create('fixture');other=await create('remote');}finally{store.close();}
   const roomId=bot.roomId,botId=bot.bot.id,target={roomId,botId};
   const history=()=>f.upstream.messages(roomId,0,30);
   const before=await history();
   await assert.rejects(hostRequest(root,'kteam-companion','/v1/screen-assist',{action:'inspect',...target}),/user_action_required/);
   await assert.rejects(run({action:'list',...target,requestSource:'user'}),/assist_invalid/);
   await assert.rejects(run({action:'list',...target,botId:'other'}),/assist_unsupported/);
+  await assert.rejects(run({action:'list',...target,liveReasons:[]}),/assist_invalid/);
+  const remote=await run({action:'list',roomId:other.roomId,botId:other.bot.id});
+  assert.deepEqual(remote.liveReasons,['vision_missing','model_remote']);
+  integrations(true,{asrEnabled:false});
+  assert.deepEqual((await run({action:'list',...target})).liveReasons,['asr_missing']);
+  integrations(true,{defaultProfileId:'speech',profiles:{speech:{provider:'whisper',model:'private-model',baseUrl:'https://speech.example.invalid/private'}}});
+  const remoteVoice=await run({action:'list',...target});
+  assert.deepEqual(remoteVoice.liveReasons,['asr_remote']);
+  assert.doesNotMatch(JSON.stringify(remoteVoice),/private-model|speech.example.invalid/);
+  const single=await run({action:'start',windowId:'single',...target});
+  assert.deepEqual(single.liveReasons,['asr_remote']);
+  assert.equal(single.liveAvailable,false);
+  assert.equal(documentChecks,0);
+  await assert.rejects(run({action:'liveStart',assistId:single.assistId,expectedRevision:1,confirmed:true}),/assist_stale/);
+  await run({action:'stop',assistId:single.assistId});
+  integrations(true);
   const start=async()=>{
    const listed=await run({action:'list',...target});
+   assert.deepEqual(listed.liveReasons,[]);
    assert.equal(listed.notes,true);assert.equal(listed.local,true);assert.equal(listed.canWrite,false);assert.equal(listed.vision,true);
    assert.equal(JSON.stringify(listed).includes('fixture-key'),false);
    return run({action:'start',windowId:listed.windows![0]!.id,...target});
   };
   const s=await start(),assistId=s.assistId;
+  assert.deepEqual(s.liveReasons,['document_unverified']);
   const ask={action:'ask',assistId,expectedRevision:1,question:'怎么处理',confirmed:true};
   await assert.rejects(run({action:'list',...target}),/assist_busy/);
   await assert.rejects(run({...ask,png:'other'}),/assist_invalid/);
   await assert.rejects(run({...ask,confirmed:false}),/assist_invalid/);
   const masked=await run({action:'mask',assistId,expectedRevision:1,masks:[{x:0,y:0,w:.5,h:1}]});
+  assert.deepEqual(masked.liveReasons,['document_unverified','frame_edited']);
   assert.notEqual(masked.preview!.png,s.preview!.png);
   await assert.rejects(run(ask),/assist_stale/);
   await assert.rejects(run({action:'liveStart',assistId,expectedRevision:2,confirmed:true}),/assist_stale/);
@@ -126,6 +149,7 @@ test('isolated screen turn sends just the preview once, refuses the other client
   const second=await start();
   await run({action:'stop',assistId});
   const ocr=await run({action:'ocr',assistId:second.assistId,expectedRevision:1});
+  assert.ok(ocr.liveReasons?.includes('frame_edited'));
   const text=await run({...ask,assistId:second.assistId,expectedRevision:ocr.revision});
   assert.equal(text.answer!.box,undefined);
   assert.match(JSON.stringify(calls[1]),/仅可见的文字/);
@@ -139,10 +163,34 @@ test('isolated screen turn sends just the preview once, refuses the other client
   await assert.rejects(run({action:'heartbeat',assistId:fourth.assistId}),/assist_expired/);
   await run({action:'stop',assistId:fourth.assistId});
   stable=true;
+  const wav=Buffer.alloc(46);wav.write('RIFF');wav.write('WAVE',8);
+  const original=await start();
+  const cropped=await run({action:'mask',assistId:original.assistId,expectedRevision:1,masks:[],crop:{x:0,y:0,w:.5,h:1}});
+  assert.equal(cropped.liveAvailable,false);
+  assert.deepEqual(cropped.liveReasons,['frame_edited']);
+  const recognized=await run({action:'ocr',assistId:original.assistId,expectedRevision:cropped.revision});
+  assert.deepEqual(recognized.liveReasons,['frame_edited']);
+  await run({action:'stop',assistId:original.assistId});
+  const recording=await start();
+  assert.equal(recording.liveAvailable,true);
+  const {revision:expectedIntegrationRevision}=await api.integrationSettings();
+  const transcribed=await run({action:'transcribe',assistId:recording.assistId,expectedRevision:1,confirmed:true,
+   audioBase64:wav.toString('base64'),expectedIntegrationRevision});
+  assert.equal(transcribed.liveAvailable,false);
+  assert.deepEqual(transcribed.liveReasons,['frame_edited']);
+  await assert.rejects(run({action:'liveStart',assistId:recording.assistId,expectedRevision:transcribed.revision,confirmed:true}),/assist_stale/);
+  await run({action:'stop',assistId:recording.assistId});
+  const failed=await start();
+  await assert.rejects(run({action:'transcribe',assistId:failed.assistId,expectedRevision:1,confirmed:true,
+   audioBase64:wav.toString('base64'),expectedIntegrationRevision:'stale'}),/assist_changed/);
+  const afterError=await run({action:'heartbeat',assistId:failed.assistId});
+  assert.equal(afterError.liveAvailable,false);
+  assert.deepEqual(afterError.liveReasons,['frame_edited']);
+  await run({action:'stop',assistId:failed.assistId});
   const fifth=await start();
   assert.equal(fifth.liveAvailable,true);
+  assert.deepEqual(fifth.liveReasons,[]);
   const begin=await run({action:'liveStart',assistId:fifth.assistId,expectedRevision:1,confirmed:true});
-  const wav=Buffer.alloc(46);wav.write('RIFF');wav.write('WAVE',8);
   const live=await run({action:'liveAsk',assistId:fifth.assistId,expectedRevision:begin.revision,audioBase64:wav.toString('base64')});
   assert.equal(live.transcript,'核实范围');
   assert.deepEqual(live.answer,answer);
@@ -213,8 +261,10 @@ test('isolated screen turn sends just the preview once, refuses the other client
   await assert.rejects(run({action:'heartbeat',assistId:prior.assistId}),/assist_expired/);
   const listed=await run({action:'list',...target});
   assert.equal(listed.notes,false);
+  assert.deepEqual(listed.liveReasons,['continuous_disabled']);
   const last=await run({action:'start',windowId:listed.windows![0]!.id,...target});
   assert.equal(last.liveAvailable,false);
+  assert.deepEqual(last.liveReasons,['continuous_disabled']);
   integrations(false);
   await assert.rejects(run({...ask,assistId:last.assistId}),/assist_changed/);
   assert.equal(calls.length,count);assert.deepEqual(await history(),before);
@@ -236,7 +286,7 @@ test('screen deadlines fence idle, exact expiry, hard lifetime and stale opening
  },source,()=>now);
  const open=async()=>{
   const target={roomId:'room',botId:'member'};
-  await session.invoke({action:'list',...target});
+  assert.equal((await session.invoke({action:'list',...target})).liveReasons,undefined);
   return session.invoke({action:'start',windowId:'one',...target});
  };
  try{

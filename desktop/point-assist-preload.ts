@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('kteam',Object.freeze({
 }));
 contextBridge.exposeInMainWorld('pointAssist',Object.freeze({
  target:()=>invoke('target'),
+ choose:(roomId:string)=>invoke('choose',roomId),
  fit:(height:number)=>invoke('fit',height),
- finish:(settings:boolean)=>invoke('finish',settings),
+ finish:(settings:unknown)=>invoke('finish',settings),
 }));

@@ -1,5 +1,5 @@
 import type {FollowupList,FollowupWrite,FollowupResponse} from '../../../src/protocol/business-followup';
-import type {PointAskSettings,PointPermission,PointShortcut} from '../../point-shortcut';
+import type {PointAskSettings,PointPermission,PointShortcutChange} from '../../point-shortcut';
 import type {CodexModelView} from '../../../src/service/codex-model-settings';
 import type {TeamRolesState} from '../../../src/service/team-roles';
 import type {GitHubCommand, GitHubReadResult, GitHubView, GitHubWriteReceipt} from '../../../src/service/github/contract';
@@ -23,6 +23,8 @@ export interface Message {mentions?:string[];introductionSuggestions?:string[];i
 import type {AssistPreferences,AssistRequest,AssistView} from '../../../src/protocol/screen-assist';
 import type {AssistWriteRequest,AssistWriteResult} from '../../../src/protocol/assist-write';
 export interface KTeamAPI {
+ openVoiceAssist?():Promise<{ok:boolean;code?:string}>;
+ assistVisible?(visible:boolean):void;
  mainMicrophone?(token?:string):Promise<string|undefined>;
  assistPreferences(input?:Omit<AssistPreferences,'ok'|'revision'>&{expectedRevision:number}):Promise<AssistPreferences>;
  screenAssist(input:AssistRequest):Promise<AssistView>;
@@ -32,7 +34,7 @@ export interface KTeamAPI {
  changeBusinessFollowup(input:FollowupWrite):Promise<FollowupResponse>;
  businessFollowupAdvice(input:{roomId:string;messageId:string;expectedRevision:number;index:number}):Promise<{ok:true;advice:{suggestion:string;tradeoff:string;draft:string}}>;
  pointAskSettings():Promise<PointAskSettings>;
- savePointAskSettings(input:{shortcut:PointShortcut;expectedRevision:number}):Promise<PointAskSettings>;
+ savePointAskSettings(input:PointShortcutChange):Promise<PointAskSettings>;
  openPointAskPermission(input:{permission:PointPermission}):Promise<{ok:true}>;
  onPointAskSettingsChanged?:(listener:()=>void)=>()=>void;
  macPersonalSettings():Promise<MacPersonalView>;controlMacPersonal(input:unknown):Promise<MacPersonalView>;

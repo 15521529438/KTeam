@@ -7,9 +7,11 @@ import {base64,microphone,utterance} from './voice-capture';
 import {PauseDetector} from './voice-audio';
 import {clientPlatform,speechSupported} from './platform';
 import {ScreenAssist} from './screen-assist';
+import {VoiceAssistEntry} from './voice-assist-entry';
 
 type Props={
  roomId:string;botId:string;name:string;messages:Message[];refresh:()=>Promise<void>;
+ external?:boolean;openVoiceSettings?:()=>void;openModelSettings?:()=>void;
  requestAssist?:string;consumeRequest:()=>void;openComputerSettings:()=>void;notice:(message:string)=>void;
  onGoal?:(messageId:string,title:string)=>void;
 };
@@ -215,14 +217,14 @@ export function VoiceCall(props:Props){
  }
  const name=props.name;
  return <>
-  {supported&&<button className="icon-button" title="协作此窗口" aria-label="协作此窗口" aria-haspopup="dialog" onClick={()=>void collaborate()}><Monitor size={18}/></button>}
-  {assist&&<ScreenAssist roomId={props.roomId} botId={props.botId} name={name} messages={props.messages} fromCall={open} openComputerSettings={props.openComputerSettings} onGoal={props.onGoal}
+  {supported&&<VoiceAssistEntry notice={props.notice} open={props.external?undefined:()=>void collaborate()}/>}
+  {assist&&<ScreenAssist roomId={props.roomId} botId={props.botId} name={name} messages={props.messages} fromCall={open} openComputerSettings={props.openComputerSettings} openVoiceSettings={props.openVoiceSettings} openModelSettings={props.openModelSettings} onGoal={props.onGoal}
    onClose={(hangup,message)=>{
     setAssist(false);
     if(hangup||!open)close();else setPaused(true);
     if(message)props.notice(message);
    }}/>}
-  <button className="icon-button" title="语音通话" aria-label="语音通话" onClick={()=>void start()}><Phone size={18}/></button>
+  <button className="voice-call-entry" title="语音通话" aria-label="语音通话" onClick={()=>void start()}><Phone size={16}/><span>语音通话</span></button>
   {open&&!assist&&<Modal title="语音通话" className="voice-call" onClose={close}>
    <div className="call-center"><AudioLines size={30}/><h3>{name}</h3>
     {paused&&<p role="status">屏幕协作已关闭。点击继续语音可重新接通，原画面不会带入通话。</p>}
@@ -230,7 +232,7 @@ export function VoiceCall(props:Props){
    {switching&&<p role="status">正在关闭通话音频…</p>}
    {error&&<p role="alert" className="flow-error">{error}</p>}
    {(user||reply)&&<div className="call-captions" ref={captions}>{user&&<p><strong>我</strong>{user}</p>}{reply&&<p><strong>{name}</strong>{reply}</p>}</div>}
-   <div className="call-actions">{ready&&supported&&<button className="secondary" onClick={()=>void collaborate()}><Monitor size={17}/>协作此窗口</button>}{status?<><button className="secondary" aria-pressed={muted} onClick={()=>{mute.current=!muted;setMuted(!muted);}}>{muted?<MicOff size={17}/>:<Mic size={17}/>}{muted?'取消静音':'静音'}</button><button className="primary hangup" onClick={close}><PhoneOff size={17}/>挂断</button></>:<button className="primary" disabled={switching} onClick={()=>void start()}><Phone size={17}/>{paused?'继续语音':'重新拨打'}</button>}</div>
+   <div className="call-actions">{ready&&supported&&!props.external&&<button className="secondary" onClick={()=>void collaborate()}><Monitor size={17}/>协作此窗口</button>}{status?<><button className="secondary" aria-pressed={muted} onClick={()=>{mute.current=!muted;setMuted(!muted);}}>{muted?<MicOff size={17}/>:<Mic size={17}/>}{muted?'取消静音':'静音'}</button><button className="primary hangup" onClick={close}><PhoneOff size={17}/>挂断</button></>:<button className="primary" disabled={switching} onClick={()=>void start()}><Phone size={17}/>{paused?'继续语音':'重新拨打'}</button>}</div>
   </Modal>}
  </>;
 }

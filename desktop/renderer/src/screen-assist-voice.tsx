@@ -117,7 +117,7 @@ export function AssistVoice({assistId,revision,onTranscribed,busy,disabled}:Prop
  }
  if(!to)return null;
  return <div className="assist-voice">
-  {['idle','opening','recording'].includes(stage)?<button key="record" type="button" className="text-button" disabled={disabled}
+  {['idle','opening','recording'].includes(stage)?<button key="record" type="button" className="primary" disabled={disabled}
    onPointerDown={e=>{
     if(e.button!==0||!e.isPrimary)return;
     skipClick.current=stage==='idle';

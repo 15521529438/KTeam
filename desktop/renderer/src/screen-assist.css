@@ -54,7 +54,9 @@
 .screen-assist textarea{min-height:72px;resize:vertical}
 .screen-assist summary{cursor:pointer;color:var(--green);font-weight:550}
 .screen-assist details[open]>summary{margin-bottom:7px}
-.screen-assist .assist-voice small{flex-basis:100%}
+.screen-assist .assist-voice{margin:10px 0}
+.screen-assist .assist-voice small{flex:1 1 190px;overflow-wrap:anywhere}
+.screen-assist .assist-voice small[role=alert]{flex-basis:100%}
 .screen-assist .assist-voice button{touch-action:none;user-select:none}
 .screen-assist .assist-submit{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .screen-assist .assist-submit small{flex:1 1 128px}

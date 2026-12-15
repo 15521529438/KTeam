@@ -18,8 +18,11 @@ export type AssistRequest=
  |({action:'extend'|'ocr'|'liveFrame'}&Current)
  |{action:'heartbeat'|'stop';assistId:string};
 export type AssistPreferences={ok:true;revision:number;enabled:boolean;continuous:boolean;notes:boolean};
+export const assistLiveConfigReasons=['continuous_disabled','asr_missing','asr_remote','vision_missing','model_remote'] as const;
+export type AssistLiveReason=typeof assistLiveConfigReasons[number]|'document_unverified'|'frame_edited';
 export type AssistView={
  ok:true;notes?:boolean;liveAvailable?:boolean;transcript?:string;vision?:boolean;windows?:{id:string;label:string}[];model?:string;provider?:string;local?:boolean;
+ liveReasons?:AssistLiveReason[];
  canWrite?:boolean;writeReason?:string;assistId?:string;revision?:number;idleUntil?:number;hardUntil?:number;
  preview?:{png:string;width:number;height:number;expiresAt:number};ocr?:string;answer?:AssistAnswer;
  imageSubmitted?:boolean;turnError?:'assist_model'|'assist_timeout';

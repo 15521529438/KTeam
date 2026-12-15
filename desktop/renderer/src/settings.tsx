@@ -41,10 +41,14 @@ function Section({title,description,children}:{title:string;description?:string;
 const sections=[['general','通用设置',SlidersHorizontal],['permissions','授权管理',Shield],['mobile','手机连接',Smartphone],['shared-groups','跨机器共享群',Users],['models','模型设置',Cpu],['decision','决策与主动性',Settings],['connectors','连接器',Users],['tools','工具管理',Search],['memory','记忆',Info],['voice','语音',SlidersHorizontal],['appearance','外观设置',Palette],['data','数据与关于',Info]] as const;
 type Page=typeof sections[number][0];
 
-export function SettingsWorkspace({initialPage='general',initialTool,initialConnector,needsAssistant,preferences,onPreferences,onModelsSaved,onClose,onCreate,onBot,onOpenConversation,bots}:{initialPage?:Page;initialTool?:ToolsTab;initialConnector?:'enterprise'|'mail';needsAssistant?:boolean;onModelsSaved?:()=>Promise<void>;preferences?:AppPreferences;onPreferences:(value:AppPreferences)=>void;onClose:()=>void;onCreate:()=>void;onBot:(bot:Bot)=>void;onOpenConversation:(roomId:string)=>Promise<void>;bots:Bot[]}){
+export function SettingsWorkspace({request,initialPage='general',initialTool,initialConnector,needsAssistant,preferences,onPreferences,onModelsSaved,onClose,onCreate,onBot,onOpenConversation,bots}:{request?:number;initialPage?:Page;initialTool?:ToolsTab;initialConnector?:'enterprise'|'mail';needsAssistant?:boolean;onModelsSaved?:()=>Promise<void>;preferences?:AppPreferences;onPreferences:(value:AppPreferences)=>void;onClose:()=>void;onCreate:()=>void;onBot:(bot:Bot)=>void;onOpenConversation:(roomId:string)=>Promise<void>;bots:Bot[]}){
  const [page,setPage]=useState<Page>(initialPage);
  const [toolsTab,setToolsTab]=useState<ToolsTab>(initialTool??'web');
- useEffect(()=>setPage(initialPage),[initialPage]);
+ // A second panel request can target the same page after manual navigation.
+ useEffect(()=>{
+  setPage(initialPage);
+  if(initialPage==='tools')setToolsTab(initialTool??'web');
+ },[initialPage,initialTool,request]);
  useEffect(()=>{const key=(e:KeyboardEvent)=>{if(e.key==='Escape'&&!e.isComposing&&e.keyCode!==229&&!e.defaultPrevented){if(document.activeElement instanceof HTMLElement)document.activeElement.blur();onClose();}};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);},[onClose]);
  return <div className="settings-workspace"><aside className="settings-nav"><button className="settings-back" onClick={onClose}><ArrowLeft size={17}/>返回会话</button><h1>设置</h1><nav aria-label="设置分类">{sections.map(([id,label,Icon])=><button key={id} aria-current={page===id?'page':undefined} onClick={()=>setPage(id)}><Icon size={18}/><span>{label}</span></button>)}</nav><p>KTeam<span>你的本地 AI 工作空间</span></p></aside><div className="settings-content" key={page} tabIndex={-1}>
  {page==='general'&&<><ProfileSettings preferences={preferences} onSaved={onPreferences}/><PreferencesPanel kind="general" preferences={preferences} onSaved={onPreferences}/><SpaceSettingsPanel/><NotificationSettings/><Services/></>}

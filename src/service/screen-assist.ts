@@ -2,6 +2,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import type {Upstreams} from '../adapters/upstream.js';
 import {KTeamError} from '../errors.js';
+import type {AssistLiveReason} from '../protocol/screen-assist.js';
 import {modelIdentity,nativeTurn} from '../runtime/native.js';
 import {parseToolScope,toolScopePolicy} from '../runtime/tool-scope.js';
 import {profile} from './bot-profile.js';
@@ -132,8 +133,14 @@ export class ScreenAssistHost{
   const stamp=createHash('sha256').update(JSON.stringify([roomId,botId,roomRevision,settings.revision,binding.revision,model.fingerprint,revision,vision,prefs.revision])).digest('hex');
   const localModel=local(model.origin);
   if(!localModel&&!model.origin.startsWith('https://'))throw new KTeamError('assist_unsupported',403);
-  return {stamp,settings,binding,revision,model,vision,live:prefs.continuous&&vision&&localModel&&voice.asrEnabled&&!!asr?.model&&local(asr.baseUrl),
-   display:{notes:prefs.notes,provider:model.origin,model:model.model,local:localModel,vision}};
+  const liveReasons:AssistLiveReason[]=[];
+  if(!prefs.continuous)liveReasons.push('continuous_disabled');
+  if(!voice.asrEnabled||!asr?.model||!asr.baseUrl)liveReasons.push('asr_missing');
+  else if(!local(asr.baseUrl))liveReasons.push('asr_remote');
+  if(!vision)liveReasons.push('vision_missing');
+  if(!localModel)liveReasons.push('model_remote');
+  return {stamp,settings,binding,revision,model,vision,live:liveReasons.length===0,
+   display:{notes:prefs.notes,provider:model.origin,model:model.model,local:localModel,vision,liveReasons}};
  }
  private async revalidate(l:Lease){
   this.verify(l);

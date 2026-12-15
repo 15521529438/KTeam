@@ -43,3 +43,24 @@ export class MainMicrophone{
  release(token:unknown){if(token===this.current)this.clear();}
  clear(){this.current=undefined;}
 }
+
+export type AssistSettingsPage='computer'|'voice'|'models';
+export function assistSettingsPage(value:unknown):AssistSettingsPage|undefined{
+ return value==='computer'||value==='voice'||value==='models'?value:undefined;
+}
+
+type RoomChoice={kind?:string;roomId:string;botId?:string;delivery?:string};
+type BotChoice={id:string;name:string;binding?:{kind?:string}|null;archivedAt?:number;isAssistant?:boolean};
+// Only existing private conversations are eligible. The host checks membership,
+// model, permissions and the window again on every new selection.
+export function voiceAssistChoices(rooms:RoomChoice[],bots:BotChoice[]):PointAssistTarget[]{
+ const available=new Map(bots.filter(b=>b.binding?.kind==='xiaok-hosted'&&!b.archivedAt&&b.name?.trim()).map(b=>[b.id,b]));
+ const choices=new Map<string,PointAssistTarget>();
+ for(const room of rooms){
+  if((room.kind!=='assistant'&&room.kind!=='direct')||!room.roomId||!room.botId||room.delivery==='external-agent')continue;
+  const bot=available.get(room.botId);
+  if(!bot||choices.has(room.roomId))continue;
+  choices.set(room.roomId,{roomId:room.roomId,botId:bot.id,name:bot.name});
+ }
+ return [...choices.values()].sort((a,b)=>Number(!!available.get(b.botId)?.isAssistant)-Number(!!available.get(a.botId)?.isAssistant));
+}

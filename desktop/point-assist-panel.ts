@@ -2,20 +2,24 @@ import {app,BrowserWindow,ipcMain,screen} from 'electron';
 import {join} from 'node:path';
 import {ScreenAssist} from './screen-assist.js';
 import {trustedFrame,type createDesktopAPI} from './semantic-api.js';
-import {MainMicrophone,panelRequest,panelVoice,sameTarget,type PointAssistTarget} from './point-assist-access.js';
+import {MainMicrophone,panelRequest,panelVoice,sameTarget,voiceAssistChoices,assistSettingsPage,type AssistSettingsPage,type PointAssistTarget} from './point-assist-access.js';
 
-type Panel={window:BrowserWindow;session:ScreenAssist;target:PointAssistTarget};
+type Panel={window:BrowserWindow;session:ScreenAssist;target?:PointAssistTarget;choices?:PointAssistTarget[]};
 type Dependencies={
  controller:ScreenAssist;
  call:(route:string,input:unknown)=>Promise<any>;
  main:()=>BrowserWindow|undefined;
- api:()=>Pick<ReturnType<typeof createDesktopAPI>,'openComputerPermissionSettings'|'integrationSettings'>;
- settings:()=>void;
+ api:()=>Pick<ReturnType<typeof createDesktopAPI>,'openComputerPermissionSettings'|'integrationSettings'|'bots'|'teams'>;
+ settings:(page:AssistSettingsPage)=>void;
 };
 
 export function installPointAssistPanel(options:Dependencies){
  let panel:Panel|undefined;
  const microphone=new MainMicrophone();
+ let mainVisible=false;
+ ipcMain.on('kteam:assist-visible',(event,visible)=>{
+  if(trustedFrame(event.senderFrame,options.main()?.webContents.mainFrame)&&typeof visible==='boolean')mainVisible=visible;
+ });
  const deny={ok:false,code:'desktop_sender_forbidden'};
  ipcMain.handle('kteam:main-microphone',(event,token)=>{
   if(!trustedFrame(event.senderFrame,options.main()?.webContents.mainFrame))return;
@@ -35,16 +39,38 @@ export function installPointAssistPanel(options:Dependencies){
   const {window,target,session}=active;
   try{
    switch(method){
-    case 'target':return target;
+    case 'target':{
+     if(target)return {target,choices:active.choices};
+     const api=options.api();
+     const [{rooms},{bots}]=await Promise.all([api.teams(),api.bots()]);
+     if(panel!==active||active.target)return deny;
+     const choices=voiceAssistChoices(rooms,bots);
+     active.choices=choices;
+     active.target=choices[0];
+     return {target:active.target,choices};
+    }
+    case 'choose':{
+     const chosen=active.choices?.find(choice=>choice.roomId===input);
+     if(!chosen||session.occupied)return deny;
+     if(chosen!==target){
+      session.close();
+      active.session=new ScreenAssist(options.call);
+      active.target=chosen;
+     }
+     return chosen;
+    }
     case 'voice':return panelVoice(await options.api().integrationSettings());
-    case 'screenAssist':return await session.invoke(panelRequest(target,input));
+    case 'screenAssist':if(!target)return deny;return await session.invoke(panelRequest(target,input));
     case 'permission':
      if(input?.permission!=='screen-recording'&&input?.permission!=='accessibility')return deny;
      return await options.api().openComputerPermissionSettings({permission:input.permission});
-    case 'finish':
+    case 'finish':{
+     const page=assistSettingsPage(input);
+     if(input!==false&&!page)return deny;
      close();
-     if(input===true)options.settings();
+     if(page)options.settings(page);
      return {ok:true};
+    }
     case 'fit':{
      if(!Number.isSafeInteger(input)||input<1)return deny;
      const bounds=window.getBounds(),area=screen.getDisplayMatching(bounds).workArea;
@@ -59,18 +85,18 @@ export function installPointAssistPanel(options:Dependencies){
    return {ok:false,code:(error as {code?:string}).code??'assist_unavailable'};
   }
  });
- function open(target:PointAssistTarget){
+ function open(target?:PointAssistTarget){
   if(panel){
-   if(!sameTarget(panel.target,target))throw Error('assist_busy');
-   panel.window.showInactive();return;
+   if(target&&(!panel.target||!sameTarget(panel.target,target)))throw Error('assist_busy');
+   if(target)panel.window.showInactive();else panel.window.show();return;
   }
   if(microphone.active)throw Error('voice_busy');
-  if(options.controller.occupied)throw Error('assist_busy');
+  if(mainVisible||options.controller.occupied)throw Error('assist_busy');
   const area=screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   const width=Math.min(432,area.width-24);
   const window=new BrowserWindow({
    type:'panel',frame:false,show:false,alwaysOnTop:true,skipTaskbar:true,resizable:false,
-   maximizable:false,minimizable:false,fullscreenable:false,title:'KTeam · 窗口协作',
+   maximizable:false,minimizable:false,fullscreenable:false,title:'KTeam · 语音协作',
    width,height:328,x:area.x+area.width-width-12,y:area.y+12,
    webPreferences:{preload:join(app.getAppPath(),'build','point-assist-preload.cjs'),
     sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true,devTools:false},
@@ -91,8 +117,12 @@ export function installPointAssistPanel(options:Dependencies){
   window.once('closed',release);
   window.once('hide',release);
   window.once('unresponsive',release);
-  window.once('ready-to-show',()=>{if(panel?.window===window)window.showInactive();});
+  window.once('ready-to-show',()=>{if(panel?.window===window){if(target)window.showInactive();else window.show();}});
   void window.loadFile(join(app.getAppPath(),'build','renderer','point-assist.html')).catch(release);
  }
- return {open,close,resetMain:()=>microphone.clear(),get active(){return !!panel;}};
+ ipcMain.handle('kteam:open-voice-assist',event=>{
+  if(!trustedFrame(event.senderFrame,options.main()?.webContents.mainFrame))return deny;
+  try{open();return {ok:true};}catch(error){return {ok:false,code:error instanceof Error?error.message:'assist_unavailable'};}
+ });
+ return {open,close,resetMain:()=>{microphone.clear();mainVisible=false;},get active(){return !!panel;}};
 }

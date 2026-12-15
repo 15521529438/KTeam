@@ -1,0 +1,26 @@
+.assist-voice-options {
+ display:grid;
+ gap:4px;
+ min-width:0;
+ padding:10px 12px;
+ border:1px solid var(--line);
+ border-radius:12px;
+ color:var(--text-secondary);
+ font-size:12px;
+ line-height:1.5;
+}
+.assist-voice-options>div,.assist-voice-options .assist-voice-tip {
+ display:flex;
+ align-items:center;
+ flex-wrap:wrap;
+ gap:2px 8px;
+}
+.assist-voice-options .assist-voice-tip {
+ border-bottom:1px solid var(--line);
+ padding-bottom:8px;
+ margin-bottom:4px;
+}
+.assist-voice-options svg {flex:none;color:var(--green)}
+.assist-voice-options strong {color:var(--text-primary);font-size:13px}
+.assist-voice-options>div>span {flex:1 1 185px}
+.modal.screen-assist .assist-voice-options .text-button {min-height:28px;font-size:12px;flex:none}

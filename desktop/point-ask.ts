@@ -1,4 +1,5 @@
 import {pointShortcuts,pointShortcutSettings,type PointAskSettings} from './point-shortcut.js';
+import {voiceShortcuts,voiceShortcutLabel} from './voice-shortcut.js';
 import {app,globalShortcut,dialog,Menu,systemPreferences,type MenuItemConstructorOptions} from 'electron';
 import {join} from 'node:path';
 import {pointHelper,pointPermissions} from './point-helper.js';
@@ -13,49 +14,71 @@ type PointInstall={
   openPointAskPermission?:(input:unknown)=>Promise<{ok:true}>;
  };
 };
-export function installPointAsk(getAPI:()=>ReturnType<typeof createDesktopAPI>,navigate:(room?:string,member?:{botId:string;name:string})=>void,changed:()=>void):PointInstall{
+export function installPointAsk(getAPI:()=>ReturnType<typeof createDesktopAPI>,navigate:(room?:string,member?:{botId:string;name:string})=>void,
+ changed:()=>void,openVoiceAssist?:()=>void):PointInstall{
  if(process.platform!=='darwin'||!app.isPackaged)return {menu:[],nativeActions:{}};
  const {toggle,openPermission,close}=pointHelper({
   program:join(process.resourcesPath,'..','Helpers','KTeamPoint'),home:app.getPath('home'),changed,
   session:post=>new PointSession(getAPI(),post,navigate),
   failed:()=>dialog.showErrorBox('随处问暂不可用','请重新打开 KTeam 后再试。已发送的问题可以在会话中查看。')
  });
- const settings=pointShortcutSettings(join(app.getPath('userData'),'point-shortcut'),globalShortcut,toggle);
+ const directory=app.getPath('userData');
+ const settings=pointShortcutSettings(join(directory,'point-shortcut'),globalShortcut,toggle,
+  openVoiceAssist&&{file:join(directory,'voice-assist-shortcut'),open:openVoiceAssist});
  app.once('before-quit',()=>{
   settings.close();
   close();
  });
- function label(){
-  const {shortcut}=settings.read();
+ function label(kind:'point'|'voice'){
+  const {shortcut,voice}=settings.read();
+  if(kind==='voice'){
+   const keys=voice&&voiceShortcutLabel(voice.shortcut);
+   return '打开语音协作…'+(keys?'    '+keys:'');
+  }
   return shortcut==='off'?'随处问…':'随处问    '+pointShortcuts.find(([key])=>key===shortcut)?.[1];
  }
  function syncMenu(){
   const menu=Menu.getApplicationMenu();
-  const checked=menu?.getMenuItemById('point-'+settings.read().shortcut);
-  if(checked)checked.checked=true;
-  const open=menu?.getMenuItemById('point-open');
-  if(open)open.label=label();
- }
- const submenu:MenuItemConstructorOptions[]=pointShortcuts.map(([shortcut,title])=>({
-  id:'point-'+shortcut,label:title,type:'radio',checked:shortcut===settings.read().shortcut,click:()=>{
-   try{
-    settings.save({shortcut,expectedRevision:settings.read().revision});
-   }catch(error){
-    syncMenu();
-    if(error instanceof Error&&error.message==='point_shortcut_taken')
-     dialog.showErrorBox('快捷键已占用','请换一个组合，或直接从 KTeam 菜单打开随处问。');
-    else dialog.showErrorBox('快捷键保存失败','已保留原来的设置，请重试。');
-    return;
-   }
-   syncMenu();
-   changed();
+  const current=settings.read();
+  for(const kind of ['point','voice'] as const){
+   const state=kind==='point'?current:current.voice;
+   if(!state)continue;
+   const checked=menu?.getMenuItemById(kind+'-'+state.shortcut);
+   if(checked)checked.checked=true;
+   const open=menu?.getMenuItemById(kind+'-open');
+   if(open)open.label=label(kind);
   }
- }));
+ }
+ function submenu(kind:'point'|'voice'):MenuItemConstructorOptions[]{
+  const voice=kind==='voice',choices=voice?voiceShortcuts:pointShortcuts;
+  const current=()=>voice?settings.read().voice!:settings.read();
+  return choices.map(([shortcut,title])=>({
+   id:kind+'-'+shortcut,label:title,type:'radio',checked:shortcut===current().shortcut,click:()=>{
+    try{
+     settings.save({[voice?'voiceShortcut':'shortcut']:shortcut,expectedRevision:current().revision});
+    }catch(error){
+     syncMenu();
+     if(error instanceof Error&&error.message==='point_shortcut_taken')
+      dialog.showErrorBox('快捷键已占用','请换一个组合，或直接从 KTeam 菜单打开'+(voice?'语音协作':'随处问')+'。');
+     else dialog.showErrorBox('快捷键保存失败','已保留原来的设置，请重试。');
+     return;
+    }
+    syncMenu();
+    changed();
+   }
+  }));
+ }
+ const menu:MenuItemConstructorOptions[]=[
+  {id:'point-open',label:label('point'),click:toggle},{label:'随处问快捷键',submenu:submenu('point')},
+ ];
+ if(openVoiceAssist)menu.push({id:'voice-open',label:label('voice'),click:openVoiceAssist},
+  {label:'语音协作快捷键',submenu:submenu('voice')});
+ menu.push({type:'separator'});
  return {
-  menu:[{id:'point-open',label:label(),click:toggle},{label:'随处问快捷键',submenu},{type:'separator'}],
+  menu,
   nativeActions:{
    pointAskSettings:async()=>({...settings.read(),permissions:pointPermissions(systemPreferences)}),
-   savePointAskSettings:async input=>{const result=settings.save(input);syncMenu();return {...result,permissions:pointPermissions(systemPreferences)};},
+   savePointAskSettings:async input=>{const result=settings.save(input);syncMenu();changed();return {...result,permissions:pointPermissions(systemPreferences)};},
    openPointAskPermission:openPermission,
   }
  };

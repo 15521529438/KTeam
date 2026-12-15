@@ -15,3 +15,9 @@
 .point-assist .assist-ocr{max-height:175px}
 .point-assist .assist-suggestion p{margin-top:4px}
 .point-assist-notice{padding:20px;display:grid;gap:14px;justify-items:start}
+.point-assist .screen-assist label.assist-member{
+ width:100%;display:flex;gap:12px;align-items:center
+}
+.point-assist .assist-member select{flex:1;min-width:0;text-overflow:ellipsis}
+.point-assist .point-assist-notice>strong{-webkit-app-region:drag;width:100%}
+.point-assist .point-assist-notice>div{display:flex;align-items:center;gap:12px}

@@ -1,17 +1,19 @@
-import React,{useLayoutEffect,useState} from 'react';
+import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
-import type {PointAssistTarget} from '../../point-assist-access';
+import type {AssistSettingsPage,PointAssistTarget} from '../../point-assist-access';
 import './styles.css';
 import './settings.css';
 import './interaction.css';
 import {ScreenAssist} from './screen-assist';
 import './point-assist.css';
 
+type Selection={target?:PointAssistTarget;choices?:PointAssistTarget[]};
 declare global{
  interface Window{
   pointAssist:{
-   target():Promise<PointAssistTarget>;
-   finish(settings:boolean):Promise<void>;
+   target():Promise<Selection>;
+   choose(roomId:string):Promise<PointAssistTarget>;
+   finish(settings:AssistSettingsPage|false):Promise<void>;
    fit(height:number):Promise<void>;
   };
  }
@@ -21,29 +23,50 @@ const theme=window.matchMedia('(prefers-color-scheme:dark)');
 const sync=()=>{document.documentElement.dataset.appTheme=theme.matches?'dark':'light';};
 sync();
 theme.addEventListener('change',sync);
-const root=createRoot(document.getElementById('root')!);
-function Panel({target}:{target?:PointAssistTarget}){
- const [notice,setNotice]=useState('');
+function Panel(){
+ const [state,setState]=useState<Selection>(),[notice,setNotice]=useState('');
+ const [choosing,setChoosing]=useState(false);
+ const switching=useRef(false),openingSettings=useRef(false),loading=useRef(false);
+ const {target,choices}=state??{};
+ function load(){
+  if(loading.current)return;
+  loading.current=true;setNotice('');setState(undefined);
+  void panel.target().then(setState,()=>setNotice('暂时无法读取协作成员，请重试。')).finally(()=>{loading.current=false;});
+ }
+ useEffect(load,[]);
  useLayoutEffect(()=>{
-  const content=document.querySelector('.modal.screen-assist');
+  const content=document.querySelector('.modal.screen-assist,.point-assist-notice');
   if(!content)return;
   const observer=new ResizeObserver(()=>{
    void panel.fit(Math.ceil(content.getBoundingClientRect().height)).catch(()=>{});
   });
   observer.observe(content);
   return ()=>observer.disconnect();
- },[notice]);
+ },[notice,target]);
  if(!target||notice)return <div className="point-assist-notice">
-  <p role="status">{notice||'暂时无法打开协作，请重新从随处问打开。'}</p>
-  <button className="secondary" onClick={()=>void panel.finish(false)}>关闭</button>
+  <strong>语音协作</strong>
+  <p role="status">{notice||(!state?'正在读取协作成员…':'没有可用的内置成员。请先在 KTeam 配置小K助理，或打开一位内置成员的单聊。')}</p>
+  <div>{!target&&(notice||state)&&<button className="text-button" onClick={load}>重新读取</button>}
+   <button className="secondary" onClick={()=>void panel.finish(false)}>关闭</button></div>
  </div>;
- return <ScreenAssist {...target} messages={[]} fromCall={false}
+ async function choose(roomId:string){
+  if(switching.current)return;
+  switching.current=true;setChoosing(true);
+  try{setState({choices,target:await panel.choose(roomId)});}
+  catch{setNotice('未能切换成员，请关闭后重新打开。');}
+  finally{switching.current=false;setChoosing(false);}
+ }
+ function settings(page:AssistSettingsPage){
+  openingSettings.current=true;
+  void panel.finish(page);
+ }
+ return <ScreenAssist key={target.roomId} {...target} messages={[]} fromCall={false}
+  choices={choices} onChoose={choose} choosing={choosing}
   onClose={(_,message)=>{
    if(message){setNotice(message);return;}
    // The settings redirect follows the successful stop in this same callback.
-   queueMicrotask(()=>{if(!openingSettings)void panel.finish(false);});
+   queueMicrotask(()=>{if(!openingSettings.current)void panel.finish(false);});
   }}
-  openComputerSettings={()=>{openingSettings=true;void panel.finish(true);}}/>;
+  openVoiceSettings={()=>settings('voice')} openModelSettings={()=>settings('models')} openComputerSettings={()=>settings('computer')}/>;
 }
-let openingSettings=false;
-void panel.target().then(target=>root.render(<Panel target={target}/>),()=>root.render(<Panel/>));
+createRoot(document.getElementById('root')!).render(<Panel/>);

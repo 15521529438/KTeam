@@ -9,11 +9,14 @@ import {AssistPreview} from './screen-assist-preview';
 import {AssistVoice} from './screen-assist-voice';
 import {AssistNote} from './screen-assist-note';
 import {AssistLive} from './screen-assist-live';
+import {AssistVoiceOptions} from './assist-voice-options';
 import './screen-assist.css';
 
 type Props={
  roomId:string;botId:string;name:string;messages:Message[];fromCall:boolean;
  onClose:(hangup:boolean,notice?:string)=>void;
+ choices?:{roomId:string;name:string}[];onChoose?:(roomId:string)=>void;choosing?:boolean;
+ openVoiceSettings?:()=>void;openModelSettings?:()=>void;
  openComputerSettings:()=>void;onGoal?:(messageId:string,title:string)=>void;
 };
 type Action='list'|'start'|'mask'|'ocr'|'ask'|'followup'|'interrupt'|'extend'|'stop';
@@ -72,7 +75,7 @@ export function ScreenAssist(props:Props){
  const operation=useRef(0);
  const windowId=useRef('');windowId.current=target;
  const id=view.assistId;
- const busy=!!pending||voiceBusy||liveBusy||noteBusy;
+ const busy=!!pending||voiceBusy||liveBusy||noteBusy||!!props.choosing;
  const preview=view.preview&&view.preview.expiresAt>now?view.preview:undefined;
  const textOnly=view.ocr!==undefined;
  const active=isLive(view,now),left=remaining(expired(view),now);
@@ -121,6 +124,7 @@ export function ScreenAssist(props:Props){
  }
  useEffect(()=>{
   mounted.current=true;lock.current=undefined;
+  window.kteam?.assistVisible?.(true);
   window.dispatchEvent(new Event('kteam:calling'));
   void list();
   const leave=()=>void stop();
@@ -128,6 +132,7 @@ export function ScreenAssist(props:Props){
   window.addEventListener('pagehide',leave);document.addEventListener('visibilitychange',hide);
   return ()=>{
    window.removeEventListener('pagehide',leave);document.removeEventListener('visibilitychange',hide);
+   window.kteam?.assistVisible?.(false);
    mounted.current=false;generation.current++;
    if(current.current.assistId)void release({action:'stop',assistId:current.current.assistId});
    else if(windowId.current)void release({action:'cancelStart',windowId:windowId.current});
@@ -154,7 +159,8 @@ export function ScreenAssist(props:Props){
     if(generation.current!==epoch)return;
     last=Date.now();
     const state=current.current;
-    if(response.revision===state.revision)merge({ok:true,revision:response.revision,idleUntil:response.idleUntil??state.idleUntil,hardUntil:response.hardUntil??state.hardUntil});
+    if(response.revision===state.revision)merge({ok:true,revision:response.revision,
+     ...(response.liveAvailable===false&&response.liveReasons?{liveAvailable:false,liveReasons:response.liveReasons}:{}),idleUntil:response.idleUntil??state.idleUntil,hardUntil:response.hardUntil??state.hardUntil});
    }catch(e){if(generation.current===epoch)void stop(false,assistErrorMessage(e));}
    finally{waiting=false;}
   }
@@ -228,9 +234,13 @@ export function ScreenAssist(props:Props){
  const waiting=pending==='ask'||pending==='followup';
  const canAsk=active&&!!preview&&(view.vision!==false||textOnly)&&!busy&&!edit&&!sent&&!!question.trim()&&question.length<=2000&&context.length<=4000&&(!textOnly||!!view.ocr?.trim());
  const showLive=!!id&&view.local===true&&!sent&&!textOnly&&!edit&&(!!preview||liveBusy)&&!question&&!context;
- return <Modal title="协作此窗口" className="screen-assist" onClose={()=>void stop()}>
+ return <Modal title="语音协作" className="screen-assist" onClose={()=>void stop()}>
   <div className="assist-bar">
-   <div><strong><Monitor size={15}/>{name}</strong> <span>· {id?label+' · 仅查看':'选择一个窗口'}</span></div>
+   {!id&&props.choices?.length&&props.onChoose?<label className="assist-member">协作成员
+    <select value={roomId} disabled={busy||!!question||!!context||!!priorDraft} onChange={e=>props.onChoose?.(e.target.value)}>
+     {props.choices.map(choice=><option key={choice.roomId} value={choice.roomId}>{choice.name}</option>)}
+    </select>
+   </label>:<div><strong><Monitor size={15}/>{name}</strong> <span>· {id?label+' · 仅查看':'选择一个窗口'}</span></div>}
    {liveBusy&&<strong role="status">麦克风开启 · 仅本机</strong>}
    {voiceBusy&&<strong role="status">语音提问中</strong>}
    {active&&left<=15&&<div className="assist-countdown" role="status">{left} 秒后结束
@@ -238,6 +248,7 @@ export function ScreenAssist(props:Props){
    {fromCall&&<button className="secondary" onClick={()=>void stop(true)}><PhoneOff size={15}/>挂断</button>}
    {id&&<button className="secondary assist-stop" onClick={()=>void stop()}><Square size={13}/>停止</button>}
   </div>
+  {!id&&props.choices&&<small>不带入原会话。只有点按录音或开启连续协作后才会使用麦克风。</small>}
   {fromCall&&<small>通话音频已暂停。结束协作后可手动继续语音。</small>}
   {pending==='stop'?<p role="status">正在停止协作…</p>:<>
   {error&&<p className="flow-error" role="alert">{error}</p>}
@@ -259,6 +270,8 @@ export function ScreenAssist(props:Props){
     </div>
    </>}
   </div>}
+  {id&&preview&&!edit&&!sent&&!liveBusy&&<AssistVoice assistId={id} revision={view.revision!} busy={setVoiceBusy} disabled={!!pending||noteBusy}
+   onTranscribed={next=>{merge(next);setQuestion(previous=>[previous.trim(),next.transcript].filter(Boolean).join(' '));}}/>}
   {!!recipient&&<p className="assist-privacy"><ShieldCheck size={16}/><span>{view.local?'本机处理':'由已配置服务处理'} · {recipient}
    <small>{id?'只提供你确认的内容，不写入聊天记录。':'先在本机预览 30 秒，确认提问前不会发送画面。'}</small></span></p>}
   {view.canWrite===false&&<small>{fillLimit[view.writeReason??'']??'此窗口仅可查看'}，草稿请手动填入。</small>}
@@ -275,6 +288,9 @@ export function ScreenAssist(props:Props){
     </div>
    </div>}
    <div className="assist-fields">
+    {!liveBusy&&!sent&&!edit&&(!!id||view.windows!==undefined)&&<AssistVoiceOptions view={view} busy={busy} hasInput={!!question||!!context}
+     onSettings={page=>void stop(true,undefined,page==='voice'?props.openVoiceSettings:page==='models'?props.openModelSettings:props.openComputerSettings)}
+     onReselect={()=>void list(true)}/>}
     {showLive&&<AssistLive view={view} disabled={!!pending&&pending!=='extend'||voiceBusy||noteBusy} onBusy={setLiveBusy} onChange={next=>merge(next.preview?{...next,answer:undefined}:next)} onError={(e:unknown)=>{liveError.current=String(e).includes('voice_recorder')?'麦克风不可用，请检查权限。':assistErrorMessage(e);}} onStop={()=>void stop(false,liveError.current)}/>}
     {!liveBusy&&!sent&&<>
      {priorDraft&&<details><summary>上次草稿 · 未加入本次提问</summary>
@@ -283,8 +299,6 @@ export function ScreenAssist(props:Props){
        onClick={()=>{setContext([context,priorDraft].filter(Boolean).join('\n'));setPriorDraft('');}}>加入补充摘录</button>
      </details>}
      <label>要问什么<textarea rows={3} spellCheck={false} placeholder="例如，帮我找出这里还缺哪些资料" value={question} disabled={busy} maxLength={2000} onChange={e=>setQuestion(e.target.value)}/></label>
-     {id&&preview&&!edit&&<AssistVoice assistId={id} revision={view.revision!} busy={setVoiceBusy} disabled={!!pending||noteBusy}
-      onTranscribed={next=>{merge(next);setQuestion(previous=>[previous.trim(),next.transcript].filter(Boolean).join(' '));}}/>}
      {question.length>2000&&<small role="alert">问题超过 2000 字，请缩短后再发。</small>}
      <details className="assist-context"><summary>补充有权使用的摘录{context.trim()?'（已添加）':''}</summary>
       <label>来源和内容<textarea spellCheck={false} placeholder="每条另起一行，注明来源、时间和待核对点。缺少依据请标明未核实。" value={context} disabled={busy} maxLength={4000} onChange={e=>setContext(e.target.value)}/></label>

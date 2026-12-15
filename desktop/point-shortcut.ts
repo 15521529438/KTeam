@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {readFileSync,renameSync,unlinkSync,writeFileSync} from 'node:fs';
+import {voiceShortcuts,type VoiceShortcut} from './voice-shortcut.js';
 
 export const pointShortcuts = [
  ['Command+Shift+Space','⇧⌘ 空格'],
@@ -9,34 +10,36 @@ export const pointShortcuts = [
 export type PointShortcut = typeof pointShortcuts[number][0];
 export type PointPermission = 'accessibility'|'screen-recording';
 export type PointPermissions = Record<PointPermission,'granted'|'denied'|'not-determined'|'restricted'|'unknown'>;
-export type PointAskSettings = {supported:boolean;shortcut:PointShortcut;revision:number;conflict?:boolean;permissions?:PointPermissions};
+type ShortcutState<K extends string> = {shortcut:K;revision:number;conflict?:boolean};
+export type PointAskSettings = ShortcutState<PointShortcut>&{
+ supported:boolean;permissions?:PointPermissions;voice?:ShortcutState<VoiceShortcut>;
+};
+export type PointShortcutChange = {shortcut:PointShortcut;expectedRevision:number}|{voiceShortcut:VoiceShortcut;expectedRevision:number};
 type Registry = {register(key:string,action:()=>void):boolean;unregister(key:string):void};
-const isShortcut=(key:unknown):key is PointShortcut=>pointShortcuts.some(([value])=>key===value);
 function fail(code:string):never {throw Object.assign(Error(code),{code});}
 
-// The native menu and Settings share the same live registration and on-disk preference.
-export function pointShortcutSettings(file:string,registry:Registry,toggle:()=>void) {
- function register(key:PointShortcut){
-  try{return key==='off'||registry.register(key,toggle);}catch{return false;}
+function registration<Key extends string>(file:string,registry:Registry,open:()=>void,
+  choices:readonly [readonly [Key,string],readonly [Key,string],readonly ['off',string]]) {
+ type Shortcut=Key|'off';
+ const valid=(key:unknown):key is Shortcut=>choices.some(([value])=>key===value);
+ function register(key:Shortcut){
+  try{return key==='off'||registry.register(key,open);}catch{return false;}
  }
- let preferred:PointShortcut='Command+Shift+Space';
+ let preferred:Shortcut=choices[0][0];
  try{
   const saved=readFileSync(file,'utf8');
-  if(isShortcut(saved))preferred=saved;
+  if(valid(saved))preferred=saved;
  }catch{/* First launch uses the default shortcut. */}
- const alternate=preferred==='Alt+Space'?'Command+Shift+Space':'Alt+Space';
- let active:PointShortcut=register(preferred)?preferred:register(alternate)?alternate:'off';
+ const alternate=preferred===choices[0][0]?choices[1][0]:choices[0][0];
+ let active:Shortcut=register(preferred)?preferred:register(alternate)?alternate:'off';
  let revision=1;
- function read():PointAskSettings{
-  return {supported:true,shortcut:active,revision,...(preferred!==active?{conflict:true}:{})};
+ function read():ShortcutState<Shortcut>{
+  return {shortcut:active,revision,...(preferred!==active?{conflict:true}:{})};
  }
- function save(input:unknown):PointAskSettings{
-  if(!input||typeof input!=='object'||!Object.hasOwn(input,'shortcut')||!Object.hasOwn(input,'expectedRevision')||
-    Object.keys(input).length!==2)fail('point_settings_invalid');
-  const {shortcut,expectedRevision}=input as {shortcut:unknown;expectedRevision:unknown};
-  if(!isShortcut(shortcut))fail('point_settings_invalid');
+ function save(shortcut:unknown,expectedRevision:unknown){
+  if(!valid(shortcut))fail('point_settings_invalid');
   if(expectedRevision!==revision)fail('point_settings_changed');
-  if(shortcut===active&&shortcut===preferred)return read();
+  if(shortcut===active&&shortcut===preferred)return;
   if(shortcut!==active&&!register(shortcut))fail('point_shortcut_taken');
   const temp=file+'.'+randomUUID();
   try{
@@ -50,8 +53,27 @@ export function pointShortcutSettings(file:string,registry:Registry,toggle:()=>v
   if(shortcut!==active&&active!=='off')registry.unregister(active);
   active=preferred=shortcut;
   revision++;
-  return read();
  }
  function close(){if(active!=='off')registry.unregister(active);}
  return {read,save,close};
+}
+
+// Each shortcut keeps its own file, registration and revision. Older clients can
+// still change the original shortcut without reading or overwriting the voice one.
+export function pointShortcutSettings(file:string,registry:Registry,toggle:()=>void,voice?:{file:string;open:()=>void}){
+ const point=registration(file,registry,toggle,pointShortcuts);
+ const assist=voice&&registration(voice.file,registry,voice.open,voiceShortcuts);
+ function read():PointAskSettings{
+  return {supported:true,...point.read(),...(assist?{voice:assist.read()}:{})};
+ }
+ function save(input:unknown):PointAskSettings{
+  if(!input||typeof input!=='object'||Array.isArray(input)||!Object.hasOwn(input,'expectedRevision')||
+    Object.keys(input).length!==2)fail('point_settings_invalid');
+  const patch=input as Record<string,unknown>;
+  if(Object.hasOwn(input,'shortcut'))point.save(patch.shortcut,patch.expectedRevision);
+  else if(assist&&Object.hasOwn(input,'voiceShortcut'))assist.save(patch.voiceShortcut,patch.expectedRevision);
+  else fail('point_settings_invalid');
+  return read();
+ }
+ return {read,save,close(){point.close();assist?.close();}};
 }
