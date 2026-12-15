@@ -39,6 +39,7 @@ export function AssistLive(props:Props){
    signal.throwIfAborted();
    if(!next.revision||next.assistId!==assistId)throw Error('assist_changed');
    revision=next.revision;
+   if(next.preview)setResult(undefined);
    callbacks.current.onChange(next);
   };
   const refresh=()=>{

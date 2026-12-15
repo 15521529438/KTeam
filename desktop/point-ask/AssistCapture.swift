@@ -86,7 +86,7 @@ enum AssistCapture {
         return results
     }
 
-    private static func recognize(_ data:Data) -> String? {
+    private static func recognize(_ data:Data) -> [String:Any]? {
         guard data.count <= 4*1024*1024, let source = CGImageSourceCreateWithData(data as CFData,nil),
               let image = CGImageSourceCreateImageAtIndex(source,0,nil),
               image.width <= 1152, image.height <= 1152 else { return nil }
@@ -99,13 +99,20 @@ enum AssistCapture {
         catch { return nil }
         let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator:"\n")
         // Never discard a suffix before the local sensitive-content check.
-        return text.count <= 16000 ? text : nil
+        guard text.utf16.count <= 16000 else { return nil }
+        let lines = (request.results ?? []).compactMap { observation -> [String:Any]? in
+            guard let candidate = observation.topCandidates(1).first else { return nil }
+            let box = observation.boundingBox
+            return ["text":candidate.string,"confidence":candidate.confidence,
+                    "x":box.minX,"y":1-box.maxY,"w":box.width,"h":box.height]
+        }
+        return ["text":text,"lines":lines]
     }
 
     static func run(_ arguments:[String]) -> [String:Any] {
         if arguments == ["list"] { return ["windows":windows(target:nil,pid:nil,bind:false)] }
         if arguments == ["ocr"] {
-            if let text = recognize(FileHandle.standardInput.readDataToEndOfFile()) { return ["text":text] }
+            if let result = recognize(FileHandle.standardInput.readDataToEndOfFile()) { return result }
         } else if arguments.count == 3, ["check","bind"].contains(arguments[0]),
                   let pid = pid_t(arguments[1]), pid > 0, let id = CGWindowID(arguments[2]), id > 0 {
             return ["windows":windows(target:id,pid:pid,bind:arguments[0] == "bind")]

@@ -6,6 +6,7 @@ import {join,resolve} from 'node:path';
 import sharp from 'sharp';
 import type {AssistView} from '../src/protocol/screen-assist.js';
 import {createDesktopAPI,dispatchDesktop} from '../desktop/semantic-api.js';
+import {matchAssistAnchor} from '../desktop/assist-capture.js';
 import {ScreenAssist} from '../desktop/screen-assist.js';
 import {sharedRuntime} from '../src/runtime/native.js';
 import {hostRequest} from '../src/service/client.js';
@@ -18,8 +19,15 @@ import {realUpstreams} from './helpers/real-upstreams.js';
 
 test('screen advice refuses executable suggestions, invalid locations and invisible evidence',()=>{
  const result={suggestion:'核对客户版本',tradeoff:'先查范围',draft:'请确认',box:{x:.1,y:.2,w:.4,h:.3}};
- assert.deepEqual(parseAssistAnswer(JSON.stringify(result),true),result);
- assert.equal('box' in parseAssistAnswer(JSON.stringify(result),false),false);
+ const {box,...advice}=result;
+ const named={...result,anchor:'Review budget'};
+ assert.deepEqual(parseAssistAnswer(JSON.stringify(result),true),advice);
+ assert.deepEqual(parseAssistAnswer(JSON.stringify(named),true),{...advice,anchor:named.anchor});
+ assert.deepEqual(parseAssistAnswer(JSON.stringify(named),false),advice);
+ const line={...box,text:named.anchor,confidence:.5};
+ assert.deepEqual(matchAssistAnchor([line],line.text),box);
+ for(const invalid of [[],[line,line],[{...line,confidence:.49}],[{...line,x:1}],[{...line,w:0}],[{...line,text:'Review'}]])
+  assert.equal(matchAssistAnchor(invalid,line.text),undefined);
  for(const payload of [{...result,approved:true},{...result,box:{...result.box,w:1}},{...result,action:'send'}])
   assert.throws(()=>parseAssistAnswer(JSON.stringify(payload),true),/assist_model/);
 });
@@ -42,7 +50,7 @@ test('isolated screen turn sends just the preview once, refuses the other client
   calls.push(JSON.parse(raw));await beforeReply();
   res.writeHead(200,{'content-type':'text/event-stream'});
   const chunk=(delta:object,finish_reason:string|null)=>'data: '+JSON.stringify({id:'image',object:'chat.completion.chunk',model:'fixture',choices:[{index:0,delta,finish_reason}]})+'\n\n';
-  res.end(chunk({role:'assistant',content:JSON.stringify(answer)},null)+chunk({},'stop')+'data: [DONE]\n\n');
+  res.end(chunk({role:'assistant',content:JSON.stringify({...answer,box:{x:0,y:0,w:.01,h:.01},anchor:'本机标签'})},null)+chunk({},'stop')+'data: [DONE]\n\n');
  });
  await new Promise<void>(done=>provider.listen(0,'127.0.0.1',done));
  let assist:ScreenAssist|undefined;
@@ -68,7 +76,7 @@ test('isolated screen turn sends just the preview once, refuses the other client
    list:async()=>[{app:'Fixture',ordinal:1,id:'single'}],check:async()=>same,stable:async()=>stable,
    capture:async()=>({png:Buffer.from(png),width:64,height:32}),close:()=>{}
   });
-  const session=assist=new ScreenAssist(call,source,()=>now,async()=> '仅可见的文字');
+  const session=assist=new ScreenAssist(call,source,()=>now,async()=> '仅可见的文字',async(_frame,anchor)=>anchor==='本机标签'?answer.box:undefined);
   const api=createDesktopAPI(call,{nativeActions:{screenAssist:input=>session.invoke(input)}});
   const run=(input:unknown)=>dispatchDesktop(api,'screenAssist',[input]) as Promise<AssistView>;
   const prefs='/v1/screen-assist/preferences';

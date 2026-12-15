@@ -7,7 +7,7 @@ import {mkdtempSync,mkdirSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createAssistCapture,getAssistText,redactAssistFrame} from '../desktop/assist-capture.js';
+import {createAssistCapture,getAssistAnchor,getAssistText,redactAssistFrame} from '../desktop/assist-capture.js';
 
 const root=fileURLToPath(new URL('../..',import.meta.url));
 // Run from a logged-in macOS desktop with the approved driver. No permission prompts in CI.
@@ -55,7 +55,10 @@ test('真机单窗只读取独立原生夹具，遮挡后 OCR 不恢复文字，
      const frame=await session.capture(id);
      assert.ok(frame.png.length<4*1024*1024);
      assert.match(await getAssistText(frame),/KTEAM DRAFT 2048/i);
+     const match=await getAssistAnchor(frame,'KTEAM DRAFT 2048');
+     assert.ok(match&&match.x>0&&match.x+match.w<1&&match.y>.1&&match.y+match.h<.75);
      const masked=await redactAssistFrame(frame,{masks:[{x:0,y:0,w:1,h:1}]});
+     assert.equal(await getAssistAnchor(masked,'KTEAM DRAFT 2048'),undefined);
      await assert.rejects(getAssistText(masked),/assist_ocr/);
     }
     session.close();assert.equal(await session.check(id),false);

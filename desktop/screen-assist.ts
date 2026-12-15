@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {KTeamError} from '../src/errors.js';
 import type {AssistView} from '../src/protocol/screen-assist.js';
-import {createAssistCapture,getAssistText,redactAssistFrame,type AssistFrame} from './assist-capture.js';
+import {createAssistCapture,getAssistAnchor,getAssistText,redactAssistFrame,type AssistFrame} from './assist-capture.js';
 
 const id=z.string().min(1).max(256);
 const target={roomId:id,botId:id},ref={assistId:z.string().uuid()},active={...ref,expectedRevision:z.number().int().positive()};
@@ -21,7 +21,7 @@ const request=z.discriminatedUnion('action',[
 ]);
 type Input=z.infer<typeof request>;
 type Candidate={roomId:string;botId:string;stamp:string;expires:number;windows:Set<string>;live:boolean;vision:boolean};
-type Session={windowId:string;assistId:string;key:string;revision:number;sequence:number;sent:boolean;busy:boolean;live:boolean;
+type Session={controller:AbortController;windowId:string;assistId:string;key:string;revision:number;sequence:number;sent:boolean;busy:boolean;live:boolean;
  liveAvailable:boolean;stable:boolean;lastFrame:number;frame?:AssistFrame;ocr?:string;expires:number;idle:number;hard:number;beat:number};
 const fail=(code:string)=>new KTeamError(code,409);
 const route='/v1/screen-assist';
@@ -41,7 +41,7 @@ export class ScreenAssist{
  private deadline?:NodeJS.Timeout;
  private serial=0;
  constructor(private call:(route:string,input:unknown)=>Promise<any>,
-  private create=createAssistCapture,private now=()=>performance.now(),private ocr=getAssistText){}
+  private create=createAssistCapture,private now=()=>performance.now(),private ocr=getAssistText,private locate=getAssistAnchor){}
  private clearFrame(s:Session){s.frame?.png.fill(0);s.frame=undefined;s.ocr=undefined;}
  private invalidate(){
   this.serial++;
@@ -50,7 +50,7 @@ export class ScreenAssist{
   const s=this.current;
   this.current=undefined;this.opening=undefined;this.picker=undefined;
   this.capture?.close();this.capture=undefined;
-  if(s)this.clearFrame(s);
+  if(s){s.controller.abort();this.clearFrame(s);}
   return s;
  }
  private remote(s:Session,action:string,payload:Record<string,unknown>={}){
@@ -106,7 +106,7 @@ export class ScreenAssist{
    frame=await capture.capture(windowId);
    if(serial!==this.serial||this.now()>=sampled+30000)throw fail('assist_cancelled');
    const now=this.now();
-   const s:Session={windowId,assistId:randomUUID(),key:randomUUID(),revision:1,sequence:0,busy:false,live:false,stable,
+   const s:Session={controller:new AbortController(),windowId,assistId:randomUUID(),key:randomUUID(),revision:1,sequence:0,busy:false,live:false,stable,
     liveAvailable:stable&&picker.live,lastFrame:sampled,frame,sent:false,expires:sampled+30000,idle:now+60000,hard:now+600000,beat:now+3000};
    await this.remote(s,'begin',{roomId,botId,stamp:picker.stamp,continuous:s.liveAvailable});
    if(serial!==this.serial||this.now()>=s.expires){
@@ -182,7 +182,7 @@ export class ScreenAssist{
     if(!s.frame||s.live!==(input.action==='liveAsk'))throw fail('assist_stale');
     const frame=s.frame;
     if(input.action==='mask'||input.action==='ocr'){
-     const result=input.action==='mask'?await redactAssistFrame(frame,input):await this.ocr(frame);
+     const result=input.action==='mask'?await redactAssistFrame(frame,input):await this.ocr(frame,s.controller.signal);
      this.valid(s);
      if(!s.frame)throw fail('assist_stale');
      try{
@@ -207,8 +207,13 @@ export class ScreenAssist{
     const evidence=s.ocr?{ocr:s.ocr}:{png:frame.png.toString('base64')};
     const payload=input.action==='ask'?{question:input.question,context:input.context,confirmed:true}:{audioBase64:input.audioBase64};
     const reply=await this.remote(s,live?'live':'ask',{...evidence,...payload,sequence:++s.sequence});
-    await this.guard(s);s.revision++;
-    return {...this.view(s),answer:reply.answer,transcript:reply.transcript};
+    await this.guard(s);
+    const {anchor,suggestion,tradeoff,draft}=reply.answer;
+    const box=anchor&&s.frame===frame&&!s.ocr
+     ?await this.locate(frame,anchor,s.controller.signal).catch(()=>undefined):undefined;
+    this.valid(s);s.revision++;
+    const answer={suggestion,tradeoff,draft,...(box&&s.frame===frame?{box}:{})};
+    return {...this.view(s),answer,transcript:reply.transcript};
    }finally{s.busy=false;}
   }catch(error){throw screenError(error);}
  }

@@ -105,6 +105,24 @@ export async function getAssistText(frame:AssistFrame,signal?:AbortSignal):Promi
  return text;
 }
 
+// Model coordinates are never used. A unique text match in the final, visible preview
+// is required even if the original capture had an unambiguous match before masking.
+export function matchAssistAnchor(lines:unknown,anchor:string):AssistBox|undefined{
+ if(!Array.isArray(lines)||!anchor.trim()||anchor.length>128)return;
+ const normalize=(text:string)=>text.normalize('NFC').trim().replace(/\s+/gu,' ');
+ const label=normalize(anchor);
+ const matches=lines.filter(row=>record(row)&&typeof row.text==='string'&&normalize(row.text)===label);
+ if(matches.length!==1)return;
+ const {x,y,w,h,confidence}=matches[0];
+ if(![x,y,w,h,confidence].every(Number.isFinite)||confidence<0.5||x<0||y<0||w<=0||h<=0||x+w>1||y+h>1)return;
+ return {x,y,w,h};
+}
+export async function getAssistAnchor(frame:AssistFrame,anchor:string,signal?:AbortSignal){
+ const result=await point(pointProgram(),['ocr'],signal,frame.png);
+ if(typeof result.text!=='string'||sensitiveText(result.text))return;
+ return matchAssistAnchor(result.lines,anchor);
+}
+
 async function windows(args:string[],signal?:AbortSignal){
  const value=await point(pointProgram(),args,signal);
  if(!Array.isArray(value.windows))return fail();
