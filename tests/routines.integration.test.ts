@@ -6,6 +6,7 @@ import {createServer} from 'node:http';
 import {realUpstreams} from './helpers/real-upstreams.js';
 import {TeamStore} from '../src/service/team-store.js';
 import {TeamCoordinator} from '../src/service/coordination.js';
+import {ConversationService} from '../src/service/conversation.js';
 import {TeamAutomation} from '../src/service/automation.js';
 import {Routines} from '../src/service/routines.js';
 import {AgentLinks} from '../src/service/agent-links.js';
@@ -157,6 +158,42 @@ test('routines skip overlapping work, freeze uncertain results, require explicit
   const last=f.store.operation(frozen.id);await assert.rejects(routines.save({...input(f,now),id:last.id,expectedRevision:last.revision,maxRuns:2,requestId:'over-limit'}),/routine_limit_reached/);
  }finally{await f.end();}
 });
+test('routine notes cite only the delivered reply, coalesce drafts and keep concurrent edits',async()=>{
+ process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');
+ const f=await setup(),notes=new ConversationService(f.root,f.upstream,f.store),roomId=f.member.roomId;
+ let now=Date.now(),turns=0;
+ const automation=new TeamAutomation(f.upstream,f.store,1,async turn=>{
+  await turn.onRequest?.();turns++;
+  const tool=turn.tools!.find(t=>t.definition.name==='update_shared_context');
+  assert.ok(tool);
+  const expectedRevision=turns-1;
+  const submit=(text:string,revision=expectedRevision)=>tool.execute({text,expectedRevision:revision},{});
+  assert.equal(JSON.parse(await submit('stale',99)).code,'conversation_revision_conflict');
+  await assert.rejects(tool.execute({text:'forged',expectedRevision,sourceMessageIds:['another-room']},{}));
+  for(const text of ['draft','final']){
+   const result=JSON.parse(await submit(text));
+   assert.equal(result.status,'pending_reply');assert.equal(result.verified,false);
+  }
+  assert.equal((await notes.data(roomId)).shared.revision,expectedRevision);
+  if(turns===2)await notes.shared(roomId,{text:'concurrent edit',requestId:'edit-before-delivery',expectedRevision});
+  return {text:'本轮周报 '+turns,model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};
+ },f.coordinator,undefined,notes,undefined,undefined,undefined,()=>now);
+ try{
+  await automation.routines.save(input(f,now));now+=61000;
+  await automation.tick();await automation.tick();
+  const first=f.store.jobs()[0],shared=(await notes.data(roomId)).shared;
+  assert.equal(first.state,'delivered',JSON.stringify(first.failure));
+  assert.equal(shared.revision,1,JSON.stringify(first.toolTrace?.at(-1)));
+  assert.equal(shared.text,'final');assert.deepEqual(shared.sourceMessageIds,[first.results[0].messageId]);
+  now+=900000;await automation.tick();await automation.tick();
+  const second=f.store.jobs()[0],latest=(await notes.data(roomId)).shared;
+  assert.equal(second.state,'delivered',JSON.stringify(second.failure));assert.equal(turns,2);
+  assert.equal(latest.text,'concurrent edit');assert.equal(latest.revision,2);
+  assert.equal(second.toolTrace.at(-1).code,'conversation_revision_conflict');
+  const replies=(await f.upstream.messages(roomId,0,100)).messages.filter((m:any)=>m.sourceRef?.kind==='aimp_reply');
+  assert.deepEqual(replies.map((m:any)=>m.messageId),[first.results[0].messageId,second.results[0].messageId]);
+ }finally{await automation.close();await f.end();}
+});
 test('a due routine uses the original AIMP queue and real file tool, delivers one answer, and rejects stale profiles',async()=>{
  process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');const f=await setup();let now=Date.now(),turns=0;let automation:TeamAutomation|undefined;
  try{const workspace=join(f.root,'materials');mkdirSync(workspace);writeFileSync(join(workspace,'weekly.md'),'合成周报材料：本周完成两项核对，剩余一项待确认。');await saveBotProfile(f.upstream,f.store,{botId:f.member.bot.id,expectedRevision:0,description:'核对周报',instructions:'使用真实材料',participation:'mentions',workspace,followup:false});
@@ -208,9 +245,20 @@ test('interrupted routine recovers from its scheduler receipt, delivers once and
  process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');const f=await setup();let now=Date.now(),turns=0,automation:TeamAutomation|undefined;
  try{
   const {WorkRecovery}=await import('../src/service/work-recovery.js');
-  automation=new TeamAutomation(f.upstream,f.store,1,async turn=>{turns++;await turn.onRequest?.();if(turns===1)throw new KTeamError('model_response_incomplete');const prompt=JSON.parse(turn.prompt);assert.equal(prompt.currentMessage,'阅读本会话资料并生成周报，结果回到本群。');assert.equal(prompt.routine.source,'用户在KTeam设置的例行任务');return {text:'已核对原例行任务并完成报告。',model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};},f.coordinator,undefined,undefined,undefined,undefined,undefined,()=>now);
+  const notes=new ConversationService(f.root,f.upstream,f.store);
+  automation=new TeamAutomation(f.upstream,f.store,1,async turn=>{
+   turns++;await turn.onRequest?.();
+   if(turns<=2){
+    const tool=turn.tools!.find(t=>t.definition.name==='update_shared_context');
+    assert.ok(tool);
+    const result=await tool.execute({text:turns===1?'undelivered':'recovered',expectedRevision:0},{});
+    assert.equal(JSON.parse(result).status,'pending_reply');
+   }
+   if(turns===1)throw new KTeamError('model_response_incomplete');
+   const prompt=JSON.parse(turn.prompt);assert.equal(prompt.currentMessage,'阅读本会话资料并生成周报，结果回到本群。');assert.equal(prompt.routine.source,'用户在KTeam设置的例行任务');return {text:'已核对原例行任务并完成报告。',model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};},f.coordinator,undefined,notes,undefined,undefined,undefined,()=>now);
   const saved=await automation.routines.save(input(f,now));now+=61000;await automation.tick();const original=f.store.jobs()[0];assert.equal(original.state,'blocked');assert.ok(original.originId.startsWith('routine-run:'));
   await assert.rejects(f.upstream.conversationMessage(f.member.roomId,original.originId),/room_scope_mismatch/);
+  assert.equal((await notes.data(original.roomId)).shared.revision,0);
   const recovery=new WorkRecovery(f.upstream,f.store,f.coordinator);
   await assert.rejects(recovery.continue('foreign',{jobId:original.id,requestId:'wrong-room'}),/recovery_unavailable|conversation_not_managed/);
   const run=f.store.operation(original.originId);f.store.saveOperation({...run,jobId:'forged-owner'},run.revision);
@@ -225,6 +273,9 @@ test('interrupted routine recovers from its scheduler receipt, delivers once and
   await assert.rejects(automation.routines.trial({...trial,requestId:'cannot-reset',onActive:'cancel',cancelJobId:next.id}),/routine_result_needs_review/);
   assert.equal((await automation.routines.trial({...trial,requestId:'observe',onActive:'wait',waitJobId:next.id})).jobId,next.id);
   await automation.tick();assert.equal(f.store.job(next.id).state,'delivered',JSON.stringify(f.store.job(next.id)));assert.equal(turns,2);await automation.tick();assert.equal(turns,2);
+  const shared=(await notes.data(original.roomId)).shared;
+  assert.equal(shared.revision,1);assert.equal(shared.text,'recovered');
+  assert.deepEqual(shared.sourceMessageIds,[f.store.job(next.id).results[0].messageId]);
   const listing=(await automation.routines.list(original.roomId)).items.find(item=>item.id===saved.routine.id)!;assert.equal(listing.needsReview,false);assert.equal(listing.runs[0]!.jobId,next.id);assert.equal(listing.runCount,1);
   now=f.store.operation(saved.routine.id).nextAt+1;await automation.tick();assert.equal(turns,3);assert.equal(f.store.operation(saved.routine.id).runCount,2);
   const latest=f.store.jobs()[0];latest.state='blocked';f.store.save(latest);await automation.routines.pause({roomId:latest.roomId,id:saved.routine.id,expectedRevision:f.store.operation(saved.routine.id).revision});

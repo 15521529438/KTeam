@@ -203,6 +203,17 @@ test('structured Git metadata reads use the existing registry and obey workspace
   ]) {
    assert.equal(await harness.registryOptions.permissionManager.check('git_inspect',input),'deny');
   }
+  for(const network of ['inherit','off'] as const){
+   const routine=await createHarness({workspace:repo,unattended:true,signal:AbortSignal.timeout(15000),assertCurrent:async()=>{},
+    toolScope:{version:1,files:{mode:'inherit',paths:[],write:true},terminal:'inherit',network,mcp:{mode:'inherit',servers:[]}}});
+   const tools=new f.core.ToolRegistry(routine.registryOptions,routine.tools);
+   try{
+    const denied=await tools.executeTool('git_inspect',{operation:'history',repository:f.root});
+    assert.match(denied,/本轮未核实/);
+    assert.equal(denied.includes('web_fetch'),network==='inherit');
+    assert.doesNotMatch(denied,/structured read fixture/);
+   }finally{tools.dispose();}
+  }
   git('config','include.path',join(f.root,'outside.gitconfig'));
   assert.equal(await harness.registryOptions.permissionManager.check('git_inspect',{operation:'history'}),'deny');
   git('config','--unset','include.path');
