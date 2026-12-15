@@ -73,7 +73,7 @@ export class PointSession {
  private closed=false;
  private uncertain=false;
  private timer?:NodeJS.Timeout;
- constructor(private api:API,private emit:(event:Event)=>void,private navigate:(room?:string)=>void){}
+ constructor(private api:API,private emit:(event:Event)=>void,private navigate:(room?:string,screenAssist?:boolean)=>void){}
  close(){this.closed=true;clearTimeout(this.timer);}
  private post(event:Event){if(!this.closed)this.emit(event);}
  async receive(event:Event){
@@ -85,6 +85,20 @@ export class PointSession {
     this.post({type:'choices',members:this.members,defaultBot:this.members.find(b=>b.assistant)?.id??''});
    }
    catch{this.post({type:'offline'});}
+   return;
+  }
+  if(event.type==='assist'&&!this.busy&&!this.uncertain){
+   const chosen=this.member??this.members.find(m=>m.id===event.bot);
+   if(!chosen||event.bot!==chosen.id||Object.keys(event).some(k=>!['type','bot'].includes(k)))return;
+   this.busy=true;
+   try{
+    const current=(await choices(this.api)).find(m=>m.id===chosen.id);
+    if(!current||current.revision!==chosen.revision||current.name!==chosen.name||current.assistant!==chosen.assistant)throw Error('member_changed');
+    if(this.closed)return;
+    const room=this.room??await privateRoom(this.api,chosen);
+    if(!this.closed){this.navigate(room,true);this.post({type:'dismiss'});}
+   }catch{this.post({type:'error',text:'暂时无法打开窗口协作，请在原单聊中重试。'});}
+   finally{this.busy=false;}
    return;
   }
   if(event.type!=='ask'||this.busy||this.uncertain)return;

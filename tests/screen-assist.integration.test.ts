@@ -1,0 +1,194 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdirSync,writeFileSync} from 'node:fs';
+import {createServer} from 'node:http';
+import {join,resolve} from 'node:path';
+import sharp from 'sharp';
+import type {AssistView} from '../src/protocol/screen-assist.js';
+import {createDesktopAPI,dispatchDesktop} from '../desktop/semantic-api.js';
+import {ScreenAssist} from '../desktop/screen-assist.js';
+import {sharedRuntime} from '../src/runtime/native.js';
+import {hostRequest} from '../src/service/client.js';
+import {initConfig} from '../src/service/config.js';
+import {TeamCoordinator} from '../src/service/coordination.js';
+import {TeamStore} from '../src/service/team-store.js';
+import {startHost} from '../src/service/server.js';
+import {parseAssistAnswer} from '../src/service/screen-assist.js';
+import {realUpstreams} from './helpers/real-upstreams.js';
+
+test('screen advice refuses executable suggestions, invalid locations and invisible evidence',()=>{
+ const result={suggestion:'核对客户版本',tradeoff:'先查范围',draft:'请确认',box:{x:.1,y:.2,w:.4,h:.3}};
+ assert.deepEqual(parseAssistAnswer(JSON.stringify(result),true),result);
+ assert.equal('box' in parseAssistAnswer(JSON.stringify(result),false),false);
+ for(const payload of [{...result,approved:true},{...result,box:{...result.box,w:1}},{...result,action:'send'}])
+  assert.throws(()=>parseAssistAnswer(JSON.stringify(payload),true),/assist_model/);
+});
+
+test('isolated screen turn sends just the preview once, refuses the other client, discards late results and never publishes chat',async()=>{
+ const f=await realUpstreams(),root=join(f.root,'host'),modelRoot=join(f.root,'model');
+ mkdirSync(modelRoot,{mode:0o700});
+ process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');
+ process.env.KTEAM_MODEL_CONFIG_DIR=modelRoot;
+ let host:Awaited<ReturnType<typeof startHost>>|undefined;
+ const answer={suggestion:'核实范围',tradeoff:'有分歧',draft:'请确认模块',box:{x:.3,y:.2,w:.2,h:.4}};
+ const calls:any[]=[];
+ let beforeReply:()=>Promise<void>=async()=>{};
+ const provider=createServer(async(req,res)=>{
+  let raw='';
+  for await(const chunk of req)raw+=chunk;
+  if(req.url?.endsWith('/audio/transcriptions')){
+   res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({text:'核实范围'}));return;
+  }
+  calls.push(JSON.parse(raw));await beforeReply();
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  const chunk=(delta:object,finish_reason:string|null)=>'data: '+JSON.stringify({id:'image',object:'chat.completion.chunk',model:'fixture',choices:[{index:0,delta,finish_reason}]})+'\n\n';
+  res.end(chunk({role:'assistant',content:JSON.stringify(answer)},null)+chunk({},'stop')+'data: [DONE]\n\n');
+ });
+ await new Promise<void>(done=>provider.listen(0,'127.0.0.1',done));
+ let assist:ScreenAssist|undefined;
+ try{
+  const core=await sharedRuntime(),config=await core.loadConfig(),port=(provider.address() as {port:number}).port;
+  const baseUrl='http://127.0.0.1:'+port+'/v1';
+  config.providers.fixture={protocol:'openai_legacy',apiKey:'fixture-key',baseUrl};
+  config.models.fixture={provider:'fixture',model:'fixture',capabilities:['image_in','tools']};
+  config.defaultModelId='fixture';
+  writeFileSync(join(modelRoot,'config.json'),JSON.stringify(config),{mode:0o600});
+  const integrations=(enabled:boolean)=>writeFileSync(join(modelRoot,'integrations.json'),JSON.stringify({
+   cua:{enabled,command:'cua-driver',args:['mcp']},voice:{asrEnabled:true,model:'fixture',baseUrl,provider:'whisper'}
+  }),{mode:0o600});
+  integrations(true);
+  const options=f.upstream.options;
+  initConfig(root,{version:1,brokerUrl:options.brokerUrl,kswarmUrl:options.kswarmUrl});
+  host=await startHost({root,upstream:options});
+  const call=(url:string,input?:unknown)=>hostRequest(root,'kteam-main',url,input);
+  let now=1000,stable=false,same=true;
+  const png=await sharp({create:{width:64,height:32,channels:3,background:'#f6edd4'}}).png().toBuffer();
+  // Only the source of pixels is synthetic here. The opt-in macOS probe exercises the signed driver.
+  const source=()=>({
+   list:async()=>[{app:'Fixture',ordinal:1,id:'single'}],check:async()=>same,stable:async()=>stable,
+   capture:async()=>({png:Buffer.from(png),width:64,height:32}),close:()=>{}
+  });
+  const session=assist=new ScreenAssist(call,source,()=>now,async()=> '仅可见的文字');
+  const api=createDesktopAPI(call,{nativeActions:{screenAssist:input=>session.invoke(input)}});
+  const run=(input:unknown)=>dispatchDesktop(api,'screenAssist',[input]) as Promise<AssistView>;
+  const prefs='/v1/screen-assist/preferences';
+  assert.deepEqual(await api.assistPreferences(),{ok:true,enabled:false,continuous:false,notes:false,revision:0});
+  await assert.rejects(hostRequest(root,'kteam-companion',prefs),/user_action_required/);
+  await assert.rejects(call('/v1/screen-assist',{action:'inspect',roomId:'unknown',botId:'unknown'}),/assist_opt_in/);
+  const enable={enabled:true,continuous:true,notes:true,expectedRevision:0};
+  await assert.rejects(hostRequest(root,'kteam-companion',prefs,enable),/user_action_required/);
+  await assert.rejects(api.assistPreferences({...enable,requestSource:'user'}),/assist_invalid/);
+  assert.equal((await api.assistPreferences(enable)).revision,1);
+  await assert.rejects(api.assistPreferences(enable),/assist_changed/);
+  await api.ensureAssistant();
+  const store=new TeamStore(root);
+  const coordinator=new TeamCoordinator(f.upstream,store,host.epoch);
+  const bot=await coordinator.createMember({name:'协作测试',modelId:'fixture',requestId:'assist-fixture'},{requestSource:'user'}).finally(()=>store.close());
+  const roomId=bot.roomId,botId=bot.bot.id,target={roomId,botId};
+  const history=()=>f.upstream.messages(roomId,0,30);
+  const before=await history();
+  await assert.rejects(hostRequest(root,'kteam-companion','/v1/screen-assist',{action:'inspect',...target}),/user_action_required/);
+  await assert.rejects(run({action:'list',...target,requestSource:'user'}),/assist_invalid/);
+  await assert.rejects(run({action:'list',...target,botId:'other'}),/assist_unsupported/);
+  const start=async()=>{
+   const listed=await run({action:'list',...target});
+   assert.equal(listed.notes,true);assert.equal(listed.local,true);assert.equal(listed.canWrite,false);assert.equal(listed.vision,true);
+   assert.equal(JSON.stringify(listed).includes('fixture-key'),false);
+   return run({action:'start',windowId:listed.windows![0]!.id,...target});
+  };
+  const s=await start(),assistId=s.assistId;
+  const ask={action:'ask',assistId,expectedRevision:1,question:'怎么处理',confirmed:true};
+  await assert.rejects(run({action:'list',...target}),/assist_busy/);
+  await assert.rejects(run({...ask,png:'other'}),/assist_invalid/);
+  await assert.rejects(run({...ask,confirmed:false}),/assist_invalid/);
+  const masked=await run({action:'mask',assistId,expectedRevision:1,masks:[{x:0,y:0,w:.5,h:1}]});
+  assert.notEqual(masked.preview!.png,s.preview!.png);
+  await assert.rejects(run(ask),/assist_stale/);
+  await assert.rejects(run({action:'liveStart',assistId,expectedRevision:2,confirmed:true}),/assist_stale/);
+  const out=await run({...ask,expectedRevision:2});
+  assert.deepEqual(out.answer,answer);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].tools?.length??0,0);
+  assert.ok(JSON.stringify(calls[0]).includes(masked.preview!.png));
+  assert.ok(!JSON.stringify(calls[0]).includes(s.preview!.png));
+  await assert.rejects(run({...ask,expectedRevision:out.revision}),/assist_sent/);
+  await run({action:'stop',assistId});
+  const second=await start();
+  await run({action:'stop',assistId});
+  const ocr=await run({action:'ocr',assistId:second.assistId,expectedRevision:1});
+  const text=await run({...ask,assistId:second.assistId,expectedRevision:ocr.revision});
+  assert.equal(text.answer!.box,undefined);
+  assert.match(JSON.stringify(calls[1]),/仅可见的文字/);
+  assert.doesNotMatch(JSON.stringify(calls[1]),/data:image/);
+  await run({action:'stop',assistId:second.assistId});
+  const third=await start();
+  beforeReply=async()=>{await run({action:'stop',assistId:third.assistId});};
+  await assert.rejects(run({...ask,assistId:third.assistId}),/assist_cancelled|assist_expired|assist_changed/);
+  beforeReply=async()=>{};
+  const fourth=await start();now+=3000;
+  await assert.rejects(run({action:'heartbeat',assistId:fourth.assistId}),/assist_expired/);
+  await run({action:'stop',assistId:fourth.assistId});
+  stable=true;
+  const fifth=await start();
+  assert.equal(fifth.liveAvailable,true);
+  const begin=await run({action:'liveStart',assistId:fifth.assistId,expectedRevision:1,confirmed:true});
+  const wav=Buffer.alloc(46);wav.write('RIFF');wav.write('WAVE',8);
+  const live=await run({action:'liveAsk',assistId:fifth.assistId,expectedRevision:begin.revision,audioBase64:wav.toString('base64')});
+  assert.equal(live.transcript,'核实范围');
+  assert.deepEqual(live.answer,answer);
+  same=false;
+  await assert.rejects(run({action:'heartbeat',assistId:fifth.assistId}),/assist_changed|assist_cancelled/);
+  await run({action:'stop',assistId:fifth.assistId});
+  same=true;
+  const prior=await start();
+  await api.assistPreferences({...enable,expectedRevision:1,continuous:false,notes:false});
+  await assert.rejects(run({action:'heartbeat',assistId:prior.assistId}),/assist_expired/);
+  const listed=await run({action:'list',...target});
+  assert.equal(listed.notes,false);
+  const last=await run({action:'start',windowId:listed.windows![0]!.id,...target});
+  assert.equal(last.liveAvailable,false);
+  integrations(false);
+  await assert.rejects(run({...ask,assistId:last.assistId}),/assist_changed/);
+  assert.equal(calls.length,4);assert.deepEqual(await history(),before);
+ }finally{await assist?.stop().catch(()=>{});provider.closeAllConnections();provider.close();await host?.close();await f.close();}
+});
+
+test('screen deadlines fence idle, exact expiry, hard lifetime and stale opening callbacks',async()=>{
+ let now=0,reads=0,begins=0;
+ let resume!:()=>void,ready!:()=>void;
+ const delayed=new Promise<void>(done=>{resume=done;}),selected=new Promise<void>(done=>{ready=done;});
+ const source=()=>({
+  list:async()=>[{app:'Test',ordinal:1,id:'one'}],check:async()=>true,stable:async()=>false,
+  capture:async()=>{if(++reads===1){ready();await delayed;}return {png:Buffer.from('pixel'),width:1,height:1};},
+  close:()=>{}
+ });
+ const session=new ScreenAssist(async(_route,input:any)=>{
+  if(input.action==='begin')begins++;
+  return {ok:true,stamp:'same',vision:true,live:false};
+ },source,()=>now);
+ const open=async()=>{
+  const target={roomId:'room',botId:'member'};
+  await session.invoke({action:'list',...target});
+  return session.invoke({action:'start',windowId:'one',...target});
+ };
+ try{
+  const pending=open();
+  await selected;
+  await session.invoke({action:'cancelStart',windowId:'one'});
+  resume();
+  await assert.rejects(pending,/assist_cancelled/);
+  assert.equal(begins,0);
+  for(const limit of [60000,600000]){
+   const {assistId}=await open(),start=now;
+   const extend={action:'extend',assistId,expectedRevision:1};
+   for(let ms=2000;ms<limit;ms+=2000){
+    now=start+ms;
+    await session.invoke({action:'heartbeat',assistId});
+    if(ms===30000)await assert.rejects(session.invoke({...extend,action:'ocr'}),/assist_stale/);
+    if(limit>60000&&ms%50000===0)await session.invoke(extend);
+   }
+   now=start+limit;
+   await assert.rejects(session.invoke(extend),/assist_expired/);
+  }
+ }finally{await session.stop();}
+});

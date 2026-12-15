@@ -14,8 +14,9 @@ function fixture(){
   conversationUpdates:async()=>{reads++;throw Error('offline');},
   conversationMessage:async()=>({}),stageAttachment:async()=>({}),cancelAttachment:async()=>({}),sendAttachments:async()=>({})
  };
- const session=new PointSession(api,event=>events.push(event),()=>{});
- return {session,api,events,stats:()=>({sends,reads}),change:()=>++revision};
+ const opened:unknown[][]=[];
+ const session=new PointSession(api,event=>events.push(event),(...args)=>opened.push(args));
+ return {session,api,events,opened,stats:()=>({sends,reads}),change:()=>++revision};
 }
 test('随处问拒绝过期绑定、内部成员和不合规的选区数据',async()=>{
  const f=fixture();
@@ -212,4 +213,19 @@ test('忙碌会话只接受本问题与原成员关联的完成回执，待核�
    assert.equal(f.events.at(-1).type,completed?'answer':'paused');
   }finally{f.session.close();}
  }
+});
+test('随处问协作只导航到已复核的单聊，不接受外部指定房间，不发送消息',async()=>{
+ const f=fixture(),request={type:'assist',bot:'a'};
+ await f.session.receive({type:'list'});
+ await f.session.receive({...request,roomId:'forged'});
+ await f.session.receive({...request,bot:'hidden'});
+ assert.deepEqual(f.opened,[]);
+ await f.session.receive(request);
+ assert.deepEqual(f.opened,[['private',true]]);
+ assert.equal(f.events.at(-1).type,'dismiss');
+ f.change();
+ await f.session.receive(request);
+ assert.equal(f.events.at(-1).type,'error');
+ assert.equal(f.opened.length,1);
+ assert.deepEqual(f.stats(),{sends:0,reads:0});
 });

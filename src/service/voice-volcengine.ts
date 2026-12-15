@@ -5,18 +5,20 @@ import {randomUUID} from 'node:crypto';
 import {KTeamError} from '../errors.js';
 
 /** Send a completed recording to the native SAUC endpoint, returning only its final full transcript. */
-export function transcribeVolcengineSocket(audio:Buffer,settings:any,headers:Record<string,string>):Promise<string>{
+export function transcribeVolcengineSocket(audio:Buffer,settings:any,headers:Record<string,string>,signal?:AbortSignal):Promise<string>{
  // Renderer normalizes browser containers to mono 16kHz PCM16 WAV before this call.
  if(audio.length<44||audio.toString('ascii',0,4)!=='RIFF'||audio.toString('ascii',8,12)!=='WAVE')throw new KTeamError('voice_audio_unsupported');
  let rate=0,channels=0,bits=0,pcm:Buffer|undefined;
  for(let offset=12;offset+8<=audio.length;){const size=audio.readUInt32LE(offset+4),start=offset+8;if(start+size>audio.length)throw new KTeamError('voice_audio_invalid');const tag=audio.toString('ascii',offset,offset+4);if(tag==='fmt '&&size>=16){if(audio.readUInt16LE(start)!==1)throw new KTeamError('voice_audio_unsupported');channels=audio.readUInt16LE(start+2);rate=audio.readUInt32LE(start+4);bits=audio.readUInt16LE(start+14);}if(tag==='data')pcm=audio.subarray(start,start+size);offset=start+size+(size%2);}
  if(!pcm?.length||channels!==1||rate!==16000||bits!==16||pcm.length%2||pcm.length>16000*2*60)throw new KTeamError('voice_audio_unsupported');
+ signal?.throwIfAborted();
  const stream=openVolcengine(settings,headers);
+ signal?.addEventListener('abort',stream.close,{once:true});
  for(let offset=0;offset<pcm.length;offset+=6400){
   const end=Math.min(offset+6400,pcm.length);
   stream.write(pcm.subarray(offset,end),end===pcm.length);
  }
- return stream.result;
+ return stream.result.finally(()=>signal?.removeEventListener('abort',stream.close));
 }
 
 export function openVolcengine(settings:{baseUrl:string;model:string},headers:Record<string,string>){

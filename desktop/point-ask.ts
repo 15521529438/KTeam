@@ -13,7 +13,7 @@ type PointInstall={
   openPointAskPermission?:(input:unknown)=>Promise<{ok:true}>;
  };
 };
-export function installPointAsk(getAPI:()=>ReturnType<typeof createDesktopAPI>,navigate:(room?:string)=>void,changed:()=>void):PointInstall{
+export function installPointAsk(getAPI:()=>ReturnType<typeof createDesktopAPI>,navigate:(room?:string,screenAssist?:boolean)=>void,changed:()=>void):PointInstall{
  if(process.platform!=='darwin'||!app.isPackaged)return {menu:[],nativeActions:{}};
  const {toggle,openPermission,close}=pointHelper({
   program:join(process.resourcesPath,'..','Helpers','KTeamPoint'),home:app.getPath('home'),changed,

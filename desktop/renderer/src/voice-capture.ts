@@ -35,9 +35,12 @@ export function utterance(config:any,partial:(text:string)=>void,fail:(e:unknown
  const live=profile?.provider==='volcengine'&&/^wss?:/.test(profile.baseUrl);
  const frames:Int16Array[]=[];
  let pending=Promise.resolve(),sequence=0,id='',closed=false,latest='',count=0;
+ let cancellation:Promise<boolean>|undefined;
  const cancel=()=>{
   closed=true;
-  if(id)void api.voiceStream({action:'cancel',id}).catch(()=>{});
+  for(const frame of frames)frame.fill(0);
+  frames.length=0;
+  if(id&&!cancellation)cancellation=api.voiceStream({action:'cancel',id}).then(()=>true,()=>false);
  };
  const send=(final:boolean)=>{
   const samples=new Int16Array(frames.length*320);
@@ -54,7 +57,7 @@ export function utterance(config:any,partial:(text:string)=>void,fail:(e:unknown
    if(!closed&&text&&text!==latest){latest=text;if(!final)partial(text);}
   }).catch(e=>{if(!closed){cancel();fail(e);}});
  };
- return {live,cancel,
+ return {live,cancel,async drained(){await pending;return cancellation??true;},
   feed(frame:Int16Array){
    if(closed||count>=3000)return;
    if(live&&frames.length===5)send(false);

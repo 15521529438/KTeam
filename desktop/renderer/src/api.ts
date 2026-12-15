@@ -20,7 +20,12 @@ export interface Room {revision?:number;sidebarRevision?:number;manualUnread?:bo
 import type {InlineConversationCard} from '../../../src/protocol/inline-card';
 import type {AssistantDailyCard,DailyAttentionAction,DailyAttentionState,DailyReplyAction,DailyReplyReceipt,DailyAddressAction,DailyQuickReply} from '../../../src/protocol/assistant-daily-card';
 export interface Message {mentions?:string[];introductionSuggestions?:string[];inlineCard?:InlineConversationCard;assistantDailyCard?:AssistantDailyCard;messageId:string;roomId?:string;sender:{kind:string;userId?:string;logicalAgentId?:string};text?:string;roomSequence:number;createdAt?:string;workRef?:string;workRecordAvailable?:boolean;sourceRef?:any;replyToMessageId?:string;artifactReplyMessageId?:string}
+import type {AssistPreferences,AssistRequest,AssistView} from '../../../src/protocol/screen-assist';
+import type {AssistWriteRequest,AssistWriteResult} from '../../../src/protocol/assist-write';
 export interface KTeamAPI {
+ assistPreferences(input?:Omit<AssistPreferences,'ok'|'revision'>&{expectedRevision:number}):Promise<AssistPreferences>;
+ screenAssist(input:AssistRequest):Promise<AssistView>;
+ assistWrite(input:AssistWriteRequest):Promise<AssistWriteResult>;
  businessFollowupDue():Promise<import('../../../src/protocol/business-followup').FollowupDue>;
  businessFollowups(input:{roomId:string}):Promise<FollowupList>;
  changeBusinessFollowup(input:FollowupWrite):Promise<FollowupResponse>;

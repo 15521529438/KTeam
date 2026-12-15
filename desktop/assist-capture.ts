@@ -1,0 +1,246 @@
+import {execFile} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {realpath} from 'node:fs/promises';
+import {join} from 'node:path';
+import type {AssistBox} from '../src/protocol/screen-assist.js';
+import {findCuaDriver,parseCuaPermissions} from '../src/service/cua-driver.js';
+
+export type AssistFrame={png:Buffer;width:number;height:number};
+type Region={crop?:AssistBox;masks?:AssistBox[]};
+type WindowRef={
+ pid:number;window:number;bundle:string;stamp:string;app:string;
+ x:number;y:number;width:number;height:number;document?:string;
+};
+type Item=Record<string,unknown>;
+const limit=4*1024*1024;
+const dimension=1152;
+const record=(value:unknown):value is Item=>!!value&&typeof value==='object'&&!Array.isArray(value);
+const fail=(code='assist_capture'):never=>{throw Error(code);};
+const check=(signal?:AbortSignal)=>{if(signal?.aborted)fail('assist_cancelled');};
+const pointProgram=()=>join((process as NodeJS.Process&{resourcesPath?:string}).resourcesPath??'','..','Helpers','KTeamPoint');
+
+function pixels(box:AssistBox,width:number,height:number,mask:boolean){
+ if(!box||![box.x,box.y,box.w,box.h].every(Number.isFinite)||box.x<0||box.y<0||box.w<=0||box.h<=0||
+    box.x+box.w>1+Number.EPSILON||box.y+box.h>1+Number.EPSILON)return fail('assist_invalid');
+ const start=mask?Math.floor:Math.ceil,end=mask?Math.ceil:Math.floor;
+ const left=start(width*box.x),top=start(height*box.y);
+ const right=Math.min(width,end(width*(box.x+box.w))),bottom=Math.min(height,end(height*(box.y+box.h)));
+ if(left>=right||top>=bottom)return fail('assist_invalid');
+ return {left,top,right,bottom};
+}
+
+/** Crop inward and mask outward. Always generate new opaque pixels and a metadata-free PNG. */
+export async function redactAssistFrame(frame:AssistFrame,{crop,masks=[]}:Region,signal?:AbortSignal):Promise<AssistFrame>{
+ check(signal);
+ const {width,height,png}=frame;
+ if(!Array.isArray(masks)||masks.length>32||!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||
+    width<=0||height<=0||width>dimension||height>dimension||!Buffer.isBuffer(png)||png.length>6*1024*1024||
+    !png.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')))return fail('assist_invalid');
+ const area=crop===undefined?{left:0,top:0,right:width,bottom:height}:pixels(crop,width,height,false);
+ const boxes=masks.map(m=>pixels(m,width,height,true));
+ const size={width:area.right-area.left,height:area.bottom-area.top};
+ const {default:sharp}=await import('sharp');
+ check(signal);
+ const image=sharp(png,{limitInputPixels:dimension*dimension,failOn:'error'});
+ const meta=await image.metadata().catch(()=>fail());
+ if(meta.format!=='png'||meta.width!==width||meta.height!==height||(meta.pages??1)!==1)return fail();
+ check(signal);
+ const data=await image.extract({...size,left:area.left,top:area.top}).flatten({background:'#fff'}).toColourspace('srgb')
+   .raw().toBuffer().catch(()=>fail());
+ try{
+  if(data.length!==size.width*size.height*3)fail();
+  for(const box of boxes){
+   const left=Math.max(area.left,box.left)-area.left,right=Math.min(area.right,box.right)-area.left;
+   if(left>=right)continue;
+   for(let y=Math.max(box.top,area.top);y<Math.min(area.bottom,box.bottom);y++){
+    const base=(y-area.top)*size.width;
+    data.fill(0,3*(base+left),3*(base+right));
+   }
+  }
+  check(signal);
+  const output=await sharp(data,{raw:{...size,channels:3}}).png().toBuffer().catch(()=>fail());
+  if(signal?.aborted||output.length>=limit){output.fill(0);check(signal);fail();}
+  return {png:output,...size};
+ }finally{data.fill(0);}
+}
+
+function run(program:string,args:string[],signal:AbortSignal|undefined,input?:Buffer){
+ check(signal);
+ return new Promise<string>((resolve,reject)=>{
+  const child=execFile(program,args,{signal,timeout:input?8000:5000,maxBuffer:512*1024,encoding:'utf8'},(error,out)=>{
+   if(error||signal?.aborted)reject(Error(signal?.aborted?'assist_cancelled':'assist_capture'));
+   else resolve(out);
+  });
+  child.stdin?.on('error',()=>reject(Error('assist_capture')));
+  child.stdin?.end(input);
+ });
+}
+
+async function point(helper:string,args:string[],signal?:AbortSignal,input?:Buffer):Promise<Item>{
+ if(process.platform!=='darwin'||!helper.startsWith('/'))return fail('assist_unavailable');
+ try{
+  const reply=JSON.parse(await run(helper,['--assist',...args],signal,input));
+  if(!record(reply)||reply.failed)fail();
+  return reply;
+ }catch{check(signal);return fail(input?'assist_ocr':'assist_capture');}
+}
+
+const sensitive=/(?:验证码|驗證碼|动态口令|短信口令|密码|密碼|付款|收款码|支付|轉帳|转账|安全码|银行卡号|安全性与隐私|隐私与安全性|系统授权|请求访问|想要访问|\b(?:passwords?|passcode|passkey|verification code|security code|one[- ]time (?:code|pin|password)|card number|cvv|pay now|payment|confirm transfer|privacy & security|would like to access)\b)/iu;
+
+function sensitiveText(value:unknown){
+ if(typeof value!=='string')return false;
+ const normalized=value.normalize('NFKC').replace(/\p{Cf}/gu,'').replace(/\s+/gu,' ');
+ return sensitive.test(normalized)||sensitive.test(normalized.replace(/(\p{Script=Han}) (?=\p{Script=Han})/gu,'$1'));
+}
+
+async function recognized(frame:AssistFrame,signal?:AbortSignal){
+ const {text}=await point(pointProgram(),['ocr'],signal,frame.png);
+ if(typeof text!=='string')return fail('assist_ocr');
+ if(sensitiveText(text))return fail();
+ return text.trim();
+}
+export async function getAssistText(frame:AssistFrame,signal?:AbortSignal):Promise<string>{
+ const text=await recognized(frame,signal);
+ if(!text)return fail('assist_ocr');
+ return text;
+}
+
+async function windows(args:string[],signal?:AbortSignal){
+ const value=await point(pointProgram(),args,signal);
+ if(!Array.isArray(value.windows))return fail();
+ return value.windows.filter((row):row is WindowRef=>record(row)&&typeof row.bundle==='string'&&!!row.bundle&&
+  typeof row.stamp==='string'&&!!row.stamp&&typeof row.app==='string'&&row.app.length<=128&&!/[\p{C}]/u.test(row.app)&&
+  Number.isSafeInteger(row.pid)&&Number(row.pid)>0&&Number.isSafeInteger(row.window)&&Number(row.window)>0&&
+  [row.width,row.height,row.x,row.y].every(Number.isFinite)&&Number(row.width)>0&&Number(row.height)>0&&
+  (!row.document||typeof row.document==='string'));
+}
+
+function sameFrame(bounds:unknown,ref:WindowRef){
+ return record(bounds)&&bounds.x===ref.x&&bounds.y===ref.y&&bounds.width===ref.width&&bounds.height===ref.height;
+}
+
+async function verify(ref:WindowRef,bind:boolean,signal:AbortSignal){
+ const rows=await windows([bind?'bind':'check',String(ref.pid),String(ref.window)],signal);
+ const row=rows[0];
+ if(rows.length!==1||!row||row.pid!==ref.pid||row.window!==ref.window||row.stamp!==ref.stamp||row.bundle!==ref.bundle||
+    !sameFrame(row,ref)||(ref.document&&ref.document!==row.document))return fail('assist_changed');
+ return row;
+}
+
+async function driver(signal:AbortSignal){
+ if(process.platform!=='darwin')return fail('assist_unavailable');
+ const command=await realpath(findCuaDriver()).catch(()=>fail('assist_unavailable'));
+ if(!command.endsWith('/CuaDriver.app/Contents/MacOS/cua-driver'))return fail('assist_unavailable');
+ await run('/usr/bin/codesign',['--verify','--strict','-R=identifier "com.trycua.driver" and anchor apple generic and certificate leaf[subject.OU] = "YCK386LBJ7"',command],signal);
+ const status=parseCuaPermissions(await run(command,['permissions','status','--json'],signal));
+ if(!status.accessibility||!status.screenRecording)return fail('assist_permission');
+ return command;
+}
+
+function safeWindow(value:Item,ref:WindowRef){
+ if(value.pid!==ref.pid||value.window_id!==ref.window||value.truncated!==false||value.degraded_reason||
+    !Array.isArray(value.elements)||value.elements[0]?.role!=='AXWindow'||value.elements[0]?.subrole!=='AXStandardWindow'||
+    value.elements.length!==value.total_element_count||sensitiveText(value.window_title))return fail();
+ const nodes=[...value.elements,...(Array.isArray(value.observations)?value.observations:[])];
+ for(const node of nodes){
+  if(!record(node)||/AX(?:SecureTextField|Sheet|Dialog|SystemDialog|Popover|Drawer)/.test(String(node.role)+' '+String(node.subrole)))return fail();
+  if([node.label,node.value_description,node.title,node.placeholder,node.value].some(sensitiveText))return fail();
+ }
+ return String(value.window_title??'');
+}
+
+async function sample(ref:WindowRef,signal:AbortSignal):Promise<AssistFrame>{
+ const command=await driver(signal);
+ const [{Client},{StdioClientTransport}]=await Promise.all([import('@modelcontextprotocol/client'),import('@modelcontextprotocol/client/stdio')]);
+ check(signal);
+ const client=new Client({name:'kteam-screen-assist',version:'1.0.0'},{capabilities:{}});
+ const transport=new StdioClientTransport({command,args:['mcp'],stderr:'ignore',maxBufferSize:10*1024*1024});
+ let png:Buffer|undefined;
+ try{
+  check(signal);
+  await client.connect(transport,{signal,timeout:5000});
+  const tools=await client.listTools(undefined,{signal,timeout:3000});
+  const schema=tools.tools.find(t=>t.name==='get_window_state')?.inputSchema.properties;
+  if(!schema||!['display_only','pid','window_id','include_accessibility_tree','include_screenshot','max_dimension'].every(k=>Object.hasOwn(schema,k)))fail();
+  const call=async(name:'get_window_state'|'get_recording_state',args:Item)=>{
+   check(signal);
+   const response=await client.callTool({name,arguments:args},{signal,timeout:5000});
+   const data=response.structuredContent;
+   if(response.isError||!record(data)||data.screenshot_file_path)return fail();
+   return {data,content:response.content};
+  };
+  if((await call('get_recording_state',{})).data.enabled!==false)fail();
+  const target={pid:ref.pid,window_id:ref.window};
+  const guard=async()=>safeWindow((await call('get_window_state',{...target,tree_format:'elements',max_elements:2000,include_screenshot:false})).data,ref);
+  const title=await guard();
+  await verify(ref,!!ref.document,signal);
+  const {data,content}=await call('get_window_state',{...target,display_only:true,include_accessibility_tree:false,screenshot_format:'png',max_dimension:dimension});
+  if(data.pid!==ref.pid||data.window_id!==ref.window||!sameFrame(data.window_bounds,ref)||data.window_title!==title||
+     data.display_only!==true||data.screenshot_frame_valid!==true||data.screenshot_mime_type!=='image/png'||data.capture_id)fail();
+  const images=content.filter(block=>block.type==='image');
+  const image=images[0];
+  if(images.length!==1||!image||image.mimeType!=='image/png'||image.data.length>8*1024*1024)return fail();
+  png=Buffer.from(image.data,'base64');
+  if(await guard()!==title)fail('assist_changed');
+  await verify(ref,!!ref.document,signal);
+  const frame=await redactAssistFrame({png,width:Number(data.screenshot_width),height:Number(data.screenshot_height)},{},signal);
+  try{
+   // Detect visible security prompts even for canvas apps that omit AX labels.
+   // The raw OCR result never leaves this check. User OCR runs on the final preview.
+   await recognized(frame,signal);
+   check(signal);
+   return frame;
+  }catch(error){frame.png.fill(0);throw error;}
+ }catch(error){
+  check(signal);
+  if(error instanceof Error&&error.message==='assist_changed')throw error;
+  return fail();
+ }finally{png?.fill(0);await client.close().catch(()=>{});}
+}
+
+export function createAssistCapture(){
+ const lifetime=new AbortController();
+ const refs=new Map<string,WindowRef>();
+ const signalFor=(signal?:AbortSignal)=>signal?AbortSignal.any([signal,lifetime.signal]):lifetime.signal;
+ let generation=0;
+ const selected=(id:string)=>refs.get(id)??fail('assist_changed');
+ return {
+  async list(signal?:AbortSignal):Promise<{id:string;app:string;ordinal:number}[]>{
+   const active=signalFor(signal);
+   const version=++generation;refs.clear();
+   const items=await windows(['list'],active);
+   check(active);
+   if(version!==generation)return fail('assist_changed');
+   const counts=new Map<string,number>();
+   return items.slice(0,100).map(ref=>{
+    const id=randomUUID(),ordinal=(counts.get(ref.app)??0)+1;
+    counts.set(ref.app,ordinal);refs.set(id,ref);
+    return {id,app:ref.app,ordinal};
+   });
+  },
+  async stable(id:string,signal?:AbortSignal){
+   const ref=selected(id),active=signalFor(signal);
+   const row=await verify(ref,true,active);
+   check(active);
+   if(ref!==selected(id))return fail('assist_changed');
+   if(!row.document)return false;
+   ref.document=row.document;
+   return true;
+  },
+  async check(id:string,signal?:AbortSignal){
+   try{
+    const ref=selected(id),active=signalFor(signal);
+    await verify(ref,!!ref.document,active);
+    return !active.aborted&&refs.get(id)===ref;
+   }catch{return false;}
+  },
+  async capture(id:string,signal?:AbortSignal){
+   const ref=selected(id),active=signalFor(signal);
+   await verify(ref,!!ref.document,active);
+   const result=await sample(ref,active);
+   if(active.aborted||refs.get(id)!==ref){result.png.fill(0);check(active);return fail('assist_changed');}
+   return result;
+  },
+  close(){lifetime.abort();generation++;refs.clear();},
+ };
+}

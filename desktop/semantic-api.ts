@@ -39,6 +39,9 @@ export function createDesktopAPI(call:Call,options:{agentLauncher?:string[];agen
   return {...result,command,instruction};
  };
  return {
+ screenAssist:(input:unknown)=>options.nativeActions?.screenAssist?.(input)??Promise.reject(Error('assist_unavailable')),
+ assistPreferences:(input?:unknown)=>call('/v1/screen-assist/preferences',input),
+ assistWrite:(input:unknown)=>call('/v1/business-followups/assist-write',input),
  pointAskSettings:()=>options.nativeActions?.pointAskSettings?.()??Promise.resolve({supported:false,shortcut:'off',revision:0}),
  savePointAskSettings:(input:unknown)=>options.nativeActions?.savePointAskSettings?.(input)??Promise.reject(Error('point_settings_unavailable')),
  openPointAskPermission:(input:unknown)=>options.nativeActions?.openPointAskPermission?.(input)??Promise.reject(Error('point_settings_unavailable')),
