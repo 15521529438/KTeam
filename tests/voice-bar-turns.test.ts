@@ -41,7 +41,7 @@ function fixture(streaming=true,handle?:(request:Input)=>ReturnType<Request>|und
  function speak(count:number,level?:number){
   for(let i=0;i<count;i++)turns.receive(syllable(i,level));
  }
- return {...turns,control,calls,states,errors,frames,speak,pause:()=>frames(screen?55:33,0),
+ return {...turns,control,calls,states,errors,frames,speak,pause:()=>frames(screen?65:33,0),
   last:()=>states.at(-1),model:()=>calls.filter(row=>row.action!=='audio'),
   audio:()=>calls.flatMap(row=>row.action==='audio'?[row.packet]:[])};
 }
@@ -537,7 +537,7 @@ test('连续口令的句中弱音不能提前结束首段，短打断和普通�
   f.speak(55);f.frames(46,25);await flush();
   assert.deepEqual(f.model(),[]);
   assert.ok(!f.audio().some(p=>p.action==='finish'||p.action==='transcribe'));
-  f.speak(28);f.frames(54,0);await flush();
+  f.speak(28);f.frames(64,0);await flush();
   assert.deepEqual(f.model(),[]);
   f.frames(1,0);await flush();
   assert.deepEqual(f.model().map(o=>o.action),['draft','accept']);
@@ -548,5 +548,18 @@ test('连续口令的句中弱音不能提前结束首段，短打断和普通�
   const plain=fixture(streaming);
   plain.speak(55);plain.frames(33,0);await flush();
   assert.equal(plain.last()?.phase,'ready');plain.control.abort();
+ }
+});
+
+test('长句里弱音不提高下一段的门限，持续弱背景也不能阻止收尾',async()=>{
+ for(const streaming of [false,true]){
+  const f=fixture(streaming,undefined,true);
+  f.frames(26,350);f.frames(40,225);f.frames(10,310);f.frames(40,210);
+  await flush();assert.deepEqual(f.model(),[]);
+  f.frames(41,210);await flush();
+  assert.deepEqual(f.model().map(o=>o.action),['draft','accept']);
+  f.frames(120,210);await flush();
+  assert.equal(f.audio().filter(p=>p.action==='finish'||p.action==='transcribe').length,1);
+  assert.equal(f.last()?.phase,'ready');f.control.abort();
  }
 });

@@ -26,6 +26,7 @@ export async function prepareVoiceAudio(blob:Blob,provider:string){
 // A single knock or an initial pause must not complete an utterance.
 export class PauseDetector {
  private voiced=0;
+ private weak=0;
  private quiet=0;
  private interruption?:SpokenInterruption;
  started=false;
@@ -54,18 +55,24 @@ export class PauseDetector {
   // Release below the onset threshold so background sound after a
   // correction cannot keep a suspended operation waiting for silence.
   const release=this.interruption?Math.min(640,this.reference*.18):0;
-  const speech=rms>Math.max(240,this.floor*3,release);
+  // A soft ending can bridge voiced frames, but it must never start
+  // speech or keep an open microphone recording a steady background.
+  this.weak=rms>240?0:this.weak+1;
+  const threshold=allowClausePause&&this.started&&this.weak<16?190:240;
+  const speech=rms>Math.max(threshold,this.floor*3,release);
   // A scalar from the last utterance, never the microphone samples. Ignore
   // the trailing silence so the replacement threshold won't decay with it.
   if(speech)this.foreground+=(rms-this.foreground)/++this.samples;
-  if(!speech)this.floor=this.floor*.95+Math.min(Math.max(350,this.floor),rms)*.05;
+  // Learn rising room noise between utterances. Inside a control phrase
+  // a weak syllable must not raise the threshold for the next one.
+  if(!speech&&(!allowClausePause||!this.started||rms<this.floor))this.floor=this.floor*.95+Math.min(Math.max(350,this.floor),rms)*.05;
   this.voiced=speech?this.voiced+1:Math.max(0,this.voiced-1);
   if(this.voiced>=5)this.started=true;
   this.quiet=speech?0:this.quiet+20;
   // A pause between clauses can include weak consonants that disappear
   // after microphone noise suppression. Wait longer only after substantial
   // speech in control mode. A short stop keeps the original endpoint.
-  const endpoint=allowClausePause&&this.samples>=25?Math.max(1100,this.pauseMs):this.pauseMs;
+  const endpoint=allowClausePause&&this.samples>=25?Math.max(1300,this.pauseMs):this.pauseMs;
   return this.started&&this.quiet>=endpoint;
  }
 }
