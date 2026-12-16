@@ -1,3 +1,4 @@
+import {recordControlRegions,sameControlRegion} from './voice-region.js';
 import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream} from './assist-stream.js';
@@ -380,6 +381,8 @@ async function sample(ref:WindowRef,{client,images}:Connection,signal:AbortSigna
    });
    if(review){
     const {surface,tokens}=voiceSurface(ref.app,title,ref,last.nodes,frame.png,last.observations);
+    await recordControlRegions(surface,frame,ref,signal);
+    check(signal);
     images.remember(surface,capturedAt);
     if('observe' in review)review.observe(surface);
     else await review.inspect(surface,async action=>{
@@ -431,6 +434,9 @@ export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,
    if(current.revision===before.revision&&!settling)return send(action);
    if(current.identity!==before.identity||current.axRevision!==before.axRevision||current.image===before.image||
       !describeAction(before,action).confirm)fail('assist_changed');
+   // Only the first approval can follow a stable target through an unrelated repaint.
+   // A replacement approval remains bound to its exact image.
+   if(pass===0&&supersededImage===undefined&&sameControlRegion(before,action,current))return send(action);
    changed=current;
   });
   frame.png.fill(0);

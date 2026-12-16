@@ -30,7 +30,7 @@ function normal(value:unknown){
 type Box={x:number;y:number;w:number;h:number};
 // Keep geometry off the serializable surface. Static text is used only for
 // exact local matches; the index retains no text, tokens or node references.
-type Guides={actions:Map<number,Box>;anchors:Map<string,Box|null>;send?:Box|null};
+type Guides={actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
 const guides=new WeakMap<VoiceSurface,Guides>();
 export function localGuideTarget(surface:VoiceSurface,target:{id:number}|{phrase:string}|{send:true}){
  const index=guides.get(surface);
@@ -85,8 +85,9 @@ function wheelTarget(area:Data,nodes:Data[]){
 // visible descriptions go to the planner. Field contents stay in the image.
 export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknown[],png:Buffer,observations:unknown[]=[]){
  const controls:VoiceControl[]=[],fields:VoiceSurface['fields']=[],tokens=new Map<number,string>();
- const guide:Guides={actions:new Map(),anchors:new Map()};
+ const guide:Guides={actions:new Map(),anchors:new Map(),groups:new Map()};
  const stable:unknown[]=[];
+ const clicks=new Map<string,number>();
  const nodes:Data[]=[];
  // readAssistTree validated the leading tooltip and checked all of its text.
  // Shift only the indexes used for comparison. Driver tokens stay untouched.
@@ -104,7 +105,16 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const box=guidanceBox(node.frame as Box,bounds,tip);
   if(box)anchor(guide,normal(node.value)||normal(node.title)||normal(node.label),box);
  };
- for(const item of observations)if(record(item)&&inside(item.frame,bounds))staticText(item);
+ for(const item of observations)if(record(item)&&inside(item.frame,bounds)){
+  staticText(item);
+  if(item.role!=='AXGroup'||item.hidden===true||item.visible===false)continue;
+  const name=normal(item.title)||normal(item.label);
+  if(!name||name.length>160)continue;
+  const box=guidanceBox(item.frame as Box,bounds,tip);
+  const key=hash(name);
+  stable.push([item.role,key,box,item.identifier,item.expanded]);
+  guide.groups.set(key,guide.groups.has(key)?null:box??null);
+ }
  const regions=observations.filter((o):o is Data=>record(o)&&o.role==='AXScrollArea'&&inside(o.frame,bounds));
  for(const node of [...nodes,...regions]){
   const {role,subrole}=node;
@@ -113,7 +123,8 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const value=String(node.value??'');
   const frame=node.frame as Data;
   stable.push([index(node.element_index),index(node.parent_index),role,subrole,frame.x,frame.y,frame.w,frame.h,label,
-   value,node.enabled,node.selected,node.actions,node.hidden,node.visible,node.help,node.identifier]);
+   value,node.enabled,node.selected,node.expanded,node.actions,node.hidden,node.visible,node.help,node.identifier,
+   node.title,node.label,node.description,node.value_description]);
   if(role==='AXStaticText')staticText(node);
   if(role==='AXButton'&&/^(?:发送|send)$/iu.test(normal(node.title)||normal(node.label)||normal(node.description))&&
      node.enabled===true&&node.hidden!==true&&node.visible!==false&&node.is_password!==true&&
@@ -127,10 +138,22 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const wheel=action==='scroll'?wheelTarget(node,nodes):undefined;
   const token=wheel?.token??node.element_token;
   if(!action||(action==='scroll'?(!wheel||node.enabled===false):node.enabled!==true)||node.hidden===true||node.visible===false||
-     typeof token!=='string'||!token||controls.length>=100||label.length>160||
+     typeof token!=='string'||!token||label.length>160||
      (action==='click'&&(!label||!Array.isArray(node.actions)||!node.actions.includes('AXPress')))||
      /(?:Close|Zoom|Minimize|FullScreen|Secure|Toolbar|Window|Menu)/i.test(String(subrole))||
      danger.test([label,node.title,node.description,node.placeholder,node.help].map(normal).join(' ')))continue;
+  // Keep checking uniqueness after the planner's 100-control limit.
+  let duplicate=false;
+  if(action==='click'){
+   const key=label.toLowerCase().replace(/\s+/gu,'');
+   const prior=clicks.get(key);
+   if(prior!==undefined){
+    guide.actions.delete(prior);
+    tokens.delete(prior);
+    duplicate=true;
+   }else if(controls.length<100)clicks.set(key,controls.length+1);
+  }
+  if(controls.length>=100)continue;
   const id=controls.length+1;
   const checked=role==='AXCheckBox'||role==='AXRadioButton'?
    value==='1'||value==='true'?true:value==='0'||value==='false'?false:undefined:undefined;
@@ -140,7 +163,8 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   // Keep the full inventory so an overlay never looks like a successful
   // navigation. Withhold the token if the target might be obscured.
   const box=node.frame as Box;
-  if(!tip||box.x+box.w<=tip.x||box.y+box.h<=tip.y||box.x>=tip.x+tip.w||box.y>=tip.y+tip.h)
+  if(!duplicate&&
+     (!tip||box.x+box.w<=tip.x||box.y+box.h<=tip.y||box.x>=tip.x+tip.w||box.y>=tip.y+tip.h))
    tokens.set(id,token);
   const location=tokens.has(id)&&guidanceBox(box,bounds,tip);
   if(location){
@@ -222,5 +246,18 @@ export function verifyLocalChange(before:VoiceSurface,plan:VoiceAction,after:Voi
  if(!change)return false;
  const verb:Record<string,string>={收起:'展开',展开:'收起',显示:'隐藏',隐藏:'显示'};
  const inverse=verb[change[1]!]!+change[2]!;
- return !matching(before,inverse).length&&matching(after,inverse).length===1;
+ if(matching(before,inverse).length)return false;
+ const exact=matching(after,inverse);
+ if(exact.length)return exact.length===1;
+ // Some panels move the subject into the group name and expose only a
+ // bare collapse button. Require a new panel containing both control sites.
+ if(change[1]!=='展开'&&change[1]!=='显示')return false;
+ const key=hash(change[2]!.trim()),group=guides.get(after)?.groups.get(key);
+ if(!group||guides.get(before)?.groups.has(key))return false;
+ const back=verb[change[1]!]!;
+ const controls=matching(after,back);
+ if(matching(before,back).length||controls.length!==1)return false;
+ const contains=(b?:Box|null)=>!!b&&group.x<=b.x&&group.y<=b.y&&
+  b.x+b.w<=group.x+group.w+Number.EPSILON&&b.y+b.h<=group.y+group.h+Number.EPSILON;
+ return contains(localGuideTarget(before,plan))&&contains(localGuideTarget(after,controls[0]!));
 }

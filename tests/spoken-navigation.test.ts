@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {VoiceControlSession} from '../src/service/voice-control.js';
 import {clickLabel,verifiedControlResult,type VoiceControl} from '../src/protocol/voice-control.js';
+import {canVerifyLocally,describeAction,verifyLocalChange,voiceSurface} from '../desktop/voice-controls.js';
 
 const tab=(label:string,id:number,value='未选中'):VoiceControl=>({label,role:'AXRadioButton',actions:['click'],value,id});
 const button=(label:string,id:number):VoiceControl=>({label,role:'AXButton',actions:['click'],id});
@@ -104,6 +105,90 @@ test('反向展开只可在新画面中绑定到原目标，改口和取消使�
  const again=command('先收起筛选器，再展开它。',[button(name,5)]);
  again.step().finish();
  assert.equal(again.step([button('展开统计',5)],[receipt(name)]).finish().action,'answer');
+});
+
+test('中英文混排的展开按钮按完整名称匹配，回执和下一步仍使用原始控件名称',()=>{
+ const visible=[button('展开 Alpha',7)];
+ for(const text of ['请展开 alpha。','点击展开ＡＬＰＨＡ按钮。','请，点击展开 ALPHA 按钮。','请点击。展开，Alpha。按钮。','展开，aLpHa。']){
+  const {step}=command(text,visible);
+  const first=step();
+  assert.equal(first.local,true,text);
+  assert.equal(JSON.parse(first.prompt).question,text);
+  assert.deepEqual(first.finish(),click(7),text);
+  assert.throws(()=>step([],[receipt('展开alpha')]),/assist_stale/);
+  assert.equal(step([],[receipt('展开 Alpha')]).finish().action,'answer');
+ }
+ for(const text of ['展开 alpha，然后收起它。','请展开 alpha，再收起 ALPHA。']){
+  const {step}=command(text,visible);
+  assert.deepEqual(step().finish(),click(7));
+  assert.deepEqual(step([button('收起 Alpha',3)],[receipt('展开 Alpha')]).finish(),click(3));
+ }
+ const {step}=command('请显示 Beta，再隐藏 beta。',[button('显示 Beta',2)]);
+ assert.deepEqual(step().finish(),click(2));
+ assert.equal(step([button('隐藏 Beta',3),button('隐藏BETA',4)],[receipt('显示 Beta')]).finish().action,'answer');
+});
+
+test('混排口述不拼接断开的单词，不猜测同名、敏感、否定或缺失的目标',()=>{
+ const visible=[button('展开 Alpha',7)];
+ for(const text of ['请点击展开 ALPHA 按钮。','请点击展开，Alpha 按钮。']){
+  for(const extra of [button('展开ALPHA',1),tab('展开alpha',2),button('展开 Alpha 按钮',3)]){
+   assert.equal(command(text,[...visible,extra]).step().finish().action,'answer',text);
+  }
+ }
+ for(const label of ['展开 Delete','展开 SEND','显示 付款A']){
+  const text='请点击'+label.toLowerCase()+'按钮。';
+  assert.equal(command(text,[button(label,2)]).step().finish().action,'answer',text);
+ }
+ for(const text of ['请点击展开，AL。PHA按钮','请点击展开 ALFA 按钮','请点击展开 ALPHA 按钮？','别展开，alpha','请不要点击展开 alpha 按钮','请点击展开，Alpha，停止']){
+  const turn=command(text,visible).step();
+  if(turn.local)assert.equal(turn.finish().action,'answer',text);
+  else if(/？|别|不要|停止/u.test(text))assert.equal(JSON.parse(turn.prompt).readOnly,true,text);
+ }
+ assert.equal(command('请点击展开，alpha 按钮',[...visible,button('展开',4)]).step().finish().action,'answer');
+ assert.equal(command('alpha 按钮',visible).step().local,false);
+});
+
+test('英文首辅音和词尾转写偏差仅可提议唯一可逆按钮，桌面逐项确认原名并核对反向状态',()=>{
+ const view=(label:string)=>voiceSurface('试验','窗口',{x:0,y:0,width:480,height:240},[
+  {label,role:'AXButton',enabled:true,actions:['AXPress'],element_token:'test',frame:{x:5,y:5,w:100,h:22}}
+ ],Buffer.alloc(0)).surface;
+ for(const [text,actual,opposite] of [
+  ['请点击展开 Rick 按钮。','展开 Brik','收起 Brik'],
+  ['请收起 Trick。','收起 Brik','展开 Brik'],
+  ['请。点击显示，Lack 按钮。','显示 Flak','隐藏 Flak'],
+  ['隐藏 BLack。','隐藏 Blak','显示 Blak']
+ ] as const){
+  const before=view(actual);
+  const {step}=command(text,before.controls);
+  const turn=step();
+  assert.ok(turn.local&&turn.finalAction,text);
+  const action=turn.finish();
+  assert.ok(action.action==='click',text);
+  assert.deepEqual(describeAction(before,action),{label:clickLabel(actual),confirm:true});
+  assert.ok(canVerifyLocally(before,action));
+  assert.equal(verifyLocalChange(before,action,view(opposite)),true);
+  assert.equal(verifyLocalChange(before,action,view('收起其他')),false);
+  assert.throws(()=>step([],[receipt(text)]),/assist_stale/);
+  assert.equal(step([],[receipt(actual)]).finish().action,'answer');
+ }
+});
+
+test('混排按钮有冲突、涉及敏感操作、词干不足或多步骤时拒绝近似匹配',()=>{
+ const target=button('展开 Brik',3);
+ for(const visible of [[],[tab(target.label,2)],[{...target,actions:[]}],
+  [target,button('展开其他',2)],[target,button('收起 Brik',2)],[target,tab('Rick',2)],
+  [target,button('Brik',1)],[target,button('展开BRIK',9)],[button('展开 B rik',9)]]){
+  assert.equal(command('请点击展开 Rick 按钮',visible).step().finish().action,'answer');
+ }
+ for(const [word,label] of [['rick','Break'],['rick','Trickier'],['Arik','Brik'],['ik','Bik'],
+  ['send','Spend'],['stop','Drop'],['Rick1','Brik1'],['R ick','Brik'],['TRIK','Delete']] as const){
+  assert.equal(command('请点击展开 '+word+' 按钮',[button('展开 '+label,7)]).step().finish().action,'answer');
+ }
+ for(const text of ['不要展开 Rick','请点击展开 Rick 按钮？','请点击展开 Rick 按钮，再点击其他','展开 Rick，再收起它','点击 Rick','请点击展开 Rick，停止']){
+  const turn=command(text,[target,button('其他',2)]).step();
+  if(turn.local)assert.equal(turn.finish().action,'answer',text);
+  else assert.equal(JSON.parse(turn.prompt).readOnly,true,text);
+ }
 });
 
 test('询问、引用、否定和叫停不能执行，只有分开的肯定改口可以换目标',()=>{
