@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import sharp from 'sharp';
 import {actionStep,voiceSurface} from '../desktop/voice-controls.js';
-import {VoiceSelectionChanged,createAssistCapture,readAssistTree,dispatchVoiceStep,performWithRecheck,redactAssistFrame} from '../desktop/assist-capture.js';
+import {AssistImageGuard,VoiceSelectionChanged,createAssistCapture,readAssistTree,dispatchVoiceStep,performWithRecheck,redactAssistFrame} from '../desktop/assist-capture.js';
 
 const full={x:0,y:0,w:1,h:1};
 async function picture(){
@@ -168,16 +168,17 @@ test('大型窗口显式留出完整读取时间，计数一致但截断、降�
   reads++;
   assert.equal(args.pid,12);assert.equal(args.window_id,37);
   assert.equal(args.include_screenshot,false);assert.equal(args.max_elements,2000);
-  assert.ok(Number(args.timeout_ms)>=4000&&Number(args.timeout_ms)<6500);
+  assert.ok(Number(args.timeout_ms)>=6000&&Number(args.timeout_ms)<8500);
   return {...full,...patch};
  });
  const partial=elements.slice(0,335);
  for(const patch of [{truncated:true,elements:partial,total_element_count:partial.length},{elements:partial},
-  {degraded_reason:'timeout'},{window_id:41},{observations:[{role:'AXSecureTextField'}]}]){
+  {degraded_reason:'timeout'},{degraded:true},{observations_truncated:true},{window_id:41},
+  {observations:[{role:'AXSecureTextField'}]},{observations:[{role:'AXTextField',is_password:true}]}]){
   await assert.rejects(read(patch),/assist_capture/);
  }
  assert.equal((await read({})).nodes.length,491);
- assert.equal(reads,6);
+ assert.equal(reads,9);
 });
 
 test('被动悬停提示只平移索引，保留新令牌，遮挡、越权和其他窗口仍不能操作',async()=>{
@@ -219,4 +220,70 @@ test('只对控件完全一致但画面持续更新的单选项提出新确认�
   await assert.rejects(g.run([g.blink,alternative]),e=>e instanceof Error&&e.message==='assist_changed'&&!(e instanceof VoiceSelectionChanged));
   assert.deepEqual(g.sent,[]);
  }
+});
+
+
+test('仅观察时允许本机识别与复核并行，派发时必须在识别通过后申请新令牌',async()=>{
+ const frame=await picture(),signal=new AbortController().signal;
+ for(const dispatch of [false,true]){
+  const log:string[]=[];
+  let finish!:()=>void;
+  const gate=new Promise<void>(resolve=>{finish=resolve;});
+  const guard=new AssistImageGuard(async()=>{log.push('start');await gate;log.push('pass');});
+  const read=guard.review(frame,signal,dispatch,async()=>{log.push('read');return 'fresh';});
+  assert.deepEqual(log,dispatch?['start']:['start','read']);
+  finish();
+  assert.equal(await read,'fresh');
+  assert.deepEqual(log,dispatch?['start','pass','read']:['start','read','pass']);
+ }
+});
+
+test('同一连接只复用上一张完整通过的相同图像检测结果，每次核对新窗口状态',async()=>{
+ const frame=await picture(),signal=new AbortController().signal;
+ const updated=await redactAssistFrame(frame,{masks:[full]});
+ let checks=0,reads=0;
+ const inspect=async()=>{checks++;};
+ const tree=async()=>++reads;
+ const guard=new AssistImageGuard(inspect);
+ assert.equal(await guard.review(frame,signal,false,tree),1);
+ assert.equal(await guard.review({...frame,png:Buffer.from(frame.png)},signal,true,tree),2);
+ assert.equal(checks,1);
+ assert.equal(await guard.review(updated,signal,true,tree),3);
+ assert.equal(await guard.review(frame,signal,true,tree),4);
+ assert.equal(checks,3);
+ await assert.rejects(guard.review(frame,signal,true,async()=>{throw Error('assist_changed');}),/assist_changed/);
+ assert.equal(await guard.review(frame,signal,true,tree),5);
+ assert.equal(checks,4);
+ assert.equal(await new AssistImageGuard(inspect).review(frame,signal,true,tree),6);
+ assert.equal(checks,5);
+});
+
+test('敏感、截断和中断均拒绝沿用图像结论，失败也要等待本机识别结束',async()=>{
+ const frame=await picture();
+ for(const why of ['sensitive','partial','cancel']){
+  let finish!:()=>void,done=false,checks=0,reads=0;
+  const gate=new Promise<void>(resolve=>{finish=resolve;});
+  const controller=new AbortController();
+  const guard=new AssistImageGuard(async()=>{
+   if(++checks===1){
+    await gate;
+    if(why==='sensitive')throw Error('assist_capture');
+   }
+  });
+  const result=guard.review(frame,controller.signal,false,async()=>{
+   if(why==='partial')throw Error('assist_capture');
+   if(why==='cancel')controller.abort();
+  }).finally(()=>{done=true;});
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  assert.equal(done,false);
+  finish();
+  await assert.rejects(result,why==='cancel'?/assist_cancelled/:/assist_capture/);
+  const fresh=new AbortController().signal;
+  await guard.review(frame,fresh,true,async()=>++reads);
+  assert.equal(checks,2);assert.equal(reads,1);
+ }
+ let issued=0;
+ const blocked=new AssistImageGuard(async()=>{throw Error('assist_capture');});
+ await assert.rejects(blocked.review(frame,new AbortController().signal,true,async()=>++issued),/assist_capture/);
+ assert.equal(issued,0);
 });

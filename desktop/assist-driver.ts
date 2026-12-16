@@ -2,8 +2,8 @@ type Binary={command:string;version:string};
 type Connection={close():Promise<void>};
 const check=(signal:AbortSignal)=>{if(signal.aborted)throw Error('assist_cancelled');};
 
-// Only the transport survives a successful sample. Authority, window state and
-// driver element tokens are always resolved again inside the serialized read.
+// Only the transport and its last checked image digest may survive a sample.
+// Authority, window state and element tokens are resolved again on every read.
 export class AssistDriver<C extends Connection>{
  private tail=Promise.resolve();
  private owner?:object;

@@ -1,8 +1,7 @@
 import {actionStep,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {realpath,stat} from 'node:fs/promises';
-import type {Client} from '@modelcontextprotocol/client';
 import {AssistDriver} from './assist-driver.js';
 import {join} from 'node:path';
 import type {AssistBox} from '../src/protocol/screen-assist.js';
@@ -17,6 +16,7 @@ type WindowRef={
 type Item=Record<string,unknown>;
 const limit=4*1024*1024;
 const dimension=1152;
+const treeBudget=6000;
 const record=(value:unknown):value is Item=>!!value&&typeof value==='object'&&!Array.isArray(value);
 const fail=(code='assist_capture'):never=>{throw Error(code);};
 const check=(signal?:AbortSignal)=>{if(signal?.aborted)fail('assist_cancelled');};
@@ -168,13 +168,14 @@ async function driver(signal:AbortSignal){
 // a consistent count even when it stopped midway through the window.
 export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(args:Item)=>Promise<Item>){
  const value=await read({pid:ref.pid,window_id:ref.window,tree_format:'elements',max_elements:2000,
-  include_screenshot:false,timeout_ms:4100});
+  include_screenshot:false,timeout_ms:treeBudget});
  if(value.pid!==ref.pid||value.window_id!==ref.window||value.truncated!==false||value.degraded_reason||
+    value.degraded===true||value.observations_truncated===true||
     !Array.isArray(value.elements)||
     value.elements.length!==value.total_element_count||sensitiveText(value.window_title))return fail();
  const nodes=[...value.elements,...(Array.isArray(value.observations)?value.observations:[])];
  for(const node of nodes){
-  if(!record(node)||/AX(?:SecureTextField|Sheet|Dialog|SystemDialog|Popover|Drawer)/.test(String(node.role)+' '+String(node.subrole)))return fail();
+  if(!record(node)||node.is_password===true||/AX(?:SecureTextField|Sheet|Dialog|SystemDialog|Popover|Drawer)/.test(String(node.role)+' '+String(node.subrole)))return fail();
   if([node.label,node.value_description,node.title,node.placeholder,node.value,node.description,node.help].some(sensitiveText))return fail();
  }
  // macOS can prepend a single, passive help bubble to the window.
@@ -211,6 +212,45 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
 }
 
 type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>)=>Promise<void>;
+type Review={observe:(surface:VoiceSurface)=>void}|{inspect:Inspect;beforeDispatch?:()=>void};
+
+// Keep a failed read serialized until both local tasks are finished. In
+// particular, the image cannot be discarded while OCR is using its bytes.
+async function together<A,B>(left:Promise<A>,right:Promise<B>){
+ const [a,b]=await Promise.allSettled([left,right]);
+ if(a.status==='rejected')throw a.reason;
+ if(b.status==='rejected')throw b.reason;
+ return [a.value,b.value] as const;
+}
+
+// One per selected window connection. Remember only the digest of the last
+// normalized image that passed both checks. Never retain OCR text or tokens.
+export class AssistImageGuard{
+ private last?:string;
+ constructor(private inspect:(image:AssistFrame,signal:AbortSignal)=>Promise<unknown>=recognized){}
+ async review<T>(frame:AssistFrame,signal:AbortSignal,dispatch:boolean,verifyTree:()=>Promise<T>){
+  try{
+   check(signal);
+   const digest=createHash('sha256').update(frame.png).digest('hex');
+   const known=this.last===digest;
+   this.last=undefined;
+   let result:T;
+   if(known||dispatch){
+    if(!known)await this.inspect(frame,signal);
+    check(signal);
+    result=await verifyTree();
+   }else{
+    // An observation never issues input. Its full post-capture tree and
+    // local image check can run together, with neither visible on failure.
+    [,result]=await together(this.inspect(frame,signal),verifyTree());
+   }
+   check(signal);
+   this.last=digest;
+   return result;
+  }catch(error){this.last=undefined;throw error;}
+ }
+}
+
 async function connectDriver(command:string,signal:AbortSignal){
  const [{Client},{StdioClientTransport}]=await Promise.all([import('@modelcontextprotocol/client'),import('@modelcontextprotocol/client/stdio')]);
  check(signal);
@@ -218,7 +258,7 @@ async function connectDriver(command:string,signal:AbortSignal){
  const transport=new StdioClientTransport({command,args:['mcp'],stderr:'ignore',maxBufferSize:10*1024*1024});
  try{
   await client.connect(transport,{signal,timeout:5000});
-  return client;
+  return {client,images:new AssistImageGuard(),close:()=>client.close()};
  }catch{
   await client.close().catch(()=>{});
   check(signal);
@@ -226,7 +266,7 @@ async function connectDriver(command:string,signal:AbortSignal){
  }
 }
 
-async function sample(ref:WindowRef,client:Client,signal:AbortSignal,inspect?:Inspect,beforeDispatch?:()=>void){
+async function sample(ref:WindowRef,{client,images}:Awaited<ReturnType<typeof connectDriver>>,signal:AbortSignal,review?:Review){
  let png:Buffer|undefined;
  try{
   check(signal);
@@ -235,51 +275,45 @@ async function sample(ref:WindowRef,client:Client,signal:AbortSignal,inspect?:In
   if(!schema||!['display_only','pid','window_id','include_accessibility_tree','include_screenshot','max_dimension'].every(k=>Object.hasOwn(schema,k)))fail();
   const call=async(name:'get_window_state'|'get_recording_state',args:Item)=>{
    check(signal);
-   const response=await client.callTool({name,arguments:args},{signal,timeout:name==='get_window_state'?6500:5000});
+   const timeout=name==='get_recording_state'?5000:args.include_screenshot===false?treeBudget+2500:6500;
+   const response=await client.callTool({name,arguments:args},{signal,timeout});
    const data=response.structuredContent;
    if(response.isError||!record(data)||data.screenshot_file_path)return fail();
    return {data,content:response.content};
   };
   if((await call('get_recording_state',{})).data.enabled!==false)fail();
   const target={pid:ref.pid,window_id:ref.window};
-  let nodes:unknown[]=[],observations:unknown[]=[];
-  const guard=async()=>{
-   const tree=await readAssistTree(ref,async args=>(await call('get_window_state',args)).data);
-   nodes=tree.nodes;observations=tree.observations;
-   return tree.title;
-  };
-  const title=await guard();
-  await verify(ref,!!ref.document,signal);
+  const guard=()=>readAssistTree(ref,async args=>(await call('get_window_state',args)).data);
+  const first=await guard(),{title}=first;
+  const binding=review?'control':!!ref.document;
+  await verify(ref,binding,signal);
   const capturedAt=performance.now();
   const {data,content}=await call('get_window_state',{...target,display_only:true,include_accessibility_tree:false,screenshot_format:'png',max_dimension:dimension});
   if(data.pid!==ref.pid||data.window_id!==ref.window||!sameFrame(data.window_bounds,ref)||data.window_title!==title||
      data.display_only!==true||data.screenshot_frame_valid!==true||data.screenshot_mime_type!=='image/png'||data.capture_id)fail();
-  const images=content.filter(block=>block.type==='image');
-  const image=images[0];
-  if(images.length!==1||!image||image.mimeType!=='image/png'||image.data.length>8*1024*1024)return fail();
+  const shots=content.filter(block=>block.type==='image');
+  const image=shots[0];
+  if(shots.length!==1||!image||image.mimeType!=='image/png'||image.data.length>8*1024*1024)return fail();
   png=Buffer.from(image.data,'base64');
-  if(await guard()!==title)fail('assist_changed');
-  await verify(ref,!!ref.document,signal);
   const frame=await redactAssistFrame({png,width:Number(data.screenshot_width),height:Number(data.screenshot_height)},{},signal);
   try{
-   // Detect visible security prompts even for canvas apps that omit AX labels.
-   // The raw OCR result never leaves this check. User OCR runs on the final preview.
-   await recognized(frame,signal);
-   check(signal);
-   if(inspect){
-    const {surface}=voiceSurface(ref.app,title,ref,nodes,frame.png,observations);
-    await inspect(surface,async action=>{
-     // Re-read the exact window for a new driver token after OCR. Never reuse a
-     // token from the model's frame, or issue a second attempt on an unknown result.
-     if(await guard()!==title)fail('assist_changed');
-     const current=voiceSurface(ref.app,title,ref,nodes,frame.png,observations);
-     if(surface.revision!==current.surface.revision)fail('assist_changed');
-     await verify(ref,'control',signal);
+   const last=await images.review(frame,signal,!!review&&'inspect' in review,async()=>{
+    const tree=await guard();
+    if(tree.title!==title)fail('assist_changed');
+    await verify(ref,binding,signal);
+    return tree;
+   });
+   if(review){
+    const {surface,tokens}=voiceSurface(ref.app,title,ref,last.nodes,frame.png,last.observations);
+    if('observe' in review)review.observe(surface);
+    else await review.inspect(surface,async action=>{
+     // Compare complete trees straddling the image. For actions the second
+     // tree is always read after image validation, so only it can issue input.
+     const before=voiceSurface(ref.app,title,ref,first.nodes,frame.png,first.observations);
+     if(before.surface.revision!==surface.revision)fail('assist_changed');
      if((await call('get_recording_state',{})).data.enabled!==false)fail();
-     const step=actionStep(current.surface,current.tokens,action);
-     // The following iteration takes a fresh, guarded observation for the
-     // receipt. Do not request another unused tree during the click.
-     await dispatchVoiceStep(signal,beforeDispatch,()=>client.callTool({name:'run_steps',
+     const step=actionStep(surface,tokens,action);
+     await dispatchVoiceStep(signal,review.beforeDispatch,()=>client.callTool({name:'run_steps',
       arguments:{...target,steps:[step]}},{signal,timeout:5000}));
     });
    }
@@ -298,32 +332,35 @@ export class VoiceSelectionChanged extends Error{
  constructor(readonly surface:VoiceSurface){super('assist_changed');}
 }
 
-// A blinking caret may change the image while a confirmation is open. Only a
-// read that sent nothing can request one extra sample. Both paths require an
-// exact match and dispatch through the fresh sample's own guarded sender.
-export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,signal:AbortSignal,read:(inspect:Inspect)=>Promise<AssistFrame>){
- let resample:VoiceSurface|undefined;
- const inspect:Inspect=async(current,send)=>{
+// Recheck an image-only change once. If two matching reads require a new
+// decision, finish the successful read first so the driver keeps its connection.
+// Only the newly approved image can authorize a click, even if a caret cycles
+// back to the old picture. Never retain a sender or token between samples.
+export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,signal:AbortSignal,
+ read:(inspect:Inspect)=>Promise<AssistFrame>,supersededImage?:string){
+ let alternate:VoiceSurface|undefined;
+ for(let pass=0;pass<3;pass++){
   check(signal);
-  if(current.revision===before.revision)return send(action);
-  if(current.identity!==before.identity||current.axRevision!==before.axRevision||current.image===before.image||
-     !describeAction(before,action).confirm)fail('assist_changed');
-  if(resample){
-   if(resample.revision===current.revision&&action.action==='click'&&
-      current.controls.some(c=>c.id===action.id&&c.role==='AXRadioButton'&&c.value==='未选中'))
-    throw new VoiceSelectionChanged(current);
-   fail('assist_changed');
-  }
-  resample=current;
- };
- check(signal);
- const frame=await read(inspect);
- frame.png.fill(0);
- if(resample){
+  let changed:VoiceSurface|undefined;
+  const frame=await read(async (current,send)=>{
+   check(signal);
+   if(current.revision===before.revision)return send(action);
+   if(current.identity!==before.identity||current.axRevision!==before.axRevision||current.image===before.image||
+      !describeAction(before,action).confirm)fail('assist_changed');
+   changed=current;
+  });
+  frame.png.fill(0);
+  if(!changed)return;
   check(signal);
-  const next=await read(inspect);
-  next.png.fill(0);
+  if(!alternate){alternate=changed;continue;}
+  if(pass===2||alternate.revision!==changed.revision||action.action!=='click'||
+     !changed.controls.some(c=>c.id===action.id&&c.role==='AXRadioButton'&&c.value==='未选中'))return fail('assist_changed');
+  // Only an already observed two-image cycle gets one last read. An unknown
+  // third picture, a different tree or a second decision change must stop.
+  if(supersededImage===changed.image)continue;
+  throw new VoiceSelectionChanged(changed);
  }
+ return fail('assist_changed');
 }
 
 export function createAssistCapture(){
@@ -335,13 +372,13 @@ export function createAssistCapture(){
  const controlRefs=new Set<string>();
  const controlDriver=new AssistDriver(connectDriver);
  const controlled=(id:string)=>controlRefs.has(id)?selected(id):fail('assist_changed');
- function readControl(id:string,ref:WindowRef,signal:AbortSignal,inspect:Inspect,beforeDispatch?:()=>void){
+ function readControl(id:string,ref:WindowRef,signal:AbortSignal,review:Review){
   if(ref!==controlled(id))return fail('assist_changed');
   return controlDriver.run(ref,signal,async active=>{
-   const fresh=await verify(ref,'control',active);
+   const [fresh,binary]=await together(verify(ref,'control',active),driver(active));
    if(fresh.document)ref.document=fresh.document;
-   return driver(active);
-  },(client,active)=>sample(ref,client,active,inspect,beforeDispatch));
+   return binary;
+  },(connection,active)=>sample(ref,connection,active,review));
  }
  return {
   async controlList(signal?:AbortSignal){
@@ -369,19 +406,19 @@ export function createAssistCapture(){
   async observe(id:string,signal:AbortSignal):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number}>{
    const ref=controlled(id),active=signalFor(signal);
    let surface:VoiceSurface|undefined;
-   const {frame,capturedAt}=await readControl(id,ref,active,async current=>{surface=current;});
+   const {frame,capturedAt}=await readControl(id,ref,active,{observe:current=>{surface=current;}});
    if(!surface||active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
    return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt};
   },
-  async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,beforeDispatch?:()=>void){
+  async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,beforeDispatch?:()=>void,supersededImage?:string){
    const ref=controlled(id),active=signalFor(signal);
    await performWithRecheck(before,action,active,async inspect=>{
-    const {frame}=await readControl(id,ref,active,async(current,send)=>{
+    const {frame}=await readControl(id,ref,active,{beforeDispatch,inspect:async(current,send)=>{
      if(ref!==controlled(id))fail('assist_changed');
      await inspect(current,send);
-    },beforeDispatch);
+    }});
     return frame;
-   });
+   },supersededImage);
   },
   async list(signal?:AbortSignal):Promise<{id:string;app:string;ordinal:number}[]>{
    const active=signalFor(signal);

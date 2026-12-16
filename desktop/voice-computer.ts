@@ -9,7 +9,7 @@ import {describeAction,verifyAction,type VoiceAction,type VoiceSurface} from './
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
  Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
-type Warm={reading:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout};
+type Warm={reading:boolean;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout};
 export type StepEvent='plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched';
 export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
 type Turn={generation:number;held?:Promise<void>;controller:AbortController;progress:Progress;decide?:(allow:boolean)=>void};
@@ -37,9 +37,18 @@ export class VoiceComputer{
  private lastWarm=-Infinity;
  // A pause can overlap recognition with a local read. It never authorizes a
  // plan. Use a single slot, no history, and discard on cancellation or expiry.
- prefetch(stage?:(png:Buffer)=>void){
+ prefetch(stage?:(png:Buffer)=>void,quiet=false){
   if(!this.ready||!this.selected||this.turn||!this.capture.checkControl)return;
-  if(this.warm?.reading||performance.now()-this.lastWarm<950)return;
+  if(this.warm?.reading){
+   // A large window can still be enumerating when the first pause arrives.
+   // Give that one read time to finish. Never refresh the screenshot timestamp.
+   if(quiet&&!this.warm.extended){
+    this.warm.extended=true;
+    this.expireWarm(this.warm);
+   }
+   return;
+  }
+  if(performance.now()-this.lastWarm<950)return;
   this.lastWarm=performance.now();
   this.discardWarm();
   const windowId=this.selected.windowId,controller=new AbortController();
@@ -49,6 +58,10 @@ export class VoiceComputer{
    warm.reading=false;
    if(observation&&this.warm===warm&&this.selected?.identity===observation.surface.identity)stage?.(observation.frame.png);
   }).catch(()=>{});
+  this.expireWarm(warm);
+ }
+ private expireWarm(warm:Warm){
+  clearTimeout(warm.expires);
   warm.expires=setTimeout(()=>{if(this.warm===warm)this.discardWarm();},2400).unref();
  }
  discardWarm(){
@@ -255,7 +268,7 @@ export class VoiceComputer{
        if(generation!==turn.generation)throw held;
        passedDispatchCheck=true;
        input.metric?.('dispatch');
-      });
+      },approved===surface?undefined:surface.image);
       break;
      }catch(error){
       if(error instanceof VoiceSelectionChanged){

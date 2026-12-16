@@ -351,7 +351,7 @@ export class VoiceBar{
      s.timing?.start(s.media);s.computer.discardWarm();
      if(!s.turn&&!s.interrupting)s.computer.prefetch(png=>s.media?.stageScreen(png));
     }else if(input.action==='speechEnd')s.timing?.end(input.quiet);
-    else if(!s.turn&&!s.interrupting)s.computer.prefetch(png=>s.media?.stageScreen(png));
+    else if(!s.turn&&!s.interrupting)s.computer.prefetch(png=>s.media?.stageScreen(png),true);
     return ok;
    case 'heartbeat':
     s.beat=this.now()+3000;

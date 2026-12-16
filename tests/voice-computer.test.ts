@@ -4,7 +4,7 @@ import {test} from 'node:test';
 import {VoicePerformance} from '../desktop/voice-performance.js';
 import {VoiceBar} from '../desktop/voice-bar.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
-import {VoiceSelectionChanged} from '../desktop/assist-capture.js';
+import {performWithRecheck,VoiceSelectionChanged} from '../desktop/assist-capture.js';
 import {actionStep,describeAction,verifyAction,voiceSurface,type VoiceAction} from '../desktop/voice-controls.js';
 
 const frame={x:10,y:20,w:120,h:28};
@@ -361,7 +361,8 @@ test('单选项画面稳定变化后旧审批失效，新审批仅允许一次�
     const surface=sent.length?view([{...radio,value:'1'}],png.toString()).surface:initial;
     return {app:row.app,surface,frame:{png,width:200,height:100}};
    },
-   async perform(_id,before,action,_signal,check){
+   async perform(_id,before,action,_signal,check,superseded){
+    assert.equal(superseded,baselines.length===0?undefined:initial.image);
     baselines.push(before.revision);
     if(baselines.length===1)throw new VoiceSelectionChanged(updated);
     if(mode==='changeAgain')throw new VoiceSelectionChanged(view([radio],'C').surface);
@@ -516,4 +517,69 @@ test('失败响应保留模型调用与用量，不能夹带操作或重发原�
  }
  assert.equal(rows.length,2);
  assert.deepEqual(rows.map(r=>[r.calls,r.inputTokens,r.outputTokens,r.corrected,r.failed,r.verified]),[[2,71,9,1,1,0],[2,71,9,1,1,0]]);
+});
+
+test('重新确认后遇到旧图，仅在完整复核回到新批准图时操作一次，取样结束后才请求新决定',async()=>{
+ const radio={...button,role:'AXRadioButton',value:'0',label:'日程'};
+ const sample=(image:string,value='0')=>view([{...radio,value}],image).surface;
+ const old=sample('A'),approved=sample('B'),other=sample('C'),changed=sample('B','1');
+ for(const mode of ['renew','return','oscillate','other','semantic','abort','unknown','persistent'] as const){
+  const controller=new AbortController(),frames:Buffer[]=[],sent:number[]=[];
+  const initial=mode==='renew';
+  const rows=initial?[approved,approved]:[old,mode==='oscillate'?other:old,
+   mode==='semantic'?changed:mode==='other'?other:mode==='persistent'?old:approved];
+  let finished=0;
+  const result=performWithRecheck(initial?old:approved,click,controller.signal,async inspect=>{
+   const surface=rows[frames.length]!;
+   const png=Buffer.from(surface.image);
+   frames.push(png);
+   try{
+    await inspect(surface,async()=>{
+     sent.push(frames.length);
+     if(mode==='unknown')throw Error('assist_effect_unknown');
+    });
+    if(mode==='abort'&&frames.length===2)controller.abort();
+    finished++;
+    return {png,width:200,height:100};
+   }catch(error){png.fill(0);throw error;}
+  },initial?undefined:old.image);
+  if(initial)await assert.rejects(result,error=>error instanceof VoiceSelectionChanged&&error.surface===approved);
+  else if(mode==='return')await result;
+  else await assert.rejects(result,{message:mode==='abort'?'assist_cancelled':mode==='unknown'?'assist_effect_unknown':'assist_changed'});
+  assert.equal(frames.length,initial||mode==='abort'||mode==='oscillate'?2:3);
+  if(initial)assert.equal(finished,2);
+  assert.ok(frames.every(png=>png.every(byte=>byte===0)));
+  assert.deepEqual(sent,mode==='return'||mode==='unknown'?[3]:[]);
+ }
+});
+
+test('停顿续用首个尚未完成的读取，继续停顿不能无限续期或让旧图进入规划',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const id=randomUUID(),images:Buffer[]=[],signals:AbortSignal[]=[];
+ let finish!:()=>void;
+ const computer=new VoiceComputer({
+  async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+  async checkControl(){},
+  async observe(_id,signal){
+   const png=Buffer.from('image'+images.length);
+   images.push(png);signals.push(signal);
+   if(images.length===2)await new Promise<void>(resolve=>{finish=resolve;});
+   return {app:'试验',surface:view([button]).surface,frame:{png,width:12,height:12},capturedAt:performance.now()};
+  },
+  async perform(){assert.fail('禁止派发');},close(){}
+ });
+ t.after(()=>computer.close());
+ await computer.preview();
+ computer.prefetch();
+ t.mock.timers.tick(1900);
+ computer.prefetch(undefined,true);
+ t.mock.timers.tick(700);
+ assert.equal(signals[1]!.aborted,false);
+ computer.prefetch(undefined,true);
+ t.mock.timers.tick(1800);
+ assert.equal(signals[1]!.aborted,true);
+ assert.equal(images.length,2);
+ finish();
+ await new Promise<void>(resolve=>setImmediate(resolve));
+ assert.ok(images.every(png=>png.every(byte=>!byte)));
 });

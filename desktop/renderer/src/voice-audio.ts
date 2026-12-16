@@ -72,7 +72,7 @@ export class PauseDetector {
   if(this.voiced>=5)this.started=true;
   this.quiet=speech?0:this.quiet+20;
   // Keep the long pause for uncertain boundaries and unfinished clauses.
-  // Stable punctuation may shorten a pause, never replace PCM silence.
+  // A stable sentence hint may shorten a pause, never replace PCM silence.
   let endpoint=this.pauseMs;
   if(allowClausePause&&(this.samples>=25||boundary==='open'))
    endpoint=Math.max(endpoint,boundary==='sentence'?800:1300);

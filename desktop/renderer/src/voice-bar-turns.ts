@@ -1,5 +1,5 @@
 import type {VoicePacket} from '../../../src/protocol/assist-voice.js';
-import {controlStepLimit,type PartialControlResult} from '../../../src/protocol/voice-control.js';
+import {controlStepLimit,dangerousVoiceControl,type PartialControlResult} from '../../../src/protocol/voice-control.js';
 import type {AssistText} from '../../../src/protocol/screen-assist.js';
 import {encodeMonoWav,PauseDetector} from './voice-audio.js';
 
@@ -19,7 +19,7 @@ type Options={
 type Draft={sequence?:number;answer?:AssistText};
 type Turn={
  frames:Int16Array[];count:number;ended:boolean;id?:string;next:number;sending:boolean;
- boundary?:'open'|'sentence';boundaryFrame?:number;
+ boundary?:'open'|'sentence';boundaryFrame?:number;quietStableFrom?:number;paused?:boolean;
  text:string;stable:number;previewClosed:boolean;final:boolean;draft?:Draft;
 };
 
@@ -30,12 +30,19 @@ function comparable(text:string){
 }
 // This hint only decides how long to listen. It never authorizes an action.
 // During dictation or a multi-clause request, keep the longer pause.
-function boundary(text:string,stable:boolean){
+function boundary(text:string,stableInSilence:boolean){
  if(!text)return;
  const stem=text.replace(/[。.!！?？]+$/u,'').trim();
- if(/[，,、；;：:…“”「」"（()）。.！？!?]|(?:然后|接着|以及|并且|再把|\b(?:and|then|or|with|to))$/iu.test(stem)||
-    /(?:先|依次|顺序|\bfirst\b)/iu.test(stem))return 'open';
- if(stable&&stem!==text&&/[\p{L}\p{N}]/u.test(stem))return 'sentence';
+ if(/[，,、；;：:…“”「」"（()）。.！？!?]|\b(?:and|or|with|to)$/iu.test(stem)||
+    /(?:先|依次|顺序|然后|接着|以及|并且|再把|\b(?:first|then)\b)/iu.test(stem))return 'open';
+ if(!stableInSilence)return;
+ if(stem!==text&&/[\p{L}\p{N}]/u.test(stem))return 'sentence';
+ // Streaming ASR may defer punctuation until the final packet. Only a
+ // single, closed navigation clause can take the same pause without it.
+ if(!dangerousVoiceControl.test(stem)&&
+    !/(?:再|并|和|与|及|或|也|之后|最后|不要|不许|不是|别|取消|如果|之前|时候|输入|写入|填写)/u.test(stem)&&
+    /^(?:请|麻烦)?(?:帮我)?(?:点击|单击|点按|选[择中]|切(?:换)?[到回至]|回到|恢复|打开|展开|折叠|收起|显示|隐藏)[\p{L}\p{N}]{0,20}(?:按钮|标签页|选项卡|选项|菜单|窗口|视图|工具栏|侧边栏|导航栏|面板|页面|目录)$/u.test(stem))
+  return 'sentence';
 }
 function clear(frames:Int16Array[]){
  for(const frame of frames)frame.fill(0);
@@ -165,14 +172,20 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
    failed(error);
   }
  }
- function transcript(turn:Turn,result:Transcript,final:boolean){
+ function transcript(turn:Turn,result:Transcript,final:boolean,sentThrough=turn.count){
   if(current!==turn)return;
   const text=result.text?.trim()??'';
   if(text.length>2000)throw Error('voice_transcript_too_long');
   if(control&&!final){
-   if(!text)turn.stable=0;
-   turn.boundary=boundary(text,text===turn.text&&turn.stable>=1);
-   turn.boundaryFrame=turn.count;
+   // Acknowledgements carry snapshots. Measure their age at the end of
+   // the dispatched packet, never at the time a delayed reply arrives.
+   if(!text||turn.count-sentThrough>=5||sentThrough<=turn.count-detector.silentMs/20)
+    turn.quietStableFrom=undefined;
+   else if(text!==turn.text||turn.quietStableFrom===undefined)turn.quietStableFrom=sentThrough;
+   // Require 200 ms of matching replies during this uninterrupted tail.
+   const stableInSilence=!turn.paused&&turn.quietStableFrom!==undefined&&sentThrough-turn.quietStableFrom>=10;
+   turn.boundary=boundary(text,stableInSilence);
+   turn.boundaryFrame=sentThrough;
   }
   if(held&&final){
    if(!text){
@@ -219,11 +232,13 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   try{
    while(current===turn&&(turn.frames.length>=5||turn.ended)){
     const final=turn.ended&&turn.frames.length<=packetFrames;
+    const pcm=encode(turn.frames.splice(0,packetFrames),false);
+    const sentThrough=turn.count-turn.frames.length;
     const result=await request({action:'audio',packet:{
-     action:final?'finish':'audio',id,sequence:turn.next++,pcm:encode(turn.frames.splice(0,packetFrames),false)
+     action:final?'finish':'audio',id,sequence:turn.next++,pcm
     }});
     if(final)turn.id=undefined;
-    transcript(turn,result,final);
+    transcript(turn,result,final,sentThrough);
     if(final)return;
    }
   }catch(error){audioError(turn,error);}
@@ -260,6 +275,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   let hint=current?.ended?undefined:current?.boundary;
   if(hint==='sentence'&&current&&(current.frames.length>=5||
      current.count-(current.boundaryFrame??0)>=15))hint=undefined;
+  const priorQuiet=detector.silentMs;
   const started=detector.started,ended=detector.push(pcm,replacing,control,hint);
   if(!detector.started){
    lead.push(pcm);
@@ -282,6 +298,10 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   turn.frames.push(pcm);
   if(++turn.count>1500){failed(Error('voice_audio_too_long'));return;}
   const silentMs=detector.silentMs;
+  if(control&&priorQuiet&&silentMs===0){
+   if(priorQuiet>=260)turn.paused=true;
+   turn.boundary=undefined;turn.quietStableFrom=undefined;
+  }
   if(ended){turn.ended=true;detector=control?detector.next():new PauseDetector(650);}
   try{
    if(!started)onSpeechStart?.();

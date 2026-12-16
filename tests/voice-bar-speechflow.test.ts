@@ -156,3 +156,64 @@ test('真实静音达到 260 毫秒只预取一次，续说再静音可重新预
  await flush();controller.abort();
  assert.equal(quiet,0);assert.deepEqual(ends,[660]);
 });
+
+test('流式识别只在终稿补标点时，完整单句的静音等待比不确定句短半秒',async()=>{
+ for(const [partial,ms] of [
+  ['请展开图层面板',800],['选中颜色选项',800],['打开偏好设置窗口',800],
+  ['请展开图层',1300],['请展开图层面板然后选中颜色选项',1300],
+  ['请选中预览和打印选项',1300],['请点击删除按钮',1300],['键入打开偏好设置窗口',1300],['',1300]
+ ] as const){
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio')return Promise.resolve({text:partial});
+   if(a.packet.action==='finish')return Promise.resolve({text:'改成查看当前页面。'});
+  });
+  await s.feed(75,1000);await s.feed(ms/20-1,0);
+  assert.deepEqual(s.edges,['start']);assert.deepEqual(s.model(),[]);
+  await s.feed(1,0);
+  assert.deepEqual(s.ends,[ms],partial);assert.deepEqual(s.model(),['draft','accept']);
+  assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'改成查看当前页面。'}]);
+  assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});
+
+test('句中停顿后续说即作废前半句提示，滞后的短句不能抢先截断后半句',async()=>{
+ for(const partial of ['选中字号选项','选中字号选项。']){
+  const end='选中字号选项，然后再打开对齐菜单。';
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio')return Promise.resolve({text:partial});
+   if(a.packet.action==='finish')return Promise.resolve({text:end});
+  });
+  await s.feed(50,950);await s.feed(38,0);await s.feed(20,550);await s.feed(64,0);
+  assert.deepEqual(s.edges,['start']);assert.deepEqual(s.model(),[]);
+  await s.feed(1,0);
+  assert.deepEqual(s.ends,[1300]);assert.deepEqual(s.quiet,[1,1]);
+  assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:end}]);
+  assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});
+
+test('迟到和变动的部分转写须在静音中重新稳定，关闭或打断不补发结果',async()=>{
+ for(const reset of ['change','empty','late']){
+  let i=0,release!:(result:{text:string})=>void;
+  const pending=new Promise<{text:string}>(resolve=>{release=resolve;});
+  const partial={text:'切换到时间线视图'};
+  const s=session(a=>{
+   if(a.action!=='audio'||a.packet.action!=='audio')return;
+   if(++i===15){
+    if(reset==='late')return pending;
+    return Promise.resolve({text:reset==='change'?'切换到时间线':' '});
+   }
+   return Promise.resolve(partial);
+  });
+  await s.feed(50,950);await s.feed(38,0);
+  if(reset==='late'){release(partial);await flush();}
+  await s.feed(2,0);
+  assert.deepEqual(s.edges,['start'],reset);assert.deepEqual(s.model(),[]);
+  if(reset==='change')s.interrupt();else s.controller.abort();
+  await s.feed(35,0);
+  assert.deepEqual(s.model(),[]);assert.deepEqual(s.ends,[]);assert.deepEqual(s.errors,[]);
+  s.controller.abort();
+ }
+});
