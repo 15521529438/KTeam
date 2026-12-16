@@ -56,6 +56,15 @@ test('语音入口只显示图标，提示当前快捷键，单聊与浮窗各�
   await act(async()=>{await refresh?.();});
   assert.match(dom.markup(),/Control\+Shift\+Space/);
   assert.doesNotMatch(dom.markup(),/⇧⌥⌘/);
+  shortcut='Control+Space';
+  await act(async()=>{await refresh?.();});
+  assert.match(dom.markup(),/aria-keyshortcuts="Control\+Space"/);
+  assert.match(dom.markup(),/全局快捷键 ⌃ 空格（Ctrl \+ Space）/);
+  shortcut='OptionTapOrControlSpace';
+  await act(async()=>{await refresh?.();});
+  assert.match(dom.markup(),/aria-keyshortcuts="Alt Control\+Space"/);
+  assert.match(dom.markup(),/全局快捷键 轻按 ⌥ Option 或 ⌃ 空格/);
+  assert.deepEqual(actions,['direct']);
   shortcut='off';
   await dom.mount(createElement(VoiceAssistEntry,{notice}));
   assert.doesNotMatch(dom.markup(),/aria-keyshortcuts|全局快捷键/);

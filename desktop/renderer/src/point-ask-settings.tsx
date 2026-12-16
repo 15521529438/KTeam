@@ -1,7 +1,7 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {ArrowUpRight, Check, MousePointer2, Scan} from 'lucide-react';
 import type {PointPermission, PointPermissions, PointShortcutChange} from '../../point-shortcut';
-import {voiceShortcuts, type VoiceShortcut} from '../../voice-shortcut';
+import {inputSourceHint, shortcutKeys, voiceShortcuts, type VoiceShortcut} from '../../voice-shortcut';
 import {api} from './api';
 import {clientPlatform} from './platform';
 
@@ -72,7 +72,10 @@ export function PointAskSettings() {
         notice = name + '快捷键已在其他位置更改，请重新选择。';
         refreshAfterSave.current = true;
       } else {
-        notice = code === 'point_shortcut_taken' ? '这个快捷键已被占用，请选择其他组合。' : name + '快捷键保存失败，请重试。';
+        const ctrlSpace = voice && shortcutKeys(input.voiceShortcut).includes('Control+Space');
+        notice = code === 'point_shortcut_taken'
+          ? '这个快捷键已被占用。' + (ctrlSpace ? inputSourceHint : '请选择其他组合。')
+          : name + '快捷键保存失败，请重试。';
       }
     } finally {
       saving.current = false;
@@ -167,9 +170,10 @@ export function PointAskShortcutField({settings, busy, error, onSave, retry}: {
 export function VoiceShortcutField({settings, busy, error, onSave}: {
   settings: NonNullable<Settings['voice']>; busy: boolean; error: string; onSave: (shortcut: VoiceShortcut) => void;
 }) {
+  const keys = shortcutKeys(settings.shortcut);
   return <>
     <label className="settings-field">
-      <span>语音协作快捷键<small>在任意应用中打开协作面板。{settings.shortcut === 'OptionTap' && '单独按下左或右 Option，松开时触发，组合键不触发。再次轻按可收起空白语音条或打断当前一轮。'}不会自动开麦或共享画面。</small></span>
+      <span>语音协作快捷键<small>在任意应用中打开协作面板。{keys.includes('OptionTap') && '单独按下左或右 Option，松开时触发，组合键不触发。再次轻按可收起空白语音条或打断当前一轮。'}不会自动开麦或共享画面。{keys.includes('Control+Space') && inputSourceHint}</small></span>
       <select aria-label="语音协作快捷键" disabled={busy} value={settings.shortcut}
         onChange={event => onSave(event.target.value as VoiceShortcut)}>
         {voiceShortcuts.map(([key, title]) => <option key={key} value={key}>{title}</option>)}

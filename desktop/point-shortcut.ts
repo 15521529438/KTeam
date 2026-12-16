@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {readFileSync,renameSync,unlinkSync,writeFileSync} from 'node:fs';
-import {voiceShortcuts,type VoiceShortcut} from './voice-shortcut.js';
+import {shortcutKeys,voiceShortcuts,type VoiceShortcut} from './voice-shortcut.js';
 
 export const pointShortcuts = [
  ['Command+Shift+Space','⇧⌘ 空格'],
@@ -22,24 +22,52 @@ function registration<Key extends string>(file:string,registry:Registry,open:()=
   choices:readonly [readonly [Key,string],...ReadonlyArray<readonly [Key,string]>]) {
  type Shortcut=Key|'off';
  const valid=(key:unknown):key is Shortcut=>choices.some(([value])=>key===value);
- function register(key:Shortcut){
-  try{return key==='off'||registry.register(key,open);}catch{return false;}
+ // Register additions first. A failed registration or write must leave every
+ // previously active binding intact, including a shared key in two presets.
+ function difference(from:Shortcut,keep:Shortcut){
+  const retained=shortcutKeys(keep);
+  return shortcutKeys(from).filter(key=>!retained.includes(key));
+ }
+ function release(from:Shortcut,keep:Shortcut='off'){
+  for(const key of difference(from,keep))registry.unregister(key);
+ }
+ function register(next:Shortcut,from:Shortcut='off'){
+  const added:string[]=[];
+  for(const key of difference(next,from)){
+   let ok=false;
+   try{ok=registry.register(key,open);}catch{/* Treat unavailable accelerators as occupied. */}
+   if(!ok){
+    for(const registered of added)registry.unregister(registered);
+    return false;
+   }
+   added.push(key);
+  }
+  return true;
  }
  let preferred:Shortcut=choices[0][0];
  try{
   const saved=readFileSync(file,'utf8');
   if(valid(saved))preferred=saved;
  }catch{/* First launch uses the default shortcut. */}
- function fallback():Shortcut{
-  // A combination chosen by the user must never silently become a single tap.
-  for(const [key] of choices)if(key!==preferred&&key!=='OptionTap'&&register(key))return key;
+ function fallback(failed?:Shortcut):Shortcut{
+  // A dual preset may keep its available half. Never claim the input
+  // source shortcut or a single modifier as an unsolicited fallback.
+  if(preferred==='OptionTapOrControlSpace'){
+   for(const key of shortcutKeys(preferred))if(key!==failed&&valid(key)&&register(key))return key;
+  }
+  for(const [key] of choices){
+   if(key===preferred||shortcutKeys(key).some(k=>k==='OptionTap'||k==='Control+Space'))continue;
+   if(register(key))return key;
+  }
   return 'off';
  }
  let active:Shortcut=register(preferred)?preferred:fallback();
  function unavailable(key:Shortcut){
-  if(active!==key||key==='off')return false;
+  const keys=shortcutKeys(active);
+  if(!keys.includes(key))return false;
   registry.unregister(key);
-  active=fallback();
+  const remaining=keys.find(k=>k!==key);
+  active=valid(remaining)?remaining:fallback(key);
   revision++;
   return true;
  }
@@ -51,21 +79,21 @@ function registration<Key extends string>(file:string,registry:Registry,open:()=
   if(!valid(shortcut))fail('point_settings_invalid');
   if(expectedRevision!==revision)fail('point_settings_changed');
   if(shortcut===active&&shortcut===preferred)return;
-  if(shortcut!==active&&!register(shortcut))fail('point_shortcut_taken');
+  if(!register(shortcut,active))fail('point_shortcut_taken');
   const temp=file+'.'+randomUUID();
   try{
    writeFileSync(temp,shortcut,{flag:'wx',mode:0o600});
    renameSync(temp,file);
   }catch{
    try{unlinkSync(temp);}catch{}
-   if(shortcut!==active&&shortcut!=='off')registry.unregister(shortcut);
+   release(shortcut,active);
    fail('point_settings_save_failed');
   }
-  if(shortcut!==active&&active!=='off')registry.unregister(active);
+  release(active,shortcut);
   active=preferred=shortcut;
   revision++;
  }
- function close(){if(active!=='off')registry.unregister(active);active='off';}
+ function close(){release(active);active='off';}
  return {read,save,close,unavailable};
 }
 

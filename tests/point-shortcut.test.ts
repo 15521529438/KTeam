@@ -231,3 +231,164 @@ test('单键监听退出时回退到已注册组合，恢复后可重选，不�
  assert.equal(readFileSync(voiceFile,'utf8'),old);
  blocked.close();
 });
+
+const controlSpace='Control+Space',both='OptionTapOrControlSpace';
+
+test('语音双快捷键只注册两枚实际按键，切换保留共享键，重启恢复，关闭释放两键',t=>{
+ const {start,held,occupied,voiceFile,toggle}=fixture(t);
+ let opened=0;
+ const open=()=>{opened++;};
+ const menu=start(open);
+ assert.deepEqual(menu.read().voice,{shortcut:voicePrimary,revision:1});
+ assert(!held.has(controlSpace));
+ // An already held key must not be released and reacquired during a switch.
+ occupied.add(voicePrimary);
+ const dual=menu.save({voiceShortcut:both,expectedRevision:1});
+ assert.deepEqual(dual.voice,{shortcut:both,revision:2});
+ assert.deepEqual(new Set(held.keys()),new Set([primary,voicePrimary,controlSpace]));
+ assert.equal(held.get(primary),toggle);
+ assert.equal(opened,0);
+ held.get(voicePrimary)!();
+ held.get(controlSpace)!();
+ assert.equal(opened,2);
+ assert.deepEqual(menu.save({voiceShortcut:both,expectedRevision:2}),dual);
+ occupied.clear();
+ occupied.add(controlSpace);
+ assert.deepEqual(menu.save({voiceShortcut:controlSpace,expectedRevision:2}).voice,{shortcut:controlSpace,revision:3});
+ assert.deepEqual([...held.keys()],[primary,controlSpace]);
+ assert.equal(readFileSync(voiceFile,'utf8'),controlSpace);
+ assert.equal(menu.optionFailed(),false);
+ menu.save({voiceShortcut:both,expectedRevision:3});
+ occupied.clear();
+ occupied.add(voicePrimary);
+ menu.save({voiceShortcut:voicePrimary,expectedRevision:4});
+ assert.deepEqual([...held.keys()],[primary,voicePrimary]);
+ menu.save({voiceShortcut:both,expectedRevision:5});
+ assert.equal(readFileSync(voiceFile,'utf8'),both);
+ menu.close();
+ assert.equal(held.size,0);
+ occupied.clear();
+ const restored=start(open);
+ assert.deepEqual(restored.read().voice,{shortcut:both,revision:1});
+ assert.equal(held.get(voicePrimary),open);
+ assert.equal(held.get(controlSpace),open);
+ assert.deepEqual(restored.save({voiceShortcut:'off',expectedRevision:1}).voice,{shortcut:'off',revision:2});
+ assert.deepEqual([...held.keys()],[primary]);
+ restored.close();
+ const disabled=start(open);
+ assert.deepEqual(disabled.read().voice,{shortcut:'off',revision:1});
+ assert.deepEqual([...held.keys()],[primary]);
+ assert.equal(opened,2);
+ disabled.close();
+});
+
+test('任一语音快捷键被占用时双键注册完整回滚，原偏好和随处问不受影响',t=>{
+ const {start,held,occupied,voiceFile,toggle}=fixture(t);
+ const open=()=>{};
+ writeFileSync(voiceFile,voiceAlternate);
+ const menu=start(open);
+ const original=menu.read();
+ for(const key of [controlSpace,voicePrimary]){
+  occupied.add(key);
+  assert.throws(()=>menu.save({voiceShortcut:both,expectedRevision:1}),{code:'point_shortcut_taken'});
+  assert.deepEqual(menu.read(),original);
+  assert.deepEqual([...held.keys()],[primary,voiceAlternate]);
+  assert.equal(held.get(primary),toggle);
+  assert.equal(held.get(voiceAlternate),open);
+  assert.equal(readFileSync(voiceFile,'utf8'),voiceAlternate);
+  occupied.clear();
+ }
+ menu.save({voiceShortcut:voicePrimary,expectedRevision:1});
+ occupied.add(controlSpace);
+ for(const voiceShortcut of [controlSpace,both]){
+  assert.throws(()=>menu.save({voiceShortcut,expectedRevision:2}),{code:'point_shortcut_taken'});
+  assert.equal(held.get(voicePrimary),open);
+  assert.deepEqual(menu.read().voice,{shortcut:voicePrimary,revision:2});
+ }
+ assert.equal(readFileSync(voiceFile,'utf8'),voicePrimary);
+ menu.close();
+ assert.equal(held.size,0);
+});
+
+test('双键偏好写入失败只撤销新增注册，重试能沿用原版本',t=>{
+ for(const current of [voicePrimary,controlSpace,voiceAlternate]){
+  const {dir,start,held,voiceFile}=fixture(t);
+  const open=()=>{};
+  writeFileSync(voiceFile,current);
+  const menu=start(open);
+  const original=menu.read();
+  assert.equal(original.voice?.shortcut,current);
+  rmSync(voiceFile);
+  mkdirSync(voiceFile);
+  const patch={voiceShortcut:both,expectedRevision:1};
+  assert.throws(()=>menu.save(patch),{code:'point_settings_save_failed'});
+  assert.deepEqual(menu.read(),original);
+  assert.deepEqual([...held.keys()],[primary,current]);
+  assert.equal(held.get(current),open);
+  assert.deepEqual(readdirSync(dir),['voice-assist-shortcut']);
+  rmSync(voiceFile,{recursive:true});
+  assert.deepEqual(menu.save(patch).voice,{shortcut:both,revision:2});
+  assert.deepEqual(new Set(held.keys()),new Set([primary,voicePrimary,controlSpace]));
+  menu.close();
+  assert.equal(held.size,0);
+ }
+});
+
+test('双键中的 Option 监听退出后保留 Ctrl + 空格，旧版本不能覆盖冲突状态',t=>{
+ const {start,held,occupied,voiceFile,toggle}=fixture(t);
+ writeFileSync(voiceFile,both);
+ const open=()=>{};
+ const menu=start(open);
+ occupied.add(controlSpace);
+ assert.equal(menu.optionFailed(),true);
+ assert.equal(menu.optionFailed(),false);
+ assert.deepEqual(menu.read().voice,{shortcut:controlSpace,revision:2,conflict:true});
+ assert.deepEqual([...held.keys()],[primary,controlSpace]);
+ assert.equal(held.get(primary),toggle);
+ assert.equal(held.get(controlSpace),open);
+ assert.equal(readFileSync(voiceFile,'utf8'),both);
+ assert.throws(()=>menu.save({voiceShortcut:'off',expectedRevision:1}),{code:'point_settings_changed'});
+ assert.deepEqual(menu.save({voiceShortcut:both,expectedRevision:2}).voice,{shortcut:both,revision:3});
+ assert.equal(held.get(voicePrimary),open);
+ assert.equal(held.get(controlSpace),open);
+ menu.close();
+ assert.equal(held.size,0);
+});
+
+test('启动和监听退出的自动回退都不能擅自启用 Ctrl + 空格或双键',t=>{
+ const {start,held,occupied,voiceFile}=fixture(t);
+ const open=()=>{};
+ occupied.add('Control+Shift+Space');
+ occupied.add('Command+Shift+Alt+Space');
+ const initial=start(open);
+ assert.equal(initial.optionFailed(),true);
+ assert.deepEqual(initial.read().voice,{shortcut:'off',revision:2,conflict:true});
+ assert.deepEqual([...held.keys()],[primary]);
+ initial.close();
+ occupied.add(voicePrimary);
+ for(const preferred of [voicePrimary,voiceAlternate,'Command+Shift+Alt+Space']){
+  writeFileSync(voiceFile,preferred);
+  const menu=start(open);
+  assert.deepEqual(menu.read().voice,{shortcut:'off',revision:1,conflict:true});
+  assert.deepEqual([...held.keys()],[primary]);
+  assert.equal(readFileSync(voiceFile,'utf8'),preferred);
+  menu.close();
+ }
+});
+
+test('重启时双键部分冲突只保留可用的那一个，释放后重选恢复两键',t=>{
+ for(const [blocked,available] of [[controlSpace,voicePrimary],[voicePrimary,controlSpace]] as const){
+  const {start,held,occupied,voiceFile}=fixture(t);
+  writeFileSync(voiceFile,both);
+  occupied.add(blocked);
+  const menu=start(()=>{});
+  assert.deepEqual(menu.read().voice,{shortcut:available,revision:1,conflict:true});
+  assert.deepEqual([...held.keys()],[primary,available]);
+  assert.equal(readFileSync(voiceFile,'utf8'),both);
+  occupied.clear();
+  assert.deepEqual(menu.save({voiceShortcut:both,expectedRevision:1}).voice,{shortcut:both,revision:2});
+  assert(held.has(voicePrimary)&&held.has(controlSpace));
+  menu.close();
+  assert.equal(held.size,0);
+ }
+});

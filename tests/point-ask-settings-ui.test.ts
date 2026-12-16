@@ -37,6 +37,11 @@ test('随处问快捷键紧跟通用设置中的发送消息，按实际快捷�
   assert.match(tap, /单独按下左或右 Option，松开时触发，组合键不触发/);
   assert.match(tap, /再次轻按可收起空白语音条或打断当前一轮/);
   assert.match(tap, /value="OptionTap" selected="">轻按 ⌥ Option/);
+  assert.match(voice('Control+Space'), /value="Control\+Space" selected="">⌃ 空格（Ctrl \+ Space）/);
+  const both = voice('OptionTapOrControlSpace');
+  assert.match(both, /value="OptionTapOrControlSpace" selected="">轻按 ⌥ Option 或 ⌃ 空格/);
+  assert.match(both, /单独按下左或右 Option.*切换输入法/);
+  assert.doesNotMatch(tap, /如与切换输入法冲突/);
   const primary = voice('Command+Shift+Alt+Space');
   assert.match(primary, /语音协作快捷键.*不会自动开麦或共享画面/);
   assert.match(primary, /value="Command\+Shift\+Alt\+Space" selected="">⇧⌥⌘ 空格/);

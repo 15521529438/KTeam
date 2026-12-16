@@ -1,5 +1,5 @@
 import {pointShortcuts,pointShortcutSettings,type PointAskSettings} from './point-shortcut.js';
-import {voiceShortcuts,voiceShortcutLabel} from './voice-shortcut.js';
+import {inputSourceHint,shortcutKeys,voiceShortcuts,voiceShortcutLabel} from './voice-shortcut.js';
 import {voiceOption} from './voice-option.js';
 import {app,globalShortcut,powerMonitor,dialog,Menu,systemPreferences,type MenuItemConstructorOptions} from 'electron';
 import {join} from 'node:path';
@@ -78,7 +78,8 @@ export function installPointAsk(getAPI:()=>ReturnType<typeof createDesktopAPI>,n
     }catch(error){
      syncMenu();
      if(error instanceof Error&&error.message==='point_shortcut_taken')
-      dialog.showErrorBox('快捷键已占用','请换一个组合，或直接从 KTeam 菜单打开'+(voice?'语音协作':'随处问')+'。');
+      dialog.showErrorBox('快捷键已占用',shortcutKeys(shortcut).includes('Control+Space')?
+       inputSourceHint:'请换一个组合，或直接从 KTeam 菜单打开'+(voice?'语音协作':'随处问')+'。');
      else dialog.showErrorBox('快捷键保存失败','已保留原来的设置，请重试。');
      return;
     }

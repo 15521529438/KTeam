@@ -1,6 +1,6 @@
 import {useEffect,useState} from 'react';
 import {AudioLines} from 'lucide-react';
-import {voiceShortcutLabel,type VoiceShortcut} from '../../voice-shortcut';
+import {shortcutKeys,voiceShortcutLabel,type VoiceShortcut} from '../../voice-shortcut';
 import {clientPlatform} from './platform';
 import './voice-assist-entry.css';
 
@@ -25,7 +25,7 @@ export function VoiceAssistEntry({roomId,open,notice}:Props){
  },[supported,desktop]);
  if(!supported||(!open&&!desktop?.openVoiceAssist))return null;
  const label=voiceShortcutLabel(shortcut);
- const hotkey=shortcut==='OptionTap'?'Alt':shortcut==='Command+Shift+Alt+Space'?'Meta+Shift+Alt+Space':shortcut==='Control+Shift+Space'?'Control+Shift+Space':undefined;
+ const hotkey=shortcutKeys(shortcut).map(key=>key==='OptionTap'?'Alt':key.replace('Command+','Meta+')).join(' ')||undefined;
  async function choose(){
   if(open){open();return;}
   try{
