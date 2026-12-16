@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import sharp from 'sharp';
 import {performWithRecheck,VoiceSelectionChanged} from '../desktop/assist-capture.js';
 import {voiceSurface,verifyLocalChange,type VoiceAction,type VoiceSurface} from '../desktop/voice-controls.js';
-import {recordControlRegions} from '../desktop/voice-region.js';
+import {disclosureSample,recordControlRegions} from '../desktop/voice-region.js';
 
 const bounds={x:-600,y:40,width:320,height:200};
 const button={role:'AXButton',label:'展开报表',enabled:true,actions:['AXPress'],element_token:'old',
@@ -134,4 +134,38 @@ test('超过规划条数上限的同名按钮也阻止复用，所在分组改�
  const panel={role:'AXGroup',label:'图表',frame:{x:-420,y:65,w:130,h:90}};
  const create=(name:string)=>voiceSurface('应用','视图',bounds,[button],Buffer.alloc(0),[{...panel,label:name}]).surface;
  assert.notEqual(create('图表').axRevision,create('订单').axRevision);
+});
+
+test('低幅色差只能用于等动画结束，不能沿用旧批准，跨窗、取消或释放后不能再比较',async()=>{
+ const controller=new AbortController();
+ async function snapshot(n:number,title='视图'){
+  const width=320,height=200;
+  const png=await sharp({create:{width,height,channels:3,background:{r:n,g:120,b:120}}}).png().toBuffer();
+  const {surface}=voiceSurface('应用',title,bounds,[button],png);
+  const frame={png,width,height};
+  await recordControlRegions(surface,frame,bounds,controller.signal);
+  return {surface,frame};
+ }
+ const a=await snapshot(120),b=await snapshot(121),other=await snapshot(121,'另一窗口');
+ const sample=await disclosureSample(a.surface,1,a.frame,controller.signal);
+ assert.ok(sample);
+ try{
+  assert.equal(await sample.stable(b.surface,1,b.frame),true);
+  assert.equal(await sample.stable(b.surface,2,b.frame),false);
+  assert.equal(await sample.stable(b.surface,1,a.frame),false);
+  assert.equal(await sample.stable(other.surface,1,other.frame),false);
+  await assert.rejects(read(a.surface,b.surface),VoiceSelectionChanged);
+  await assert.rejects(read(a.surface,b.surface,click,'superseded'),VoiceSelectionChanged);
+  sample.clear();
+  assert.equal(await sample.stable(b.surface,1,b.frame),false);
+  const next=await disclosureSample(a.surface,1,a.frame,controller.signal);
+  assert.ok(next);
+  controller.abort();
+  assert.equal(await next.stable(b.surface,1,b.frame),false);
+  assert.equal(await disclosureSample(a.surface,1,a.frame,controller.signal),undefined);
+ }finally{
+  controller.abort();
+  sample.clear();
+  for(const s of [a,b,other])s.frame.png.fill(0);
+ }
 });

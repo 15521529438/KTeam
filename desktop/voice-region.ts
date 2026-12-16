@@ -1,10 +1,12 @@
 import {createHash} from 'node:crypto';
 import {canVerifyLocally,describeAction,localGuideTarget,remoteCounterChanged,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
-// Only local digests survive the observation. They are never serialized to the planner.
-const fingerprints=new WeakMap<VoiceSurface,Map<number,string>>();
+// Geometry and digests are never serialized to the planner.
+type Frame={width:number;height:number;png:Buffer};
+type Region={digest:string;geometry:string;crop:{left:number;top:number;width:number;height:number}};
+const fingerprints=new WeakMap<VoiceSurface,Map<number,Region>>();
 
-export async function recordControlRegions(surface:VoiceSurface,frame:{width:number;height:number;png:Buffer},
+export async function recordControlRegions(surface:VoiceSurface,frame:Frame,
  window:{width:number;height:number},signal:AbortSignal){
  const {width,height,png}=frame;
  if(signal.aborted||!(width>0&&height>0&&window.width>0&&window.height>0))return;
@@ -29,11 +31,12 @@ export async function recordControlRegions(surface:VoiceSurface,frame:{width:num
  const {data,info}=raw;
  try{
   if(signal.aborted||info.width!==width||info.height!==height||info.channels!==3)return;
-  const parts=new Map<number,string>();
+  const parts=new Map<number,Region>();
   for(const {id,box,left,top,right,bottom} of regions){
-   const digest=createHash('sha256').update(JSON.stringify([width,height,box,left,top,right,bottom]));
+   const geometry=JSON.stringify([width,height,box,left,top,right,bottom]);
+   const digest=createHash('sha256').update(geometry);
    for(let y=top;y<bottom;y++)digest.update(data.subarray((y*width+left)*3,(y*width+right)*3));
-   parts.set(id,digest.digest('hex'));
+   parts.set(id,{digest:digest.digest('hex'),geometry,crop:{left,top,width:right-left,height:bottom-top}});
   }
   fingerprints.set(surface,parts);
  }finally{data.fill(0);}
@@ -42,6 +45,53 @@ export async function recordControlRegions(surface:VoiceSurface,frame:{width:num
 export function sameControlRegion(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
  if(action.action!=='click'||before.identity!==current.identity)return false;
  const a=fingerprints.get(before)?.get(action.id);
- return a!==undefined&&a===fingerprints.get(current)?.get(action.id)&&
+ return a!==undefined&&a.digest===fingerprints.get(current)?.get(action.id)?.digest&&
   (before.axRevision===current.axRevision||remoteCounterChanged(before,action.id,current));
+}
+
+
+// Only for the final read while waiting for an already dispatched disclosure.
+// A small, widespread colour fluctuation can prevent exact settling. Never
+// use this comparison to approve, dispatch, or reuse a previous decision.
+export async function disclosureSample(surface:VoiceSurface,id:number,frame:Frame,signal:AbortSignal){
+ const region=fingerprints.get(surface)?.get(id);
+ if(!region||signal.aborted||region.crop.width*region.crop.height*3>256*1024)return;
+ const {geometry,crop,digest}=region;
+ const pixels=async(source:Frame,expected:string)=>{
+  const {default:sharp}=await import('sharp');
+  const buf=await sharp(source.png,{limitInputPixels:source.width*source.height,failOn:'error'})
+   .extract(crop).raw().toBuffer();
+  if(!signal.aborted&&buf.length===crop.width*crop.height*3&&
+     createHash('sha256').update(geometry).update(buf).digest('hex')===expected)return buf;
+  buf.fill(0);
+ };
+ const prior=await pixels(frame,digest).catch(()=>undefined);
+ if(!prior)return;
+ let cleared=false;
+ const clear=()=>{
+  cleared=true;
+  prior.fill(0);
+  clearTimeout(timer);
+  signal.removeEventListener('abort',clear);
+ };
+ const timer=setTimeout(clear,1350);
+ signal.addEventListener('abort',clear,{once:true});
+ if(signal.aborted){clear();return;}
+ return {clear,async stable(next:VoiceSurface,target:number,latest:Frame){
+  const current=fingerprints.get(next)?.get(target);
+  if(cleared||target!==id||next.identity!==surface.identity||next.axRevision!==surface.axRevision||
+     current?.geometry!==geometry)return false;
+  const data=await pixels(latest,current.digest).catch(()=>undefined);
+  if(!data)return false;
+  try{
+   if(cleared)return false;
+   let different=0,sum=0;
+   for(let i=0;i<data.length;i+=3){
+    const delta=Math.max(Math.abs(data[i]!-prior[i]!),Math.abs(data[i+1]!-prior[i+1]!),Math.abs(data[i+2]!-prior[i+2]!));
+    if(delta>6)return false;
+    if(delta){different++;sum+=delta;}
+   }
+   return different*4>=data.length/3&&sum<=different*1.5;
+  }finally{data.fill(0);}
+ }};
 }

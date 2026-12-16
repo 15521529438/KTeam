@@ -618,7 +618,9 @@ test('连续展开再隐藏须等反向按钮连续两次稳定，审批使用�
   ['unstable',[12,16,20],'AAA',false],['changed',[12,12],'AA',false],['ambiguous',[20,20,20],'AAA',false],
   ['fade',[20,20,20],'ABB',true],['renumbered',[20,20,20],'ABB',true],
   ['settledFourth',[20,20,20,20],'ABCC',true],['flicker',[20,20,20,20],'ABCD',false],
-  ['missingSecond',[20,20,20,20],'AAAA',true],['exactFallback',[20,20],'AA',true]
+  ['missingSecond',[20,20,20,20],'AAAA',true],['exactFallback',[20,20],'AA',true],
+  ['lowNoise',[20,20,20,20],'ABCC',true],['peak',[20,20,20,20],'ABCC',false],
+  ['highMean',[20,20,20,20],'ABCC',false],['sparse',[20,20,20,20],'ABCC',false]
  ] as const){
   const id=randomUUID(),frames:Buffer[]=[],approvals:string[]=[],plans:number[]=[];
   const reverseId=mode==='renumbered'?2:1;
@@ -637,6 +639,17 @@ test('连续展开再隐藏须等反向按钮连续两次稳定，审批使用�
     // The background changes on every read, including inside the unrelated button.
     if(mode!=='exactFallback')raw[(30*width+180)*3]=frames.length;
     if(sent===1)raw[(30*width+40)*3]=pixels.charCodeAt(reads-1);
+    if(sent===1&&reads===4&&(mode==='lowNoise'||mode==='peak'||mode==='highMean'||mode==='sparse')){
+     // 96 × 20 covers over a quarter of the padded button. 64 × 20 only
+     // reaches that fraction if the 8 pt margin is incorrectly excluded.
+     const columns=mode==='sparse'?64:96;
+     for(let i=0;i<columns*20;i++){
+      const offset=((22+Math.floor(i/columns))*width+24+i%columns)*3;
+      // The passing case has a peak of 6 and a mean of exactly 1.5.
+      const delta=mode==='highMean'?2:mode==='peak'&&i===0?7:mode==='lowNoise'&&i%10===0?6:1;
+      raw[offset+2]=200-delta;
+     }
+    }
     const png=await sharp(raw,{raw:{width,height,channels:3}}).png().toBuffer();
     frames.push(png);
     const {surface}=voiceSurface('试验','窗口',bounds,nodes,png);

@@ -1,4 +1,4 @@
-import {sameControlRegion} from './voice-region.js';
+import {disclosureSample,sameControlRegion} from './voice-region.js';
 import {actionGuide,answerGuide,type Guide} from './voice-guidance.js';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as pause} from 'node:timers/promises';
@@ -269,31 +269,36 @@ export class VoiceComputer{
     const settle=dispatched&&!dispatched.last&&navigating&&canVerifyLocally(dispatched.before,dispatched.action)&&
      dispatched.before.controls.some(c=>c.id===dispatched.action.id&&c.role==='AXButton');
     let previousEffect:VoiceSurface|undefined;
-    for(let attempt=0;pending&&observation.surface.identity===identity;attempt++){
-     const current=observation.surface;
-     const inverse=settle?verifiedLocalTarget(pending.before,pending.action,current):undefined;
-     const changed=settle?inverse!==undefined:effect(current);
-     if(changed&&!settle)break;
-     const stableTree=inverse!==undefined&&previousEffect?.axRevision===current.axRevision;
-     if(stableTree&&previousEffect&&(previousEffect.image===current.image||
-        sameControlRegion(previousEffect,{action:'click',id:inverse},current)))break;
-     // Only a verified, stationary tree with a moving image merits a fourth
-     // read. No extra dispatch or transfer of an existing approval.
-     if(attempt>=(stableTree?3:settle?2:1)){
+    let sample:Awaited<ReturnType<typeof disclosureSample>>;
+    try{
+     for(let attempt=0;pending&&observation.surface.identity===identity;attempt++){
+      const current=observation.surface;
+      const inverse=settle?verifiedLocalTarget(pending.before,pending.action,current):undefined;
+      const changed=settle?inverse!==undefined:effect(current);
+      if(changed&&!settle)break;
+      const stableTree=inverse!==undefined&&previousEffect?.axRevision===current.axRevision;
+      if(stableTree&&previousEffect&&(previousEffect.image===current.image||
+         sameControlRegion(previousEffect,{action:'click',id:inverse},current)))break;
+      if(stableTree&&attempt===2)sample=await disclosureSample(current,inverse,observation.frame,signal);
+      if(stableTree&&attempt===3&&await sample?.stable(current,inverse,observation.frame))break;
+      // Only a verified, stationary tree with a moving image merits a fourth
+      // read. No extra dispatch or transfer of an existing approval.
+      if(attempt>=(stableTree?3:settle?2:1)){
+       observation.frame.png.fill(0);
+       throw failure('assist_effect_unknown');
+      }
+      previousEffect=changed?current:undefined;
       observation.frame.png.fill(0);
-      throw failure('assist_effect_unknown');
+      guard();
+      // All retries are read-only. Never resend an uncertain action.
+      await pause(changed?60:180,undefined,{signal});
+      while(turn.held)await turn.held;
+      guard();
+      const retry=performance.now();
+      observation=await this.capture.observe(windowId,signal);
+      input.metric?.('observe',performance.now()-retry);
      }
-     previousEffect=changed?current:undefined;
-     observation.frame.png.fill(0);
-     guard();
-     // All retries are read-only. Never resend an uncertain action.
-     await pause(changed?60:180,undefined,{signal});
-     while(turn.held)await turn.held;
-     guard();
-     const retry=performance.now();
-     observation=await this.capture.observe(windowId,signal);
-     input.metric?.('observe',performance.now()-retry);
-    }
+    }finally{sample?.clear();}
     const {surface,frame,app}=observation;
     if(observation.native)input.metric?.('native');
     let response:unknown,last=false;
