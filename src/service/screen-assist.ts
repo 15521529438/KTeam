@@ -294,6 +294,11 @@ export class ScreenAssistHost{
     images=[image.image];
    }
    signal.throwIfAborted();
+   if(step?.local){
+    await this.revalidate(l);
+    signal.throwIfAborted();
+    return {ok:true,plan:step.finish()};
+   }
    const prompt=input.action==='controlStep'?step!.prompt:JSON.stringify({question:input.action==='live'?transcript:input.question,
     context:input.action==='ask'?input.context:undefined,ocr,
     previous:input.action==='ask'?undefined:input.previous});

@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import type {ControlPlan,VoiceControl} from '../src/protocol/voice-control.js';
+import {clickLabel,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
 
 export type VoiceAction=Exclude<ControlPlan,{action:'answer'}>;
 export type VoiceSurface={
@@ -114,7 +114,7 @@ export function describeAction(surface:VoiceSurface,plan:VoiceAction){
   return {label:'将'+label+'填写为「'+plan.text+'」',confirm:!field.blank||!field.label};
  }
  const toggle=['AXDisclosureTriangle','AXTab'].includes(control.role);
- return {label:'点击'+label,confirm:!toggle&&(control.role!=='AXButton'||!safeNavigation.test(control.label))};
+ return {label:clickLabel(control.label),confirm:!toggle&&(control.role!=='AXButton'||!safeNavigation.test(control.label))};
 }
 export function actionStep(surface:VoiceSurface,tokens:Map<number,string>,plan:VoiceAction){
  describeAction(surface,plan);

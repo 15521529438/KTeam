@@ -1,3 +1,5 @@
+import {SpokenInterruption} from './voice-interruption.js';
+
 /** PCM16 WAV is accepted by both Chinese ASR services regardless of MediaRecorder's container. */
 export function encodeMonoWav(samples:Float32Array,sampleRate=16000):ArrayBuffer {
  const buffer=new ArrayBuffer(44+samples.length*2),view=new DataView(buffer);
@@ -25,17 +27,25 @@ export async function prepareVoiceAudio(blob:Blob,provider:string){
 export class PauseDetector {
  private voiced=0;
  private quiet=0;
- private floor=80;
+ private interruption?:SpokenInterruption;
  started=false;
- constructor(private pauseMs=1600){}
- push(frame:Int16Array,startFrames=5){
+ constructor(private pauseMs=1600,private floor=80){}
+ next(){return new PauseDetector(this.pauseMs,this.floor);}
+ push(frame:Int16Array,interrupting=false){
+  if(interrupting&&!this.started){
+   const gate=this.interruption??=new SpokenInterruption(this.floor);
+   this.started=gate.push(frame);
+   this.floor=gate.floor;
+   return false;
+  }
+  this.interruption=undefined;
   let energy=0;
   for(const sample of frame)energy+=sample*sample;
   const rms=Math.sqrt(energy/frame.length);
   const speech=rms>Math.max(240,this.floor*3);
-  if(!speech)this.floor=this.floor*.95+Math.min(350,rms)*.05;
+  if(!speech)this.floor=this.floor*.95+Math.min(Math.max(350,this.floor),rms)*.05;
   this.voiced=speech?this.voiced+1:Math.max(0,this.voiced-1);
-  if(this.voiced>=startFrames)this.started=true;
+  if(this.voiced>=5)this.started=true;
   this.quiet=speech?0:this.quiet+20;
   return this.started&&this.quiet>=this.pauseMs;
  }

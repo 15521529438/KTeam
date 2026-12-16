@@ -1,0 +1,97 @@
+import {test} from 'node:test';
+import {randomUUID} from 'node:crypto';
+import assert from 'node:assert/strict';
+import {VoiceControlSession} from '../src/service/voice-control.js';
+import {clickLabel,verifiedControlResult,type VoiceControl} from '../src/protocol/voice-control.js';
+
+const tab=(label:string,id:number,value='未选中'):VoiceControl=>({label,role:'AXRadioButton',actions:['click'],value,id});
+const button=(label:string,id:number):VoiceControl=>({label,role:'AXButton',actions:['click'],id});
+const controls=[tab('月度',8),tab('季度',2),tab('年度',1,'已选中')];
+const receipt=(name:string)=>verifiedControlResult(clickLabel(name));
+const click=(id:number)=>({action:'click',id});
+function command(text:string,visible=controls){
+ const session=new VoiceControlSession();
+ const controlId=session.audio({action:'transcribe',id:randomUUID(),audioBase64:''},0,1).finish({text})!;
+ const step=(controls:VoiceControl[]=visible,results:string[]=[])=>session.claim({
+  app:'报表',sequence:1,step:results.length+1,results,controlId,controls
+ },results.length?1:0);
+ return {session,step};
+}
+
+test('同一句话按可见名称规划并重新取号，要求逐步核对，最后不再调用模型',()=>{
+ for(const text of ['请在左侧先点月度，然后点季度，最后切回年度。','请依次点击月度、季度、年度这三个按钮。',
+  '按顺序切换到月度，季度，最后切回年度。','请点击工具栏中的月度按钮，再点击季度，最后切换到年度。']){
+  const {step}=command(text);
+  const first=step();
+  assert.equal(first.local,true);
+  assert.deepEqual(first.finish(),click(8));
+  assert.throws(()=>first.finish(),/assist_stale/);
+  assert.throws(()=>step(),/assist_stale/);
+  const second=[tab('季度',5),tab('年度',4)];
+  assert.throws(()=>step(second,[receipt('年度')]),/assist_stale/);
+  assert.deepEqual(step(second,[receipt('月度')]).finish(),click(5));
+  assert.throws(()=>step(second,[receipt('错项'),receipt('季度')]),/assist_stale/);
+  assert.deepEqual(step([tab('年度',7)],[receipt('月度'),receipt('季度')]).finish(),click(7));
+  const end=step([],[receipt('月度'),receipt('季度'),receipt('年度')]);
+  assert.equal(end.local,true);
+  assert.equal(end.budget.calls,0);
+  assert.deepEqual(end.finish(),{action:'answer',text:'已逐步核对 3 步操作。「月度」 → 「季度」 → 「年度」'});
+ }
+});
+
+test('控件变化、重复、歧义、已选中和缺少回执均停止，不盲点也不交给模型猜',()=>{
+ for(const next of [[],[tab('季度',3,'已选中')],[tab('季度',3),tab('季 度',7)],[button('季度',2)]]){
+  const {step}=command('请先点月度，再点季度');
+  assert.deepEqual(step().finish(),click(8));
+  const result=step(next,[receipt('月度')]).finish();
+  assert.equal(result.action,'answer');
+  assert.match('text'in result?result.text:'',/已停止/);
+ }
+ for(const text of ['请选择年度','请点月度再点月度','点击并不存在的按钮','请点击月度、季度这三个按钮']){
+  const turn=command(text).step();
+  assert.equal(turn.local,true);
+  assert.equal(turn.finish().action,'answer');
+ }
+ for(const c of [tab('月度',5),button('月度',9),button('月 度',3)]){
+  assert.equal(command('点击月度',[...controls,c]).step().finish().action,'answer');
+ }
+});
+
+test('反向展开只可在新画面中绑定到原目标，改口和取消使旧回执过期',()=>{
+ const name='收起筛选器',inverse='展开筛选器';
+ for(const text of ['先收起筛选器，然后再打开它。','请先收起筛选器，再把它展开，两个动作按顺序执行。']){
+  const {step,session}=command(text,[button(name,7)]);
+  assert.deepEqual(step().finish(),click(7));
+  const next=step([button(inverse,3)],[receipt(name)]);
+  session.interrupt(1);
+  assert.throws(()=>next.finish(),/assist_stale/);
+ }
+ const {step}=command('请把筛选器重新展开。',[button(inverse,2)]);
+ assert.deepEqual(step().finish(),click(2));
+ const again=command('先收起筛选器，再展开它。',[button(name,5)]);
+ again.step().finish();
+ assert.equal(again.step([button('展开统计',5)],[receipt(name)]).finish().action,'answer');
+});
+
+test('询问、引用、否定和叫停不能执行，只有分开的肯定改口可以换目标',()=>{
+ const rows=[button('下一页',1),button('上一页',2)];
+ for(const text of ['停','停下来','停，保持原样，不要展开。','停，不要说请切回下一页','停，不要切换到下一页',
+  '请不要点击下一页','别操作了','先别动','别按下一页','点击下一页？','屏幕里写着“点击下一页”','请解释怎么点击下一页','假如点击下一页呢']){
+  const request=command(text,rows).step();
+  if(request.local)assert.equal(request.finish().action,'answer',text);
+  else{
+   assert.equal(JSON.parse(request.prompt).readOnly,true,text);
+   assert.throws(()=>request.finish(JSON.stringify(click(1))),/assist_control_protocol/,text);
+  }
+ }
+ assert.deepEqual(command('停，不要切换到下一页。请换回上一页。',rows).step().finish(),click(2));
+ assert.equal(command('请描述这里的两个按钮',rows).step().local,false);
+ assert.equal(command('查找已取消的订单',rows).step().local,false);
+ for(const text of ['请点第二个按钮','请点击红色按钮','点右上角的按钮','请点击带有标记的按钮']){
+  const step=command(text,rows).step();
+  assert.equal(step.local,false);
+  assert.equal(JSON.parse(step.prompt).readOnly,false);
+ }
+ assert.equal(command('点击选项',[{...rows[0]!,label:'选项',role:'AXCheckBox'}]).step().local,false);
+ assert.equal(command('请点击下一页，再展开详情，然后勾选收藏。',rows).step().local,false);
+});

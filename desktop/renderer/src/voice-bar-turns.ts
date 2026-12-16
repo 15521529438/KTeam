@@ -200,13 +200,15 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
  function receive(pcm:Int16Array){
   if(!running){pcm.fill(0);return;}
   if(pcm.length!==320){pcm.fill(0);failed(Error('voice_audio_invalid'));return;}
-  // A short noise burst must not cancel a pending computer action. The
-  // 12-frame pre-roll keeps the start of a spoken correction intact.
-  const onset=control&&current?.draft?9:5;
-  const started=detector.started,ended=detector.push(pcm,onset);
+  // A replacement recording revokes the old control turn, including while
+  // its final ASR packet is pending. Demand speech before discarding it.
+  const replacing=control&&!!current?.ended;
+  const started=detector.started,ended=detector.push(pcm,replacing);
   if(!detector.started){
    lead.push(pcm);
-   if(lead.length>12)lead.shift()!.fill(0);
+   // Retain initial consonants while waiting for a voiced syllable. Trim
+   // promptly if the old answer arrives before this becomes a correction.
+   while(lead.length>(replacing?25:12))lead.shift()!.fill(0);
    return;
   }
   if(!started){
@@ -220,7 +222,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   if(!turn){pcm.fill(0);return;}
   turn.frames.push(pcm);
   if(++turn.count>1500){failed(Error('voice_audio_too_long'));return;}
-  if(ended){turn.ended=true;detector=new PauseDetector(650);}
+  if(ended){turn.ended=true;detector=control?detector.next():new PauseDetector(650);}
   if(streaming)void drain(turn);
   else if(ended)void submitWave(turn);
  }

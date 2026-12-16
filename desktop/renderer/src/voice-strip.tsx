@@ -69,7 +69,7 @@ function Confirm({to,select,start}:{to:Destination;select:(id:string)=>void;star
   </>}
   <div><strong>语音识别</strong><span>{to.asr}</span></div>
   <div><strong>{c?'看屏模型':'起草'}</strong><span>{to.model} · {to.provider}</span></div>
-  <div><p>{c?'每次说完后，逐步向模型发送此窗口的截图和控件。每轮最多 6 步，可导航、滚动、填写空白处。勾选、其他点击或覆盖文字须单次确认。发送、删除请手动操作。':
+  <div><p>{c?'说出控件名称可在本机逐步导航。需要模型判断时，会发送此窗口的截图和控件。每轮最多 6 步，可随时打断。勾选、部分点击或覆盖文字须单次确认。发送、删除请手动操作。':
     (to.streaming?'说话时就会提交转写片段起草，改口可能再次调用模型。':'停顿后提交本段录音，识别完再起草。')+'起草可参考上一轮文字，不读屏、不操作电脑。'}</p>
    <button className="strip-mic" {...caption(c?'确认并开始看屏操作':'确认并开始聆听')} disabled={!allowed} onClick={()=>{if(allowed)start();}}><Check size={18}/></button></div>
  </div>;

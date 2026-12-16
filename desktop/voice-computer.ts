@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {setTimeout as pause} from 'node:timers/promises';
 import {KTeamError} from '../src/errors.js';
-import {controlPlan,controlStepLimit,type PartialControlResult} from '../src/protocol/voice-control.js';
+import {controlPlan,controlStepLimit,verifiedControlResult,type PartialControlResult} from '../src/protocol/voice-control.js';
 import type {AssistText} from '../src/protocol/screen-assist.js';
 import {createAssistCapture} from './assist-capture.js';
 import {describeAction,verifyAction,type VoiceAction,type VoiceSurface} from './voice-controls.js';
@@ -103,7 +103,7 @@ export class VoiceComputer{
      if(surface.identity!==identity)throw failure('assist_changed');
      if(pending){
       if(!verifyAction(pending.before,pending.action,surface))throw failure('assist_effect_unknown');
-      results.push((pending.label.slice(0,195)+'，已核对窗口变化'));
+      results.push(verifiedControlResult(pending.label));
       pending=undefined;
      }
      png=frame.png.toString('base64');

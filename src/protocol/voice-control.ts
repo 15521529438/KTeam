@@ -1,6 +1,8 @@
 import {z} from 'zod';
 
 export const controlStepLimit=7;
+export const verifiedControlResult=(label:string)=>label.slice(0,195)+'，已核对窗口变化';
+export const clickLabel=(name:string)=>'点击「'+name+'」';
 export type PartialControlResult={verifiedSteps:number;issue:'protocol'|'provider'};
 const id=z.number().int().positive();
 export const voiceControl=z.strictObject({

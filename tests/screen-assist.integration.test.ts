@@ -47,13 +47,13 @@ test('isolated screen and voice turns refuse the other client, discard late resu
  const calls:any[]=[];
  let beforeReply:()=>Promise<void>=async()=>{};
  let beforeRecognition:()=>Promise<void>=async()=>{};
- let badReply=false,controlReply:string|undefined,providerDown=false;
+ let recognizedSpeech='核实范围',badReply=false,controlReply:string|undefined,providerDown=false;
  const provider=createServer(async(req,res)=>{
   let raw='';
   for await(const chunk of req)raw+=chunk;
   if(req.url?.endsWith('/audio/transcriptions')){
    await beforeRecognition();
-   res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({text:'核实范围'}));return;
+   res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({text:recognizedSpeech}));return;
   }
   calls.push(JSON.parse(raw));await beforeReply();
   if(providerDown){
@@ -518,6 +518,24 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     beforeReply=async()=>{};controlReply=undefined;
     await voice({action:'stop'});await setting(true);
    }
+
+   const named=await start();
+   try{
+    const initial=calls.length;
+    recognizedSpeech='请先点报价，再点合同';
+    const request={...frame,controlId:(await named(clip(1))).controlId,
+     controls:['报价','合同'].map((label,i)=>({...controls[0],role:'AXRadioButton',value:'未选中',id:i+1,label}))};
+    assert.deepEqual((await named(request)).plan,{action:'click',id:1});
+    await assert.rejects(named(request),/assist_stale/);
+    const next={...request,step:2,controls:[{...request.controls[1],id:4}]};
+    await assert.rejects(named({...next,results:['跳过']}),/assist_stale/);
+    const results=['点击「报价」，已核对窗口变化'];
+    assert.deepEqual((await named({...next,results})).plan,{action:'click',id:4});
+    const receipt=await named({...next,step:3,controls:[],results:[...results,'点击「合同」，已核对窗口变化']});
+    assert.deepEqual(receipt.plan,{action:'answer',text:'已逐步核对 2 步操作。「报价」 → 「合同」'});
+    await assert.rejects(named({...next,results}),/assist_stale/);
+    assert.equal(calls.length,initial);
+   }finally{recognizedSpeech='核实范围';await named({action:'stop'});}
 
    // No implicit retries or new lease after a malformed plan or a failed HTTP request.
    const recover=await start();

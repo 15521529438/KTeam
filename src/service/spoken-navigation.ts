@@ -1,0 +1,123 @@
+import {controlStepLimit,type VoiceControl,type ControlPlan} from '../protocol/voice-control.js';
+
+type Target={label:string;role:string};
+export type Navigation={targets:Target[];notice?:string};
+const blocked=(notice:string):Navigation=>({targets:[],notice});
+const unclear=()=>blocked('没有找到唯一匹配的控件。请说出窗口上的完整名称。');
+const direction=/^(?:左|右|上|下)(?:侧|边|方)(?:上方|下方)?(?:的)?/u;
+const change=/^(?:点击|点按|单击|点一下|点|切换至|切换到|切换回|切回到|切到|切回|换到|换回|回到|恢复到|恢复|选中|选择)/u;
+const expand=/^(展开|收起|折叠|显示|隐藏|打开)(.+)$/u;
+const question=/[?？]|吗|什么|怎么|呢|如何|是否|如果|假如|能否|可否|哪个|哪些|教我|解释|告诉我|举例|复述|引用|这句话|的意思/u;
+const negative=/不要|不用|不必|不准|不能|不得|不许|禁止|停止|暂停|保持(?:原样|不动)|先停|算了|(?:^|[,。!;])(?:请)?(?:先)?(?:勿|别|取消)/u;
+const stop=/^(?:请)?(?:先)?(?:停下来|停下|停住|暂停|停止|停|取消)(?:一下)?(?=$|[,。!]|不要|别)/u;
+const end=/[。.!！]+$/u;
+const clean=(s:string)=>s.normalize('NFKC').replace(/\s+/gu,'');
+export function narrationOnly(speech:string){
+ const text=clean(speech);
+ return question.test(text)||stop.test(text)||negative.test(text)||/^["'「“【<]|(?:例如|比如|原话|示例|假设|写着|提到|转述|描述|读出|念出|说的是|意思是)/u.test(text);
+}
+
+function names(raw:string){
+ const location=raw.replace(/^(?:在)?(?:工具栏|菜单栏|导航栏|侧边栏)(?:中|上|里)?的?/u,'');
+ const variants=[raw,location,location.replace(direction,''),location.replace(/^[左右](?=侧)/u,'')];
+ return new Set(variants.flatMap(v=>[v,v.replace(/(?:按钮|选项卡|标签页|标签|选项)$/u,'')]).filter(Boolean));
+}
+function parts(text:string){
+ return text.replace(/^(?:现在)?(?:请|麻烦)?(?:帮我)?(?:在[左右上下](?:侧|边|方))?/u,'')
+  .replace(/[,、。]?(?:这?[一二两三四五六1-6]个)?(?:动作|操作)按顺序执行$/u,'')
+  .replace(/这[一二两三四五六1-6]个(?:按钮|标签页|选项)$/u,'')
+  .replace(/(?:然后|接着|最后|再)(?=(?:请|再|把|点|切|换|回到|选择|选中|展开|收起|打开|折叠|显示|隐藏))/gu,',')
+  .split(/[,、。;]+/u).map(s=>s.replace(/^(?:请)?(?:按顺序|依次|按次序)?(?:首先|先|然后|接着|最后)?(?:再)?/u,''));
+}
+function toggle(phrase:string,prior?:Target){
+ const postfix=/^把(.+?)(?:重新|再)?(展开|收起|折叠|显示|隐藏|打开)(?:来)?$/u.exec(phrase);
+ const prefix=expand.exec(phrase);
+ let object=postfix?.[1]??prefix?.[2];
+ let verb=postfix?.[2]??prefix?.[1];
+ if(!verb||!object)return;
+ if(object==='它'){
+  const previous=prior&&expand.exec(prior.label);
+  if(!previous)return;
+  object=previous[2]!;
+  if(verb==='打开'&&previous[1]==='收起')verb='展开';
+ }
+ const options=names(object);
+ const verbs=verb==='折叠'?['折叠','收起']:verb==='打开'?['打开','展开']:[verb];
+ return {options:new Set(verbs.flatMap(v=>Array.from(options,name=>v+name)))};
+}
+
+// Bind names from the final utterance to visible controls. The plan never
+// holds an AX token or a numeric ID across observations.
+export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigation|undefined{
+ let text=clean(speech).replace(end,'');
+ if(!text||text.length>320||question.test(text)||/["'「」“”【】<>{}]/u.test(text))return;
+ if(stop.test(text)){
+  // A correction needs a separate, affirmative command. Never treat the
+  // body of a negation as the new target.
+  const rest=text.replace(stop,'');
+  const correction=/^(?:[,。!](?:不要|别)(?:切换到|点击|选择|切到|换到)[^,。!]{1,40})?[,。!]请((?:切回|换回|回到|恢复到)[^,。!]+)$/u.exec(rest);
+  if(!correction||/(?:转述|执行|复述|说|收到|听到|响应|引用)/u.test(rest))return blocked('已停止本轮，不会继续操作。');
+  text=correction[1]!;
+ }
+ if(narrationOnly(text))return;
+ // Composite requests involving content, input or scrolling need the full scene.
+ if(/填写|输入|写入|勾选|滚动|查找|搜索|阅读|并告诉/u.test(text))return;
+ const phrases=parts(text);
+ if(!phrases[0]||!change.test(phrases[0])&&!toggle(phrases[0]))return;
+ const count=/(?<!第)([一二两三四五六1-6])个(?:按钮|标签页|选项|动作|操作)(?:按顺序执行)?$/u.exec(text)?.[1];
+ if(count){
+  const number=count==='两'?2:Number(count)||'一二三四五六'.indexOf(count)+1;
+  if(phrases.length!==number)return blocked('控件数量和口述不一致，未执行。请逐个说出控件名称。');
+ }
+ if(phrases.some(p=>!p))return;
+ const targets:Target[]=[];
+ let list=false;
+ for(const phrase of phrases){
+  const direct=change.exec(phrase);
+  const action=direct?undefined:toggle(phrase,targets.at(-1));
+  if(!direct&&!action&&!list)return;
+  const labels=action?.options??names(phrase.slice(direct?.[0].length??0));
+  const matches=controls.filter(c=>labels.has(clean(c.label))&&c.actions.includes('click'));
+  if(matches.length>1)return unclear();
+  let target:Target|undefined;
+  const found=matches[0];
+  if(found&&!['AXRadioButton','AXButton'].includes(found.role))return;
+  if(found){
+   target={role:found.role,label:found.label};
+  }else if(action&&targets.length){
+   // The inverse of a disclosure is exposed only after its first click.
+   const last=targets.at(-1)!;
+   const inverse:Record<string,string>={收起:'展开',展开:'收起',显示:'隐藏',隐藏:'显示'};
+   const old=expand.exec(last.label),verb=old&&inverse[old[1]!];
+   if(old&&last.role==='AXButton'&&verb&&labels.has(verb+old[2]))target={role:last.role,label:verb+old[2]};
+  }
+  if(!target){
+   // A named control disappearing must not let a planner choose an unrelated ID.
+   const descriptive=/颜色|[色角]|图案|带有|图标旁|第.+个|最[左右上下]|附近|旁边|开头|结尾/u.test(phrase);
+   if(descriptive)return;
+   if(targets.length||direct)return unclear();
+   return;
+  }
+  if(targets.length>=controlStepLimit-1||targets.some(t=>t.label===target.label))return blocked('请分开说出重复操作或过长的操作。');
+  targets.push(target);
+  list=!!direct||(!action&&list);
+ }
+ return {targets};
+}
+
+export function navigationStep(plan:Navigation,step:number,controls:VoiceControl[]):ControlPlan{
+ const target=plan.targets[step-1];
+ const verified=step-1;
+ const answer=(text:string):ControlPlan=>({action:'answer',text});
+ if(plan.notice)return answer(plan.notice);
+ if(!target)return answer('已逐步核对 '+verified+' 步操作。'+plan.targets.map(t=>'「'+t.label+'」').join(' → '));
+ const matching=controls.filter(c=>clean(c.label)===clean(target.label)&&c.actions.includes('click'));
+ const current=matching[0];
+ if(matching.length!==1||!current||current.role!==target.role||current.label!==target.label)
+  return answer('已核对 '+verified+' 步。下一项控件已变化，已停止。');
+ if(current.role==='AXRadioButton'&&current.value!=='未选中'){
+  if(current.value==='已选中'&&plan.targets.length===1)return answer('「'+target.label+'」已经选中，无需切换。');
+  return answer('已核对 '+verified+' 步。下一项选中状态与预期不符，已停止。');
+ }
+ return {action:'click',id:current.id};
+}
