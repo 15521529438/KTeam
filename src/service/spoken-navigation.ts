@@ -95,10 +95,19 @@ function toggle(phrase:string,prior?:Target){
  return {options:new Set(verbs.flatMap(v=>Array.from(options,name=>v+name)))};
 }
 
+// In a consonant cluster, a pair of stop consonants can be misheard at
+// opposite ends. Preserve voicing at both edges and every interior letter.
+function matchingStops(label:string,heard:string){
+ const pattern=/^([bdgptk])([rl][a-z]*[aeiou])([bdgptk])$/u;
+ const a=pattern.exec(label),b=pattern.exec(heard);
+ const voiced=(letter:string)=>'bdg'.includes(letter);
+ return !!a&&!!b&&a[2]===b[2]&&voiced(a[1]!)===voiced(b[1]!)&&voiced(a[3]!)===voiced(b[3]!);
+}
+
 // Only a named, reversible button can offer its actual label for confirmation.
-// Normalize terminal ck/k and allow a single consonant difference at one
-// edge of the word. Keep every vowel and at least three matching letters.
+// Keep the original transcript and use the visible name for the approval.
 function disclosureCandidate(verb:string,heard:string,controls:VoiceControl[]):Navigation{
+ if(controls.length>=100)return unclear();
  const options=controls.filter(c=>clean(c.label).startsWith(verb));
  const target=options[0];
  if(options.length!==1||!target||target.role!=='AXButton'||!target.actions.includes('click'))return unclear();
@@ -111,12 +120,13 @@ function disclosureCandidate(verb:string,heard:string,controls:VoiceControl[]):N
  const label=word.replace(/ck$/u,'k'),spoken=heard.replace(/ck$/u,'k');
  const stem=label.replace(cluster,'');
  const initial=stem!==label&&stem.length>=3&&stem===spoken.replace(cluster,'');
- // A weak final consonant can be lost or substituted after a vowel. Never
- // combine a changed ending with an initial or interior substitution.
+ // A weak final consonant can be lost or substituted after a vowel.
+ // The two single-edge rules must never be combined.
  const ending=/(?<=[aeiou])[bcdfghjklmnpqrstvwxyz]$/u;
  const prefix=label.replace(ending,'');
  const terminal=prefix!==label&&prefix.length>=3&&prefix===spoken.replace(ending,'');
- if(!/[aeiou]/u.test(label)||label.length<3||label!==spoken&&!initial&&!terminal)return unclear();
+ if(!/[aeiou]/u.test(label)||label.length<3||
+    label!==spoken&&!initial&&!terminal&&!matchingStops(label,spoken))return unclear();
  const conflict=new Set([word,heard,inverse[verb]+word,inverse[verb]+heard]);
  if(controls.some(c=>conflict.has(clean(c.label).replace(/按钮$/u,''))))return unclear();
  return {targets:[{role:target.role,label:target.label}]};
