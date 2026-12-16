@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {VoiceBar} from '../desktop/voice-bar.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
+import {VoiceSelectionChanged} from '../desktop/assist-capture.js';
 import {actionStep,describeAction,verifyAction,voiceSurface,type VoiceAction} from '../desktop/voice-controls.js';
 
 const frame={x:10,y:20,w:120,h:28};
@@ -340,6 +341,66 @@ test('派发前挂起需重新校验，已派发或同名未知异常绝不重�
   assert.equal(dispatched,mode==='stop'?0:1);
   assert.equal(pass,mode==='before'||mode==='revalidate'?2:1);
   computer.close();
+ }
+});
+
+test('单选项画面稳定变化后旧审批失效，新审批仅允许一次，拒绝或再次变化都不派发',async t=>{
+ const radio={...button,role:'AXRadioButton',subrole:'AXSegment',label:'简洁视图',value:'0'};
+ const initial=view([radio],'A').surface,updated=view([radio],'B').surface;
+ assert.equal(initial.axRevision,updated.axRevision);
+ assert.notEqual(initial.image,updated.image);
+ const tick=()=>new Promise<void>(resolve=>setImmediate(resolve));
+ for(const mode of ['approve','refuse','changeAgain','afterDispatch']){
+  const row={id:randomUUID(),label:'试验',app:'试验',frontmost:true};
+  const baselines:string[]=[],sent:VoiceAction[]=[],receipts:unknown[]=[];
+  const computer=new VoiceComputer({
+   async controlList(){return [row];},
+   async observe(){
+    const png=Buffer.from(sent.length?'已切换':'A');
+    const surface=sent.length?view([{...radio,value:'1'}],png.toString()).surface:initial;
+    return {app:row.app,surface,frame:{png,width:200,height:100}};
+   },
+   async perform(_id,before,action,_signal,check){
+    baselines.push(before.revision);
+    if(baselines.length===1)throw new VoiceSelectionChanged(updated);
+    if(mode==='changeAgain')throw new VoiceSelectionChanged(view([radio],'C').surface);
+    check!();
+    sent.push(action);
+    if(mode==='afterDispatch')throw new VoiceSelectionChanged(view([radio],'C').surface);
+   },close(){}
+  });
+  t.after(()=>computer.close());
+  await computer.preview();
+  const outcome=computer.run({sequence:1,controlId:randomUUID(),guard:()=>{},revalidate:async()=>{},
+   request:async input=>{
+    receipts.push(input.results);
+    return sent.length?{action:'answer',text:'已切换'}:click;
+   },
+  }).then(result=>'suggestion' in result?result.suggestion:'部分完成',(error:Error)=>error.message);
+  await tick();
+  const first=computer.progress?.approval;
+  assert.ok(first);
+  assert.equal(first.label,'点击「简洁视图」');
+  computer.decide(1,first.id,true);
+  await tick();
+  const fresh=computer.progress?.approval;
+  assert.ok(fresh);
+  assert.notEqual(fresh.id,first.id);
+  assert.equal(fresh.label,'画面已变化，请重新确认 · '+first.label);
+  assert.throws(()=>computer.decide(1,first.id,true),/assist_stale/);
+  assert.equal(computer.progress?.approval?.id,fresh.id);
+  assert.deepEqual(baselines,[initial.revision]);
+  assert.equal(sent.length,0);
+  computer.decide(1,fresh.id,mode!=='refuse');
+  assert.throws(()=>computer.decide(1,fresh.id,true),/assist_stale/);
+  await tick();
+  assert.equal(computer.progress?.approval,undefined);
+  const expected=mode==='approve'?/^已切换$/:mode==='refuse'?/未执行/:
+   mode==='afterDispatch'?/^assist_effect_unknown$/:/^assist_changed$/;
+  assert.match(await outcome,expected);
+  assert.deepEqual(baselines,mode==='refuse'?[initial.revision]:[initial.revision,updated.revision]);
+  assert.deepEqual(sent,mode==='approve'||mode==='afterDispatch'?[click]:[]);
+  assert.deepEqual(receipts,mode==='approve'?[[],[first.label+'，已核对窗口变化']]:[[]]);
  }
 });
 

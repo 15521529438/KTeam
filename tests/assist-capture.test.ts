@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import sharp from 'sharp';
 import {actionStep,voiceSurface} from '../desktop/voice-controls.js';
-import {createAssistCapture,readAssistTree,dispatchVoiceStep,performWithRecheck,redactAssistFrame} from '../desktop/assist-capture.js';
+import {VoiceSelectionChanged,createAssistCapture,readAssistTree,dispatchVoiceStep,performWithRecheck,redactAssistFrame} from '../desktop/assist-capture.js';
 
 const full={x:0,y:0,w:1,h:1};
 async function picture(){
@@ -207,4 +207,16 @@ test('被动悬停提示只平移索引，保留新令牌，遮挡、越权和�
  await assert.rejects(read([tip,window,next],[{role:'AXStaticText',description:'验证码'}]),/assist_capture/);
  assert.notEqual((await read([tip,window,{...next,label:'别的页面'}])).surface.revision,before.surface.revision);
  assert.deepEqual((await read(normal)).surface,before.surface);
+});
+
+
+test('只对控件完全一致但画面持续更新的单选项提出新确认，原批准绝不派发',async()=>{
+ const f=readback();
+ await assert.rejects(f.run([f.blink,f.blink]),e=>e instanceof VoiceSelectionChanged&&e.surface===f.blink);
+ assert.deepEqual(f.sent,[]);
+ for(const alternative of [f.snapshot('C','new'),f.snapshot('B','new','其它内容')]){
+  const g=readback();
+  await assert.rejects(g.run([g.blink,alternative]),e=>e instanceof Error&&e.message==='assist_changed'&&!(e instanceof VoiceSelectionChanged));
+  assert.deepEqual(g.sent,[]);
+ }
 });

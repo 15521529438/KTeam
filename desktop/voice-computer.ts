@@ -3,7 +3,7 @@ import {setTimeout as pause} from 'node:timers/promises';
 import {KTeamError} from '../src/errors.js';
 import {controlPlan,controlStepLimit,verifiedControlResult,type PartialControlResult} from '../src/protocol/voice-control.js';
 import type {AssistText} from '../src/protocol/screen-assist.js';
-import {createAssistCapture} from './assist-capture.js';
+import {createAssistCapture,VoiceSelectionChanged} from './assist-capture.js';
 import {describeAction,verifyAction,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>;
@@ -159,6 +159,7 @@ export class VoiceComputer{
      if(!allowed)return answer('未执行这一步，后续操作已取消。');
     }
     turn.progress.message=label;
+    let approved=surface;
     // A hold can arrive inside either permission or driver checks. Only
     // our own pre-dispatch exception proves the action was never sent.
     for(;;){
@@ -169,15 +170,33 @@ export class VoiceComputer{
      if(generation!==turn.generation)continue;
      const held=new Error('assist_held');
      let passedDispatchCheck=false;
-     pending={before:surface,action,label};
+     pending={before:approved,action,label};
      try{
-      await this.capture.perform(windowId,surface,action,signal,()=>{
+      await this.capture.perform(windowId,approved,action,signal,()=>{
        guard();
        if(generation!==turn.generation)throw held;
        passedDispatchCheck=true;
       });
       break;
      }catch(error){
+      if(error instanceof VoiceSelectionChanged){
+       if(passedDispatchCheck)throw failure('assist_effect_unknown');
+       pending=undefined;
+       const fresh=error.surface;
+       if(approved!==surface||!confirm||target.role!=='AXRadioButton'||target.value!=='未选中'||
+          action.action!=='click'||fresh.identity!==surface.identity||fresh.axRevision!==surface.axRevision||
+          fresh.image===surface.image||describeAction(fresh,action).label!==label)throw failure('assist_changed');
+       while(turn.held)await turn.held;
+       guard();
+       // The old decision authorized a different image. A new approval ID
+       // is required even when the radio choice is still identical.
+       const renewed=await this.confirm(turn,'画面已变化，请重新确认 · '+label);
+       while(turn.held)await turn.held;
+       guard();
+       if(!renewed)return answer('未执行这一步，后续操作已取消。');
+       approved=fresh;
+       continue;
+      }
       // The same read error after dispatch cannot prove the step was skipped.
       if(!passedDispatchCheck&&error instanceof Error&&error.message==='assist_capture'){
        pending=undefined;

@@ -274,17 +274,29 @@ async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect,beforeDi
  }finally{png?.fill(0);await client.close().catch(()=>{});}
 }
 
+// Two identical new images with the original, complete accessibility tree
+// can be shown for a new decision. This error never carries a driver token.
+export class VoiceSelectionChanged extends Error{
+ constructor(readonly surface:VoiceSurface){super('assist_changed');}
+}
+
 // A blinking caret may change the image while a confirmation is open. Only a
 // read that sent nothing can request one extra sample. Both paths require an
 // exact match and dispatch through the fresh sample's own guarded sender.
 export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,signal:AbortSignal,read:(inspect:Inspect)=>Promise<AssistFrame>){
- let resample=false;
+ let resample:VoiceSurface|undefined;
  const inspect:Inspect=async(current,send)=>{
   check(signal);
   if(current.revision===before.revision)return send(action);
-  if(resample||current.axRevision!==before.axRevision||current.image===before.image||
+  if(current.identity!==before.identity||current.axRevision!==before.axRevision||current.image===before.image||
      !describeAction(before,action).confirm)fail('assist_changed');
-  resample=true;
+  if(resample){
+   if(resample.revision===current.revision&&action.action==='click'&&
+      current.controls.some(c=>c.id===action.id&&c.role==='AXRadioButton'&&c.value==='未选中'))
+    throw new VoiceSelectionChanged(current);
+   fail('assist_changed');
+  }
+  resample=current;
  };
  check(signal);
  const frame=await read(inspect);
