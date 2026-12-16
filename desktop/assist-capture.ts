@@ -156,7 +156,11 @@ async function driver(signal:AbortSignal){
  return command;
 }
 
-function safeWindow(value:Item,ref:WindowRef){
+// Large views may need several seconds to enumerate. The driver can report
+// a consistent count even when it stopped midway through the window.
+export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(args:Item)=>Promise<Item>){
+ const value=await read({pid:ref.pid,window_id:ref.window,tree_format:'elements',max_elements:2000,
+  include_screenshot:false,timeout_ms:4100});
  if(value.pid!==ref.pid||value.window_id!==ref.window||value.truncated!==false||value.degraded_reason||
     !Array.isArray(value.elements)||value.elements[0]?.role!=='AXWindow'||value.elements[0]?.subrole!=='AXStandardWindow'||
     value.elements.length!==value.total_element_count||sensitiveText(value.window_title))return fail();
@@ -165,7 +169,7 @@ function safeWindow(value:Item,ref:WindowRef){
   if(!record(node)||/AX(?:SecureTextField|Sheet|Dialog|SystemDialog|Popover|Drawer)/.test(String(node.role)+' '+String(node.subrole)))return fail();
   if([node.label,node.value_description,node.title,node.placeholder,node.value].some(sensitiveText))return fail();
  }
- return String(value.window_title??'');
+ return {title:String(value.window_title??''),nodes:value.elements as unknown[],observations:Array.isArray(value.observations)?value.observations:[]};
 }
 
 // The last check must be synchronous. Once the driver has been called, even
@@ -199,7 +203,7 @@ async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect,beforeDi
   if(!schema||!['display_only','pid','window_id','include_accessibility_tree','include_screenshot','max_dimension'].every(k=>Object.hasOwn(schema,k)))fail();
   const call=async(name:'get_window_state'|'get_recording_state',args:Item)=>{
    check(signal);
-   const response=await client.callTool({name,arguments:args},{signal,timeout:5000});
+   const response=await client.callTool({name,arguments:args},{signal,timeout:name==='get_window_state'?6500:5000});
    const data=response.structuredContent;
    if(response.isError||!record(data)||data.screenshot_file_path)return fail();
    return {data,content:response.content};
@@ -208,11 +212,9 @@ async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect,beforeDi
   const target={pid:ref.pid,window_id:ref.window};
   let nodes:unknown[]=[],observations:unknown[]=[];
   const guard=async()=>{
-   const {data}=await call('get_window_state',{...target,tree_format:'elements',max_elements:2000,include_screenshot:false});
-   const title=safeWindow(data,ref);
-   nodes=data.elements as unknown[];
-   observations=Array.isArray(data.observations)?data.observations:[];
-   return title;
+   const tree=await readAssistTree(ref,async args=>(await call('get_window_state',args)).data);
+   nodes=tree.nodes;observations=tree.observations;
+   return tree.title;
   };
   const title=await guard();
   await verify(ref,!!ref.document,signal);
@@ -242,9 +244,10 @@ async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect,beforeDi
      await verify(ref,'control',signal);
      if((await call('get_recording_state',{})).data.enabled!==false)fail();
      const step=actionStep(current.surface,current.tokens,action);
-     await dispatchVoiceStep(signal,beforeDispatch,()=>client.callTool({name:'run_steps',arguments:{...target,steps:[step],observe:{
-      include_screenshot:false,tree_format:'elements',max_elements:2000
-     }}},{signal,timeout:5000}));
+     // The following iteration takes a fresh, guarded observation for the
+     // receipt. Do not request another unused tree during the click.
+     await dispatchVoiceStep(signal,beforeDispatch,()=>client.callTool({name:'run_steps',
+      arguments:{...target,steps:[step]}},{signal,timeout:5000}));
     });
    }
    return frame;

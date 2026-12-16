@@ -112,3 +112,16 @@ test('转写同音只可提议唯一的单选项，名称不得少字或用近�
   else assert.equal(JSON.parse(turn.prompt).readOnly,true,text);
  }
 });
+
+test('连续选择的省略动词项也核对读音，任一项有歧义时整句不得发出第一步',()=>{
+ const visible=[tab('计划',1),tab('进度',2),tab('归档',3,'已选中')];
+ for(const phrase of ['请按顺序切换到计划、近度，最后切换回归档。','请依次点击计划、近度、归档这三个按钮。']){
+  const {step}=command(phrase,visible);
+  assert.deepEqual(step().finish(),click(1));
+  assert.deepEqual(step([tab('进度',8),visible[2]!],[receipt('计划')]).finish(),click(8));
+  assert.deepEqual(step([tab('归档',4)],[receipt('计划'),receipt('进度')]).finish(),click(4));
+  for(const ambiguous of [[...visible,tab('禁度',9)],[...visible,button('禁度',9)],[tab('计划',1),button('进度',2),visible[2]!]]){
+   assert.equal(command(phrase,ambiguous).step().finish().action,'answer');
+  }
+ }
+});

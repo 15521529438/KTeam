@@ -115,7 +115,9 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
   const matches=controls.filter(c=>labels.has(clean(c.label))&&c.actions.includes('click'));
   if(matches.length>1)return unclear();
   let target:Target|undefined;
-  const found=matches[0]??(direct?spokenChoice(phrase.slice(direct[0].length),controls):undefined);
+  // The leading verb also governs the following names in a spoken list.
+  const choice=direct||(!action&&list);
+  const found=matches[0]??(choice?spokenChoice(phrase.slice(direct?.[0].length??0),controls):undefined);
   if(found&&!['AXRadioButton','AXButton'].includes(found.role))return;
   if(found){
    target={role:found.role,label:found.label};

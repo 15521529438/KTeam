@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import sharp from 'sharp';
 import {actionStep,voiceSurface} from '../desktop/voice-controls.js';
-import {createAssistCapture,dispatchVoiceStep,performWithRecheck,redactAssistFrame} from '../desktop/assist-capture.js';
+import {createAssistCapture,readAssistTree,dispatchVoiceStep,performWithRecheck,redactAssistFrame} from '../desktop/assist-capture.js';
 
 const full={x:0,y:0,w:1,h:1};
 async function picture(){
@@ -157,4 +157,25 @@ test('驱动异常即使与派发前的暂停错误同名也只能报告结果�
   await assert.rejects(result,/assist_effect_unknown/);
   assert.equal(calls,1);
  }
+});
+
+test('大型窗口显式留出完整读取时间，计数一致但截断、降级、换窗或末尾敏感均不放行',async()=>{
+ const ref={pid:12,window:37};
+ const elements=[{role:'AXWindow',subrole:'AXStandardWindow'},...Array.from({length:490},()=>({role:'AXRow'}))];
+ const full={pid:12,window_id:37,truncated:false,elements,total_element_count:elements.length};
+ let reads=0;
+ const read=(patch:Record<string,unknown>)=>readAssistTree(ref,async args=>{
+  reads++;
+  assert.equal(args.pid,12);assert.equal(args.window_id,37);
+  assert.equal(args.include_screenshot,false);assert.equal(args.max_elements,2000);
+  assert.ok(Number(args.timeout_ms)>=4000&&Number(args.timeout_ms)<6500);
+  return {...full,...patch};
+ });
+ const partial=elements.slice(0,335);
+ for(const patch of [{truncated:true,elements:partial,total_element_count:partial.length},{elements:partial},
+  {degraded_reason:'timeout'},{window_id:41},{observations:[{role:'AXSecureTextField'}]}]){
+  await assert.rejects(read(patch),/assist_capture/);
+ }
+ assert.equal((await read({})).nodes.length,491);
+ assert.equal(reads,6);
 });
