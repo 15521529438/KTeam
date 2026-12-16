@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {clickLabel,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
+import {clickLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
 
 export type VoiceAction=Exclude<ControlPlan,{action:'answer'}>;
 export type VoiceSurface={
@@ -11,7 +11,6 @@ type Data=Record<string,unknown>;
 const hash=(value:string|Buffer)=>createHash('sha256').update(value).digest('hex');
 const record=(value:unknown):value is Data=>!!value&&typeof value==='object'&&!Array.isArray(value);
 const fail=():never=>{throw Error('assist_control_blocked');};
-const danger=/(?:发送|传送|提交|發送|提交订单|购买|支付|付款|下单|转账|汇款|删除|移除|清空|卸载|安装|执行|运行|终端|授权|同意|允许|批准|密码|验证码|登录|登出|退出|发布|分享|公开|对外|共享|永久|自动续|隐身|可见范围|陌生人|隐私|导出|重置|恢复出厂|启动|上传|保存|关闭|签署|签名|确认|连接|同步|邀请|拨打|下载|订阅|权限|隐私|安全|凭据|账户|账号|密钥|银行卡|卡号|\b(?:public|privacy|profile|permission|delete|erase|remove|send|compose|share|post|submit|publish|save|close|quit|clear|export|upload|download|run|execute|install|uninstall|transfer|buy|pay|purchase|order|auth\w*|password|allow|approve|accept|grant|sign|reset|login|connect|confirm|invite|commit|deploy|access|permissions?)\b)/iu;
 const safeNavigation=/^(?:[上下前后]一?(?:页|張|张|个|条|步|项)|(?:展开|收起|显示|隐藏)(?:详情|明细|更多|详细信息)?|放大|缩小|返回|前进|后退|刷新视图|(?:show|hide)(?: more| details)?|(?:next|previous)(?: page| item)?|back|forward|expand|collapse|zoom in|zoom out)$/iu;
 function allowedRole(role:string):VoiceControl['actions'][number]|undefined{
  if(['AXButton','AXRadioButton','AXCheckBox','AXDisclosureTriangle','AXTab'].includes(role))return 'click';

@@ -1,5 +1,5 @@
 import {pinyin} from 'pinyin-pro';
-import {controlStepLimit,type VoiceControl,type ControlPlan} from '../protocol/voice-control.js';
+import {controlStepLimit,dangerousVoiceControl,type VoiceControl,type ControlPlan} from '../protocol/voice-control.js';
 
 type Target={label:string;role:string};
 export type Navigation={targets:Target[];notice?:string};
@@ -108,6 +108,17 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
  if(narrationOnly(text))return;
  // Composite requests involving content, input or scrolling need the full scene.
  if(/填写|输入|写入|勾选|滚动|查找|搜索|阅读|并告诉/u.test(text))return;
+ // Match whole words in a single selection. Never join a split name or verb.
+ const split=/^(?:请([。,])?)?(?:点击|点按|单击|选择|选中|切换到|切换至|切到|切回)([。,])?(?:([左右][侧边])[。,]?)?(?:([上下]方)[。,]?)?(的)?(\p{Script=Han}{2,24})(按钮|标签页|标签|选项卡|选项)$/u.exec(text);
+ if(split&&(split[1]||split[2])){
+  const [,,,side='',vertical='',de='',label,suffix]=split;
+  const position=[side,vertical].filter(Boolean);
+  if(!label||!suffix||de&&!position.length||narrationOnly(label)||imperative(label)||dangerousVoiceControl.test(label)||
+     /^(?:停|不|别|勿|取消|拒绝)/u.test(label)||controls.some(c=>position.includes(clean(c.label))))return unclear();
+  const found=spokenChoice(side+vertical+de+label+suffix,controls);
+  if(!found||clean(found.label)!==label)return unclear();
+  return {targets:[{role:found.role,label:found.label}]};
+ }
  const phrases=parts(text);
  // A homophone of an order word can only qualify an explicit verb and
  // a counted list. Never infer a verb, change a single target or permit

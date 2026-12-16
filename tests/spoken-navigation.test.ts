@@ -20,6 +20,7 @@ function command(text:string,visible=controls){
 
 test('同一句话按可见名称规划并重新取号，要求逐步核对，最后不再调用模型',()=>{
  for(const text of ['请在左侧先点月度，然后点季度，最后切回年度。','请依次点击月度、季度、年度这三个按钮。',
+  '请点击月度、季度、年度按钮。','请点击月度，季度，年度按钮。',
   '按顺序切换到月度，季度，最后切回年度。','请点击工具栏中的月度按钮，再点击季度，最后切换到年度。']){
   const {step}=command(text);
   const first=step();
@@ -36,6 +37,38 @@ test('同一句话按可见名称规划并重新取号，要求逐步核对，�
   assert.equal(end.local,true);
   assert.equal(end.budget.calls,0);
   assert.deepEqual(end.finish(),{action:'answer',text:'已逐步核对 3 步操作。「月度」 → 「季度」 → 「年度」'});
+ }
+});
+
+test('转写在礼貌词或完整动词后断句时，仅提议逐字唯一的可核对单选项',()=>{
+ for(const speech of ['请。点击。左侧。上方的月度按钮。','请，选择右边的月度标签页。','切换到。月度选项卡。']){
+  const {step}=command(speech);
+  const first=step();
+  assert.equal(first.local,true);
+  assert.equal(JSON.parse(first.prompt).question,speech);
+  assert.deepEqual(first.finish(),click(8));
+  assert.throws(()=>first.finish(),/assist_stale/);
+  assert.throws(()=>step([],[receipt('季度')]),/assist_stale/);
+  assert.equal(step([],[receipt('月度')]).finish().action,'answer');
+ }
+ const speech='请。点击。左侧。上方的月度按钮。';
+ for(const visible of [[],[button('月度',2)],[tab('月度',5,'已选中')],[tab('月度',4,'未知')],
+  [...controls,tab('月度',3)],[...controls,tab('阅读',3)],[...controls,tab('左侧',3)],
+  [...controls,tab('月度按钮',3)],[{...tab('月度',6),actions:[]}]]){
+  assert.equal(command(speech,visible).step().finish().action,'answer');
+ }
+ for(const name of ['付款','同意','批准','删除','权限','取消','停一下','发送','拒绝']){
+  const request=command('请。点击。左侧。上方的'+name+'按钮。',[tab(name,5)]).step();
+  if(request.local)assert.equal(request.finish().action,'answer',name);
+  else assert.equal(JSON.parse(request.prompt).readOnly,true,name);
+ }
+ for(const text of ['请。不要。点击。月度按钮。','停。请。点击。月度按钮。','请。点击。月度按钮？','请。点击。越度按钮。']){
+  const request=command(text).step();
+  if(request.local)assert.equal(request.finish().action,'answer',text);
+  else assert.equal(JSON.parse(request.prompt).readOnly,true,text);
+ }
+ for(const text of ['请。点。击。月度按钮。','请。点击。月。度按钮。','请。左侧。月度按钮。','请。点击。月度、季度按钮。']){
+  assert.equal(command(text).step().local,false,text);
  }
 });
 
