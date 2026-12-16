@@ -755,7 +755,8 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    const windowId=randomUUID(),app='项目',bounds={x:0,y:0,width:64,height:32};
    const expanded=await sharp({create:{width:64,height:32,channels:3,background:'#ffffff'}}).png().toBuffer();
    const steps:any[]=[],acted:string[]=[];
-   let started=false,observed=0,checked=0;
+   const observedAfter:number[]=[];
+   let started=false,checked=0;
    const surface=()=>voiceSurface(app,'明细',bounds,[{role:'AXButton',label:acted.length%2?'收起详情':'展开详情',
     actions:['AXPress'],enabled:true,frame:{x:1,y:1,w:40,h:25},element_token:'local-only'}],acted.length%2?expanded:png).surface;
    const bar=new VoiceBar(async(url,body:any)=>{
@@ -769,7 +770,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     async controlList(){return [{id:windowId,label:app,app,frontmost:true}];},
     startControl(id){assert.equal(id,windowId);started=true;},
     async observe(){
-     observed++;
+     observedAfter.push(acted.length);
      return {app,surface:surface(),frame:{png:Buffer.from(acted.length%2?expanded:png),width:64,height:32}};
     },
     async perform(_id,prior,action,signal,dispatch){
@@ -795,7 +796,8 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     };
     assert.match(await speak('请先展开详情，再收起详情',1),/已逐步核对 2 步操作/);
     assert.deepEqual(acted,['展开详情','收起详情']);
-    assert.equal(observed,3);assert.equal(checked,1);
+    // Preview, initial plan, then two matching reads before the second step.
+    assert.deepEqual(observedAfter,[0,0,1,1]);assert.equal(checked,1);
     assert.equal(calls.length,initial);
     assert.deepEqual(steps.map(s=>[s.step,s.results.length,s.controls.length]),[[1,0,1],[2,1,1],[3,2,0]]);
     assert.ok(steps.every(s=>s.navigationOnly===true&&!('png' in s)&&!JSON.stringify(s).includes('local-only')));
