@@ -1,4 +1,4 @@
-import {actionStep,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {realpath} from 'node:fs/promises';
@@ -247,6 +247,28 @@ async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect):Promise
  }finally{png?.fill(0);await client.close().catch(()=>{});}
 }
 
+// A blinking caret may change the image while a confirmation is open. Only a
+// read that sent nothing can request one extra sample. Both paths require an
+// exact match and dispatch through the fresh sample's own guarded sender.
+export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,signal:AbortSignal,read:(inspect:Inspect)=>Promise<AssistFrame>){
+ let resample=false;
+ const inspect:Inspect=async(current,send)=>{
+  check(signal);
+  if(current.revision===before.revision)return send(action);
+  if(resample||current.axRevision!==before.axRevision||current.image===before.image||
+     !describeAction(before,action).confirm)fail('assist_changed');
+  resample=true;
+ };
+ check(signal);
+ const frame=await read(inspect);
+ frame.png.fill(0);
+ if(resample){
+  check(signal);
+  const next=await read(inspect);
+  next.png.fill(0);
+ }
+}
+
 export function createAssistCapture(){
  const lifetime=new AbortController();
  const refs=new Map<string,WindowRef>();
@@ -281,13 +303,14 @@ export function createAssistCapture(){
   },
   async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal){
    const ref=controlled(id),active=signalFor(signal);
-   await verify(ref,'control',active);
-   const frame=await sample(ref,active,async(current,send)=>{
-    if(ref!==controlled(id)||current.revision!==before.revision)fail('assist_changed');
-    check(active);
-    await send(action);
+   await performWithRecheck(before,action,active,async inspect=>{
+    if(ref!==controlled(id))fail('assist_changed');
+    await verify(ref,'control',active);
+    return sample(ref,active,async(current,send)=>{
+     if(ref!==controlled(id))fail('assist_changed');
+     await inspect(current,send);
+    });
    });
-   frame.png.fill(0);
   },
   async list(signal?:AbortSignal):Promise<{id:string;app:string;ordinal:number}[]>{
    const active=signalFor(signal);

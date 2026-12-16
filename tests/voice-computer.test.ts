@@ -51,6 +51,7 @@ function fixture(frontmost=true){
   if(body.action==='voiceAudio')return {ok:true,text:'操作请求',controlId:randomUUID()};
   if(body.action==='controlStep'){
    const plan=planner.shift();
+   if(typeof plan==='function')return plan();
    if(plan instanceof Error)throw plan;
    return {ok:true,plan};
   }
@@ -192,6 +193,53 @@ test('控制模型出错后不重试、不保留失败历史，迟到的打断�
  assert.equal(calls.length,4);assert.equal(calls[1].previous.suggestion,'第一轮');
  assert.equal(calls[2].previous,undefined);assert.equal(calls[3].previous,undefined);
  assert.equal(f.ops.length,0);
+});
+
+test('已核对操作后模型回复异常只报告本轮已验证步数，不接受、不重放且下一句仍可执行',async t=>{
+ for(const issue of ['protocol','provider'] as const){
+  const f=fixture();t.after(()=>f.bar.close());
+  const {id}=await f.start((await f.inspect()).stamp);
+  const actions=issue==='protocol'?[click]:[click,{...click,id:3}];
+  f.planner.push({action:'answer',text:'上轮结论'},...actions,Error('assist_control_'+issue),click,{action:'answer',text:'下一轮'});
+  await f.audio(id);await f.draft(id);await f.send({action:'accept',id,sequence:1});
+  await f.audio(id);
+  await assert.rejects(f.send({action:'draft',id,sequence:2,question:'操作请求',partial:{verifiedSteps:5,issue}}),/assist_invalid/);
+  assert.deepEqual(await f.draft(id,2),{ok:true,partial:{verifiedSteps:actions.length,issue}});
+  assert.deepEqual(f.ops,actions);
+  await assert.rejects(f.send({action:'accept',id,sequence:2}),/assist_stale/);
+  await assert.rejects(f.draft(id,2),/assist_stale/);
+  await assert.rejects(f.draft(id,3),/assist_stale/);
+  await f.send({action:'interrupt',id,sequence:2});
+  await f.audio(id);
+  assert.equal((await f.draft(id,3)).answer.suggestion,'下一轮');
+  await f.send({action:'accept',id,sequence:3});
+  const plans=f.requests.filter(r=>r.action==='controlStep');
+  assert.equal(plans.length,actions.length+4);
+  assert.equal(plans[1].previous.suggestion,'上轮结论');
+  assert.equal(plans.at(-2).previous,undefined);
+  assert.deepEqual(plans.at(-2).results,[]);
+  assert.deepEqual(f.ops,[...actions,click]);
+ }
+});
+
+test('第一步核对后打断，迟到的模型失败不能覆盖新口述或生成部分回执',async t=>{
+ const f=fixture();t.after(()=>f.bar.close());
+ const {id}=await f.start((await f.inspect()).stamp);
+ let reject!:(error:Error)=>void;
+ const waiting=new Promise<void>(resolve=>{
+  const delayed=()=>new Promise<never>((_,fail)=>{reject=fail;resolve();});
+  f.planner.push(click,delayed,{action:'answer',text:'新口述'});
+ });
+ await f.audio(id);
+ const old=f.draft(id);
+ await waiting;
+ await f.send({action:'interrupt',id,sequence:1});
+ await f.audio(id);
+ assert.equal((await f.draft(id,2)).answer.suggestion,'新口述');
+ reject(Error('assist_control_provider'));
+ await assert.rejects(old,/assist_cancelled/);
+ await f.send({action:'accept',id,sequence:2});
+ assert.deepEqual(f.ops,[click]);
 });
 
 test('翻页改变画面后重复提议相同动作只执行一次，下一句独立重新授权',async t=>{

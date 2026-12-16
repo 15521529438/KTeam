@@ -246,7 +246,8 @@ test('看屏模型异常时清空旧答案与审批，继续收音到下一句�
     if(action==='draft'){
      if(sequence===2)throw Error('assist_control_protocol');
      if(sequence===3)throw Error('assist_control_provider');
-     if(sequence===5)throw Error('assist_effect_unknown');
+     if(sequence===4||sequence===5)return {ok:true,partial:{verifiedSteps:sequence-3,issue:sequence===4?'protocol':'provider'}};
+     if(sequence===7)throw Error('assist_effect_unknown');
      return {answer:{suggestion:sequence===1?'原来的回答':'新的回答',tradeoff:'',draft:''}};
     }
     return {ok:true};
@@ -263,10 +264,18 @@ test('看屏模型异常时清空旧答案与审批，继续收音到下一句�
    assert.doesNotMatch(dom.markup(),/原来的回答|复制结果|本轮结果|已完成|允许本次/);
    assert.equal(signal.aborted,false);
   }
+  for(const [index,message] of [/模型回复格式异常/,/模型请求失败/].entries()){
+   await say();
+   assert.ok(dom.markup().includes(`已核对 ${index+1} 步操作。`));
+   assert.match(dom.markup(),message);
+   assert.match(dom.markup(),/本轮已停止，不会重复执行。可以继续说/);
+   assert.doesNotMatch(dom.markup(),/本轮未能取得结果|复制结果|本轮结果|已完成|允许本次/);
+   assert.equal(signal.aborted,false);
+  }
   await say();
   assert.match(dom.markup(),/新的回答/);assert.match(dom.markup(),/复制结果/);
-  assert.doesNotMatch(dom.markup(),/本轮未能取得结果/);
-  assert.equal(calls.filter(action=>action==='draft').length,4);
+  assert.doesNotMatch(dom.markup(),/本轮未能取得结果|已核对/);
+  assert.equal(calls.filter(action=>action==='draft').length,6);
   assert.equal(calls.filter(action=>action==='accept').length,2);
   assert.equal(calls.filter(action=>action==='begin').length,1);
   await say();

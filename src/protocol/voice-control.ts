@@ -1,6 +1,7 @@
 import {z} from 'zod';
 
 export const controlStepLimit=7;
+export type PartialControlResult={verifiedSteps:number;issue:'protocol'|'provider'};
 const id=z.number().int().positive();
 export const voiceControl=z.strictObject({
  id,role:z.string().min(1).max(56),label:z.string().max(160),value:z.string().max(160).optional(),

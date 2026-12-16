@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {setImmediate as flush} from 'node:timers/promises';
+import {controlStepLimit,type PartialControlResult} from '../src/protocol/voice-control.js';
 import {voiceBarTurns,type VoiceBarState} from '../desktop/renderer/src/voice-bar-turns.js';
 
 type Request=Parameters<typeof voiceBarTurns>[0]['request'];
@@ -281,6 +282,37 @@ test('看屏模型异常仅结束本轮，不重发、不接受失败上下文�
   assert.deepEqual(f.model().slice(1),[{action:'draft',sequence:2,question},{action:'accept',sequence:2}]);
   assert.equal(f.last()?.phase,'ready');assert.equal(f.last()?.answer?.draft,question);
   assert.deepEqual(f.errors,[]);
+ }
+});
+
+test('已核对的步骤只用作本轮提示，打断后过期，不送入下一轮回答',async()=>{
+ for(const streaming of [true,false]){
+  const pending=deferred();
+  const result={ok:true,partial:{verifiedSteps:2,issue:'protocol'} as const};
+  const f=fixture(streaming,input=>input.action==='draft'?
+   input.sequence===1?Promise.resolve(result):input.sequence===2?pending.promise:undefined:undefined,true);
+  f.frames(12);f.pause();await flush();
+  assert.deepEqual(f.last(),{phase:'unanswered',text,...result.partial});
+  f.frames(12);f.pause();await flush();
+  f.interrupt();f.frames(12);f.pause();await flush();
+  pending.resolve(result);await flush();
+  assert.deepEqual(f.model().map(c=>c.action),['draft','draft','interrupt','draft','accept']);
+  assert.equal(f.last()?.phase,'ready');assert.equal(f.last()?.verifiedSteps,undefined);
+  assert.equal(f.states.filter(s=>s.verifiedSteps).length,1);
+  assert.deepEqual(f.errors,[]);
+ }
+});
+
+test('无效的已核对步数、矛盾结果和普通语音不能产生执行回执',async()=>{
+ const partial:PartialControlResult={verifiedSteps:1,issue:'provider'};
+ const valid={ok:true,partial};
+ for(const [screen,result] of [[false,valid],[true,{...valid,...answer(text)}],[true,{ok:false,partial}],
+  ...[0,1.5,controlStepLimit].map(verifiedSteps=>[true,{ok:true,partial:{...partial,verifiedSteps}}] as const)] as const){
+  const f=fixture(false,input=>input.action==='draft'?Promise.resolve(result):undefined,screen);
+  f.frames(12);f.pause();await flush();
+  assert.equal(f.errors.length,1);
+  assert.deepEqual(f.model().map(c=>c.action),['draft']);
+  assert.ok(!f.states.some(s=>s.verifiedSteps));
  }
 });
 

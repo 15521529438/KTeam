@@ -1,17 +1,18 @@
 import type {VoicePacket} from '../../../src/protocol/assist-voice.js';
+import {controlStepLimit,type PartialControlResult} from '../../../src/protocol/voice-control.js';
 import type {AssistText} from '../../../src/protocol/screen-assist.js';
 import {encodeMonoWav,PauseDetector} from './voice-audio.js';
 
 export type VoiceBarState={
  phase:'listening'|'speaking'|'drafting'|'acting'|'preview'|'ready'|'interrupted'|'unanswered';
- text:string;answer?:AssistText;sequence?:number;control?:boolean;issue?:'protocol'|'provider';
+ text:string;answer?:AssistText;sequence?:number;control?:boolean;issue?:PartialControlResult['issue'];verifiedSteps?:number;
 };
 type Input={action:'audio';packet:VoicePacket}|{action:'draft';sequence:number;question:string}|
  {action:'interrupt'|'accept';sequence:number};
 type Transcript={text?:string};
 type Options={
  signal:AbortSignal;streaming:boolean;control?:boolean;
- request:(input:Input)=>Promise<Transcript&{id?:string;answer?:AssistText;ok?:boolean}>;
+ request:(input:Input)=>Promise<Transcript&{id?:string;answer?:AssistText;partial?:PartialControlResult;ok?:boolean}>;
  update:(state:VoiceBarState)=>void;fail:(error:unknown)=>void;
 };
 type Draft={sequence?:number;answer?:AssistText};
@@ -104,6 +105,15 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
    if(control)update({phase:'acting',sequence:job.sequence,text:turn.text});
    const result=await request({action:'draft',sequence,question:turn.text});
    if(current!==turn||turn.draft!==job)return;
+   if(result.partial){
+    const {issue,verifiedSteps}=result.partial;
+    if(!control||!turn.final||result.ok!==true||result.answer||
+       !Number.isSafeInteger(verifiedSteps)||verifiedSteps<1||verifiedSteps>=controlStepLimit||
+       (issue!=='protocol'&&issue!=='provider'))throw Error('assist_model');
+    current=undefined;
+    update({phase:'unanswered',text:turn.text,issue,verifiedSteps});
+    return;
+   }
    if(!result.answer)throw Error('assist_model');
    job.answer=result.answer;
    publish(turn);

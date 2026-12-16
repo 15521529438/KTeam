@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {setTimeout as pause} from 'node:timers/promises';
 import {KTeamError} from '../src/errors.js';
-import {controlPlan,controlStepLimit} from '../src/protocol/voice-control.js';
+import {controlPlan,controlStepLimit,type PartialControlResult} from '../src/protocol/voice-control.js';
 import type {AssistText} from '../src/protocol/screen-assist.js';
 import {createAssistCapture} from './assist-capture.js';
 import {describeAction,verifyAction,type VoiceAction,type VoiceSurface} from './voice-controls.js';
@@ -79,7 +79,7 @@ export class VoiceComputer{
    signal.addEventListener('abort',cancel,{once:true});
   });
  }
- async run(input:Input):Promise<AssistText>{
+ async run(input:Input):Promise<AssistText|{partial:PartialControlResult}>{
   if(!this.selected||this.turn||!this.ready)throw failure('assist_stale');
   const {windowId,identity}=this.selected;
   const {sequence,controlId,previous}=input;
@@ -110,7 +110,17 @@ export class VoiceComputer{
     }finally{frame.png.fill(0);}
     turn.progress.message=step===1?'正在理解画面':'正在核对下一步';
     const controls=surface.controls.filter(c=>!used.has(controlKey(c)));
-    const response=await input.request({sequence,step,controlId,app,png,controls,results:[...results],previous});
+    let response:unknown;
+    try{
+     response=await input.request({sequence,step,controlId,app,png,controls,results:[...results],previous});
+    }catch(error){
+     guard();
+     // Only locally verified effects count. A failed plan never authorizes another action.
+     if(results.length&&error instanceof Error&&(error.message==='assist_control_protocol'||error.message==='assist_control_provider')){
+      return {partial:{verifiedSteps:results.length,issue:error.message==='assist_control_protocol'?'protocol':'provider'}};
+     }
+     throw error;
+    }
     guard();
     const action=controlPlan.parse(response);
     if(action.action==='answer')return answer(action.text);

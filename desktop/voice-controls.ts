@@ -3,7 +3,7 @@ import type {ControlPlan,VoiceControl} from '../src/protocol/voice-control.js';
 
 export type VoiceAction=Exclude<ControlPlan,{action:'answer'}>;
 export type VoiceSurface={
- identity:string;revision:string;image:string;controls:VoiceControl[];
+ identity:string;revision:string;axRevision:string;image:string;controls:VoiceControl[];
  fields:{id:number;role:string;label:string;digest:string;blank:boolean;checked?:boolean;scroll?:{area:string;position:number}}[];
 };
 type Rect={x:number;y:number;width:number;height:number};
@@ -95,8 +95,9 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  }
  const identity=hash(JSON.stringify([app,title]));
  const image=hash(png);
- const revision=hash(JSON.stringify([identity,image,stable,controls,fields]));
- return {surface:{identity,image,revision,controls,fields},tokens};
+ const axRevision=hash(JSON.stringify([identity,stable,controls,fields]));
+ const revision=hash(JSON.stringify([axRevision,image]));
+ return {surface:{identity,image,axRevision,revision,controls,fields},tokens};
 }
 function find(surface:VoiceSurface,plan:VoiceAction){
  const field=surface.fields.find(f=>f.id===plan.id)??fail();

@@ -241,7 +241,9 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
   </div>
   {stage==='confirm'&&destination?<Confirm to={destination} select={id=>void inspect(true,id)} start={()=>void start()}/>:<>
    {state?.phase==='unanswered'&&<div className="strip-detail strip-error" role="alert">
-    {state.issue==='protocol'?'模型回复格式异常':'模型请求失败'}，本轮未能取得结果。请先核对窗口，再继续说。
+    {state.verifiedSteps&&`已核对 ${state.verifiedSteps} 步操作。`}
+    {state.issue==='protocol'?'模型回复格式异常':'模型请求失败'}
+    {state.verifiedSteps?'，本轮已停止，不会重复执行。可以继续说。':'，本轮未能取得结果。请先核对窗口，再继续说。'}
    </div>}
    {notice&&<div className="strip-detail strip-error" role="alert">{notice.message}
     {notice.page&&<button {...caption('打开设置')} onClick={()=>notice.page&&settings(notice.page)}><Settings2 size={16}/></button>}

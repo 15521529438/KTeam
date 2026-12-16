@@ -187,6 +187,9 @@ export class VoiceBar{
    this.check(s);
    if(s.turn!==turn)throw fail('assist_cancelled');
   };
+  const retireControl=()=>{
+   s.turn=undefined;s.previous=undefined;s.failedControl=sequence;
+  };
   const result=s.computer?await s.computer.run({
    sequence,controlId:instruction!.controlId,previous:s.previous,guard,
    revalidate:async()=>{await this.remote(s,'heartbeat');guard();},
@@ -199,11 +202,15 @@ export class VoiceBar{
   }).catch((error:unknown)=>{
    guard();
    if(error instanceof Error&&['assist_control_protocol','assist_control_provider'].includes(error.message)){
-    s.turn=undefined;s.previous=undefined;s.failedControl=sequence;
+    retireControl();
    }
    throw error;
   }):(await this.remote(s,'voiceDraft',{sequence,question,previous:s.previous})).answer;
   guard();
+  if(s.computer&&result.partial){
+   retireControl();
+   return {...ok,partial:result.partial};
+  }
   const {suggestion,tradeoff,draft}=result;
   turn.answer={suggestion,tradeoff,draft};
   return {...ok,answer:{...turn.answer}};
