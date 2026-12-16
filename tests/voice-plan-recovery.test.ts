@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {KTeamError} from '../src/errors.js';
-import {VoiceControlSession} from '../src/service/voice-control.js';
+import {controlFailureCode,VoiceControlSession} from '../src/service/voice-control.js';
 import type {VoiceControl} from '../src/protocol/voice-control.js';
 
 const buttons:VoiceControl[]=[
@@ -100,6 +100,19 @@ test('重号、越权、断线、未知结果、拒批和预算耗尽都不再�
   await assert.rejects(turn.generate(async()=>{count++;if(typeof issue==='string')return issue;throw issue;}));
   assert.equal(count,1);
   assert.throws(()=>session.claim(input,1),/assist_stale/);
+ }
+});
+
+test('控制请求只携带两种规划失败码，取消、预算和授权错误仍终止请求',()=>{
+ for(const code of ['assist_control_protocol','model_response_protocol_invalid','model_response_incomplete',
+                    'routine_readonly_tool_refused','iteration_budget_exhausted'])
+  assert.equal(controlFailureCode(new KTeamError(code)),'assist_control_protocol');
+ for(const error of [new KTeamError('assist_control_provider'),Error('ECONNRESET'),new KTeamError('tool_batch_execution_unknown')])
+  assert.equal(controlFailureCode(error),'assist_control_provider');
+ for(const code of ['assist_control_provider_extra','assist_stale','assist_changed','assist_timeout','assist_cancelled',
+                    'assist_invalid','assist_disabled','voice_asr_unconfigured','team_budget_exhausted']){
+  const actual=new KTeamError(code);
+  assert.throws(()=>controlFailureCode(actual),error=>error===actual);
  }
 });
 

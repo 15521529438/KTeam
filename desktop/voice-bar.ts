@@ -283,6 +283,10 @@ export class VoiceBar{
     }
     timing?.usage(reply.metrics);
     guard();s.idle=this.now()+60000;
+    if(reply.controlError!==undefined){
+     if(reply.plan!==undefined||!['assist_control_protocol','assist_control_provider'].includes(reply.controlError))throw fail('assist_invalid');
+     throw fail(reply.controlError);
+    }
     return reply.plan;
    }
   }).catch((error:unknown)=>{

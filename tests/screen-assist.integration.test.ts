@@ -62,7 +62,8 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    res.end(JSON.stringify({error:{message:'fixture-service-unavailable'}}));return;
   }
   res.writeHead(200,{'content-type':'text/event-stream'});
-  const chunk=(delta:object,finish_reason:string|null)=>'data: '+JSON.stringify({id:'image',object:'chat.completion.chunk',model:'fixture',choices:[{index:0,delta,finish_reason}]})+'\n\n';
+  const chunk=(delta:object,finish_reason:string|null)=>'data: '+JSON.stringify({id:'image',object:'chat.completion.chunk',model:'fixture',
+   choices:[{index:0,delta,finish_reason}],...(finish_reason&&controlReply?{usage:{prompt_tokens:13,completion_tokens:4}}:{})})+'\n\n';
   res.end(chunk({role:'assistant',content:badReply?'?':controlReply??JSON.stringify({...answer,box:{x:0,y:0,w:.01,h:.01},anchor:'本机标签'})},null)+chunk({},'stop')+'data: [DONE]\n\n');
  });
  await new Promise<void>(done=>provider.listen(0,'127.0.0.1',done));
@@ -424,6 +425,13 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    const clip=(sequence:number)=>({...recordingPacket,sequence,packet:{...recordingPacket.packet,id:randomUUID()}});
    const click=JSON.stringify({action:'click',id:7});
    const reply=JSON.stringify({action:'answer',text:'明细已显示'});
+   const failedPlan=(value:any,count:number,outage=false)=>{
+    const reported=count-Number(outage);
+    assert.ok(Number.isSafeInteger(value.metrics.modelMs)&&value.metrics.modelMs>=0);
+    assert.deepEqual(value,{ok:true,controlError:outage?'assist_control_provider':'assist_control_protocol',
+     metrics:{calls:count,corrected:count===2,modelMs:value.metrics.modelMs,usageReported:!outage,
+      inputTokens:13*reported,outputTokens:4*reported}});
+   };
    const ordinary=await launch();
    await assert.rejects(ordinary(clip(1)),/assist_invalid/);
    await assert.rejects(ordinary({...recordingPacket,tentative:true}),/assist_invalid/);
@@ -512,7 +520,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     await assert.rejects(voice({...third,step:2,results:['撤销']}),/assist_stale/);
     const fourth={...frame,sequence:4,controlId:(await voice(clip(4))).controlId};
     controlReply=JSON.stringify({action:'click',id:404});
-    await assert.rejects(voice(fourth),/assist_control_protocol/);
+    failedPlan(await voice(fourth),1);
     await assert.rejects(voice(fourth),/assist_stale/);
     let resume!:()=>void,ready!:()=>void;
     const pending=new Promise<void>(done=>{resume=done;}),started=new Promise<void>(done=>{ready=done;});
@@ -615,12 +623,28 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      await correcting({...stopTurn,sequence});
     }
     beforeReply=async()=>{};
-    controlReply=reply;
-    const request={...frame,sequence:++sequence,controlId:(await correcting(clip(sequence))).controlId};
+    for(const [output,count] of [[reply,2],['{"action":"click","id":',2],['抱歉，不能执行此操作。',1]] as const){
+     controlReply=output;
+     const request={...frame,sequence:++sequence,controlId:(await correcting(clip(sequence))).controlId};
+     const prior=calls.length;
+     failedPlan(await correcting(request),count);
+     await assert.rejects(correcting(request),/assist_stale/);
+     assert.equal(calls.length,prior+count);
+    }
+    // A failed follow-up must not reissue a step that the desktop already verified.
+    const first={...frame,sequence:++sequence,controlId:(await correcting(clip(sequence))).controlId};
+    controlReply=click;
+    assert.deepEqual((await correcting(first)).plan,JSON.parse(click));
+    const after={...first,step:2,results:['明细已展开'],controls:[]};
+    controlReply='{';
     const prior=calls.length;
-    await assert.rejects(correcting(request),/assist_control_protocol/);
-    await assert.rejects(correcting(request),/assist_stale/);
+    failedPlan(await correcting(after),2);
+    assert.match(JSON.stringify(calls.at(-1)),/明细已展开/);
+    await assert.rejects(correcting(first),/assist_stale/);
+    await assert.rejects(correcting(after),/assist_stale/);
+    await assert.rejects(correcting({...after,step:3,results:['明细已展开','伪造回执']}),/assist_stale/);
     assert.equal(calls.length,prior+2);
+    controlReply=reply;
     recognizedSpeech='请问这个按钮在哪里';
     const restored=await correcting({...frame,sequence:++sequence,controlId:(await correcting(clip(sequence))).controlId});
     assert.partialDeepStrictEqual(restored.metrics,{calls:1,corrected:false});
@@ -642,7 +666,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      const request=await next(),initial=calls.length;
      controlReply='{"action":"answer","action":"click","id":7}';
      providerDown=outage;
-     await assert.rejects(recover(request),outage?/assist_control_provider/:/assist_control_protocol/);
+     failedPlan(await recover(request),1,outage);
      assert.equal(calls.length,initial+1);
      await assert.rejects(recover(request),/assist_stale/);
      await assert.rejects(recover({...request,step:2,results:['伪造结果']}),/assist_stale/);
@@ -651,7 +675,14 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      assert.deepEqual((await recover(await next())).plan,JSON.parse(reply));
      assert.equal(calls.length,initial+2);
     }
-   }finally{providerDown=false;controlReply=undefined;await recover({action:'stop'});}
+    // A failed correction still reports the first response's known usage.
+    const retry=await next(),started=calls.length;
+    controlReply='{';
+    beforeReply=async()=>{providerDown=calls.length===started+2;};
+    failedPlan(await recover(retry),2,true);
+    await assert.rejects(recover(retry),/assist_stale/);
+    assert.equal(calls.length,started+2);
+   }finally{beforeReply=async()=>{};providerDown=false;controlReply=undefined;await recover({action:'stop'});}
 
    // A new frame is still part of the same utterance and its model-call limit.
    const policy=new TeamStore(root),prior=policy.settings(roomId)!;

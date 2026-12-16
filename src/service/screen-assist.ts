@@ -14,7 +14,7 @@ import {integrationRevision,readIntegrations} from './integration-settings.js';
 import {transcribeAudio} from './voice.js';
 import {voicePacket} from '../protocol/assist-voice.js';
 import {voiceControl,controlStepLimit} from '../protocol/voice-control.js';
-import {VoiceControlSession,voiceControlSystem} from './voice-control.js';
+import {controlFailureCode,VoiceControlSession,voiceControlSystem} from './voice-control.js';
 import {AssistVoiceAudio,voiceRoute} from './assist-voice.js';
 
 const id=z.string().min(1).max(256),target={roomId:id,botId:id};
@@ -307,6 +307,7 @@ export class ScreenAssistHost{
   if(input.action==='ask')l.sent=true;
   const turn=l.turn=input.action==='transcribe'?undefined:{kind:input.action,controller:new AbortController()};
   const signal=AbortSignal.any([l.controller.signal,AbortSignal.timeout(45000),...(turn?[turn.controller.signal]:[])]);
+  const metrics={calls:0,inputTokens:0,outputTokens:0,usageReported:true,corrected:false,modelMs:0};
   try{
    const s=await this.revalidate(l);
    signal.throwIfAborted();
@@ -334,7 +335,6 @@ export class ScreenAssistHost{
     images=[image.image];
    }
    signal.throwIfAborted();
-   const metrics={calls:0,inputTokens:0,outputTokens:0,usageReported:true,corrected:false,modelMs:0};
    if(step?.local){
     await this.revalidate(l);
     signal.throwIfAborted();
@@ -350,7 +350,6 @@ export class ScreenAssistHost{
    const generate=async(hint?:string)=>{
     signal.throwIfAborted();
     const priorCalls=budget.calls;
-    if(hint)metrics.corrected=true;
     const started=this.now();
     try{
      const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,
@@ -360,6 +359,7 @@ export class ScreenAssistHost{
        if(budget.calls!==priorCalls)throw step?new KTeamError('assist_control_provider',502):new KTeamError('assist_sent',409);
        this.store.reserveCall(budget,s.settings,false,witness);
        metrics.calls++;
+       if(hint)metrics.corrected=true;
       }});
      metrics.inputTokens+=result.usage.inputTokens;
      metrics.outputTokens+=result.usage.outputTokens;
@@ -379,13 +379,9 @@ export class ScreenAssistHost{
    if(step)l.control!.interrupt(input.sequence);
    if(error instanceof KTeamError&&error.code==='assist_changed')throw error;
    if(signal.aborted)throw new KTeamError(l.controller.signal.aborted||turn?.controller.signal.aborted?'assist_cancelled':'assist_timeout',409);
+   // A consumed plan failure carries its measurements, never a plan or the model output.
+   if(step)return {ok:true,controlError:controlFailureCode(error),metrics};
    if(error instanceof KTeamError&&(/^(assist_|voice_)/.test(error.code)))throw error;
-   if(step){
-    if(error instanceof KTeamError&&error.code==='team_budget_exhausted')throw error;
-    const invalidReply=error instanceof KTeamError&&['model_response_protocol_invalid','model_response_incomplete',
-     'routine_readonly_tool_refused','iteration_budget_exhausted'].includes(error.code);
-    throw new KTeamError(invalidReply?'assist_control_protocol':'assist_control_provider',502);
-   }
    throw new KTeamError('assist_model',502);
   }finally{if(l.turn===turn)l.busy=false;}
  }

@@ -21,6 +21,19 @@ const correction={
 class IncompletePlan extends KTeamError{
  constructor(readonly reason:keyof typeof correction){super('assist_control_protocol',502);}
 }
+
+// Return only the two recoverable planning failures to the desktop. Other
+// lease, permission and budget errors must still fail the host request.
+export function controlFailureCode(error:unknown):'assist_control_protocol'|'assist_control_provider'{
+ if(error instanceof KTeamError){
+  if(['assist_control_protocol','model_response_protocol_invalid','model_response_incomplete',
+      'routine_readonly_tool_refused','iteration_budget_exhausted'].includes(error.code))return 'assist_control_protocol';
+  if(error.code==='assist_control_provider')return error.code;
+  if(error.code==='team_budget_exhausted'||/^(assist_|voice_)/.test(error.code))throw error;
+ }
+ return 'assist_control_provider';
+}
+
 const impediment=/[?？]|抱歉|拒绝|禁止|不允许|不能|不可|无法|没法|不了|未能|没有|不存在|未找到|未显示|不明确|不确定|看不|找不到|缺少|未提供|不支持|无权|权限|受限|风险|安全|歧义|多个|请提供|请说明|请明确|无需|不需要|已(?:经)?(?:处于|选中|是)|\b(?:sorry|refuse|can['’]t|cannot|unable|unsafe|denied|already|missing|ambiguous|unavailable)\b/iu;
 
 export function parseControlPlan(raw:string,controls:VoiceControl[],readOnly:boolean):ControlPlan{

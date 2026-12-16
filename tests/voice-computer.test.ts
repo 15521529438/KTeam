@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {VoicePerformance} from '../desktop/voice-performance.js';
 import {VoiceBar} from '../desktop/voice-bar.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {VoiceSelectionChanged} from '../desktop/assist-capture.js';
@@ -41,7 +42,7 @@ test('操作只绑定当前窗口内唯一可见控件，驱动令牌、原有�
 });
 
 const target={botId:'assistant',roomId:'r'};
-function fixture(frontmost=true,streaming=false){
+function fixture(frontmost=true,streaming=false,performance?:VoicePerformance){
  const windowId=randomUUID(),ops:VoiceAction[]=[],requests:any[]=[],screens:Buffer[]=[];
  let text='原文',page=0,fail=false;
  const planner:any[]=[],transcripts:(()=>Promise<unknown>)[]=[];
@@ -77,7 +78,7 @@ function fixture(frontmost=true,streaming=false){
    if(action.action==='click')page++;
    if(action.action==='setText')text=action.text;
   },close(){}
- }));
+ }),{notify(){},performance});
  const send=async(input:unknown):Promise<any>=>bar.invoke(target,input);
  const inspect=()=>send({action:'inspect',control:true});
  const start=(stamp:string)=>send({action:'begin',control:true,stamp,confirmed:true});
@@ -496,4 +497,23 @@ test('本机预取单帧只供本轮规划，校验授权后才用，过期、�
   assert.ok(images.every(png=>png.every(v=>v===0)));
   computer.close();
  }
+});
+
+
+test('失败响应保留模型调用与用量，不能夹带操作或重发原指令',async t=>{
+ const rows:Record<string,number>[]=[];
+ const metrics=new VoicePerformance('');
+ metrics.record=row=>rows.push(row);
+ for(const invalid of [false,true]){
+  const f=fixture(true,false,metrics);t.after(()=>f.bar.close());
+  const {id}=await f.start((await f.inspect()).stamp);
+  f.planner.push(()=>({ok:true,controlError:'assist_control_protocol',...(invalid?{plan:click}:{}),
+   metrics:{calls:2,inputTokens:71,outputTokens:9,corrected:true,usageReported:true,modelMs:43}}));
+  await f.audio(id);
+  await assert.rejects(f.draft(id),invalid?/assist_invalid/:/assist_control_protocol/);
+  assert.equal(f.ops.length,0);
+  assert.equal(f.requests.filter(r=>r.action==='controlStep').length,1);
+ }
+ assert.equal(rows.length,2);
+ assert.deepEqual(rows.map(r=>[r.calls,r.inputTokens,r.outputTokens,r.corrected,r.failed,r.verified]),[[2,71,9,1,1,0],[2,71,9,1,1,0]]);
 });
