@@ -41,7 +41,7 @@ function fixture(streaming=true,handle?:(request:Input)=>ReturnType<Request>|und
  function speak(count:number,level?:number){
   for(let i=0;i<count;i++)turns.receive(syllable(i,level));
  }
- return {...turns,control,calls,states,errors,frames,speak,pause:()=>frames(33,0),
+ return {...turns,control,calls,states,errors,frames,speak,pause:()=>frames(screen?55:33,0),
   last:()=>states.at(-1),model:()=>calls.filter(row=>row.action!=='audio'),
   audio:()=>calls.flatMap(row=>row.action==='audio'?[row.packet]:[])};
 }
@@ -528,5 +528,25 @@ test('连续空转写不能把背景音学成新的说话音量，真正的改�
   assert.equal(segments,4);assert.equal(f.last()?.answer?.draft,'停');
   assert.deepEqual(f.model().map(a=>a.action),['draft','hold','hold','hold','interrupt','draft','accept']);
   assert.deepEqual(f.errors,[]);f.control.abort();
+ }
+});
+
+test('连续口令的句中弱音不能提前结束首段，短打断和普通会话仍及时收尾',async()=>{
+ for(const streaming of [false,true]){
+  const f=fixture(streaming,undefined,true);
+  f.speak(55);f.frames(46,25);await flush();
+  assert.deepEqual(f.model(),[]);
+  assert.ok(!f.audio().some(p=>p.action==='finish'||p.action==='transcribe'));
+  f.speak(28);f.frames(54,0);await flush();
+  assert.deepEqual(f.model(),[]);
+  f.frames(1,0);await flush();
+  assert.deepEqual(f.model().map(o=>o.action),['draft','accept']);
+  assert.equal(f.audio().filter(p=>p.action==='finish'||p.action==='transcribe').length,1);
+  f.speak(10);f.frames(33,0);await flush();
+  assert.equal(f.model().filter(o=>o.action==='draft').length,2);
+  f.control.abort();
+  const plain=fixture(streaming);
+  plain.speak(55);plain.frames(33,0);await flush();
+  assert.equal(plain.last()?.phase,'ready');plain.control.abort();
  }
 });

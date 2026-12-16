@@ -236,7 +236,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   // A replacement recording revokes the old control turn, including while
   // its final ASR packet is pending. Demand speech before discarding it.
   const replacing=control&&!!current?.ended;
-  const started=detector.started,ended=detector.push(pcm,replacing);
+  const started=detector.started,ended=detector.push(pcm,replacing,control);
   if(!detector.started){
    lead.push(pcm);
    // Retain initial consonants while waiting for a voiced syllable. Trim

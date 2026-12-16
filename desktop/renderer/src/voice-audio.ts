@@ -40,7 +40,7 @@ export class PauseDetector {
   const background=Math.min(640,this.reference*.255,candidate.reference*1.4);
   return new PauseDetector(this.pauseMs,this.floor,this.reference,background);
  }
- push(frame:Int16Array,interrupting=false){
+ push(frame:Int16Array,interrupting=false,allowClausePause=false){
   if(interrupting&&!this.started){
    const gate=this.interruption??=new SpokenInterruption(this.floor,this.reference,this.rejected);
    this.started=gate.push(frame);
@@ -62,6 +62,10 @@ export class PauseDetector {
   this.voiced=speech?this.voiced+1:Math.max(0,this.voiced-1);
   if(this.voiced>=5)this.started=true;
   this.quiet=speech?0:this.quiet+20;
-  return this.started&&this.quiet>=this.pauseMs;
+  // A pause between clauses can include weak consonants that disappear
+  // after microphone noise suppression. Wait longer only after substantial
+  // speech in control mode. A short stop keeps the original endpoint.
+  const endpoint=allowClausePause&&this.samples>=25?Math.max(1100,this.pauseMs):this.pauseMs;
+  return this.started&&this.quiet>=endpoint;
  }
 }
