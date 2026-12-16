@@ -95,13 +95,16 @@ function toggle(phrase:string,prior?:Target){
  return {options:new Set(verbs.flatMap(v=>Array.from(options,name=>v+name)))};
 }
 
-// In a consonant cluster, a pair of stop consonants can be misheard at
-// opposite ends. Preserve voicing at both edges and every interior letter.
+// Compare monosyllables with a stop + liquid onset and a final stop.
+// Preserve voicing at both edges. Allow a trailing vowel glide only when
+// the full onset and the first vowel are an exact match.
 function matchingStops(label:string,heard:string){
- const pattern=/^([bdgptk])([rl][a-z]*[aeiou])([bdgptk])$/u;
+ const pattern=/^([bdgptk])([rl][aeiou])([iuyw]?)([bdgptk])$/u;
  const a=pattern.exec(label),b=pattern.exec(heard);
+ if(!a||!b||a[2]!==b[2])return false;
  const voiced=(letter:string)=>'bdg'.includes(letter);
- return !!a&&!!b&&a[2]===b[2]&&voiced(a[1]!)===voiced(b[1]!)&&voiced(a[3]!)===voiced(b[3]!);
+ if(voiced(a[4]!)!==voiced(b[4]!))return false;
+ return a[3]===b[3]?voiced(a[1]!)===voiced(b[1]!):a[1]===b[1]&&(!a[3]||!b[3]);
 }
 
 // Only a named, reversible button can offer its actual label for confirmation.
