@@ -197,6 +197,21 @@ test('被动悬停提示只平移索引，保留新令牌，遮挡、越权和�
  assert.deepEqual(after.surface,before.surface);
  const action={action:'click',id:1} as const;
  assert.equal(actionStep(after.surface,after.tokens,action).args.element_token,'new');
+ const caption={role:'AXStaticText',element_index:1,parent_index:0,depth:1,actions:['AXShowMenu'],
+  frame:{x:17,y:141,w:170,h:18},label:'链接预览'};
+ const labeled=[{...window,element_index:2},{...next,parent_index:2,element_index:3,element_token:'latest'}];
+ const preview=await read([tip,caption,...labeled]);
+ assert.deepEqual(preview.surface,before.surface);
+ assert.equal(actionStep(preview.surface,preview.tokens,action).args.element_token,'latest');
+ const overlap=await read([{...tip,frame:button.frame},{...caption,frame:button.frame},...labeled]);
+ assert.throws(()=>actionStep(overlap.surface,overlap.tokens,action),/assist_control_blocked/);
+ for(const patch of [{role:'AXButton'},{depth:0},{parent_index:2},{element_index:4},{actions:['AXPress']},
+  {value:'验证码'},{is_password:true},{frame:button.frame},{frame:{...caption.frame,w:0}}]){
+  await assert.rejects(read([tip,{...caption,...patch},...labeled]),/assist_capture/);
+ }
+ for(const parent_index of [0,1]){
+  await assert.rejects(read([tip,caption,...labeled],[{role:'AXStaticText',parent_index}]),/assist_capture/);
+ }
  const blocked=await read([{...tip,frame:button.frame},window,next]);
  assert.deepEqual(blocked.surface.controls,after.surface.controls);
  assert.throws(()=>actionStep(blocked.surface,blocked.tokens,action),/assist_control_blocked/);

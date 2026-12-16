@@ -167,17 +167,30 @@ export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(ar
  // macOS can prepend a single, passive help bubble to the window.
  // Validate it and the entire tree before treating it as a separate root.
  const first=value.elements[0],tip=first?.role==='AXHelpTag';
- const root=value.elements[tip?1:0];
+ // A browser link preview may expose its label as a separate static child.
+ const caption=tip&&value.elements[1]?.role==='AXStaticText'?value.elements[1]:undefined;
+ const rootIndex=caption?2:tip?1:0;
+ const root=value.elements[rootIndex];
  if(root?.role!=='AXWindow'||root.subrole!=='AXStandardWindow'||
     nodes.some(n=>n!==root&&n.role==='AXWindow'||n!==first&&n.role==='AXHelpTag'))return fail();
  if(tip){
   const box=first.frame;
   if(first.depth!==0||first.parent_index!=null||first.element_index!==0||root.depth!==0||
-     root.parent_index!=null||root.element_index!==1||!Array.isArray(first.actions)||
+     root.parent_index!=null||root.element_index!==rootIndex||!Array.isArray(first.actions)||
      first.actions.some((a:unknown)=>a!=='AXRaise')||!record(box)||
      ![box.x,box.y,box.w,box.h].every(Number.isFinite)||Number(box.w)<=0||Number(box.h)<=0||
      value.elements.some((n,i)=>n.element_index!==i)||
-     nodes.some(n=>n.parent_index===0||n.depth===0&&n!==first&&n!==root&&n.role!=='AXMenuBar'))return fail();
+     nodes.some(n=>n!==caption&&(n.parent_index===0||caption&&n.parent_index===1)||
+      n.depth===0&&n!==first&&n!==root&&n.role!=='AXMenuBar'))return fail();
+  if(caption){
+   const f=caption.frame;
+   if(caption.parent_index!==0||caption.depth!==1||!Array.isArray(caption.actions)||
+      caption.actions.some((a:unknown)=>a!=='AXShowMenu')||!record(f)||
+      ![f.x,f.y,f.w,f.h].every(Number.isFinite)||Number(f.w)<=0||Number(f.h)<=0||
+      Number(f.x)<Number(box.x)||Number(f.y)<Number(box.y)||
+      Number(f.x)+Number(f.w)>Number(box.x)+Number(box.w)||
+      Number(f.y)+Number(f.h)>Number(box.y)+Number(box.h))return fail();
+  }
  }
  return {title:String(value.window_title??''),nodes:value.elements as unknown[],observations:Array.isArray(value.observations)?value.observations:[]};
 }

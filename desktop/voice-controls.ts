@@ -93,9 +93,10 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  // Shift only the indexes used for comparison. Driver tokens stay untouched.
  const first=elements[0];
  const tip=record(first)&&first.role==='AXHelpTag'?first.frame as Box:undefined;
- const index=(v:unknown)=>tip&&typeof v==='number'?v-1:v;
- for(const item of elements){
-  if(tip&&item===first)continue;
+ const caption=elements[1];
+ const offset=tip?(record(caption)&&caption.role==='AXStaticText'&&caption.parent_index===0?2:1):0;
+ const index=(v:unknown)=>offset&&typeof v==='number'?v-offset:v;
+ for(const item of elements.slice(offset)){
   if(!record(item))continue;
   if(item.role==='AXMenuBar')break;
   if(inside(item.frame,bounds))nodes.push(item);
