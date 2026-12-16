@@ -14,6 +14,11 @@ type Input={
  guard:()=>void;revalidate:()=>Promise<void>;request:(value:Record<string,unknown>)=>Promise<unknown>;
 };
 const failure=(code:string)=>new KTeamError(code,409);
+// IDs and image bytes change as the UI redraws. A spoken turn may act on a
+// verified semantic target only once, even after navigation renumbers it.
+function controlKey(control:VoiceSurface['controls'][number]){
+ return JSON.stringify([control.role,control.label,control.actions]);
+}
 const answer=(suggestion:string):AssistText=>({suggestion,tradeoff:'',draft:''});
 
 // A single use owner for the window picker, local tokens and pending decision.
@@ -104,14 +109,15 @@ export class VoiceComputer{
      png=frame.png.toString('base64');
     }finally{frame.png.fill(0);}
     turn.progress.message=step===1?'正在理解画面':'正在核对下一步';
-    const response=await input.request({sequence,step,controlId,app,png,controls:surface.controls,results:[...results],previous});
+    const controls=surface.controls.filter(c=>!used.has(controlKey(c)));
+    const response=await input.request({sequence,step,controlId,app,png,controls,results:[...results],previous});
     guard();
     const action=controlPlan.parse(response);
     if(action.action==='answer')return answer(action.text);
-    const signature=JSON.stringify([surface.revision,action]);
-    if(step===controlStepLimit||used.has(signature))return answer('已停止重复操作，请核对当前窗口。');
-    used.add(signature);
     const {label,confirm}=describeAction(surface,action);
+    const target=surface.controls.find(c=>c.id===action.id)!;
+    if(step===controlStepLimit||used.has(controlKey(target)))return answer('已停止重复操作，请核对当前窗口。');
+    used.add(controlKey(target));
     if(confirm){
      turn.progress.message='等待确认';
      const allowed=await this.confirm(turn,label);

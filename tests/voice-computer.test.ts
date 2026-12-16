@@ -59,12 +59,12 @@ function fixture(frontmost=true){
   async controlList(){return [{id:windowId,label:'试验 · 1',app:'试验',frontmost}];},
   async observe(){
    const png=Buffer.from(String(page)+text);screens.push(png);
-   const surface=view([button,{...field,value:text},{...button,label:'第'+String(page+1)+'页'}],png.toString()).surface;
+   const surface=view([button,{...field,value:text},{...button,label:page===1?'展开详情':'第'+String(page+1)+'页'}],png.toString()).surface;
    return {app:'试验',frame:{png,width:200,height:100},surface};
   },
   async perform(_id,before,action,signal){
    signal.throwIfAborted();
-   if(before.revision!==view([button,{...field,value:text},{...button,label:'第'+String(page+1)+'页'}],String(page)+text).surface.revision)throw Error('assist_changed');
+   if(before.revision!==view([button,{...field,value:text},{...button,label:page===1?'展开详情':'第'+String(page+1)+'页'}],String(page)+text).surface.revision)throw Error('assist_changed');
    ops.push(action);
    if(fail)throw Error('unknown');
    if(action.action==='click')page++;
@@ -93,12 +93,15 @@ test('明确预览和确认窗口，凭最终口述逐步重新看屏，模型�
  assert.deepEqual(await f.audio(id),{ok:true,text:'操作请求'});
  await assert.rejects(f.send({action:'draft',id,sequence:1,question:'其他内容'}),/assist_stale/);
  await assert.rejects(f.send({action:'controlStep',id,sequence:1,png:'x'}),/assist_invalid/);
- f.planner.push(click,click,{action:'answer',text:'已到第三页'});
- assert.equal((await f.draft(id)).answer.suggestion,'已到第三页');
- assert.deepEqual(f.ops,[click,click]);
+ const expand={...click,id:3};
+ f.planner.push(click,expand,{action:'answer',text:'已展开'});
+ assert.equal((await f.draft(id)).answer.suggestion,'已展开');
+ assert.deepEqual(f.ops,[click,expand]);
  const steps=f.requests.filter(r=>r.action==='controlStep');
  assert.deepEqual(steps.map(r=>[r.step,r.results.length]),[[1,0],[2,1],[3,2]]);
  assert.equal(new Set(steps.map(r=>r.png)).size,3);
+ assert.ok(steps[0].controls.some((c:{label:string})=>c.label==='下一页'));
+ assert.ok(steps.slice(1).every(row=>row.controls.every((c:{label:string})=>c.label!=='下一页')));
  assert.equal(new Set(steps.map(r=>r.controlId)).size,1);
  assert.equal(f.screens.every(buf=>buf.every(b=>b===0)),true);
  await f.send({action:'accept',id,sequence:1});
@@ -189,4 +192,17 @@ test('控制模型出错后不重试、不保留失败历史，迟到的打断�
  assert.equal(calls.length,4);assert.equal(calls[1].previous.suggestion,'第一轮');
  assert.equal(calls[2].previous,undefined);assert.equal(calls[3].previous,undefined);
  assert.equal(f.ops.length,0);
+});
+
+test('翻页改变画面后重复提议相同动作只执行一次，下一句独立重新授权',async t=>{
+ const f=fixture();t.after(()=>f.bar.close());
+ const {id}=await f.start((await f.inspect()).stamp);
+ f.planner.push(click,click,click,{action:'answer',text:'完成'});
+ await f.audio(id);
+ assert.match((await f.draft(id)).answer.suggestion,/停止重复操作/);
+ assert.deepEqual(f.ops,[click]);
+ await f.send({action:'accept',id,sequence:1});
+ await f.audio(id);
+ assert.equal((await f.draft(id,2)).answer.suggestion,'完成');
+ assert.deepEqual(f.ops,[click,click]);
 });
