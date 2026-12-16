@@ -144,3 +144,21 @@ test('顺序修饰词同音时必须有明确动作、完整数量、唯一单�
   assert.equal(command(other,visible).step().local,false);
  }
 });
+
+
+test('转写重复角色首音时仅提议唯一单选项，不能猜名字、跨控件或放宽确认',()=>{
+ const visible=[tab('进度',3),tab('记录',2),tab('归档',1,'已选中')];
+ const speech='切到左边的近度标标签页。';
+ const f=command(speech,visible).step();
+ assert.deepEqual(f.finish(),click(3));
+ assert.throws(()=>f.finish(),/assist_stale/);
+ assert.deepEqual(command('选择记路选选项卡',visible).step().finish(),click(2));
+ for(const controls of [[button('进度',1)],[tab('进度',2,'已选中')],[...visible,tab('进度表',4)],[...visible,button('禁度',5)]]){
+  assert.equal(command(speech,controls).step().finish().action,'answer');
+ }
+ for(const text of ['切换到近标标签页','切到近度标标标签页','选择近度标表页','切换到近度标标签页？','不要切换到近度标标签页']){
+  const turn=command(text,visible).step();
+  if(turn.local)assert.equal(turn.finish().action,'answer',text);
+  else assert.equal(JSON.parse(turn.prompt).readOnly,true,text);
+ }
+});

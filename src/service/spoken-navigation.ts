@@ -41,8 +41,8 @@ function names(raw:string){
  const variants=[raw,location,location.replace(direction,''),location.replace(/^[左右](?=侧)/u,'')];
  return new Set(variants.flatMap(v=>[v,v.replace(/(?:按钮|选项卡|标签页|标签|选项)$/u,'')]).filter(Boolean));
 }
-// ASR can substitute homophones, split a word with punctuation or drop
-// a syllable in the role suffix. Never guess a syllable in the target name.
+// ASR can substitute homophones, split a word with punctuation, drop
+// or repeat a syllable in the role suffix. Never guess a syllable in the target name.
 // Only radio choices have both a mandatory confirmation and a checked state.
 const sound=(s:string)=>pinyin(s,{toneType:'none',type:'array'}).join(' ');
 function spokenChoice(raw:string,controls:VoiceControl[]){
@@ -53,6 +53,9 @@ function spokenChoice(raw:string,controls:VoiceControl[]){
   const syllables=sound(role).split(' ');
   suffixes.add(' '+syllables.join(' '));
   if(syllables.length>=3){
+   // ASR may attach the onset of a role to the preceding word and
+   // then repeat the full role. Require the entire label and suffix.
+   suffixes.add(' '+syllables[0]+' '+syllables.join(' '));
    for(let i=0;i<syllables.length;i++)suffixes.add(' '+syllables.filter((_,j)=>j!==i).join(' '));
   }
  }
