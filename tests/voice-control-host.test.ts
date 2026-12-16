@@ -28,10 +28,22 @@ test('单步规划只接受当前控件允许的操作，拒绝额外字段、�
   {...answer,text:''},{...answer,action:'approve'},{...answer,plan:click},
   {action:'scroll',id:9,direction:'left'},{action:'setText',id:7,text:'写入\n换行'},
   {action:'setText',id:7,text:'x'.repeat(501)}
- ])assert.throws(()=>parseControlPlan(JSON.stringify(invalid),controls,false),/assist_model/);
- for(const invalid of ['请执行'+JSON.stringify(click),JSON.stringify(click).repeat(2),'[]','```js\n{"action":"click","id":3}\n```'])
-  assert.throws(()=>parseControlPlan(invalid,controls,false),/assist_model/);
- assert.throws(()=>parseControlPlan(JSON.stringify(click),controls,true),/assist_model/);
+ ])assert.throws(()=>parseControlPlan(JSON.stringify(invalid),controls,false),/assist_control_protocol/);
+ for(const invalid of ['{"action":"answer","action":"click","id":3}','{"action":"click","id":9,"id":3}',
+  '请执行'+JSON.stringify(click),JSON.stringify(click).repeat(2),'[]','```js\n{"action":"click","id":3}\n```'])
+  assert.throws(()=>parseControlPlan(invalid,controls,false),/assist_control_protocol/);
+ assert.throws(()=>parseControlPlan(JSON.stringify(click),controls,true),/assist_control_protocol/);
+});
+
+test('控件写入确认只以标志告诉模型，避免把提示当作输入框正文',()=>{
+ const session=new VoiceControlSession();
+ const input=step(speak(session,'读出字段内容'));
+ const field={...controls[1]!,value:'需确认填写'},other={...controls[0]!,value:'已选中'};
+ const {prompt}=session.claim({...input,controls:[field,other]},0);
+ const items=JSON.parse(prompt).controls;
+ assert.deepEqual(items,[{...controls[1],requiresConfirmation:true},other]);
+ assert.doesNotMatch(prompt,/需确认填写/);
+ assert.equal(field.value,'需确认填写');
 });
 
 test('控制凭据仅由未被取消的最终转写产生，禁止用旧片段复活已经替换的任务',()=>{
@@ -113,7 +125,7 @@ test('每次口述按序消耗步骤和既往回执，第七步只能回答，�
   const turn=session.claim(request,1);
   assert.equal(first.budget,turn.budget);
   assert.equal(JSON.parse(turn.prompt).readOnly,n===controlStepLimit);
-  if(n===controlStepLimit)assert.throws(()=>turn.finish(JSON.stringify(click)),/assist_model/);
+  if(n===controlStepLimit)assert.throws(()=>turn.finish(JSON.stringify(click)),/assist_control_protocol/);
   else assert.deepEqual(turn.finish(JSON.stringify(click)),click);
   assert.throws(()=>session.claim(request,1),/assist_stale/);
  }

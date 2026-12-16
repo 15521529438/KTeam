@@ -49,7 +49,11 @@ function fixture(frontmost=true){
   requests.push(body);
   if(body.action==='inspectVoice')return {ok:true,stamp:'host',provider:'https://model.test',asr:'https://audio.test',model:'vision',streaming:false};
   if(body.action==='voiceAudio')return {ok:true,text:'操作请求',controlId:randomUUID()};
-  if(body.action==='controlStep')return {ok:true,plan:planner.shift()};
+  if(body.action==='controlStep'){
+   const plan=planner.shift();
+   if(plan instanceof Error)throw plan;
+   return {ok:true,plan};
+  }
   return {ok:true};
  },undefined,()=>new VoiceComputer({
   async controlList(){return [{id:windowId,label:'试验 · 1',app:'试验',frontmost}];},
@@ -140,4 +144,49 @@ test('开始规划之前取消语音不能用新序号重放，下一次真实�
   await f.audio(id);
   assert.equal((await f.draft(id,sequence)).answer.suggestion,'新问题');
  }
+});
+
+test('原生滚动区只使用唯一的可见竖向轨道令牌，并核对同一区域的移动方向',()=>{
+ const region={role:'AXScrollArea',frame:{x:10,y:20,w:440,h:360},label:'列表'};
+ const page={...button,subrole:'AXIncrementPage',label:undefined,enabled:undefined,frame:{x:435,y:80,w:11,h:290}};
+ const dec={...page,subrole:'AXDecrementPage',element_token:'snapshot:new',frame:{x:435,y:22,w:11,h:50}};
+ const scrolled={...page,frame:{...page.frame,y:145,h:225}};
+ const read=(nodes:unknown[],obs:unknown[]=[region],image='start')=>voiceSurface('示例','窗口',
+  {x:0,y:0,width:500,height:460},nodes,Buffer.from(image),obs);
+ const {surface,tokens}=read([page]);
+ assert.equal(surface.controls.length,1);
+ const plan={action:'scroll',id:1,direction:'down'} as const;
+ assert.deepEqual(actionStep(surface,tokens,plan),{tool:'scroll',args:{
+  element_token:page.element_token,direction:'down',amount:4,delivery_mode:'background'
+ }});
+ const after=read([dec,scrolled],[region],'after').surface;
+ assert.equal(verifyAction(surface,plan,after),true);
+ assert.equal(verifyAction(surface,{...plan,direction:'up'},after),false);
+ assert.equal(verifyAction(after,{...plan,direction:'up'},surface),true);
+ assert.equal(verifyAction(surface,plan,read([page],[region],'animation').surface),false);
+ assert.equal(verifyAction(surface,plan,read([dec,scrolled],[{...region,frame:{...region.frame,h:370}}],'after').surface),false);
+ for(const nodes of [[page,page],[{...page,enabled:false}],[{...page,hidden:true}],[{...page,frame:{...page.frame,x:190}}],
+  [{...page,element_token:undefined}],[{...page,actions:[]}],[{...page,frame:{...page.frame,h:350}}]]){
+  assert.deepEqual(read(nodes).surface.controls,[]);
+ }
+ assert.deepEqual(read([page],[{...region,enabled:false}]).surface.controls,[]);
+ assert.throws(()=>describeAction(read([page],[region,region]).surface,plan),/assist_control_blocked/);
+});
+
+test('控制模型出错后不重试、不保留失败历史，迟到的打断不影响新的口述',async t=>{
+ const f=fixture();t.after(()=>f.bar.close());
+ const {id}=await f.start((await f.inspect()).stamp);
+ f.planner.push({action:'answer',text:'第一轮'},Error('assist_control_protocol'),Error('assist_control_provider'),{action:'answer',text:'新结果'});
+ await f.audio(id);await f.draft(id);await f.send({action:'accept',id,sequence:1});
+ for(const [sequence,code] of [[2,'assist_control_protocol'],[3,'assist_control_provider']] as const){
+  await f.audio(id);
+  await assert.rejects(f.draft(id,sequence),new RegExp(code));
+  await assert.rejects(f.send({action:'accept',id,sequence}),/assist_stale/);
+  await f.send({action:'interrupt',id,sequence});
+ }
+ await f.audio(id);assert.equal((await f.draft(id,4)).answer.suggestion,'新结果');
+ const calls=f.requests.filter(row=>row.action==='controlStep');
+ assert.equal(calls.length,4);assert.equal(calls[1].previous.suggestion,'第一轮');
+ assert.equal(calls[2].previous,undefined);assert.equal(calls[3].previous,undefined);
+ assert.equal(f.ops.length,0);
 });

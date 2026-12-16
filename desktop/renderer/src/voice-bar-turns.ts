@@ -3,8 +3,8 @@ import type {AssistText} from '../../../src/protocol/screen-assist.js';
 import {encodeMonoWav,PauseDetector} from './voice-audio.js';
 
 export type VoiceBarState={
- phase:'listening'|'speaking'|'drafting'|'acting'|'preview'|'ready'|'interrupted';
- text:string;answer?:AssistText;sequence?:number;control?:boolean;
+ phase:'listening'|'speaking'|'drafting'|'acting'|'preview'|'ready'|'interrupted'|'unanswered';
+ text:string;answer?:AssistText;sequence?:number;control?:boolean;issue?:'protocol'|'provider';
 };
 type Input={action:'audio';packet:VoicePacket}|{action:'draft';sequence:number;question:string}|
  {action:'interrupt'|'accept';sequence:number};
@@ -107,7 +107,18 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
    if(!result.answer)throw Error('assist_model');
    job.answer=result.answer;
    publish(turn);
-  }catch(error){if(current===turn&&turn.draft===job)failed(error);}
+  }catch(error){
+   if(current!==turn||turn.draft!==job)return;
+   const code=error instanceof Error?error.message:String(error);
+   if(control&&turn.final&&(code==='assist_control_protocol'||code==='assist_control_provider')){
+    // The desktop has already retired this turn. Keep the next sequence fresh,
+    // without accepting failed context or repeating any dispatched action.
+    current=undefined;
+    update({phase:'unanswered',text:turn.text,issue:code==='assist_control_protocol'?'protocol':'provider'});
+    return;
+   }
+   failed(error);
+  }
  }
  function transcript(turn:Turn,result:Transcript,final:boolean){
   if(current!==turn)return;

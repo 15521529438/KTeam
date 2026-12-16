@@ -3,8 +3,8 @@ import type {ControlPlan,VoiceControl} from '../src/protocol/voice-control.js';
 
 export type VoiceAction=Exclude<ControlPlan,{action:'answer'}>;
 export type VoiceSurface={
- identity:string;revision:string;image:string;scroll:string;controls:VoiceControl[];
- fields:{id:number;role:string;label:string;digest:string;blank:boolean;checked?:boolean}[];
+ identity:string;revision:string;image:string;controls:VoiceControl[];
+ fields:{id:number;role:string;label:string;digest:string;blank:boolean;checked?:boolean;scroll?:{area:string;position:number}}[];
 };
 type Rect={x:number;y:number;width:number;height:number};
 type Data=Record<string,unknown>;
@@ -28,24 +28,58 @@ function normal(value:unknown){
  return typeof value==='string'?value.normalize('NFKC').replace(/[\p{C}]/gu,'').replace(/\s+/gu,' ').trim():'';
 }
 
+type Box={x:number;y:number;w:number;h:number};
+// A native scroll view may be observation-only. Its scrollbar page segments
+// carry fresh driver tokens, even when the scroll view itself has none.
+// Only a unique vertical track contained in this view may receive a wheel.
+function wheelTarget(area:Data,nodes:Data[]){
+ const box=area.frame as Box;
+ const right=box.x+box.w;
+ const within=nodes.filter(n=>{
+  const r=n.frame as Box;
+  return r.w<=32&&r.x>=box.x&&r.x+r.w<=right+1&&right-r.x-r.w<=12&&
+   r.y>=box.y-1&&r.y+r.h<=box.y+box.h+1&&n.hidden!==true&&n.visible!==false&&n.enabled!==false;
+ });
+ const areaKey=hash(JSON.stringify([box.x,box.y,box.w,box.h]));
+ const bars=within.filter(n=>n.role==='AXScrollBar'&&n.value!=null&&n.value!==''&&Number.isFinite(Number(n.value)));
+ if(bars.length===1&&typeof area.element_token==='string'&&area.enabled===true){
+  return {token:area.element_token,scroll:{area:areaKey,position:Number(bars[0]!.value)}};
+ }
+ const page=within.filter(n=>n.role==='AXButton'&&(n.subrole==='AXIncrementPage'||n.subrole==='AXDecrementPage')&&
+  typeof n.element_token==='string'&&Array.isArray(n.actions)&&n.actions.includes('AXPress'));
+ const up=page.filter(n=>n.subrole==='AXDecrementPage'),down=page.filter(n=>n.subrole==='AXIncrementPage');
+ if(up.length>1||down.length>1||!page.length)return;
+ const top=up[0]?.frame as Box|undefined,bottom=down[0]?.frame as Box|undefined;
+ if(top&&bottom&&(top.x!==bottom.x||top.y+top.h>=bottom.y))return;
+ const anchor=top&&(!bottom||top.h>bottom.h)?up[0]!:down[0]!;
+ const position=top?top.y+top.h-box.y:0;
+ return {token:anchor.element_token as string,scroll:{area:areaKey,position}};
+}
+
 // Driver tokens are single-snapshot capabilities. Only the opaque indices and
 // visible descriptions go to the planner. Field contents stay in the image.
-export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknown[],png:Buffer){
+export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknown[],png:Buffer,observations:unknown[]=[]){
  const controls:VoiceControl[]=[],fields:VoiceSurface['fields']=[],tokens=new Map<number,string>();
- const stable:unknown[]=[],scrollValues:unknown[]=[];
- for(const node of elements){
-  if(!record(node))continue;
-  const {role,subrole,element_token:token}=node;
-  if(role==='AXMenuBar')break;
-  if(typeof role!=='string'||!inside(node.frame,bounds))continue;
+ const stable:unknown[]=[];
+ const nodes:Data[]=[];
+ for(const item of elements){
+  if(!record(item))continue;
+  if(item.role==='AXMenuBar')break;
+  if(inside(item.frame,bounds))nodes.push(item);
+ }
+ const regions=observations.filter((o):o is Data=>record(o)&&o.role==='AXScrollArea'&&inside(o.frame,bounds));
+ for(const node of [...nodes,...regions]){
+  const {role,subrole}=node;
+  if(typeof role!=='string')continue;
   const label=normal(node.title)||normal(node.label)||normal(node.placeholder)||normal(node.description);
   const value=String(node.value??'');
   const frame=node.frame as Data;
   stable.push([node.element_index,node.parent_index,role,subrole,frame.x,frame.y,frame.w,frame.h,label,
    value,node.enabled,node.selected,node.actions,node.hidden,node.visible,node.help,node.identifier]);
-  if(role==='AXScrollBar')scrollValues.push(value);
   const action=allowedRole(role);
-  if(!action||node.enabled!==true||node.hidden===true||node.visible===false||
+  const wheel=action==='scroll'?wheelTarget(node,nodes):undefined;
+  const token=wheel?.token??node.element_token;
+  if(!action||(action==='scroll'?(!wheel||node.enabled===false):node.enabled!==true)||node.hidden===true||node.visible===false||
      typeof token!=='string'||!token||controls.length>=100||label.length>160||
      (action==='click'&&(!label||!Array.isArray(node.actions)||!node.actions.includes('AXPress')))||
      /(?:Close|Zoom|Minimize|FullScreen|Secure|Toolbar|Window|Menu)/i.test(String(subrole))||
@@ -57,12 +91,12 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const display=action==='setText'?(blank?'空白':'需确认填写'):checked===undefined?undefined:checked?'已选中':'未选中';
   controls.push({id,role,label:label||(action==='scroll'?'滚动区':'文本框'),actions:[action],...(display?{value:display}:{})});
   tokens.set(id,token);
-  fields.push({id,role,label,digest:hash(value),blank,checked});
+  fields.push({id,role,label,digest:hash(value),blank,checked,scroll:wheel?.scroll});
  }
  const identity=hash(JSON.stringify([app,title]));
  const image=hash(png);
  const revision=hash(JSON.stringify([identity,image,stable,controls,fields]));
- return {surface:{identity,image,revision,scroll:hash(JSON.stringify(scrollValues)),controls,fields},tokens};
+ return {surface:{identity,image,revision,controls,fields},tokens};
 }
 function find(surface:VoiceSurface,plan:VoiceAction){
  const field=surface.fields.find(f=>f.id===plan.id)??fail();
@@ -97,7 +131,11 @@ export function verifyAction(before:VoiceSurface,plan:VoiceAction,after:VoiceSur
  if(before.image===after.image)return false;
  // Only a target-specific state change or navigation through a different
  // set of controls is observable. Animations alone prove nothing.
- if(plan.action==='scroll')return before.scroll!==after.scroll;
+ if(plan.action==='scroll'){
+  const start=field.scroll,end=matches.length===1?matches[0]?.scroll:undefined;
+  if(!start||!end||start.area!==end.area)return false;
+  return plan.direction==='down'?end.position>start.position:end.position<start.position;
+ }
  if(matches.length===0)return true;
  if(matches.length!==1)return false;
  const navigation=(s:VoiceSurface)=>s.controls.filter(c=>c.actions.includes('click')).map(c=>[c.role,c.label]);

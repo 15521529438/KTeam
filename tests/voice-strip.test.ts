@@ -227,3 +227,50 @@ test('没有可确认的预览时不开始操作，检查中取消后丢弃迟�
   assert.equal(actions.at(-1),'computer');
  });
 });
+
+test('看屏模型异常时清空旧答案与审批，继续收音到下一句成功，其他错误仍关闭麦克风',async t=>{
+ const VoiceStrip=await loadStrip(t);
+ let signal!:AbortSignal,receive!:(pcm:Int16Array)=>void;
+ const calls:string[]=[];
+ await withClickDom(async dom=>{
+  supportSelect();
+  const say=()=>act(async()=>{
+   for(let i=0;i<45;i++)receive(new Int16Array(320).fill(i<12?1500:0));
+  });
+  Object.assign(window,{
+   pointAssist:{onToggle:()=>()=>{},voiceBar:async({action,sequence}:{action:string;sequence:number})=>{
+    calls.push(action);
+    if(action==='inspect')return destination;
+    if(action==='begin')return {id:'current'};
+    if(action==='audio')return {text:'窗口里有什么'};
+    if(action==='draft'){
+     if(sequence===2)throw Error('assist_control_protocol');
+     if(sequence===3)throw Error('assist_control_provider');
+     if(sequence===5)throw Error('assist_effect_unknown');
+     return {answer:{suggestion:sequence===1?'原来的回答':'新的回答',tradeoff:'',draft:''}};
+    }
+    return {ok:true};
+   }},
+   capture:async(s:AbortSignal,feed:typeof receive)=>{signal=s;receive=feed;}
+  });
+  await dom.mount(createElement(VoiceStrip,{target}));
+  await dom.click('看屏并操作');await previewEvent('onLoad');await dom.click('确认并开始看屏操作');
+  await say();assert.match(dom.markup(),/原来的回答/);
+  for(const message of [/模型回复格式异常/,/模型请求失败/]){
+   await say();
+   assert.match(dom.markup(),message);
+   assert.match(dom.markup(),/本轮未能取得结果。请先核对窗口，再继续说/);
+   assert.doesNotMatch(dom.markup(),/原来的回答|复制结果|本轮结果|已完成|允许本次/);
+   assert.equal(signal.aborted,false);
+  }
+  await say();
+  assert.match(dom.markup(),/新的回答/);assert.match(dom.markup(),/复制结果/);
+  assert.doesNotMatch(dom.markup(),/本轮未能取得结果/);
+  assert.equal(calls.filter(action=>action==='draft').length,4);
+  assert.equal(calls.filter(action=>action==='accept').length,2);
+  assert.equal(calls.filter(action=>action==='begin').length,1);
+  await say();
+  assert.equal(signal.aborted,true);assert.equal(calls.at(-1),'stop');
+  assert.match(dom.markup(),/没能确认这一步是否生效/);
+ });
+});

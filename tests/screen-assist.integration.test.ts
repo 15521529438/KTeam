@@ -47,7 +47,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
  const calls:any[]=[];
  let beforeReply:()=>Promise<void>=async()=>{};
  let beforeRecognition:()=>Promise<void>=async()=>{};
- let badReply=false,controlReply:string|undefined;
+ let badReply=false,controlReply:string|undefined,providerDown=false;
  const provider=createServer(async(req,res)=>{
   let raw='';
   for await(const chunk of req)raw+=chunk;
@@ -56,6 +56,10 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({text:'核实范围'}));return;
   }
   calls.push(JSON.parse(raw));await beforeReply();
+  if(providerDown){
+   res.writeHead(503,{'content-type':'application/json'});
+   res.end(JSON.stringify({error:{message:'fixture-service-unavailable'}}));return;
+  }
   res.writeHead(200,{'content-type':'text/event-stream'});
   const chunk=(delta:object,finish_reason:string|null)=>'data: '+JSON.stringify({id:'image',object:'chat.completion.chunk',model:'fixture',choices:[{index:0,delta,finish_reason}]})+'\n\n';
   res.end(chunk({role:'assistant',content:badReply?'?':controlReply??JSON.stringify({...answer,box:{x:0,y:0,w:.01,h:.01},anchor:'本机标签'})},null)+chunk({},'stop')+'data: [DONE]\n\n');
@@ -491,7 +495,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     await assert.rejects(voice({...third,step:2,results:['撤销']}),/assist_stale/);
     const fourth={...frame,sequence:4,controlId:(await voice(clip(4))).controlId};
     controlReply=JSON.stringify({action:'click',id:404});
-    await assert.rejects(voice(fourth),/assist_model/);
+    await assert.rejects(voice(fourth),/assist_control_protocol/);
     await assert.rejects(voice(fourth),/assist_stale/);
     let resume!:()=>void,ready!:()=>void;
     const pending=new Promise<void>(done=>{resume=done;}),started=new Promise<void>(done=>{ready=done;});
@@ -515,6 +519,29 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     await voice({action:'stop'});await setting(true);
    }
 
+   // No implicit retries or new lease after a malformed plan or a failed HTTP request.
+   const recover=await start();
+   try{
+    let sequence=0;
+    const next=async()=>{
+     sequence++;
+     return {...frame,sequence,controlId:(await recover(clip(sequence))).controlId};
+    };
+    for(const outage of [false,true]){
+     const request=await next(),initial=calls.length;
+     controlReply='{"action":"answer","action":"click","id":7}';
+     providerDown=outage;
+     await assert.rejects(recover(request),outage?/assist_control_provider/:/assist_control_protocol/);
+     assert.equal(calls.length,initial+1);
+     await assert.rejects(recover(request),/assist_stale/);
+     await assert.rejects(recover({...request,step:2,results:['伪造结果']}),/assist_stale/);
+     assert.equal(calls.length,initial+1);
+     providerDown=false;controlReply=reply;
+     assert.deepEqual((await recover(await next())).plan,JSON.parse(reply));
+     assert.equal(calls.length,initial+2);
+    }
+   }finally{providerDown=false;controlReply=undefined;await recover({action:'stop'});}
+
    // A new frame is still part of the same utterance and its model-call limit.
    const policy=new TeamStore(root),prior=policy.settings(roomId)!;
    try{
@@ -526,7 +553,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      controlReply=click;
      await limited(request);
      assert.equal(calls.length,initial+1);
-     await assert.rejects(limited({...request,step:2,results:['已展开']}),/assist_model|team_budget_exhausted/);
+     await assert.rejects(limited({...request,step:2,results:['已展开']}),/team_budget_exhausted/);
      assert.equal(calls.length,initial+1);
      controlReply=reply;
      const next=await limited({...request,sequence:2,controlId:(await limited(clip(2))).controlId});

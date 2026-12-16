@@ -18,7 +18,7 @@ type Recording={
 };
 type Stage='idle'|'checking'|'confirm'|'opening'|'live'|'stopping';
 const labels={
- listening:'正在听',speaking:'正在听',drafting:'起草中',acting:'正在看屏',preview:'临时草稿',ready:'继续说',interrupted:'已打断，请继续说',
+ listening:'正在听',speaking:'正在听',drafting:'起草中',acting:'正在看屏',preview:'临时草稿',ready:'继续说',unanswered:'继续说',interrupted:'已打断，请继续说',
 };
 const caption=(label:string)=>({'aria-label':label,title:label});
 type Notice={message:string;page?:AssistSettingsPage};
@@ -240,6 +240,9 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
    <button {...caption('关闭语音条')} onClick={dismiss}><X size={17}/></button>
   </div>
   {stage==='confirm'&&destination?<Confirm to={destination} select={id=>void inspect(true,id)} start={()=>void start()}/>:<>
+   {state?.phase==='unanswered'&&<div className="strip-detail strip-error" role="alert">
+    {state.issue==='protocol'?'模型回复格式异常':'模型请求失败'}，本轮未能取得结果。请先核对窗口，再继续说。
+   </div>}
    {notice&&<div className="strip-detail strip-error" role="alert">{notice.message}
     {notice.page&&<button {...caption('打开设置')} onClick={()=>notice.page&&settings(notice.page)}><Settings2 size={16}/></button>}
    </div>}

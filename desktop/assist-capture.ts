@@ -192,11 +192,12 @@ async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect):Promise
   };
   if((await call('get_recording_state',{})).data.enabled!==false)fail();
   const target={pid:ref.pid,window_id:ref.window};
-  let nodes:unknown[]=[];
+  let nodes:unknown[]=[],observations:unknown[]=[];
   const guard=async()=>{
    const {data}=await call('get_window_state',{...target,tree_format:'elements',max_elements:2000,include_screenshot:false});
    const title=safeWindow(data,ref);
    nodes=data.elements as unknown[];
+   observations=Array.isArray(data.observations)?data.observations:[];
    return title;
   };
   const title=await guard();
@@ -217,7 +218,7 @@ async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect):Promise
    await recognized(frame,signal);
    check(signal);
    if(inspect){
-    const {surface}=voiceSurface(ref.app,title,ref,nodes,frame.png);
+    const {surface}=voiceSurface(ref.app,title,ref,nodes,frame.png,observations);
     const dispatch:Dispatch=async step=>{
      check(signal);
      const result=await client.callTool({name:'run_steps',arguments:{...target,steps:[step],observe:{
@@ -230,7 +231,7 @@ async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect):Promise
      // Re-read the exact window for a new driver token after OCR. Never reuse a
      // token from the model's frame, or issue a second attempt on an unknown result.
      if(await guard()!==title)fail('assist_changed');
-     const current=voiceSurface(ref.app,title,ref,nodes,frame.png);
+     const current=voiceSurface(ref.app,title,ref,nodes,frame.png,observations);
      if(surface.revision!==current.surface.revision)fail('assist_changed');
      await verify(ref,'control',signal);
      if((await call('get_recording_state',{})).data.enabled!==false)fail();

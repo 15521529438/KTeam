@@ -264,3 +264,39 @@ test('看屏执行中改口先打断，旧结果不能覆盖新口述，停止�
   assert.deepEqual(f.errors,[]);
  }
 });
+
+test('看屏模型异常仅结束本轮，不重发、不接受失败上下文，下一句使用新序号',async()=>{
+ for(const streaming of [true,false])for(const issue of ['protocol','provider']){
+  let question='点击蓝色按钮';
+  const f=fixture(streaming,input=>{
+   if(input.action==='draft'&&input.sequence===1)return Promise.reject(Error('assist_control_'+issue));
+   if(input.action==='audio'&&['finish','transcribe'].includes(input.packet.action))return Promise.resolve({text:question});
+  },true);
+  f.frames(12);f.pause();await flush();
+  assert.deepEqual(f.last(),{phase:'unanswered',text:question,issue});
+  f.pause();await flush();
+  assert.deepEqual(f.model(),[{action:'draft',sequence:1,question}]);
+  question='窗口里有哪些图形';
+  f.frames(12);f.pause();await flush();
+  assert.deepEqual(f.model().slice(1),[{action:'draft',sequence:2,question},{action:'accept',sequence:2}]);
+  assert.equal(f.last()?.phase,'ready');assert.equal(f.last()?.answer?.draft,question);
+  assert.deepEqual(f.errors,[]);
+ }
+});
+
+test('未确认动作、其他错误及普通语音失败仍立即停止，已打断轮次的迟到错误无效',async()=>{
+ for(const [screen,code] of [[true,'assist_effect_unknown'],[true,'assist_control_provider_extra'],
+  [true,'assist_model'],[false,'assist_control_protocol'],[false,'assist_control_provider']] as const){
+  const f=fixture(false,input=>input.action==='draft'?Promise.reject(Error(code)):undefined,screen);
+  f.frames(12);f.pause();await flush();f.frames(12);f.pause();await flush();
+  assert.equal(f.errors.length,1);
+  assert.equal(f.audio().length,1);assert.equal(f.model().length,1);
+  assert.ok(!f.states.some(state=>state.phase==='unanswered'));
+ }
+ let reject!:(error:Error)=>void;
+ const f=fixture(false,input=>input.action==='draft'&&input.sequence===1?new Promise((_,fail)=>{reject=fail;}):undefined,true);
+ f.frames(12);f.pause();await flush();
+ f.interrupt();f.frames(12);f.pause();await flush();
+ reject(Error('assist_control_protocol'));await flush();
+ assert.equal(f.last()?.phase,'ready');assert.deepEqual(f.errors,[]);
+});

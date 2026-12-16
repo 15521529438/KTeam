@@ -25,7 +25,7 @@ type Candidate=Target&{computer?:VoiceComputer;stamp:string;hostStamp:string;str
 type Context=AssistText&{question:string};
 type Session=Target&{
  assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;idle:number;hard:number;
- sequence:number;turn?:{question:string;answer?:AssistText};previous?:Context;interrupting:boolean;
+ sequence:number;failedControl?:number;turn?:{question:string;answer?:AssistText};previous?:Context;interrupting:boolean;
  computer?:VoiceComputer;instruction?:{question:string;controlId:string;clip:string;sequence:number};
  stream?:{id?:string;next:number;pending:boolean;sequence:number};segments:Set<string>;
 };
@@ -196,6 +196,12 @@ export class VoiceBar{
     guard();s.idle=this.now()+60000;
     return reply.plan;
    }
+  }).catch((error:unknown)=>{
+   guard();
+   if(error instanceof Error&&['assist_control_protocol','assist_control_provider'].includes(error.message)){
+    s.turn=undefined;s.previous=undefined;s.failedControl=sequence;
+   }
+   throw error;
   }):(await this.remote(s,'voiceDraft',{sequence,question,previous:s.previous})).answer;
   guard();
   const {suggestion,tradeoff,draft}=result;
@@ -204,6 +210,7 @@ export class VoiceBar{
  }
  private async interrupt(s:Session,sequence:number){
   // A cancellation may beat the draft IPC, or arrive while its answer is in transit.
+  if(s.failedControl===sequence&&s.sequence===sequence&&!s.turn)return ok;
   if(s.interrupting||sequence!==(s.turn?s.sequence:s.sequence+1))throw fail('assist_stale');
   if(s.instruction?.sequence===sequence)s.instruction=undefined;
   s.computer?.interrupt();s.turn=undefined;s.sequence=sequence;s.interrupting=true;

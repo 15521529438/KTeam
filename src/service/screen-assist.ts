@@ -304,7 +304,7 @@ export class ScreenAssistHost{
    const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,system:instructions,prompt,images,
     tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',onRequest:async witness=>{
      await this.revalidate(l);signal.throwIfAborted();
-     if(budget.calls!==priorCalls)throw new KTeamError('assist_sent',409);
+     if(budget.calls!==priorCalls)throw step?new KTeamError('assist_control_provider',502):new KTeamError('assist_sent',409);
      this.store.reserveCall(budget,s.settings,false,witness);
     }});
    await this.revalidate(l);
@@ -312,9 +312,17 @@ export class ScreenAssistHost{
    if(step)return {ok:true,plan:step.finish(result.text)};
    return {ok:true,transcript,answer:parseAssistAnswer(result.text,!!images)};
   }catch(error){
+   // Consume the failed turn, without touching speech that superseded it.
+   if(step)l.control!.interrupt(input.sequence);
    if(error instanceof KTeamError&&error.code==='assist_changed')throw error;
    if(signal.aborted)throw new KTeamError(l.controller.signal.aborted||turn?.controller.signal.aborted?'assist_cancelled':'assist_timeout',409);
    if(error instanceof KTeamError&&(/^(assist_|voice_)/.test(error.code)))throw error;
+   if(step){
+    if(error instanceof KTeamError&&error.code==='team_budget_exhausted')throw error;
+    const invalidReply=error instanceof KTeamError&&['model_response_protocol_invalid','model_response_incomplete',
+     'routine_readonly_tool_refused','iteration_budget_exhausted'].includes(error.code);
+    throw new KTeamError(invalidReply?'assist_control_protocol':'assist_control_provider',502);
+   }
    throw new KTeamError('assist_model',502);
   }finally{if(l.turn===turn)l.busy=false;}
  }
