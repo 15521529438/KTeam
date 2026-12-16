@@ -48,16 +48,31 @@ for x in [window.minX+1,window.midX,window.maxX-1] {
             let guide = GuideLayout(anchor:target,pointer:point,size:size,visible:window)!
             precondition(guide.frame.contains(target) && window.contains(guide.frame))
             precondition(!guide.bubble!.contains(target) && guide.frame.contains(guide.bubble!))
-            if point {
-                let end = CGPoint(x:x+guide.direction.dx*30,y:y+guide.direction.dy*44)
-                precondition(guide.frame.contains(end) && !guide.bubble!.contains(end))
+            for progress:CGFloat in [0,0.5,1] {
+                let path = guide.pointerPath(progress:progress)
+                if !point { precondition(path == nil); continue }
+                let bounds = path!.boundingBoxOfPath
+                let tip = path!.currentPoint
+                precondition(tip.x == bounds.minX && tip.y == bounds.maxY)
+                precondition(guide.frame.contains(bounds) && !guide.bubble!.intersects(bounds))
+                if progress == 1 { precondition(tip == target) }
             }
         }
     }
 }
 
 let arrow = GuideLayout(anchor:CGPoint(x:window.midX,y:window.midY),pointer:true,size:.zero,visible:window)!
-precondition(arrow.bubble == nil && arrow.travel > 0 && window.contains(arrow.frame))
+precondition(arrow.bubble == nil && window.contains(arrow.frame))
+precondition(arrow.pointerPath(progress:0)!.currentPoint != arrow.anchor)
+let send = GuideCommand.Mark(text:"",target:CGRect(x:0.92,y:0.95,width:0.06,height:0.035),pointer:true)
+let tip = GuideLayout.anchor(send,window:window)!
+let button = CGRect(x:window.minX+window.width*0.92,y:window.maxY-window.height*0.985,
+                    width:window.width*0.06,height:window.height*0.035)
+let edge = GuideLayout(anchor:tip,pointer:true,size:.zero,visible:window)!
+let landed = edge.pointerPath(progress:1)!
+precondition(button.contains(landed.currentPoint) && edge.bubble == nil)
+precondition(landed.boundingBoxOfPath.maxY == tip.y && landed.boundingBoxOfPath.minX == tip.x)
+precondition(edge.pointerPath(progress:0)!.currentPoint != tip && edge.frame.contains(landed.boundingBoxOfPath))
 let coverage = CGRect(x:80,y:230,width:100,height:120)
 func row(_ pid:pid_t,_ id:CGWindowID,_ frame:CGRect,_ layer:Int = 0) -> [String:Any] {
     [kCGWindowOwnerPID as String:pid,kCGWindowNumber as String:id,kCGWindowLayer as String:layer,

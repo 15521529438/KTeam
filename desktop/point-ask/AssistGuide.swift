@@ -56,8 +56,29 @@ struct GuideLayout {
     let anchor:CGPoint?
     let bubble:CGRect?
     let frame:CGRect
-    let direction:CGVector
-    let travel:CGFloat
+    private let approach:CGVector
+    private let pointerScale:CGFloat
+
+    // In AppKit coordinates the tip is at the upper left. Only the
+    // translation depends on which side of the target has room for motion.
+    private static let arrow:CGPath = {
+        let path = CGMutablePath()
+        path.move(to:.zero)
+        for (x,y) in [(1,-36),(10,-28),(18,-44),(25,-41),(17,-25),(31,-24)] {
+            path.addLine(to:CGPoint(x:x,y:y))
+        }
+        path.closeSubpath()
+        return path
+    }()
+    private static let arrowSize = arrow.boundingBoxOfPath.size
+
+    func pointerPath(progress:CGFloat) -> CGPath? {
+        guard let anchor, pointerScale > 0 else { return nil }
+        let shift = pow(1-progress,3)
+        var transform = CGAffineTransform(translationX:anchor.x+approach.dx*shift,
+                                         y:anchor.y+approach.dy*shift).scaledBy(x:pointerScale,y:pointerScale)
+        return Self.arrow.copy(using:&transform)
+    }
 
     // CG window and model coordinates start at the top left. AppKit's
     // origin is the bottom left of the primary display, even on other screens.
@@ -66,7 +87,14 @@ struct GuideLayout {
     }
 
     static func anchor(_ mark:GuideCommand.Mark,window:CGRect) -> CGPoint? {
-        mark.target.map { CGPoint(x:window.minX+window.width*$0.midX,y:window.maxY-window.height*$0.midY) }
+        guard let box = mark.target else { return nil }
+        var tip = CGPoint(x:window.minX+window.width*box.midX,y:window.maxY-window.height*box.midY)
+        if mark.pointer {
+            // Keep the tip inside the central half of an edge button before shrinking the arrow.
+            tip.x -= min(window.width*box.width/4,max(0,arrowSize.width+2-(window.maxX-tip.x)))
+            tip.y += min(window.height*box.height/4,max(0,arrowSize.height+2-(tip.y-window.minY)))
+        }
+        return tip
     }
 
     static func visible(_ window:CGRect,anchor:CGPoint?,screens:[CGRect]) -> CGRect? {
@@ -80,16 +108,23 @@ struct GuideLayout {
               anchor.map({ visible.contains($0) }) ?? true else { return nil }
         self.anchor = anchor
         let a = anchor ?? CGPoint(x:visible.midX,y:visible.midY)
-        let sx:CGFloat = a.x+40 <= visible.maxX ? 1 : -1
-        let sy:CGFloat = a.y-47 >= visible.minY ? -1 : 1
-        direction = CGVector(dx:sx,dy:sy)
-        let spaceX = sx > 0 ? visible.maxX-a.x : a.x-visible.minX
-        let spaceY = sy > 0 ? visible.maxY-a.y : a.y-visible.minY
-        travel = pointer ? max(0,min(48,spaceX-40,spaceY-48)) : 0
+        let sx:CGFloat = a.x+(pointer ? Self.arrowSize.width+52 : 40) <= visible.maxX ? 1 : -1
+        let sy:CGFloat = a.y-(pointer ? Self.arrowSize.height+52 : 47) >= visible.minY ? -1 : 1
         var extent = anchor == nil ? CGRect.null : CGRect(x:a.x-12,y:a.y-12,width:24,height:24)
         if pointer {
-            let far = CGPoint(x:a.x+sx*(34+travel),y:a.y+sy*(45+travel))
-            extent = extent.union(CGRect(origin:far,size:CGSize(width:1,height:1)))
+            let size = Self.arrowSize
+            let scale = min(1,(visible.maxX-a.x)/(size.width+2),(a.y-visible.minY)/(size.height+2))
+            guard scale > 0 else { return nil }
+            pointerScale = scale
+            let body = CGRect(x:a.x,y:a.y-size.height*scale,width:size.width*scale,height:size.height*scale)
+            let dx = sx > 0 ? visible.maxX-body.maxX : body.minX-visible.minX
+            let dy = sy > 0 ? visible.maxY-body.maxY : body.minY-visible.minY
+            let travel = max(0,min(48,dx-4,dy-4))
+            approach = CGVector(dx:sx*travel,dy:sy*travel)
+            extent = extent.union(body).union(body.offsetBy(dx:approach.dx,dy:approach.dy))
+        } else {
+            pointerScale = 0
+            approach = .zero
         }
         if size == .zero { bubble = nil }
         else {
@@ -193,17 +228,9 @@ private final class GuideView:NSView {
                 context.strokeEllipse(in:dot)
             }
         }
-        if pointer {
-            let d = layout.direction
-            let shift = layout.travel*pow(1-progress,3)
-            context.translateBy(x:a.x+d.dx*shift,y:a.y+d.dy*shift)
-            context.scaleBy(x:d.dx,y:d.dy)
+        if let path = layout.pointerPath(progress:progress) {
             context.setShadow(offset:CGSize(width:0,height:1),blur:3,color:NSColor(white:0,alpha:0.42).cgColor)
-            context.move(to:.zero)
-            for (x,y) in [(1,36),(10,28),(18,44),(25,41),(17,25),(31,24)] {
-                context.addLine(to:CGPoint(x:x,y:y))
-            }
-            context.closePath()
+            context.addPath(path)
             context.setFillColor(NSColor(white:0.07,alpha:1).cgColor)
             context.setLineJoin(.round)
             context.setLineWidth(2.6)
