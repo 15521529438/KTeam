@@ -1,3 +1,4 @@
+import {pinyin} from 'pinyin-pro';
 import {controlStepLimit,type VoiceControl,type ControlPlan} from '../protocol/voice-control.js';
 
 type Target={label:string;role:string};
@@ -21,6 +22,30 @@ function names(raw:string){
  const location=raw.replace(/^(?:在)?(?:工具栏|菜单栏|导航栏|侧边栏)(?:中|上|里)?的?/u,'');
  const variants=[raw,location,location.replace(direction,''),location.replace(/^[左右](?=侧)/u,'')];
  return new Set(variants.flatMap(v=>[v,v.replace(/(?:按钮|选项卡|标签页|标签|选项)$/u,'')]).filter(Boolean));
+}
+// ASR can substitute homophones, split a word with punctuation or drop
+// a syllable in the role suffix. Never guess a syllable in the target name.
+// Only radio choices have both a mandatory confirmation and a checked state.
+function spokenChoice(raw:string,controls:VoiceControl[]){
+ const sound=(s:string)=>pinyin(s,{toneType:'none',type:'array'}).join(' ');
+ const forms=[...names(raw)].filter(x=>/^\p{Script=Han}{2,24}$/u.test(x)).map(sound);
+ if(!forms.length)return;
+ const suffixes=new Set(['']);
+ for(const role of ['按钮','标签','标签页','选项卡','选项']){
+  const syllables=sound(role).split(' ');
+  suffixes.add(' '+syllables.join(' '));
+  if(syllables.length>=3){
+   for(let i=0;i<syllables.length;i++)suffixes.add(' '+syllables.filter((_,j)=>j!==i).join(' '));
+  }
+ }
+ const matches=controls.filter(c=>{
+  const label=clean(c.label);
+  if(!/^\p{Script=Han}{2,24}$/u.test(label))return false;
+  const key=sound(label);
+  return forms.some(v=>v.startsWith(key)&&suffixes.has(v.slice(key.length)));
+ });
+ const match=matches[0];
+ return matches.length===1&&match?.role==='AXRadioButton'&&match.actions.includes('click')?match:undefined;
 }
 function parts(text:string){
  return text.replace(/^(?:现在)?(?:请|麻烦)?(?:帮我)?(?:在[左右上下](?:侧|边|方))?/u,'')
@@ -63,6 +88,16 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
  // Composite requests involving content, input or scrolling need the full scene.
  if(/填写|输入|写入|勾选|滚动|查找|搜索|阅读|并告诉/u.test(text))return;
  const phrases=parts(text);
+ // Join a trailing single syllable only when the entire phrase resolves
+ // phonetically to a labelled choice and its spoken role.
+ if(phrases.length===2&&/^\p{Script=Han}$/u.test(phrases[1]!)&&text.endsWith(','+phrases[1])){
+  const first=phrases[0]!,verb=change.exec(first);
+  if(verb){
+   const name=first.slice(verb[0].length),candidate=spokenChoice(name+phrases[1],controls);
+   if(candidate&&![...names(name)].some(n=>controls.some(c=>clean(c.label)===n)))
+    return {targets:[{role:candidate.role,label:candidate.label}]};
+  }
+ }
  if(!phrases[0]||!change.test(phrases[0])&&!toggle(phrases[0]))return;
  const count=/(?<!第)([一二两三四五六1-6])个(?:按钮|标签页|选项|动作|操作)(?:按顺序执行)?$/u.exec(text)?.[1];
  if(count){
@@ -80,7 +115,7 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
   const matches=controls.filter(c=>labels.has(clean(c.label))&&c.actions.includes('click'));
   if(matches.length>1)return unclear();
   let target:Target|undefined;
-  const found=matches[0];
+  const found=matches[0]??(direct?spokenChoice(phrase.slice(direct[0].length),controls):undefined);
   if(found&&!['AXRadioButton','AXButton'].includes(found.role))return;
   if(found){
    target={role:found.role,label:found.label};

@@ -95,3 +95,20 @@ test('询问、引用、否定和叫停不能执行，只有分开的肯定改�
  assert.equal(command('点击选项',[{...rows[0]!,label:'选项',role:'AXCheckBox'}]).step().local,false);
  assert.equal(command('请点击下一页，再展开详情，然后勾选收藏。',rows).step().local,false);
 });
+
+test('转写同音只可提议唯一的单选项，名称不得少字或用近音替代，动作前仍须核对',()=>{
+ const visible=[tab('进度',3),tab('记录',2),tab('归档',1,'已选中')];
+ for(const text of ['请切到左边的近度标签页。','切到左边的近度标，耶。','选择记路。']){
+  const turn=command(text,visible).step();
+  assert.equal(turn.local,true);
+  assert.deepEqual(turn.finish(),click(text.includes('近度')?3:2));
+ }
+ for(const v of [[button('进度',7)],[...visible,tab('禁度',8)],[...visible,button('禁度',9)],[tab('进度',5,'已选中')]]){
+  assert.equal(command('请切到左边的近度标签页',v).step().finish().action,'answer');
+ }
+ for(const text of ['点击进标签页','点击静态标签页','点击近度，不','点击近度标签页？','不要切回近度标签页']){
+  const turn=command(text,visible).step();
+  if(turn.local)assert.equal(turn.finish().action,'answer',text);
+  else assert.equal(JSON.parse(turn.prompt).readOnly,true,text);
+ }
+});

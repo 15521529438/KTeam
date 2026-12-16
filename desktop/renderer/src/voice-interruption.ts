@@ -24,12 +24,15 @@ function period(frame:Int16Array,mean:number){
 type Evidence={level:number;pitch:number;slope:number};
 export class SpokenInterruption{
  private recent:Evidence[]=[];
- constructor(public floor:number){}
+ constructor(public floor:number,private reference=0){}
  push(frame:Int16Array){
   let sum=0,energy=0;
   for(const sample of frame){sum+=sample;energy+=sample*sample;}
   const mean=sum/frame.length,level=Math.sqrt(Math.max(0,energy/frame.length-mean*mean));
-  const pitch=level>Math.max(120,this.floor*1.8)?period(frame,mean):0;
+  // Reject distant sound relative to the last phrase. Bound the reference
+  // so a loud first phrase doesn't prevent a much softer correction.
+  const limit=Math.max(180,this.floor*1.8,Math.min(480,this.reference*.18));
+  const pitch=level>limit?period(frame,mean):0;
   // Learn rising non-speech noise too. Bound each increase so a consonant
   // before a quiet correction cannot raise the floor to the speaker's level.
   if(!pitch)this.floor+=.1*(Math.min(level,Math.max(120,this.floor*2))-this.floor);
@@ -37,17 +40,31 @@ export class SpokenInterruption{
   if(pitch)for(let i=1;i<frame.length;i++)change+=(frame[i]!-frame[i-1]!)**2;
   const slope=pitch?Math.sqrt(change/frame.length)/level:0;
   this.recent.push({level,pitch,slope});
-  if(this.recent.length>7)this.recent.shift();
+  if(this.recent.length>8)this.recent.shift();
   if(!pitch)return false;
   // Require several voiced frames and articulation. A stationary hum or a
   // pure tone has a stable period and envelope even when it is very loud.
   const voiced=this.recent.filter(f=>f.pitch);
   if(voiced.length<4)return false;
-  const periods=voiced.map(f=>f.pitch),levels=voiced.map(f=>f.level);
+  const lowest=Math.min(...voiced.map(f=>f.pitch));
+  // The strongest correlation peak can be a multiple of the actual lag.
+  const periods=voiced.map(f=>f.pitch>lowest*1.75?f.pitch/2:f.pitch);
+  const levels=voiced.map(f=>f.level);
   const slopes=voiced.map(f=>f.slope);
   const highBand=voiced.map(f=>f.slope*f.level);
-  return Math.max(...periods)>Math.min(...periods)*1.1||
-    (Math.max(...slopes)>Math.min(...slopes)*1.35||Math.max(...levels)>Math.min(...levels)*1.5)&&
-    Math.max(...highBand)>Math.min(...highBand)*1.25;
+  // A tap can ring for several frames. Reject a decaying tail, a low
+  // rumble, and unrelated pitches that don't form a continuous syllable.
+  const decaying=levels.slice(1).every((v,i)=>v<levels[i]!*.98);
+  if(Math.max(...highBand)<24)return false;
+  const related=periods.slice(1).filter((v,i)=>Math.max(v,periods[i]!)<=Math.min(v,periods[i]!)*1.2);
+  if(related.length<2)return false;
+  const pitchRatio=Math.max(...periods)/Math.min(...periods);
+  const slopeRatio=Math.max(...slopes)/Math.min(...slopes);
+  const levelRatio=Math.max(...levels)/Math.min(...levels);
+  if(pitchRatio<1.04||decaying&&pitchRatio<1.25)return false;
+  if(pitchRatio>1.19&&pitchRatio<1.75)return true;
+  return pitchRatio>1.11&&pitchRatio<1.75&&(levelRatio>1.12||slopeRatio>1.2)||
+    slopeRatio>1.35&&Math.max(...highBand)>Math.min(...highBand)*1.25&&
+    (pitchRatio>1.05||levelRatio>1.55);
  }
 }

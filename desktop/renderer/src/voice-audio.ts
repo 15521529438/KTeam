@@ -29,11 +29,13 @@ export class PauseDetector {
  private quiet=0;
  private interruption?:SpokenInterruption;
  started=false;
- constructor(private pauseMs=1600,private floor=80){}
- next(){return new PauseDetector(this.pauseMs,this.floor);}
+ private foreground=0;
+ private samples=0;
+ constructor(private pauseMs=1600,private floor=80,private reference=0){}
+ next(){return new PauseDetector(this.pauseMs,this.floor,this.foreground);}
  push(frame:Int16Array,interrupting=false){
   if(interrupting&&!this.started){
-   const gate=this.interruption??=new SpokenInterruption(this.floor);
+   const gate=this.interruption??=new SpokenInterruption(this.floor,this.reference);
    this.started=gate.push(frame);
    this.floor=gate.floor;
    return false;
@@ -43,6 +45,9 @@ export class PauseDetector {
   for(const sample of frame)energy+=sample*sample;
   const rms=Math.sqrt(energy/frame.length);
   const speech=rms>Math.max(240,this.floor*3);
+  // A scalar from the last utterance, never the microphone samples. Ignore
+  // the trailing silence so the replacement threshold won't decay with it.
+  if(speech)this.foreground+=(rms-this.foreground)/++this.samples;
   if(!speech)this.floor=this.floor*.95+Math.min(Math.max(350,this.floor),rms)*.05;
   this.voiced=speech?this.voiced+1:Math.max(0,this.voiced-1);
   if(this.voiced>=5)this.started=true;

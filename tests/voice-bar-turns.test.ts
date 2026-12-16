@@ -403,6 +403,33 @@ test('执行中持续噪声、恒定提示音和敲击不触发音频请求，�
  }
 });
 
+test('上一句后的远处小声、衰减提示音和持续低频不能撤销操作，较轻的短改口仍能打断',async()=>{
+ for(const streaming of [true,false]){
+  const pending=deferred();
+  const f=fixture(streaming,input=>input.action==='draft'&&input.sequence===1?pending.promise:undefined,true);
+  f.speak(24,2800);f.pause();await flush();
+  const requests=f.calls.length;
+  f.speak(12,360);f.pause();
+  for(const freq of [230,280,346,100]){
+   for(let j=0;j<(freq===100?350:24);j++){
+    f.receive(Int16Array.from({length:320},(_,i)=>{
+     const n=320*j+i,phase=n*2*Math.PI/16000;
+     if(freq===100)return 2200*(1+.3*Math.sin(phase*5))*Math.sin(phase*100);
+     const mixed=freq===230?0:.9*Math.sin(phase*freq*1.5);
+     return 5600*(Math.sin(phase*freq)+mixed)*Math.exp(-n/2200);
+    }));
+   }
+   f.pause();
+  }
+  await flush();assert.equal(f.calls.length,requests);assert.equal(f.last()?.phase,'acting');
+  f.speak(6,760);await flush();
+  assert.deepEqual(f.model().map(c=>c.action),['draft','interrupt']);
+  f.pause();pending.resolve(answer('过期结果'));await flush();
+  assert.deepEqual(f.model().map(c=>c.action),['draft','interrupt','draft','accept']);
+  assert.deepEqual(f.errors,[]);
+ }
+});
+
 test('最终转写仍在等待时抗噪，手动打断立即生效并擦除前导音频',async()=>{
  for(const streaming of [true,false]){
   const pending=deferred();
