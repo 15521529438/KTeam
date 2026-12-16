@@ -4,8 +4,8 @@ import {test} from 'node:test';
 import {VoicePerformance} from '../desktop/voice-performance.js';
 import {VoiceBar} from '../desktop/voice-bar.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
-import {performWithRecheck,VoiceSelectionChanged} from '../desktop/assist-capture.js';
-import {actionStep,describeAction,verifyAction,voiceSurface,type VoiceAction} from '../desktop/voice-controls.js';
+import {AssistImageGuard,performWithRecheck,VoiceSelectionChanged} from '../desktop/assist-capture.js';
+import {actionStep,canVerifyLocally,describeAction,verifyAction,verifyLocalChange,voiceSurface,type VoiceAction} from '../desktop/voice-controls.js';
 
 const frame={x:10,y:20,w:120,h:28};
 const button={role:'AXButton',actions:['AXPress'],enabled:true,frame,label:'下一页',element_token:'snapshot:1'};
@@ -582,4 +582,121 @@ test('停顿续用首个尚未完成的读取，继续停顿不能无限续期�
  finish();
  await new Promise<void>(resolve=>setImmediate(resolve));
  assert.ok(images.every(png=>png.every(byte=>!byte)));
+});
+
+test('本机回执只认同一窗口的唯一状态转换，重绘、消失、重名和已存在的反向按钮均不作数',()=>{
+ const radio={...button,role:'AXRadioButton',label:'列表',value:'0'};
+ const selected={...radio,value:'1'};
+ const before=view([radio]).surface,after=view([selected]).surface;
+ assert.ok(canVerifyLocally(before,click));
+ assert.ok(verifyLocalChange(before,click,after));
+ assert.equal(canVerifyLocally(after,click),false);
+ assert.equal(canVerifyLocally(view([button]).surface,click),false);
+ assert.equal(verifyLocalChange(before,click,{...after,identity:'another'}),false);
+ for(const elements of [[],[selected,selected],[radio],[{...selected,label:'其它'}],[{...selected,role:'AXCheckBox'}]]){
+  assert.equal(verifyLocalChange(before,click,view(elements,'redraw').surface),false);
+ }
+ const collapse={...button,label:'收起工具栏'},expand={...button,label:'展开工具栏'};
+ const open=view([collapse]).surface,closed=view([expand]).surface;
+ assert.ok(canVerifyLocally(open,click));
+ assert.ok(verifyLocalChange(open,click,closed));
+ for(const elements of [[],[expand,collapse],[expand,expand],[{...expand,label:'展开面板'}]]){
+  assert.equal(verifyLocalChange(open,click,view(elements,'changed').surface),false);
+ }
+ assert.equal(verifyLocalChange(view([collapse,expand]).surface,click,closed),false);
+});
+
+test('只有同一连接中最近核对的图和控件树能用作下一次比较，过期或不匹配都会消耗基线',async()=>{
+ const guard=new AssistImageGuard(async()=>{}),signal=new AbortController().signal;
+ const surface=view([button]).surface;
+ const remember=async(age=0)=>{
+  await guard.review({png:Buffer.from('one'),width:4,height:4},signal,false,async()=>true);
+  guard.remember(surface,performance.now()-age);
+ };
+ await remember();
+ assert.equal(guard.takeBaseline(surface),surface);
+ assert.equal(guard.takeBaseline(surface),undefined);
+ await remember(1351);
+ assert.equal(guard.takeBaseline(surface),undefined);
+ await remember();
+ assert.equal(guard.takeBaseline(view([field]).surface),undefined);
+ assert.equal(guard.takeBaseline(surface),undefined);
+ await remember();
+ assert.equal(guard.takeBaseline({...surface,image:'other'}),undefined);
+ await remember();
+ await assert.rejects(guard.review({png:Buffer.from('one'),width:4,height:4},signal,true,async()=>{throw Error('changed');}));
+ assert.equal(guard.takeBaseline(surface),undefined);
+});
+
+test('导航末步优先本机核对，缺少证据时回读，回执夹带操作或丢失都不重复派发',async()=>{
+ const radio={...button,role:'AXRadioButton',label:'列表',value:'0'};
+ for(const mode of ['positive','fallback','failed','another','anotherAfterRead'] as const){
+  const id=randomUUID(),frames:Buffer[]=[];
+  let sent=0,approvals=0,receipts=0,reads=0;
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+   async observe(){
+    reads++;
+    const png=Buffer.from('sample');
+    frames.push(png);
+    return {app:'试验',surface:view([{...radio,value:String(sent)},button]).surface,frame:{png,width:8,height:8},native:true};
+   },
+   async perform(_id,_surface,_plan,_signal,check){check!();sent++;},
+   async localReceipt(){
+    receipts++;
+    if(mode==='failed')throw Error('assist_capture');
+    return mode==='positive'||mode==='another';
+   },close(){}
+  });
+  try{
+   await computer.preview();
+   const run=computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},localNavigation:true,
+    notify(p){if(p.approval){approvals++;computer.decide(1,p.approval.id,true);}},
+    request:async(payload,local)=>{
+     if(payload.step===1){local!(true);return click;}
+     assert.equal(payload.png,undefined);
+     assert.deepEqual(payload.controls,[]);
+     assert.equal((payload.results as string[]).length,1);
+     if(mode.startsWith('another'))return {...click,id:2};
+     return {action:'answer',text:'已核对'};
+    }});
+   if(mode==='failed')await assert.rejects(run,/assist_effect_unknown/);
+   else if(mode.startsWith('another'))await assert.rejects(run,/assist_invalid/);
+   else assert.deepEqual(await run,{suggestion:'已核对',draft:'',tradeoff:''});
+   assert.equal(receipts,1);
+   assert.equal(reads,mode==='fallback'||mode==='anotherAfterRead'?3:2);
+   assert.equal(approvals,1);assert.equal(sent,1);
+   assert.ok(frames.every(png=>png.every(b=>!b)));
+  }finally{computer.close();}
+ }
+});
+
+test('改口后允许立即为新指令预取，上一句未完成的读取不能回填',async()=>{
+ const id=randomUUID(),images:Buffer[]=[],signals:AbortSignal[]=[];
+ let finish!:()=>void;
+ const computer=new VoiceComputer({
+  async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+  async checkControl(){},
+  async observe(_id,signal){
+   const png=Buffer.from('image'+images.length);
+   images.push(png);signals.push(signal);
+   if(images.length===2)await new Promise<void>(resolve=>{finish=resolve;});
+   return {app:'试验',surface:view([button]).surface,frame:{png,width:12,height:12},capturedAt:performance.now()};
+  },
+  async perform(){assert.fail('禁止派发');},close(){}
+ });
+ try{
+  await computer.preview();
+  computer.prefetch();
+  computer.interrupt();
+  computer.prefetch();
+  finish();
+  assert.equal(images.length,3);
+  assert.equal(signals[1]!.aborted,true);
+  await computer.run({sequence:2,controlId:randomUUID(),guard(){},async revalidate(){},request:async payload=>{
+   assert.equal(Buffer.from(String(payload.png),'base64').toString(),'image2');
+   return {action:'answer',text:'已查看'};
+  }});
+  assert.ok(images.every(png=>png.every(byte=>!byte)));
+ }finally{computer.close();}
 });

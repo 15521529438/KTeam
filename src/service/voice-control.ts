@@ -1,4 +1,4 @@
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {KTeamError} from '../errors.js';
 import {parseJson} from '../protocol/json.js';
 import type {VoicePacket} from '../protocol/assist-voice.js';
@@ -51,7 +51,8 @@ export function parseControlPlan(raw:string,controls:VoiceControl[],readOnly:boo
 
 type Step={controlId:string;sequence:number;step:number;app:string;controls:VoiceControl[];results:string[];previous?:unknown};
 type Instruction={id:string;clip:string;question:string;sequence:number;next:number;results:string[];navigation?:Navigation;corrected?:boolean;
- budget:{id:string;calls:number}};
+ awaitingFrame?:string;budget:{id:string;calls:number}};
+const scene=(input:Step)=>createHash('sha256').update(JSON.stringify([input.app,input.controls,input.previous])).digest('hex');
 const stale=()=>new KTeamError('assist_stale',409);
 
 // One final ASR receipt owns at most one plan. Advancing requires one fresh
@@ -109,24 +110,42 @@ export class VoiceControlSession{
   if(this.answered===sequence)this.answered=undefined;
   if(this.latest?.sequence===sequence)this.latest=undefined;
  }
+ // A missing image is a request to try a named target, never permission
+ // to run an image-less model. Only an unclaimed first step can ask for pixels.
+ claimNavigation(input:Step,sequence:number){
+  const item=this.check(input,sequence);
+  if(item.awaitingFrame)throw stale();
+  if(!item.navigation){
+   if(input.step!==1)throw stale();
+   item.awaitingFrame=scene(input);
+   return;
+  }
+  return this.reserve(input,item);
+ }
  claim(input:Step,sequence:number){
+  const item=this.check(input,sequence);
+  if(item.awaitingFrame&&item.awaitingFrame!==scene(input))throw stale();
+  item.awaitingFrame=undefined;
+  return this.reserve(input,item);
+ }
+ private check(input:Step,sequence:number){
   const item=this.latest;
   if(!item||input.controlId!==item.id||input.step!==item.next||input.results.length!==input.step-1||
      (this.app!==undefined&&this.app!==input.app)||
      item.sequence!==input.sequence||input.sequence!==(input.step===1?sequence+1:sequence)||
      item.results.some((v,i)=>input.results[i]!==v))throw stale();
-  if(input.step===1)item.navigation=spokenNavigation(item.question,input.controls);
-  else if(item.navigation){
+  if(input.step===1){
+   if(!item.awaitingFrame)item.navigation=spokenNavigation(item.question,input.controls);
+  }else if(item.navigation){
    const prior=item.navigation.targets[input.step-2];
    if(!prior||input.results.at(-1)!==verifiedControlResult(clickLabel(prior.label)))throw stale();
   }
+  return item;
+ }
+ private reserve(input:Step,item:Instruction){
   item.next=0;
   this.app=input.app;
   const readOnly=input.step===controlStepLimit||(!item.navigation&&narrationOnly(item.question));
-  const controls=input.controls.map(c=>c.actions.includes('setText')&&c.value==='需确认填写'?
-   {...c,value:undefined,requiresConfirmation:true}:c);
-  const prompt=JSON.stringify({question:item.question,app:input.app,controls,results:input.results,
-   previous:input.previous,readOnly});
   const local=item.navigation&&navigationStep(item.navigation,input.step,input.controls);
   const operation=!local&&!readOnly&&operationRequested(item.question,input.step);
   let started=false;
@@ -141,14 +160,20 @@ export class VoiceControlSession{
    const plan=local??parseControlPlan(raw??'',input.controls,readOnly);
    if(plan.action==='answer'){
     if(operation&&!impediment.test(plan.text)){
-     if(controls.some(c=>c.actions.length))throw new IncompletePlan('action');
+     if(input.controls.some(c=>c.actions.length))throw new IncompletePlan('action');
      plan.text='当前窗口没有可操作的控件，未执行这一步。';
     }
     this.latest=undefined;this.answered=item.sequence;
    }else{item.next=input.step+1;item.results=input.results;}
    return plan;
   };
-  return {budget:item.budget,prompt,local:!!local,
+  return {budget:item.budget,local:!!local,
+   get prompt(){
+    const controls=input.controls.map(c=>c.actions.includes('setText')&&c.value==='需确认填写'?
+     {...c,value:undefined,requiresConfirmation:true}:c);
+    return JSON.stringify({question:item.question,app:input.app,controls,results:input.results,previous:input.previous,readOnly});
+   },
+   finalAction:local?.action==='click'&&item.navigation?.targets.length===input.step,
    finish:(raw?:string)=>{begin();return complete(raw);},
    generate:async(request:(hint?:string)=>Promise<string>)=>{
     begin();

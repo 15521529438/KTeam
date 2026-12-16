@@ -77,7 +77,7 @@ enum AssistCapture {
         return ["windows":choices]
     }
 
-    private static func windows(target:CGWindowID?, pid:pid_t?, bind:Bool) -> [[String:Any]] {
+    private static func windows(target:CGWindowID?, pid:pid_t?, bind:Bool, includeTitle:Bool = false) -> [[String:Any]] {
         // Never request an AX tree or read kCGWindowName during enumeration.
         let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
         var identities = [pid_t:String]()
@@ -96,10 +96,19 @@ enum AssistCapture {
             identities[owner] = stamp
             var entry:[String:Any] = ["pid":owner,"window":id,"app":name,"bundle":bundle,"stamp":stamp,
                "x":frame.minX,"y":frame.minY,"width":frame.width,"height":frame.height]
+            if includeTitle, target != nil, pid != nil {
+                entry["title"] = row[kCGWindowName as String] as? String ?? ""
+            }
             if bind, let doc = document(app,bundle) { entry["document"] = doc }
             results.append(entry)
         }
         return results
+    }
+
+    static func streamTarget(pid:pid_t, id:CGWindowID) -> [String:Any]? {
+        guard !IsSecureEventInputEnabled(), CGPreflightScreenCaptureAccess() else { return nil }
+        let found = windows(target:id,pid:pid,bind:true,includeTitle:true)
+        return found.count == 1 ? found.first : nil
     }
 
     private static func recognize(_ data:Data) -> [String:Any]? {

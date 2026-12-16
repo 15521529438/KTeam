@@ -1,4 +1,5 @@
-import {actionStep,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {WindowStream} from './assist-stream.js';
+import {actionStep,canVerifyLocally,verifyLocalChange,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {realpath,stat} from 'node:fs/promises';
@@ -212,7 +213,7 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
 }
 
 type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>)=>Promise<void>;
-type Review={observe:(surface:VoiceSurface)=>void}|{inspect:Inspect;beforeDispatch?:()=>void};
+type Review={observe:(surface:VoiceSurface)=>void}|{inspect:Inspect;before:VoiceSurface;beforeDispatch?:()=>void};
 
 // Keep a failed read serialized until both local tasks are finished. In
 // particular, the image cannot be discarded while OCR is using its bytes.
@@ -227,6 +228,17 @@ async function together<A,B>(left:Promise<A>,right:Promise<B>){
 // normalized image that passed both checks. Never retain OCR text or tokens.
 export class AssistImageGuard{
  private last?:string;
+ private observed?:{revision:string;at:number};
+ remember(surface:VoiceSurface,at:number){
+  this.observed={revision:surface.revision,at};
+ }
+ takeBaseline(before?:VoiceSurface){
+  const prior=this.observed;
+  this.observed=undefined;
+  if(!prior||!before||prior.revision!==before.revision||before.image!==this.last)return;
+  const age=performance.now()-prior.at;
+  return age>=0&&age<1350?before:undefined;
+ }
  constructor(private inspect:(image:AssistFrame,signal:AbortSignal)=>Promise<unknown>=recognized){}
  async review<T>(frame:AssistFrame,signal:AbortSignal,dispatch:boolean,verifyTree:()=>Promise<T>){
   try{
@@ -266,9 +278,8 @@ async function connectDriver(command:string,signal:AbortSignal){
  }
 }
 
-async function sample(ref:WindowRef,{client,images}:Awaited<ReturnType<typeof connectDriver>>,signal:AbortSignal,review?:Review){
- let png:Buffer|undefined;
- try{
+type Connection=Awaited<ReturnType<typeof connectDriver>>;
+async function guardTools(client:Connection['client'],signal:AbortSignal){
   check(signal);
   const tools=await client.listTools(undefined,{signal,timeout:3000,cacheMode:'refresh'});
   const schema=tools.tools.find(t=>t.name==='get_window_state')?.inputSchema.properties;
@@ -282,42 +293,97 @@ async function sample(ref:WindowRef,{client,images}:Awaited<ReturnType<typeof co
    return {data,content:response.content};
   };
   if((await call('get_recording_state',{})).data.enabled!==false)fail();
+  return call;
+}
+
+// Native capture is bound to a confirmed window. Legacy systems and a lost
+// transport can use the original guarded capture, never an unbound screen.
+class ControlStream{
+ private stream?:WindowStream;
+ constructor(readonly ref:WindowRef){
+  if(process.platform==='darwin')this.stream=new WindowStream(pointProgram(),ref);
+ }
+ close(){this.stream?.close();this.stream=undefined;}
+ private fallback(error:unknown,signal:AbortSignal){
+  this.close();
+  check(signal);
+  if(!(error instanceof Error)||error.message!=='assist_stream_unavailable')throw error;
+ }
+ async check(signal:AbortSignal,title?:string){
+  if(this.stream){
+   try{
+    const state=await this.stream.check(signal);
+    if(title!==undefined&&state.title!==title)fail('assist_changed');
+    return state;
+   }catch(error){this.fallback(error,signal);}
+  }
+  const row=await verify(this.ref,'control',signal);
+  return {title:undefined,document:row.document};
+ }
+ async frame(title:string,signal:AbortSignal){
+  if(!this.stream)return;
+  try{return await this.stream.frame(title,signal);}
+  catch(error){
+   this.fallback(error,signal);
+   await verify(this.ref,'control',signal);
+  }
+ }
+}
+
+async function sample(ref:WindowRef,{client,images}:Connection,signal:AbortSignal,review?:Review,stream?:ControlStream){
+ let png:Buffer|undefined;
+ try{
+  const call=await guardTools(client,signal);
   const target={pid:ref.pid,window_id:ref.window};
   const guard=()=>readAssistTree(ref,async args=>(await call('get_window_state',args)).data);
-  const first=await guard(),{title}=first;
+  // A recent, fully checked observation can be the first tree. It only
+  // supplies a comparison digest. The token always comes from a fresh tree
+  // taken after the latest image and OCR, never from this earlier observation.
+  const prior=images.takeBaseline(review&&'inspect' in review?review.before:undefined);
+  const active=stream&&await stream.check(signal);
+  const first=prior&&active?.title!==undefined?undefined:await guard();
+  const title=first?.title??active?.title??fail();
   const binding=review?'control':!!ref.document;
-  await verify(ref,binding,signal);
+  if(!stream)await verify(ref,binding,signal);
   const capturedAt=performance.now();
-  const {data,content}=await call('get_window_state',{...target,display_only:true,include_accessibility_tree:false,screenshot_format:'png',max_dimension:dimension});
-  if(data.pid!==ref.pid||data.window_id!==ref.window||!sameFrame(data.window_bounds,ref)||data.window_title!==title||
-     data.display_only!==true||data.screenshot_frame_valid!==true||data.screenshot_mime_type!=='image/png'||data.capture_id)fail();
-  const shots=content.filter(block=>block.type==='image');
-  const image=shots[0];
-  if(shots.length!==1||!image||image.mimeType!=='image/png'||image.data.length>8*1024*1024)return fail();
-  png=Buffer.from(image.data,'base64');
-  const frame=await redactAssistFrame({png,width:Number(data.screenshot_width),height:Number(data.screenshot_height)},{},signal);
+  let frame:AssistFrame|undefined=await stream?.frame(title,signal);
+  const native=!!frame;
+  if(!frame){
+   const {data,content}=await call('get_window_state',{...target,display_only:true,include_accessibility_tree:false,screenshot_format:'png',max_dimension:dimension});
+   if(data.pid!==ref.pid||data.window_id!==ref.window||!sameFrame(data.window_bounds,ref)||data.window_title!==title||
+      data.display_only!==true||data.screenshot_frame_valid!==true||data.screenshot_mime_type!=='image/png'||data.capture_id)fail();
+   const shots=content.filter(block=>block.type==='image');
+   const image=shots[0];
+   if(shots.length!==1||!image||image.mimeType!=='image/png'||image.data.length>8*1024*1024)return fail();
+   png=Buffer.from(image.data,'base64');
+   frame=await redactAssistFrame({png,width:Number(data.screenshot_width),height:Number(data.screenshot_height)},{},signal);
+  }
+  const normalized=frame.png;
   try{
    const last=await images.review(frame,signal,!!review&&'inspect' in review,async()=>{
     const tree=await guard();
     if(tree.title!==title)fail('assist_changed');
-    await verify(ref,binding,signal);
+    if(stream)await stream.check(signal,title);
+    else await verify(ref,binding,signal);
     return tree;
    });
    if(review){
     const {surface,tokens}=voiceSurface(ref.app,title,ref,last.nodes,frame.png,last.observations);
-    if('observe' in review)review.observe(surface);
+    if('observe' in review){images.remember(surface,capturedAt);review.observe(surface);}
     else await review.inspect(surface,async action=>{
      // Compare complete trees straddling the image. For actions the second
      // tree is always read after image validation, so only it can issue input.
-     const before=voiceSurface(ref.app,title,ref,first.nodes,frame.png,first.observations);
-     if(before.surface.revision!==surface.revision)fail('assist_changed');
+     if(first){
+      const before=voiceSurface(ref.app,title,ref,first.nodes,normalized,first.observations);
+      if(before.surface.revision!==surface.revision)fail('assist_changed');
+     }else if(!prior||prior.axRevision!==surface.axRevision)fail('assist_changed');
      if((await call('get_recording_state',{})).data.enabled!==false)fail();
      const step=actionStep(surface,tokens,action);
      await dispatchVoiceStep(signal,review.beforeDispatch,()=>client.callTool({name:'run_steps',
       arguments:{...target,steps:[step]}},{signal,timeout:5000}));
     });
    }
-   return {frame,capturedAt};
+   return {frame,capturedAt,native};
   }catch(error){frame.png.fill(0);throw error;}
  }catch(error){
   check(signal);
@@ -372,18 +438,34 @@ export function createAssistCapture(){
  const controlRefs=new Set<string>();
  const controlDriver=new AssistDriver(connectDriver);
  const controlled=(id:string)=>controlRefs.has(id)?selected(id):fail('assist_changed');
- function readControl(id:string,ref:WindowRef,signal:AbortSignal,review:Review){
+ let feed:ControlStream|undefined;
+ function stopFeed(){feed?.close();feed=undefined;}
+ function withControl<T extends {frame:AssistFrame|undefined}>(id:string,ref:WindowRef,signal:AbortSignal,
+  run:(connection:Connection,active:AbortSignal,stream?:ControlStream)=>Promise<T>){
   if(ref!==controlled(id))return fail('assist_changed');
+  const stream=feed;
+  if(stream&&stream.ref!==ref)return fail('assist_changed');
   return controlDriver.run(ref,signal,async active=>{
-   const [fresh,binary]=await together(verify(ref,'control',active),driver(active));
+   const [fresh,binary]=await together<{document?:string},Awaited<ReturnType<typeof driver>>>(stream?stream.check(active):verify(ref,'control',active),driver(active));
    if(fresh.document)ref.document=fresh.document;
    return binary;
-  },(connection,active)=>sample(ref,connection,active,review));
+  },(connection,active)=>run(connection,active,stream)).catch(error=>{
+   if(stream&&stream===feed&&!(error instanceof Error&&error.message==='assist_held')){
+    stopFeed();
+    // A cancelled prefetch must retire the pipe without disabling native
+    // capture on the next utterance for this same confirmed window.
+    if(signal.aborted&&!lifetime.signal.aborted&&refs.get(id)===ref)feed=new ControlStream(ref);
+   }
+   throw error;
+  });
+ }
+ function readControl(id:string,ref:WindowRef,signal:AbortSignal,review:Review){
+  return withControl(id,ref,signal,(connection,active,stream)=>sample(ref,connection,active,review,stream));
  }
  return {
   async controlList(signal?:AbortSignal){
    const active=signalFor(signal),version=++generation;
-   refs.clear();controlRefs.clear();void controlDriver.reset();
+   stopFeed();refs.clear();controlRefs.clear();void controlDriver.reset();
    const rows=await windows(['controlList'],active);
    check(active);
    if(generation!==version)return fail('assist_changed');
@@ -395,25 +477,46 @@ export function createAssistCapture(){
      return {id,app:row.app,label:row.app+' · '+ordinal,frontmost:row.frontmost===true};
     });
   },
+  startControl(id:string){
+   if(lifetime.signal.aborted||feed)fail('assist_stale');
+   feed=new ControlStream(controlled(id));
+  },
+  async localReceipt(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal){
+   const ref=controlled(id);
+   if(!feed||!canVerifyLocally(before,action))return false;
+   const result=await withControl(id,ref,signalFor(signal),async({client,images},active,stream)=>{
+    images.takeBaseline();
+    const call=await guardTools(client,active);
+    const tree=await readAssistTree(ref,async args=>(await call('get_window_state',args)).data);
+    if(!stream)return fail('assist_changed');
+    await stream.check(active,tree.title);
+    check(active);
+    const {surface}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
+    if(surface.identity!==before.identity)fail('assist_changed');
+    return {frame:undefined,verified:verifyLocalChange(before,action,surface)};
+   });
+   return result.verified;
+  },
   async checkControl(id:string,signal:AbortSignal){
    const ref=controlled(id),active=signalFor(signal);
    try{
-    await verify(ref,'control',active);
+    if(feed&&feed.ref===ref)await feed.check(active);
+    else await verify(ref,'control',active);
     check(active);
     if(ref!==controlled(id))fail('assist_changed');
-   }catch(error){void controlDriver.reset();throw error;}
+   }catch(error){stopFeed();void controlDriver.reset();throw error;}
   },
-  async observe(id:string,signal:AbortSignal):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number}>{
+  async observe(id:string,signal:AbortSignal):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;native?:boolean}>{
    const ref=controlled(id),active=signalFor(signal);
    let surface:VoiceSurface|undefined;
-   const {frame,capturedAt}=await readControl(id,ref,active,{observe:current=>{surface=current;}});
+   const {frame,capturedAt,native}=await readControl(id,ref,active,{observe:current=>{surface=current;}});
    if(!surface||active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
-   return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt};
+   return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt,native};
   },
   async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,beforeDispatch?:()=>void,supersededImage?:string){
    const ref=controlled(id),active=signalFor(signal);
    await performWithRecheck(before,action,active,async inspect=>{
-    const {frame}=await readControl(id,ref,active,{beforeDispatch,inspect:async(current,send)=>{
+    const {frame}=await readControl(id,ref,active,{before,beforeDispatch,inspect:async(current,send)=>{
      if(ref!==controlled(id))fail('assist_changed');
      await inspect(current,send);
     }});
@@ -422,7 +525,7 @@ export function createAssistCapture(){
   },
   async list(signal?:AbortSignal):Promise<{id:string;app:string;ordinal:number}[]>{
    const active=signalFor(signal);
-   const version=++generation;refs.clear();controlRefs.clear();void controlDriver.reset();
+   const version=++generation;stopFeed();refs.clear();controlRefs.clear();void controlDriver.reset();
    const items=await windows(['list'],active);
    check(active);
    if(version!==generation)return fail('assist_changed');
@@ -458,6 +561,6 @@ export function createAssistCapture(){
    if(active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
    return frame;
   },
-  close(){lifetime.abort();generation++;refs.clear();controlRefs.clear();void controlDriver.reset();},
+  close(){lifetime.abort();generation++;stopFeed();refs.clear();controlRefs.clear();void controlDriver.reset();},
  };
 }

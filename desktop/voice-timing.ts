@@ -32,7 +32,10 @@ export class VoiceTiming{
     case 'dispatch':values.stopToDispatchMs??=since();break;
     case 'verified':values.stopToEffectMs??=since();n.verified++;break;
     case 'observe':n.observations++;n.observeMs+=ms;break;
-    case 'approval':n.approvalMs+=ms;break;
+    case 'approval':n.approvalMs+=ms;if(values.stopToDispatchMs===undefined)values.firstApprovalMs=n.approvalMs;break;
+    case 'native':values.nativeObservations=(values.nativeObservations??0)+1;break;
+    case 'localPlan':values.localPlans=(values.localPlans??0)+1;break;
+    case 'localReceipt':values.localReceiptMs=ms;break;
     case 'prefetched':n.prefetched++;break;
    }
   };

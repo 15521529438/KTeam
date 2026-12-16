@@ -12,6 +12,8 @@ import {createDesktopAPI,dispatchDesktop} from '../desktop/semantic-api.js';
 import {matchAssistAnchor} from '../desktop/assist-capture.js';
 import {ScreenAssist} from '../desktop/screen-assist.js';
 import {VoiceBar} from '../desktop/voice-bar.js';
+import {VoiceComputer} from '../desktop/voice-computer.js';
+import {verifyLocalChange,voiceSurface} from '../desktop/voice-controls.js';
 import {encodeMonoWav} from '../desktop/renderer/src/voice-audio.js';
 import {sharedRuntime} from '../src/runtime/native.js';
 import {hostRequest} from '../src/service/client.js';
@@ -416,7 +418,8 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    const start=async()=>{
     const {stamp}=await call(route,inspect);
     const auth=authorize();
-    await call(route,{...auth,...target,action:'beginVoice',control:true,stamp,confirmed:true});
+    const lease=await call(route,{...auth,...target,action:'beginVoice',control:true,stamp,confirmed:true});
+    assert.equal(lease.localNavigation,true);
     return (request:object)=>call(route,{...auth,...request});
    };
    const controls=[{id:7,role:'AXButton',label:'查看明细',actions:['click']}];
@@ -573,6 +576,40 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     assert.equal(calls.length,initial);
    }finally{recognizedSpeech='核实范围';await named({action:'stop'});}
 
+   const quick=await start();
+   try{
+    const initial=calls.length;
+    recognizedSpeech='点击查看明细';
+    const {png:picture,...scene}=frame;
+    const probe={...scene,navigationOnly:true,controlId:(await quick(clip(1))).controlId};
+    await assert.rejects(quick({...scene,controlId:probe.controlId}),/assist_invalid/);
+    await assert.rejects(quick({...probe,png:picture}),/assist_invalid/);
+    await assert.rejects(quick({...probe,plan:JSON.parse(click)}),/assist_invalid/);
+    await assert.rejects(quick({...probe,controls:[{...controls[0],label:'删除'}]}),/assist_invalid/);
+    await assert.rejects(quick({...probe,controlId:randomUUID()}),/assist_stale/);
+    const result=await quick(probe);
+    assert.partialDeepStrictEqual(result,{localNavigation:true,finalAction:true,metrics:{calls:0},plan:JSON.parse(click)});
+    await assert.rejects(quick({...frame,controlId:probe.controlId}),/assist_stale/);
+    const receipt={...probe,step:2,controls:[],results:['点击「查看明细」，已核对窗口变化']};
+    assert.partialDeepStrictEqual(await quick(receipt),{localNavigation:true,finalAction:false,plan:{action:'answer'}});
+    await assert.rejects(quick(receipt),/assist_stale/);
+    recognizedSpeech='这个窗口里有什么';
+    const visual={...frame,sequence:2,controlId:(await quick(clip(2))).controlId};
+    const request={...probe,sequence:2,controlId:visual.controlId};
+    assert.deepEqual(await quick(request),{ok:true,needsFrame:true});
+    await assert.rejects(quick(request),/assist_stale/);
+    await assert.rejects(quick({...visual,controls:[]}),/assist_stale/);
+    assert.equal(calls.length,initial);
+    controlReply=reply;
+    assert.deepEqual((await quick(visual)).plan,JSON.parse(reply));
+    await assert.rejects(quick(visual),/assist_stale/);
+    const cancelled={...request,sequence:3,controlId:(await quick(clip(3))).controlId};
+    assert.deepEqual(await quick(cancelled),{ok:true,needsFrame:true});
+    await quick({...stopTurn,sequence:3});
+    await assert.rejects(quick({...frame,sequence:3,controlId:cancelled.controlId}),/assist_stale/);
+    assert.equal(calls.length,initial+1);
+   }finally{recognizedSpeech='核实范围';controlReply=undefined;await quick({action:'stop'});}
+
    const probing=await start();
    try{
     const old={...frame,controlId:(await probing(clip(1))).controlId};
@@ -710,6 +747,77 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    }finally{
     policy.configure(prior,policy.settings(roomId)!.revision);policy.close();
    }
+  });
+
+  await t.test('桌面完成两步导航不传图片，视觉提问按需补图，回执异常不重发且新口述能恢复',async()=>{
+   // Only the window and the recognition provider are synthetic. Exercise the
+   // desktop negotiation, authenticated host, local plan and visual fallback.
+   const windowId=randomUUID(),app='项目',bounds={x:0,y:0,width:64,height:32};
+   const expanded=await sharp({create:{width:64,height:32,channels:3,background:'#ffffff'}}).png().toBuffer();
+   const steps:any[]=[],acted:string[]=[];
+   let started=false,observed=0,checked=0;
+   const surface=()=>voiceSurface(app,'明细',bounds,[{role:'AXButton',label:acted.length%2?'收起详情':'展开详情',
+    actions:['AXPress'],enabled:true,frame:{x:1,y:1,w:40,h:25},element_token:'local-only'}],acted.length%2?expanded:png).surface;
+   const bar=new VoiceBar(async(url,body:any)=>{
+    if(body.action!=='controlStep')return call(url,body);
+    steps.push(body);
+    const response=await call(url,body);
+    if(body.sequence===3)return {...response,plan:{action:'click',id:1}};
+    if(body.sequence===4)throw Error('lost_receipt');
+    return response;
+   },undefined,()=>new VoiceComputer({
+    async controlList(){return [{id:windowId,label:app,app,frontmost:true}];},
+    startControl(id){assert.equal(id,windowId);started=true;},
+    async observe(){
+     observed++;
+     return {app,surface:surface(),frame:{png:Buffer.from(acted.length%2?expanded:png),width:64,height:32}};
+    },
+    async perform(_id,prior,action,signal,dispatch){
+     signal.throwIfAborted();assert.ok(started);assert.equal(prior.revision,surface().revision);
+     dispatch!();acted.push(prior.controls.find(c=>c.id===action.id)!.label);
+    },
+    async localReceipt(_id,prior,action){checked++;return verifyLocalChange(prior,action,surface());},
+    close(){}
+   }));
+   const invoke=(input:object):Promise<any>=>bar.invoke(target,input);
+   try{
+    const initial=calls.length;
+    const {stamp}=await invoke({action:'inspect',control:true});
+    assert.equal(started,false);
+    const {id}=await invoke({action:'begin',control:true,stamp,confirmed:true});
+    assert.equal(started,true);
+    const speak=async(question:string,sequence:number)=>{
+     recognizedSpeech=question;
+     await invoke({action:'audio',id,packet:{...recordingPacket.packet,id:randomUUID()}});
+     const result=await invoke({action:'draft',id,sequence,question});
+     await invoke({action:'accept',id,sequence});
+     return result.answer.suggestion;
+    };
+    assert.match(await speak('请先展开详情，再收起详情',1),/已逐步核对 2 步操作/);
+    assert.deepEqual(acted,['展开详情','收起详情']);
+    assert.equal(observed,3);assert.equal(checked,1);
+    assert.equal(calls.length,initial);
+    assert.deepEqual(steps.map(s=>[s.step,s.results.length,s.controls.length]),[[1,0,1],[2,1,1],[3,2,0]]);
+    assert.ok(steps.every(s=>s.navigationOnly===true&&!('png' in s)&&!JSON.stringify(s).includes('local-only')));
+    controlReply=JSON.stringify({action:'answer',text:'页面有展开按钮'});
+    assert.equal(await speak('请描述这个窗口',2),'页面有展开按钮');
+    assert.equal(calls.length,initial+1);
+    assert.ok(JSON.stringify(calls.at(-1)).includes(png.toString('base64')));
+    assert.equal(steps.length,5);
+    assert.equal(steps[3].navigationOnly,true);assert.equal(steps[3].png,undefined);
+    assert.equal(steps[4].navigationOnly,undefined);assert.ok(steps[4].png);
+    assert.equal(steps[3].controlId,steps[4].controlId);
+    assert.equal(acted.length,2);
+    // Malformed or lost receipts are not permission to send an image or replay.
+    await assert.rejects(speak('这是什么页面',3),/assist_invalid/);
+    await invoke({action:'interrupt',id,sequence:3});
+    await assert.rejects(speak('请展开详情',4),/lost_receipt/);
+    await invoke({action:'interrupt',id,sequence:4});
+    assert.equal(steps.length,7);assert.equal(acted.length,2);assert.equal(calls.length,initial+1);
+    assert.match(await speak('请展开详情',5),/已逐步核对 1 步操作/);
+    assert.equal(acted.length,3);
+    await invoke({action:'stop',id});
+   }finally{recognizedSpeech='核实范围';controlReply=undefined;bar.close();}
   });
 
   await t.test('an in-flight voice draft does not block ASR, cancellation or the corrected draft',async()=>{

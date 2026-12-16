@@ -1,4 +1,5 @@
 import {useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react';
+import {flushSync} from 'react-dom';
 import {ArrowLeft,Check,ChevronDown,ChevronUp,Copy,Hand,LoaderCircle,Mic,Monitor,MousePointerClick,Settings2,Square,X} from 'lucide-react';
 import type {AssistSettingsPage,PointAssistTarget} from '../../point-assist-access';
 import {microphone} from './voice-capture';
@@ -194,13 +195,17 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
        setNotice({message:'已打断，已发出的操作可能仍在进行，无法撤回。'});
       }else if(next.phase==='ready'||next.phase==='acting')setNotice(undefined);
      }
-     job.sequence=next.sequence;job.progress=undefined;setProgress(undefined);
+     // Remove an obsolete approval in the same input event that sent the
+     // hold. A heartbeat started before the pause cannot restore that UI.
+     const pause=control&&job.sequence!==undefined&&(next.phase==='checking'||next.phase==='interrupted');
+     job.sequence=next.sequence;job.progress=undefined;version++;
      if(next.phase==='ready')last.current=next;
      else if(control)last.current=undefined;
-     setState(next);setCopied('');
+     const commit=()=>{setProgress(undefined);setState(next);setCopied('');};
+     if(pause)flushSync(commit);else commit();
     },
    });
-   job.interrupt=()=>{mark('speechCancel');turns.interrupt();};
+   job.interrupt=()=>{turns.interrupt();mark('speechCancel');};
    let at=0;
    await microphone(signal,pcm=>{
     if(performance.now()-at>=58){

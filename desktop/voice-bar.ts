@@ -7,6 +7,7 @@ import {z} from 'zod';
 import {VoiceComputer} from './voice-computer.js';
 import {KTeamError} from '../src/errors.js';
 import {voicePacket,voiceSegmentLimit,type VoicePacket} from '../src/protocol/assist-voice.js';
+import {controlPlan} from '../src/protocol/voice-control.js';
 import type {AssistText} from '../src/protocol/screen-assist.js';
 
 const route='/v1/screen-assist';
@@ -31,7 +32,7 @@ type Candidate=Target&{computer?:VoiceComputer;stamp:string;hostStamp:string;str
 type Context=AssistText&{question:string};
 type Hold={release:()=>void;started:boolean};
 type Session=Target&{
- media?:VoiceMedia;timing?:VoiceTiming;endTurn?:(failed:boolean,interrupted:boolean)=>void;
+ localNavigation?:boolean;media?:VoiceMedia;timing?:VoiceTiming;endTurn?:(failed:boolean,interrupted:boolean)=>void;
  assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;idle:number;hard:number;
  sequence:number;failedControl?:number;turn?:{question:string;answer?:AssistText;hold?:Hold};previous?:Context;interrupting:boolean;
  computer?:VoiceComputer;instruction?:{question:string;controlId:string;clip:string;sequence:number};
@@ -40,6 +41,10 @@ type Session=Target&{
 const fail=(code:string)=>new KTeamError(code,409);
 const same=(a:Target,b:Target)=>a.roomId===b.roomId&&a.botId===b.botId;
 const ok={ok:true as const};
+const needsFrame=z.strictObject({ok:z.literal(true),needsFrame:z.literal(true)});
+const missingMedia=z.strictObject({ok:z.literal(true),mediaMissing:z.literal(true)});
+const navigationResult=z.strictObject({ok:z.literal(true),localNavigation:z.literal(true),
+ finalAction:z.boolean(),plan:controlPlan,metrics:z.unknown().optional()});
 
 /** A single panel owns the host secret, the speech stream and the last accepted text. */
 export class VoiceBar{
@@ -108,6 +113,8 @@ export class VoiceBar{
    this.check(s);
    s.ready=true;s.beat=this.now()+3000;
    if(s.computer){
+    s.computer.startControl();
+    s.localNavigation=started.localNavigation===true;
     s.timing=new VoiceTiming(this.now,this.events?.performance);
     if(started.media==='rtc-v1'){
      const media=s.media=new VoiceMedia();
@@ -243,6 +250,23 @@ export class VoiceBar{
    if(s.stream===stream&&packet.action==='finish')s.stream=undefined;
   }
  }
+ private async visualStep(s:Session,payload:Record<string,unknown>,guard:()=>void){
+  const png=payload.png;
+  if(typeof png!=='string'||!png||png.startsWith('rtc:'))throw fail('assist_invalid');
+  if(s.media){
+   const bytes=Buffer.from(png,'base64');
+   const ref=await s.media.screen(bytes).finally(()=>bytes.fill(0));
+   guard();
+   if(ref){
+    const reply=await this.remote(s,'controlStep',{...payload,png:ref});
+    if(reply.mediaMissing===undefined)return reply;
+    if(!missingMedia.safeParse(reply).success)throw fail('assist_invalid');
+    guard();
+    s.media.stats.fallbacks++;
+   }
+  }
+  return this.remote(s,'controlStep',payload);
+ }
  private async draft(s:Session,sequence:number,question:string){
   if(s.interrupting||s.turn||sequence!==s.sequence+1)throw fail('assist_stale');
   const instruction=s.instruction;
@@ -260,27 +284,36 @@ export class VoiceBar{
   };
   const timing=s.timing?.turn(sequence,s.media);
   s.endTurn=timing?.finish;
+  let navigating=false;
   const result=s.computer?await s.computer.run({
+   localNavigation:s.localNavigation,
    metric:timing?.metric,
    notify:progress=>{if(this.current===s&&s.turn===turn&&!turn.hold)this.events?.notify(s.assistId,progress);},
    sequence,controlId:instruction!.controlId,previous:s.previous,guard,
    revalidate:async()=>{await this.remote(s,'heartbeat');guard();},
-   request:async payload=>{
+   request:async(payload,signalLocal)=>{
     guard();
-    const original=payload.png;
-    if(s.media&&typeof payload.png==='string'){
-     const bytes=Buffer.from(payload.png,'base64');
-     const ref=await s.media.screen(bytes);
-     bytes.fill(0);
+    let reply;
+    if(s.localNavigation&&(payload.step===1||navigating)){
+     const {png,...scene}=payload;
+     const candidate=await this.remote(s,'controlStep',{...scene,navigationOnly:true});
      guard();
-     if(ref)payload.png=ref;
-    }
-    let reply=await this.remote(s,'controlStep',payload);
-    if(reply.mediaMissing===true&&payload.png!==original&&s.media){
-     guard();
-     s.media.stats.fallbacks++;
-     reply=await this.remote(s,'controlStep',{...payload,png:original});
-    }
+     // An explicit, unclaimed first-step response is the only case in which
+     // a local probe can be followed by a model request.
+     if(needsFrame.safeParse(candidate).success){
+      if(navigating||payload.step!==1)throw fail('assist_invalid');
+      reply=await this.visualStep(s,payload,guard);
+     }else{
+      const local=navigationResult.safeParse(candidate).data;
+      if(!local)throw fail('assist_invalid');
+      if(local.plan.action==='click'){
+       navigating=true;
+       signalLocal?.(local.finalAction);
+      }else if(local.plan.action!=='answer'||local.finalAction)throw fail('assist_invalid');
+      reply=local;
+     }
+    }else reply=await this.visualStep(s,payload,guard);
+    if(reply.mediaMissing!==undefined||reply.needsFrame!==undefined)throw fail('assist_invalid');
     timing?.usage(reply.metrics);
     guard();s.idle=this.now()+60000;
     if(reply.controlError!==undefined){
@@ -349,9 +382,9 @@ export class VoiceBar{
     if(!s.computer)throw fail('assist_invalid');
     if(input.action==='speechStart'){
      s.timing?.start(s.media);s.computer.discardWarm();
-     if(!s.turn&&!s.interrupting)s.computer.prefetch(png=>s.media?.stageScreen(png));
+     if(!s.turn&&!s.interrupting)s.computer.prefetch(s.localNavigation?undefined:png=>s.media?.stageScreen(png));
     }else if(input.action==='speechEnd')s.timing?.end(input.quiet);
-    else if(!s.turn&&!s.interrupting)s.computer.prefetch(png=>s.media?.stageScreen(png),true);
+    else if(!s.turn&&!s.interrupting)s.computer.prefetch(s.localNavigation?undefined:png=>s.media?.stageScreen(png),true);
     return ok;
    case 'heartbeat':
     s.beat=this.now()+3000;

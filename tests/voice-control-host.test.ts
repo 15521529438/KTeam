@@ -135,6 +135,51 @@ test('每次口述按序消耗步骤和既往回执，第七步只能回答，�
  assert.throws(()=>session.claim({...next,step:2,results:['继续']},2),/assist_stale/);
 });
 
+test('无图导航逐步核对控件名称、前序回执和最终转写，同一动作不能改走带图路径重领',()=>{
+ const session=new VoiceControlSession();
+ const second={...controls[0]!,label:'范围',id:10};
+ const first={...step(speak(session,'请先点明细，再点范围')),controls:[...controls,second]};
+ assert.throws(()=>session.claimNavigation({...first,controlId:randomUUID()},0),/assist_stale/);
+ const start=session.claimNavigation(first,0)!;
+ assert.equal(start.finalAction,false);
+ assert.throws(()=>session.claim(first,0),/assist_stale/);
+ assert.deepEqual(start.finish(),click);
+ assert.throws(()=>session.claimNavigation(first,1),/assist_stale/);
+ const next={...first,step:2,results:['点击「明细」，已核对窗口变化'],controls:[{...second,id:42}]};
+ for(const change of [{app:'其他'},{sequence:2},{results:['已操作']},{step:3}]){
+  assert.throws(()=>session.claimNavigation({...next,...change},1),/assist_stale/);
+ }
+ const last=session.claimNavigation(next,1)!;
+ assert.equal(last.finalAction,true);
+ assert.deepEqual(last.finish(),{action:'click',id:42});
+ assert.throws(()=>last.finish(),/assist_stale/);
+ const receipt={...next,step:3,controls:[],results:[...next.results,'点击「范围」，已核对窗口变化']};
+ assert.throws(()=>session.claimNavigation({...receipt,results:['跳过',receipt.results[1]!]},1),/assist_stale/);
+ const final=session.claimNavigation(receipt,1)!;
+ assert.equal(final.finalAction,false);
+ assert.deepEqual(final.finish(),{action:'answer',text:'已逐步核对 2 步操作。「明细」 → 「范围」'});
+ assert.throws(()=>session.claim(receipt,1),/assist_stale/);
+});
+
+test('需要视觉规划时只接收同一轮原始控件和上下文的带图请求，打断立即作废待补画面',()=>{
+ const session=new VoiceControlSession();
+ const first={...step(speak(session,'这是什么界面')),previous:{question:'上一轮'}};
+ assert.equal(session.claimNavigation(first,0),undefined);
+ assert.throws(()=>session.claimNavigation(first,0),/assist_stale/);
+ for(const change of [{app:'其他'},{controls:[]},{previous:undefined},{step:2}]){
+  assert.throws(()=>session.claim({...first,...change},0),/assist_stale/);
+ }
+ const visual=session.claim(first,0);
+ assert.equal(visual.local,false);
+ assert.deepEqual(visual.finish(JSON.stringify(answer)),answer);
+ assert.throws(()=>session.claim(first,0),/assist_stale/);
+ const second=step(speak(session,'请描述界面',2),2);
+ assert.equal(session.claimNavigation(second,1),undefined);
+ session.interrupt(2);
+ assert.throws(()=>session.claim(second,1),/assist_stale/);
+ assert.deepEqual(session.claimNavigation(step(speak(session,'请点明细',3),3),2)?.finish(),click);
+});
+
 test('试探录音必须绑定旧回执，静音、取消和识别异常只丢弃本次候选',()=>{
  for(const outcome of ['empty','cancel','no-speech']){
   const session=new VoiceControlSession();

@@ -23,6 +23,8 @@ export async function prepareVoiceAudio(blob:Blob,provider:string){
  return {audioBase64,mimeType:audio.type};
 }
 
+export type SpeechBoundary='open'|'sentence'|'navigation'|'sequence';
+
 // A single knock or an initial pause must not complete an utterance.
 export class PauseDetector {
  private voiced=0;
@@ -43,7 +45,7 @@ export class PauseDetector {
   const background=Math.min(640,this.reference*.255,Math.max(this.rejected,level*1.4));
   return new PauseDetector(this.pauseMs,this.floor,this.reference,background);
  }
- push(frame:Int16Array,interrupting=false,allowClausePause=false,boundary?:'open'|'sentence'){
+ push(frame:Int16Array,interrupting=false,allowClausePause=false,boundary?:SpeechBoundary){
   if(interrupting&&!this.started){
    const gate=this.interruption??=new SpokenInterruption(this.floor,this.reference,this.rejected);
    this.started=gate.push(frame);
@@ -74,8 +76,11 @@ export class PauseDetector {
   // Keep the long pause for uncertain boundaries and unfinished clauses.
   // A stable sentence hint may shorten a pause, never replace PCM silence.
   let endpoint=this.pauseMs;
-  if(allowClausePause&&(this.samples>=25||boundary==='open'))
-   endpoint=Math.max(endpoint,boundary==='sentence'?800:1300);
+  if(allowClausePause&&(this.samples>=25||boundary==='open')){
+   if(boundary==='navigation')endpoint=400;
+   else if(boundary==='sequence')endpoint=660;
+   else endpoint=Math.max(endpoint,boundary==='sentence'?800:1300);
+  }
   return this.started&&this.quiet>=endpoint;
  }
 }

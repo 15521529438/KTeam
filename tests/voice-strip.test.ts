@@ -284,3 +284,54 @@ test('看屏模型异常时清空旧答案与审批，继续收音到下一句�
   assert.match(dom.markup(),/没能确认这一步是否生效/);
  });
 });
+
+test('插话在当前音频帧暂停派发并移除旧批准，不等心跳、暂停回执或转写',async t=>{
+ const VoiceStrip=await loadStrip(t);
+ t.mock.timers.enable({apis:['setInterval']});
+ let receive!:(pcm:Int16Array)=>void,stale!:(result:unknown)=>void;
+ const calls:string[]=[];
+ const pending={sequence:1,step:1,message:'待审',approval:{id:'one',label:'点击旧目标'}};
+ await withClickDom(async dom=>{
+  supportSelect();
+  let beat=0;
+  Object.assign(window,{
+   pointAssist:{
+    onToggle:()=>()=>{},
+    voiceBar:async(input:any)=>{
+     calls.push(input.action);
+     if(input.action==='inspect')return destination;
+     if(input.action==='begin')return {id:'run'};
+     if(input.action==='heartbeat')return ++beat===1?{ok:true,progress:pending}:new Promise(resolve=>{stale=resolve;});
+     if(input.action==='audio')return {text:'切换到概览'};
+     if(input.action==='draft'||input.action==='hold')return new Promise(()=>{});
+     return {ok:true};
+    }
+   },
+   capture:async(_signal:AbortSignal,feed:typeof receive)=>{receive=feed;}
+  });
+  await dom.mount(createElement(VoiceStrip,{target}));
+  await dom.click('看屏并操作');await previewEvent('onLoad');await dom.click('确认并开始看屏操作');
+  await act(async()=>{for(let i=0;i<45;i++)receive(new Int16Array(320).fill(i<12?1400:0));});
+  await act(async()=>{t.mock.timers.tick(750);});
+  assert.match(dom.markup(),/允许本次/);
+  await act(async()=>{t.mock.timers.tick(750);});
+  await act(async()=>{
+   for(let j=0;j<14;j++){
+    receive(Int16Array.from({length:320},(_,i)=>{
+     const sec=(320*j+i)/16000,phase=2*Math.PI*(165*sec+280*sec*sec);
+     return 1600*(Math.sin(phase)+.3*Math.sin(2*phase));
+    }));
+    if(calls.at(-1)==='hold'){
+     assert.match(dom.markup(),/已暂停/);
+     assert.doesNotMatch(dom.markup(),/允许本次|旧目标/);
+     break;
+    }
+   }
+   assert.equal(calls.at(-1),'hold');
+   stale({ok:true,progress:pending});
+  });
+  assert.doesNotMatch(dom.markup(),/允许本次|旧目标/);
+  assert.equal(calls.filter(a=>a==='hold').length,1);assert.ok(!calls.includes('decide'));
+  await dom.click('停止语音');
+ });
+});

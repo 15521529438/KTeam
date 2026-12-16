@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {execFileSync,spawn} from 'node:child_process';
+import {execFileSync,spawn,spawnSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {once} from 'node:events';
 import {mkdtempSync,mkdirSync,rmSync,writeFileSync} from 'node:fs';
@@ -10,6 +10,28 @@ import {fileURLToPath} from 'node:url';
 import {createAssistCapture,getAssistAnchor,getAssistText,redactAssistFrame} from '../desktop/assist-capture.js';
 
 const root=fileURLToPath(new URL('../..',import.meta.url));
+function buildHelper(output:string){
+  execFileSync('xcrun',['--sdk','macosx','swiftc','-swift-version','5','-target',
+   (process.arch==='arm64'?'arm64':'x86_64')+'-apple-macos12.0',
+   join(root,'desktop','point-ask','AssistCapture.swift'),join(root,'desktop','point-ask','AssistStream.swift'),
+   join(root,'tests','fixtures','assist-stream','main.swift'),'-o',output],{timeout:90_000});
+}
+
+test('单窗取帧丢弃过期和中断的图像，剥离透明像素及行填充，拒绝无效目标及请求',{skip:process.platform!=='darwin'},()=>{
+ const folder=mkdtempSync(join(tmpdir(),'kteam-window-stream-'));
+ try{
+  const executable=join(folder,'KTeamPoint');
+  buildHelper(executable);
+  assert.equal(execFileSync(executable,[],{encoding:'utf8',timeout:5_000}).trim(),'passed');
+  for(const [target,input] of [[['0','2'],'frame\n'],[['1','2','3'],'frame\n'],[['1','2'],'change\n'],[['1','2'],'frame']] as const){
+   const result=spawnSync(executable,['--assist-stream',...target],{encoding:'utf8',input,timeout:5_000});
+   assert.equal(result.status,1);
+   assert.deepEqual(JSON.parse(result.stdout),{failed:true});
+  }
+  assert.equal(execFileSync(executable,['--assist-stream','1','2'],{input:'',encoding:'utf8',timeout:5_000}),'');
+ }finally{rmSync(folder,{recursive:true,force:true});}
+});
+
 // Run from a logged-in macOS desktop with the approved driver. No permission prompts in CI.
 test('真机单窗只读取独立原生夹具，遮挡后 OCR 不恢复文字，拒绝密码和纯图像支付窗且不能重用旧选项',
  {skip:process.platform!=='darwin'||process.env.KTEAM_ASSIST_CAPTURE_PROBE!=='1',timeout:180_000},async()=>{
@@ -22,10 +44,8 @@ test('真机单窗只读取独立原生夹具，遮挡后 OCR 不恢复文字，
   for(const path of ['Resources','Helpers'])mkdirSync(join(folder,path));
   mkdirSync(join(contents,'MacOS'),{recursive:true});
   Object.defineProperty(process,'resourcesPath',{value:join(folder,'Resources'),configurable:true});
-  const main=join(folder,'main.swift');
-  writeFileSync(main,'import Foundation\nlet result = AssistCapture.run(Array(CommandLine.arguments.dropFirst(2)))\nprint(String(data:try! JSONSerialization.data(withJSONObject:result),encoding:.utf8)!)');
   const swift=(...args:string[])=>execFileSync('xcrun',['--sdk','macosx','swiftc','-swift-version','5',...args],{timeout:90_000});
-  swift(join(root,'desktop','point-ask','AssistCapture.swift'),main,'-o',join(folder,'Helpers','KTeamPoint'));
+  buildHelper(join(folder,'Helpers','KTeamPoint'));
   writeFileSync(join(contents,'Info.plist'),'<plist version="1.0"><dict>'+
    '<key>CFBundleName</key><string>'+appName+'</string><key>CFBundleExecutable</key><string>Fixture</string>'+
    '<key>CFBundleIdentifier</key><string>local.'+appName+'</string><key>CFBundlePackageType</key><string>APPL</string>'+

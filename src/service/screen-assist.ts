@@ -13,7 +13,7 @@ import type {TeamCoordinator} from './coordination.js';
 import {integrationRevision,readIntegrations} from './integration-settings.js';
 import {transcribeAudio} from './voice.js';
 import {voicePacket} from '../protocol/assist-voice.js';
-import {voiceControl,controlStepLimit} from '../protocol/voice-control.js';
+import {voiceControl,controlStepLimit,dangerousVoiceControl} from '../protocol/voice-control.js';
 import {controlFailureCode,VoiceControlSession,voiceControlSystem} from './voice-control.js';
 import {AssistVoiceAudio,voiceRoute} from './assist-voice.js';
 
@@ -34,9 +34,11 @@ const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.literal('inspectVoice'),...target,control:z.literal(true).optional()}),
  z.strictObject({action:z.literal('beginVoice'),...target,...authorize,stamp:id,confirmed:z.literal(true),control:z.literal(true).optional()}),
  z.strictObject({action:z.literal('controlStep'),...authorize,sequence:seq,step:seq.max(controlStepLimit),controlId:z.string().uuid(),
-  app:z.string().trim().min(1).max(128),png:z.string().min(1).max(5592408),
-  controls:z.array(voiceControl).max(100).refine(items=>new Set(items.map(c=>c.id)).size===items.length),
-  results:z.array(z.string().trim().min(1).max(240)).max(controlStepLimit-1),previous:previous.extend({question}).optional()}),
+  app:z.string().trim().min(1).max(128),png:z.string().min(1).max(5592408).optional(),navigationOnly:z.literal(true).optional(),
+  controls:z.array(voiceControl).max(100).refine(items=>new Set(items.map(c=>c.id)).size===items.length&&
+   items.every(c=>!dangerousVoiceControl.test(c.label.normalize('NFKC')))),
+  results:z.array(z.string().trim().min(1).max(240)).max(controlStepLimit-1),previous:previous.extend({question}).optional()})
+  .refine(v=>v.navigationOnly?v.png===undefined:v.png!==undefined),
  z.strictObject({action:z.literal('voiceMedia'),...authorize,offer:mediaSignal}),
  z.strictObject({action:z.literal('voiceAudio'),...authorize,packet:voicePacket,sequence:seq.optional(),tentative:z.literal(true).optional()}),
  z.strictObject({action:z.literal('voiceDraft'),...authorize,sequence:seq,question,previous:previous.extend({question}).optional()}),
@@ -202,7 +204,7 @@ export class ScreenAssistHost{
    this.current={...input,continuous,voice,control,liveStarted:false,controller,hard:now+600000,idle:now+60000,beat:now+3000,
     sequence:0,busy:false,sent:false,binding:s.binding.revision,roomRevision:s.settings.revision};
    this.timer=setInterval(()=>this.active(input.assistId,input.roomId),250).unref();
-   return {ok:true,...(control?{media:'rtc-v1'}:{})};
+   return {ok:true,...(control?{media:'rtc-v1',localNavigation:true}:{})};
   }
   const l=this.current;
   if(!l||l.assistId!==input.assistId||l.key!==input.key){
@@ -294,12 +296,14 @@ export class ScreenAssistHost{
   }
   if(!('sequence' in input)||l.busy||!this.allowed(l,input.action)||
     (input.action!=='controlStep'&&input.sequence!==l.sequence+1))throw new KTeamError('assist_stale',409);
-  if(input.action==='controlStep'){
+  if(input.action==='controlStep'&&input.png){
    const png=materialize('screen',input.png);
    if(!png)return {ok:true,mediaMissing:true};
    input.png=png;
   }
-  const step=input.action==='controlStep'?l.control!.claim(input,l.sequence):undefined;
+  const step=input.action!=='controlStep'?undefined:input.navigationOnly?
+   l.control!.claimNavigation(input,l.sequence):l.control!.claim(input,l.sequence);
+  if(input.action==='controlStep'&&!step)return {ok:true,needsFrame:true};
   if((input.action==='live')!==l.liveStarted)throw invalid();
   l.sequence=input.sequence;
   l.busy=true;
@@ -311,6 +315,12 @@ export class ScreenAssistHost{
   try{
    const s=await this.revalidate(l);
    signal.throwIfAborted();
+   if(input.action==='controlStep'&&input.navigationOnly){
+    // The host matched this final utterance and checked all prior receipts.
+    // Finish synchronously after authorization, with no model or image access.
+    if(!step?.local)throw invalid();
+    return {ok:true,plan:step.finish(),localNavigation:true,finalAction:step.finalAction,metrics};
+   }
    let transcript:string|undefined;
    if(input.action==='live'||input.action==='transcribe'){
     if(input.action==='live'&&(!s.live||input.audioBase64.length>213396)||input.action==='transcribe'&&input.revision!==s.revision)throw changed();

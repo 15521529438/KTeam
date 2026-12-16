@@ -7,17 +7,19 @@ import {createAssistCapture,VoiceSelectionChanged} from './assist-capture.js';
 import {describeAction,verifyAction,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
- Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'>>;
+ Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
 type Warm={reading:boolean;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout};
-export type StepEvent='plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched';
+export type StepEvent='plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan';
 export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
 type Turn={generation:number;held?:Promise<void>;controller:AbortController;progress:Progress;decide?:(allow:boolean)=>void};
 type Input={
  notify?:(value:Progress)=>void;
  metric?:(name:StepEvent,ms?:number)=>void;
  sequence:number;controlId:string;previous?:AssistText&{question:string};
- guard:()=>void;revalidate:()=>Promise<void>;request:(value:Record<string,unknown>)=>Promise<unknown>;
+ localNavigation?:boolean;
+ guard:()=>void;revalidate:()=>Promise<void>;
+ request:(value:Record<string,unknown>,signalLocal?:(finalAction:boolean)=>void)=>Promise<unknown>;
 };
 const failure=(code:string)=>new KTeamError(code,409);
 // IDs and image bytes change as the UI redraws. A spoken turn may act on a
@@ -98,6 +100,10 @@ export class VoiceComputer{
  private lifetime=new AbortController();
  constructor(private capture:Capture=createAssistCapture()){}
  get ready(){return !!this.selected&&!this.lifetime.signal.aborted;}
+ startControl(){
+  if(!this.selected||!this.ready||this.turn)throw failure('assist_stale');
+  this.capture.startControl?.(this.selected.windowId);
+ }
  get progress(){return this.turn?.held?undefined:this.turn?.progress;}
  hold(sequence:number){
   const turn=this.turn;
@@ -118,6 +124,7 @@ export class VoiceComputer{
   return release;
  }
  interrupt(){
+  this.lastWarm=-Infinity;
   this.discardWarm();
   const turn=this.turn;
   this.turn=undefined;
@@ -182,7 +189,8 @@ export class VoiceComputer{
    input.guard();
   };
   const results:string[]=[],used=new Set<string>();
-  let pending:{before:VoiceSurface;action:VoiceAction;label:string}|undefined;
+  let pending:{before:VoiceSurface;action:VoiceAction;label:string;app:string;last:boolean}|undefined;
+  let navigating=false;
   try{
    for(let step=1;step<=controlStepLimit;step++){
     while(turn.held)await turn.held;
@@ -190,6 +198,27 @@ export class VoiceComputer{
     turn.progress={sequence,step,message:pending?'正在核对操作结果':'正在查看窗口'};
     input.notify?.({...turn.progress});
     const observed=performance.now();
+    // Only a host-confirmed final navigation step can finish without another
+    // picture. A missing predicate falls back to observation, never another click.
+    const receiptOnly=pending?.last;
+    if(pending?.last&&this.capture.localReceipt){
+     const verified=await this.capture.localReceipt(windowId,pending.before,pending.action,signal);
+     while(turn.held)await turn.held;
+     guard();
+     if(verified){
+      input.metric?.('localReceipt',performance.now()-observed);
+      input.metric?.('verified');
+      results.push(verifiedControlResult(pending.label));
+      const app=pending.app;
+      pending=undefined;
+      const result=await input.request({sequence,step,controlId,app,controls:[],results:[...results],previous});
+      while(turn.held)await turn.held;
+      guard();
+      const receipt=controlPlan.parse(result);
+      if(receipt.action!=='answer')throw failure('assist_invalid');
+      return answer(receipt.text);
+     }
+    }
     let observation=step===1?await this.firstObservation(windowId,signal,input.metric):await this.capture.observe(windowId,signal);
     input.metric?.('observe',performance.now()-observed);
     // A slow UI can expose the previous state once. Only re-read the same
@@ -205,7 +234,8 @@ export class VoiceComputer{
      input.metric?.('observe',performance.now()-retry);
     }
     const {surface,frame,app}=observation;
-    let png:string;
+    if(observation.native)input.metric?.('native');
+    let png:string|undefined;
     try{
      guard();
      if(surface.identity!==identity)throw failure('assist_changed');
@@ -215,15 +245,21 @@ export class VoiceComputer{
       results.push(verifiedControlResult(pending.label));
       pending=undefined;
      }
-     png=frame.png.toString('base64');
+     if(!navigating)png=frame.png.toString('base64');
     }finally{frame.png.fill(0);}
     while(turn.held)await turn.held;
     guard();
     turn.progress.message=step===1?'正在理解画面':'正在核对下一步';
-    const controls=surface.controls.filter(c=>!used.has(controlKey(c)));
-    let response:unknown;
+    const controls=receiptOnly?[]:surface.controls.filter(c=>!used.has(controlKey(c)));
+    let response:unknown,last=false;
     try{
-     response=await input.request({sequence,step,controlId,app,png,controls,results:[...results],previous});
+     response=await input.request({sequence,step,controlId,app,...(png?{png}:{}),controls,results:[...results],previous},final=>{
+      if(input.localNavigation){
+       input.metric?.('localPlan');
+       navigating=true;
+       last=final;
+      }
+     });
     }catch(error){
      while(turn.held)await turn.held;
      guard();
@@ -238,6 +274,7 @@ export class VoiceComputer{
     const action=controlPlan.parse(response);
     input.metric?.('plan');
     if(action.action==='answer')return answer(action.text);
+    if(receiptOnly)throw failure('assist_invalid');
     const {label,confirm}=describeAction(surface,action);
     const target=surface.controls.find(c=>c.id===action.id)!;
     if(step===controlStepLimit||used.has(controlKey(target)))return answer('已停止重复操作，请核对当前窗口。');
@@ -261,7 +298,7 @@ export class VoiceComputer{
      if(generation!==turn.generation)continue;
      const held=new Error('assist_held');
      let passedDispatchCheck=false;
-     pending={before:approved,action,label};
+     pending={before:approved,action,label,app,last};
      try{
       await this.capture.perform(windowId,approved,action,signal,()=>{
        guard();

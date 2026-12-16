@@ -151,3 +151,27 @@ export function verifyAction(before:VoiceSurface,plan:VoiceAction,after:VoiceSur
  const navigation=(s:VoiceSurface)=>s.controls.filter(c=>c.actions.includes('click')).map(c=>[c.role,c.label]);
  return safeNavigation.test(field.label)&&JSON.stringify(navigation(before))!==JSON.stringify(navigation(after));
 }
+
+// These predicates require a positive OS state change, not just a redraw or
+// the disappearance of a button. They only produce a terminal receipt.
+const reversedButton=/^(收起|展开|显示|隐藏)(.+)$/u;
+export function canVerifyLocally(before:VoiceSurface,plan:VoiceAction){
+ if(plan.action!=='click')return false;
+ const {field}=find(before,plan);
+ return (field.role==='AXRadioButton'&&field.checked===false)||(field.role==='AXButton'&&reversedButton.test(field.label));
+}
+export function verifyLocalChange(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
+ if(plan.action!=='click'||before.identity!==after.identity||before.axRevision===after.axRevision)return false;
+ const {field}=find(before,plan);
+ const matching=(s:VoiceSurface,label:string)=>s.fields.filter(f=>f.label===label&&f.role===field.role);
+ if(field.role==='AXRadioButton'&&field.checked===false){
+  const current=matching(after,field.label);
+  return current.length===1&&current[0]!.checked===true;
+ }
+ if(field.role!=='AXButton'||matching(after,field.label).length)return false;
+ const change=reversedButton.exec(field.label);
+ if(!change)return false;
+ const verb:Record<string,string>={收起:'展开',展开:'收起',显示:'隐藏',隐藏:'显示'};
+ const inverse=verb[change[1]!]!+change[2]!;
+ return !matching(before,inverse).length&&matching(after,inverse).length===1;
+}

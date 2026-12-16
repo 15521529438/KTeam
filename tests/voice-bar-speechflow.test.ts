@@ -136,11 +136,11 @@ test('手动中断和关闭不伪造自然断句，迟到的回包不会刷新�
  }
 });
 
-test('真实静音达到 260 毫秒只预取一次，续说再静音可重新预取，空闲和普通语音不触发',async()=>{
+test('真实静音达到 120 毫秒只预取一次，续说再静音可重新预取，空闲和普通语音不触发',async()=>{
  for(const streaming of [true,false]){
   const s=session(()=>undefined,streaming);
   await s.feed(85,0);assert.deepEqual(s.quiet,[]);
-  await s.feed(40,1050);await s.feed(12,0);assert.deepEqual(s.quiet,[]);
+  await s.feed(40,1050);await s.feed(5,0);assert.deepEqual(s.quiet,[]);
   await s.feed(1,0);assert.deepEqual(s.quiet,[1]);
   await s.feed(38,0);assert.deepEqual(s.quiet,[1]);assert.deepEqual(s.ends,[]);
   await s.feed(30,1050);await s.feed(13,0);assert.deepEqual(s.quiet,[1,1]);
@@ -215,5 +215,54 @@ test('迟到和变动的部分转写须在静音中重新稳定，关闭或打�
   await s.feed(35,0);
   assert.deepEqual(s.model(),[]);assert.deepEqual(s.ends,[]);assert.deepEqual(s.errors,[]);
   s.controller.abort();
+ }
+});
+
+test('流式转写逐步补全并在尾部稳定才缩短导航和完整多步口令，派发仍需终稿',async()=>{
+ for(const [text,ms] of [
+  ['请选中皮肤选项',400],['打开工具面板。',400],
+  ['请先点击视图，然后点平铺，最后点击预览',660],
+  ['依次点击文案、字号、边框这三个选项',660],
+  ['点击视图，最后切换到',1300],['先展开目录，再点击文件',1300],
+  ['依次点击文案、边框这三个选项',1300],['点击提交按钮',1300],
+  ['点击蓝色按钮，然后不要打开预览，最后点击概述',1300]
+ ] as const){
+  let partial=text.slice(0,3),complete!:(result:{text:string})=>void;
+  const final=new Promise<{text:string}>(resolve=>{complete=resolve;});
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio')return Promise.resolve({text:partial});
+   if(a.packet.action==='finish')return final;
+  });
+  await s.feed(40,980);partial=text;await s.feed(15,910);
+  await s.feed(ms/20-1,0);
+  assert.deepEqual(s.ends,[],text);assert.deepEqual(s.model(),[]);
+  await s.feed(1,0);
+  assert.deepEqual(s.ends,[ms],text);assert.deepEqual(s.model(),[]);
+  complete({text:'等一下，不要操作。'});await flush();
+  assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'等一下，不要操作。'}]);
+  assert.equal(s.packets().filter(p=>p.action==='finish').length,1);
+  assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});
+
+test('增长后出现续音、快照迟到或换词时撤销短停顿，旧指令不派发',async()=>{
+ for(const mode of ['resume','late','replaced','old','punctuation']){
+  let partial=mode==='punctuation'?'请打开颜色面板':'请打开',delay=false,release!:(result:{text:string})=>void;
+  const late=new Promise<{text:string}>(resolve=>{release=resolve;});
+  const s=session(a=>{
+   if(a.action!=='audio'||a.packet.action!=='audio')return;
+   return delay?late:Promise.resolve({text:partial});
+  });
+  await s.feed(40,940);partial=mode==='punctuation'?'请打开颜色面板。':'请打开颜色面板';
+  await s.feed(mode==='old'?40:10,980);
+  if(mode==='replaced'){partial='请打开样式面板';await s.feed(5,920);}
+  await s.feed(10,0);
+  if(mode==='late')delay=true;
+  else if(mode==='resume')await s.feed(12,830);
+  await s.feed(12,0);
+  assert.deepEqual(s.ends,[],mode);assert.deepEqual(s.model(),[]);
+  s.controller.abort();release({text:partial});await flush();
+  assert.deepEqual(s.model(),[]);assert.deepEqual(s.errors,[]);
  }
 });

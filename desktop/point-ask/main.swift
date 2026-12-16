@@ -391,6 +391,10 @@ if CommandLine.arguments.dropFirst() == ["--voice-option"] {
     VoiceOption.run()
 }
 
+if CommandLine.arguments.dropFirst().first == "--assist-stream" {
+    AssistStream.run(Array(CommandLine.arguments.dropFirst(2)))
+}
+
 if CommandLine.arguments.dropFirst().first == "--assist" {
     emit(AssistCapture.run(Array(CommandLine.arguments.dropFirst(2))))
     exit(0)

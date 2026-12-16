@@ -32,7 +32,7 @@ export class AssistDriver<C extends Connection>{
   return this.enqueue(()=>this.release());
  }
 
- run<T extends {frame:{png:Buffer}}>(owner:object,signal:AbortSignal,authorize:(active:AbortSignal)=>Promise<Binary>,
+ run<T extends {frame:{png:Buffer}|undefined}>(owner:object,signal:AbortSignal,authorize:(active:AbortSignal)=>Promise<Binary>,
   sample:(client:C,active:AbortSignal)=>Promise<T>){
   if(this.owner&&this.owner!==owner)void this.reset();
   this.owner=owner;
@@ -49,7 +49,7 @@ export class AssistDriver<C extends Connection>{
     check(active);
     const current=this.current;
     const result=await sample(current.client,active);
-    if(active.aborted){result.frame.png.fill(0);throw Error('assist_cancelled');}
+    if(active.aborted){result.frame?.png.fill(0);throw Error('assist_cancelled');}
     // A previous turn may end with another read already waiting in the queue.
     // Retire only its connection, never the new turn's authorization.
     const expire=()=>{
