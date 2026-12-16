@@ -26,8 +26,8 @@ function names(raw:string){
 // ASR can substitute homophones, split a word with punctuation or drop
 // a syllable in the role suffix. Never guess a syllable in the target name.
 // Only radio choices have both a mandatory confirmation and a checked state.
+const sound=(s:string)=>pinyin(s,{toneType:'none',type:'array'}).join(' ');
 function spokenChoice(raw:string,controls:VoiceControl[]){
- const sound=(s:string)=>pinyin(s,{toneType:'none',type:'array'}).join(' ');
  const forms=[...names(raw)].filter(x=>/^\p{Script=Han}{2,24}$/u.test(x)).map(sound);
  if(!forms.length)return;
  const suffixes=new Set(['']);
@@ -88,6 +88,13 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
  // Composite requests involving content, input or scrolling need the full scene.
  if(/填写|输入|写入|勾选|滚动|查找|搜索|阅读|并告诉/u.test(text))return;
  const phrases=parts(text);
+ // A homophone of an order word can only qualify an explicit verb and
+ // a counted list. Never infer a verb, change a single target or permit
+ // a button without a separately confirmed, verifiable selection state.
+ const order=phrases[0]?.match(/^(\p{Script=Han}{2,3})(?=点击|点按|选择|选中|切换到|切换至)/u)?.[1];
+ const spokenOrder=!!order&&/这[二两三四五六2-6]个(?:按钮|标签页|选项)$/u.test(text)&&
+  ['依次','按顺序','按次序'].some(word=>sound(word)===sound(order));
+ if(spokenOrder)phrases[0]=phrases[0]!.slice(order.length);
  // Join a trailing single syllable only when the entire phrase resolves
  // phonetically to a labelled choice and its spoken role.
  if(phrases.length===2&&/^\p{Script=Han}$/u.test(phrases[1]!)&&text.endsWith(','+phrases[1])){
@@ -118,6 +125,7 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
   // The leading verb also governs the following names in a spoken list.
   const choice=direct||(!action&&list);
   const found=matches[0]??(choice?spokenChoice(phrase.slice(direct?.[0].length??0),controls):undefined);
+  if(spokenOrder&&found?.role!=='AXRadioButton')return unclear();
   if(found&&!['AXRadioButton','AXButton'].includes(found.role))return;
   if(found){
    target={role:found.role,label:found.label};

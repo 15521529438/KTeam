@@ -115,7 +115,7 @@ test('转写同音只可提议唯一的单选项，名称不得少字或用近�
 
 test('连续选择的省略动词项也核对读音，任一项有歧义时整句不得发出第一步',()=>{
  const visible=[tab('计划',1),tab('进度',2),tab('归档',3,'已选中')];
- for(const phrase of ['请按顺序切换到计划、近度，最后切换回归档。','请依次点击计划、近度、归档这三个按钮。']){
+ for(const phrase of ['请按顺序切换到计划、近度，最后切换回归档。','请依次点击计划、近度、归档这三个按钮。','请以此点击计划、近度、归档这三个按钮。']){
   const {step}=command(phrase,visible);
   assert.deepEqual(step().finish(),click(1));
   assert.deepEqual(step([tab('进度',8),visible[2]!],[receipt('计划')]).finish(),click(8));
@@ -123,5 +123,24 @@ test('连续选择的省略动词项也核对读音，任一项有歧义时整�
   for(const ambiguous of [[...visible,tab('禁度',9)],[...visible,button('禁度',9)],[tab('计划',1),button('进度',2),visible[2]!]]){
    assert.equal(command(phrase,ambiguous).step().finish().action,'answer');
   }
+ }
+});
+
+test('顺序修饰词同音时必须有明确动作、完整数量、唯一单选状态与逐步确认',()=>{
+ const visible=[tab('摘要',1),tab('细节',2)];
+ const text='请以此选择摘要、细节这两个选项。';
+ assert.deepEqual(command(text,visible).step().finish(),click(1));
+ for(const controls of [[button('摘要',1),visible[1]!],[visible[0]!,button('细节',2)],
+  [...visible,tab('细节',3)],[visible[0]!]]){
+  assert.equal(command(text,controls).step().finish().action,'answer');
+ }
+ for(const bad of ['不要以此选择摘要、细节这两个选项。','请以此选择摘要、细节这两个选项？',
+  '请以此选择摘要、细节这三个选项。','请以此选择摘要、摘要这两个选项。']){
+  const step=command(bad,visible).step();
+  if(step.local)assert.equal(step.finish().action,'answer');
+  else assert.equal(JSON.parse(step.prompt).readOnly,true);
+ }
+ for(const other of ['请以此选择摘要。','请以此选择摘要、细节。','请以此摘要、细节这两个选项。']){
+  assert.equal(command(other,visible).step().local,false);
  }
 });
