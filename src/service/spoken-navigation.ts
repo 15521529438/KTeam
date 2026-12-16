@@ -96,8 +96,8 @@ function toggle(phrase:string,prior?:Target){
 }
 
 // Only a named, reversible button can offer its actual label for confirmation.
-// Keep every vowel and at least three letters. Only a terminal ck/k and the
-// first consonant of an initial consonant cluster can differ.
+// Normalize terminal ck/k and allow a single consonant difference at one
+// edge of the word. Keep every vowel and at least three matching letters.
 function disclosureCandidate(verb:string,heard:string,controls:VoiceControl[]):Navigation{
  const options=controls.filter(c=>clean(c.label).startsWith(verb));
  const target=options[0];
@@ -110,7 +110,13 @@ function disclosureCandidate(verb:string,heard:string,controls:VoiceControl[]):N
  const cluster=/^[bcdfghjklmnpqrstvwxyz](?=[bcdfghjklmnpqrstvwxyz][aeiou])/u;
  const label=word.replace(/ck$/u,'k'),spoken=heard.replace(/ck$/u,'k');
  const stem=label.replace(cluster,'');
- if(stem.length<3||!/[aeiou]/u.test(stem)||label!==spoken&&(stem===label||stem!==spoken.replace(cluster,'')))return unclear();
+ const initial=stem!==label&&stem.length>=3&&stem===spoken.replace(cluster,'');
+ // A weak final consonant can be lost or substituted after a vowel. Never
+ // combine a changed ending with an initial or interior substitution.
+ const ending=/(?<=[aeiou])[bcdfghjklmnpqrstvwxyz]$/u;
+ const prefix=label.replace(ending,'');
+ const terminal=prefix!==label&&prefix.length>=3&&prefix===spoken.replace(ending,'');
+ if(!/[aeiou]/u.test(label)||label.length<3||label!==spoken&&!initial&&!terminal)return unclear();
  const conflict=new Set([word,heard,inverse[verb]+word,inverse[verb]+heard]);
  if(controls.some(c=>conflict.has(clean(c.label).replace(/按钮$/u,''))))return unclear();
  return {targets:[{role:target.role,label:target.label}]};

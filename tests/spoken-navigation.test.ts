@@ -156,7 +156,9 @@ test('英文首辅音和词尾转写偏差仅可提议唯一可逆按钮，桌�
   ['请点击展开 Rick 按钮。','展开 Brik','收起 Brik'],
   ['请收起 Trick。','收起 Brik','展开 Brik'],
   ['请。点击显示，Lack 按钮。','显示 Flak','隐藏 Flak'],
-  ['隐藏 BLack。','隐藏 Blak','显示 Blak']
+  ['隐藏 BLack。','隐藏 Blak','显示 Blak'],
+  ['请显示 Snow。','显示 Snop','隐藏 Snop'],
+  ['请展开 Flo 按钮。','展开 Flot','收起 Flot']
  ] as const){
   const before=view(actual);
   const {step}=command(text,before.controls);
@@ -181,8 +183,14 @@ test('混排按钮有冲突、涉及敏感操作、词干不足或多步骤时�
   assert.equal(command('请点击展开 Rick 按钮',visible).step().finish().action,'answer');
  }
  for(const [word,label] of [['rick','Break'],['rick','Trickier'],['Arik','Brik'],['ik','Bik'],
+  ['Flo','Flat'],['Frim','Brik'],['Brim','Brits'],['Bow','Bot'],['Brat','Bramble'],['Snow','Snip'],
   ['send','Spend'],['stop','Drop'],['Rick1','Brik1'],['R ick','Brik'],['TRIK','Delete']] as const){
   assert.equal(command('请点击展开 '+word+' 按钮',[button('展开 '+label,7)]).step().finish().action,'answer');
+ }
+ for(const text of ['展开 Brim','请点击展开 Brim 按钮']){
+  for(const extra of [button('展开 Brick',4),button('收起 Brim',2),tab('Brim',4)]){
+   assert.equal(command(text,[target,extra]).step().finish().action,'answer',text);
+  }
  }
  for(const text of ['不要展开 Rick','请点击展开 Rick 按钮？','请点击展开 Rick 按钮，再点击其他','展开 Rick，再收起它','点击 Rick','请点击展开 Rick，停止']){
   const turn=command(text,[target,button('其他',2)]).step();
