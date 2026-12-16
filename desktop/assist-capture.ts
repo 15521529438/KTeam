@@ -404,7 +404,8 @@ async function sample(ref:WindowRef,{client,images}:Connection,signal:AbortSigna
      if(first){
       const before=voiceSurface(ref.app,title,ref,first.nodes,normalized,first.observations);
       if(before.surface.revision!==surface.revision)fail('assist_changed');
-     }else if(!prior||prior.axRevision!==surface.axRevision)fail('assist_changed');
+     }else if(!prior||prior.axRevision!==surface.axRevision&&
+       !(prior===review.before&&sameControlRegion(prior,action,surface)))fail('assist_changed');
      if((await call('get_recording_state',{})).data.enabled!==false)fail();
      const step=actionStep(surface,tokens,action);
      // Only a verifiable navigation has its own window-specific result
@@ -445,11 +446,11 @@ export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,
   const frame=await read(async (current,send)=>{
    check(signal);
    if(current.revision===before.revision&&!settling)return send(action);
-   if(current.identity!==before.identity||current.axRevision!==before.axRevision||current.image===before.image||
-      !describeAction(before,action).confirm)fail('assist_changed');
+   if(current.identity!==before.identity||current.image===before.image||!describeAction(before,action).confirm)fail('assist_changed');
    // Only the first approval can follow a stable target through an unrelated repaint.
    // A replacement approval remains bound to its exact image.
    if(pass===0&&supersededImage===undefined&&sameControlRegion(before,action,current))return send(action);
+   if(current.axRevision!==before.axRevision)fail('assist_changed');
    changed=current;
   });
   frame.png.fill(0);

@@ -41,6 +41,50 @@ test('窗口内无关区域的刷新不打断已确认的导航，局部摘要�
  assert.equal((await read(await scene(1,1,[radio]),await scene(2,1,[radio]))).sends,1);
 });
 
+test('远处链接和内部静态文字同步刷新计数，仅首批且目标局部不变时允许导航',async()=>{
+ const root={role:'AXWindow',element_index:0,frame:{x:-600,y:40,w:320,h:200}};
+ const target={...button,element_index:1,parent_index:0};
+ function counter(count:string,width:number,x=-570){
+  const text=count+' 次浏览',label='项目动态 · '+text;
+  const link={role:'AXLink',element_index:2,parent_index:0,enabled:true,label,title:label,description:label,
+   value:'https://example.test/item/42',actions:['AXPress','AXShowMenu','AXScrollToVisible'],frame:{x,y:100,w:150,h:72}};
+  const caption={role:'AXStaticText',element_index:3,parent_index:2,enabled:true,label:text,value:text,
+   actions:['AXShowMenu','AXScrollToVisible'],frame:{x:x+20,y:112,w:width,h:16}};
+  return {link,caption};
+ }
+ const first=counter('123',83),next=counter('124',82);
+ const picture=(pixel:number,link:unknown,caption:unknown)=>scene(pixel,120,[root,target,link,caption].filter(Boolean));
+ const before=await picture(100,first.link,first.caption),after=await picture(101,next.link,next.caption);
+ assert.notEqual(before.axRevision,after.axRevision);
+ assert.notEqual(before.image,after.image);
+ assert.deepEqual(await read(before,after),{reads:1,sends:1});
+ await assert.rejects(read(before,await picture(100,next.link,next.caption)),/assist_changed/);
+ await assert.rejects(read(before,await scene(399,138,[root,target,next.link,next.caption])),/assist_changed/);
+ await assert.rejects(read(before,after,click,'previous'),/assist_changed/);
+ const {link,caption}=next,punctuated=counter('1.24',82);
+ for(const [a,b] of [
+  [{...link,enabled:false},caption],
+  [{...link,description:link.description.replace('·',',')},caption],
+  [punctuated.link,punctuated.caption],
+  [{...link,value:'https://example.test/item/43'},caption],
+  [first.link,{...first.caption,frame:caption.frame}],
+  [link,{...caption,frame:{...caption.frame,w:88}}],
+  [first.link,caption],[link,first.caption],[link,undefined],[undefined,caption]
+ ]){
+  await assert.rejects(read(before,await picture(101,a,b)),/assist_changed/);
+ }
+ for(const mode of ['near','outside','unrelated']){
+  const sample=({link,caption}:ReturnType<typeof counter>,pixel:number)=>picture(pixel,link,{
+   ...caption,parent_index:mode==='unrelated'?0:2,
+   frame:{...caption.frame,y:mode==='outside'?180:caption.frame.y}
+  });
+  // Keep the same invalid relationship in both trees so that the changing
+  // count alone exercises the distance and containment checks.
+  const x=mode==='near'?-525:-570;
+  await assert.rejects(read(await sample(counter('123',83,x),100),await sample(counter('124',82,x),101)),/assist_changed/);
+ }
+});
+
 test('目标或边界的单像素变化、缩放改变和重批都不能沿用原确认',async()=>{
  const before=await scene(1,1);
  for(const scenePromise of [scene(399,138),scene(363,113),scene(446,170),scene(13,100,[button],512)]){

@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {canVerifyLocally,describeAction,localGuideTarget,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyLocally,describeAction,localGuideTarget,remoteCounterChanged,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 // Only local digests survive the observation. They are never serialized to the planner.
 const fingerprints=new WeakMap<VoiceSurface,Map<number,string>>();
@@ -40,7 +40,8 @@ export async function recordControlRegions(surface:VoiceSurface,frame:{width:num
 }
 
 export function sameControlRegion(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
- if(action.action!=='click'||before.identity!==current.identity||before.axRevision!==current.axRevision)return false;
+ if(action.action!=='click'||before.identity!==current.identity)return false;
  const a=fingerprints.get(before)?.get(action.id);
- return a!==undefined&&a===fingerprints.get(current)?.get(action.id);
+ return a!==undefined&&a===fingerprints.get(current)?.get(action.id)&&
+  (before.axRevision===current.axRevision||remoteCounterChanged(before,action.id,current));
 }

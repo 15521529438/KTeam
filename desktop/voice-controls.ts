@@ -31,6 +31,21 @@ type Box={x:number;y:number;w:number;h:number};
 // Keep geometry off the serializable surface. Static text is used only for
 // exact local matches; the index retains no text, tokens or node references.
 type Guides={actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
+// A live number can appear both in a link's accessible name and in a
+// read-only caption. Only those two fields may vary, outside the target.
+// These records contain no label, URL, image or driver token.
+type Counter={signature:string;text:string;width:number;link:Box};
+const counters=new WeakMap<VoiceSurface,Counter[]>();
+export function remoteCounterChanged(before:VoiceSurface,id:number,after:VoiceSurface){
+ const box=localGuideTarget(after,{id});
+ if(!box||before.identity!==after.identity||before.image===after.image)return false;
+ const previous=counters.get(before);
+ return !!previous&&!!counters.get(after)?.some(b=>previous.some(a=>a.signature===b.signature&&
+  a.text!==b.text&&Math.abs(a.width-b.width)<=4&&
+  (a.link.x+a.link.w<=box.x||a.link.y+a.link.h<=box.y||
+   a.link.x>=box.x+box.w||a.link.y>=box.y+box.h)));
+}
+
 const guides=new WeakMap<VoiceSurface,Guides>();
 export function localGuideTarget(surface:VoiceSurface,target:{id:number}|{phrase:string}|{send:true}){
  const index=guides.get(surface);
@@ -87,6 +102,8 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  const controls:VoiceControl[]=[],fields:VoiceSurface['fields']=[],tokens=new Map<number,string>();
  const guide:Guides={actions:new Map(),anchors:new Map(),groups:new Map()};
  const stable:unknown[]=[];
+ const links=new Map<number,{row:number;node:Data}>();
+ const variants:{parent:number;child:number;name:string;link:Box;width:number}[]=[];
  const clicks=new Map<string,number>();
  const nodes:Data[]=[];
  // readAssistTree validated the leading tooltip and checked all of its text.
@@ -123,9 +140,27 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const label=normal(node.title)||normal(node.label)||normal(node.placeholder)||normal(node.description);
   const value=String(node.value??'');
   const frame=node.frame as Data;
-  stable.push([index(node.element_index),index(node.parent_index),role,subrole,frame.x,frame.y,frame.w,frame.h,label,
-   value,node.enabled,node.selected,node.expanded,node.actions,node.hidden,node.visible,node.help,node.identifier,
-   node.title,node.label,node.description,node.value_description]);
+  const row=stable.length;
+  stable.push({index:index(node.element_index),parent:index(node.parent_index),role,subrole,
+   x:frame.x,y:frame.y,w:frame.w,h:frame.h,label,value,enabled:node.enabled,selected:node.selected,
+   expanded:node.expanded,actions:node.actions,hidden:node.hidden,visible:node.visible,help:node.help,identifier:node.identifier,
+   title:node.title,rawLabel:node.label,description:node.description,valueDescription:node.value_description,
+   url:node.url,href:node.href,placeholder:node.placeholder,depth:node.depth});
+  if(role==='AXLink'&&typeof node.element_index==='number')links.set(node.element_index,{row,node});
+  if(role==='AXStaticText'&&typeof node.parent_index==='number'&&variants.length<6&&
+     label.length<=48&&/[0-9]/u.test(label)&&!/[/:@]/u.test(label)&&
+     node.label===label&&value===label&&Array.isArray(node.actions)&&
+     node.actions.every(a=>a==='AXShowMenu'||a==='AXScrollToVisible')){
+   const parent=links.get(node.parent_index),name=parent?.node.label;
+   if(parent&&typeof name==='string'&&name.includes(label)&&!name.includes('://')){
+    const outer=parent.node.frame as Box,child=node.frame as Box;
+    if(child.x>=outer.x&&child.y>=outer.y&&child.x+child.w<=outer.x+outer.w&&child.y+child.h<=outer.y+outer.h){
+     const link={x:(outer.x-bounds.x-32)/bounds.width,y:(outer.y-bounds.y-32)/bounds.height,
+      w:(outer.w+64)/bounds.width,h:(outer.h+64)/bounds.height};
+     variants.push({parent:parent.row,child:row,name:label,link,width:child.w});
+    }
+   }
+  }
   if(role==='AXStaticText')staticText(node);
   if(role==='AXButton'&&/^(?:发送|send)$/iu.test(normal(node.title)||normal(node.label)||normal(node.description))&&
      node.enabled===true&&node.hidden!==true&&node.visible!==false&&node.is_password!==true&&
@@ -179,6 +214,26 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  const axRevision=hash(JSON.stringify([identity,stable,controls,fields]));
  const revision=hash(JSON.stringify([axRevision,image]));
  const surface={identity,image,axRevision,revision,controls,fields};
+ if(variants.length){
+  const rows=stable.map(row=>hash(JSON.stringify(row)));
+  counters.set(surface,variants.map(({parent,child,name,link,width})=>{
+   const masked=rows.slice();
+   const parts=name.split(/[0-9]+/u);
+   for(const i of [parent,child]){
+    const entry={...stable[i] as Data};
+    // Width can follow the number. Keep absolute position, URL, actions,
+    // identifiers, selection, all other nodes and all other text exact.
+    if(i===child)entry.w=null;
+    for(const k of i===parent?['label','title','rawLabel','description']:['label','value','rawLabel']){
+     const v=entry[k];
+     if(typeof v==='string'&&v.includes(name))entry[k]=[v.split(name),parts];
+    }
+    masked[i]=hash(JSON.stringify(entry));
+   }
+   const signature=hash(JSON.stringify([identity,parent,child,masked,controls,fields]));
+   return {signature,text:hash(name),width,link};
+  }));
+ }
  guides.set(surface,guide);
  return {surface,tokens};
 }
