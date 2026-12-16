@@ -44,6 +44,7 @@ import {WorkInputs} from './work-inputs.js';
 import {parseToolScope,restrictedToolScope} from '../runtime/tool-scope.js';
 import {SkillLearning} from './skill-learning.js';
 import {WorkHandoffs} from './work-handoffs.js';
+import {sharedContextTool} from './shared-context-tool.js';
 import {Routines,routineWork} from './routines.js';
 import {routineExecutionMode,routineSessionScope} from '../protocol/routine-execution.js';
 import {activityStateLabels} from '../protocol/activity-records.js';
@@ -688,7 +689,10 @@ export class TeamAutomation {
     const followupTools=profile(bot).followup&&!['routine','followup','regenerate','assistant-notice','recovery'].includes(job.trigger)&&!(binding.kind==='local-native'&&binding.modelId.endsWith(':kimi'))?[{permission:'safe',definition:{name:'schedule_follow_up',description:'对明确未完成的事项安排一次稍后检查。不要为了发言而定时唤醒，不会自动重复。周期性 Bot 工作使用 KTeam 例行任务。没有新发现时保持安静。只在当前 Bot 的主动跟进已由用户开启时可用。',inputSchema:{type:'object',additionalProperties:false,required:['delayMinutes','reason'],properties:{delayMinutes:{type:'integer',minimum:1,maximum:10080},reason:{type:'string',maxLength:512}}}},execute:async(input:Record<string,unknown>)=>{await assertBotCurrent();return JSON.stringify(this.scheduleFollowup(job,team,bot,input));}}]:[];
     const currentContext=this.conversations?await this.conversations.data(job.roomId):conversation;
     const sourceConversation=await this.privateChats?.sourceContext(job);if(sourceConversation&&this.conversations&&!job.masterRelay){(sourceConversation as any).shared=(await this.conversations.data(sourceConversation.roomId)).shared;await this.privateChats?.validatePeer(job);}
-    const sharedTools=!job.groupResponse&&this.conversations&&collaborationTurn(job.trigger)?[{permission:'safe',definition:{name:'update_shared_context',description:'把本群讨论形成的当前方向、共识、待办和未定事项整理到共享纪要。这是对共享文档的整体替换，先合并已有纪要，保留其他成员仍然有效的事实与待核实项，不用个人片段覆盖全部内容。可随讨论变化；不是审批或授权，不触发新讨论。只记录消息支持的事实，不把建议写成用户承诺。',inputSchema:{type:'object',additionalProperties:false,required:['text','expectedRevision'],properties:{text:{type:'string',maxLength:8192},expectedRevision:{type:'integer',minimum:0}}}},execute:async(input:Record<string,unknown>)=>{await assertBotCurrent();if(Object.keys(input).some(k=>!['text','expectedRevision'].includes(k))||typeof input.text!=='string'||input.text.length>8192||!Number.isSafeInteger(input.expectedRevision))throw new KTeamError('invalid_input');try{const value=await this.upstream.updateConversation(job.roomId,{operation:'shared.replace',requestId:'shared-'+digest(JSON.stringify([job.id,botId,input])).slice(0,48),text:input.text,expectedRevision:input.expectedRevision,sourceMessageIds:[origin.messageId],logicalAgentId:botId,admission},true);const verified=await this.upstream.conversationData(job.roomId);if((verified.shared as any)?.revision!==(value.shared as any)?.revision||(verified.shared as any)?.text!==input.text)throw new KTeamError('shared_context_verification_failed',409);await assertBotCurrent();return JSON.stringify({...value,verified:true,shared:verified.shared});}catch(error){if(error instanceof KTeamError&&error.code==='conversation_revision_conflict')return JSON.stringify({ok:false,code:error.code,shared:(await this.upstream.conversationData(job.roomId)).shared});throw error;}}}]:[];
+    const sharedContext=!job.groupResponse&&this.conversations&&collaborationTurn(job.trigger)
+     ?sharedContextTool({upstream:this.upstream,jobId:job.id,admission,originMessageId:routineWork(job)?undefined:origin.messageId,assertCurrent:assertBotCurrent})
+     :undefined;
+    const sharedTools=sharedContext?[sharedContext.tool]:[];
     const assistantTools=team.kind==='assistant'&&!['regenerate','assistant-notice'].includes(job.trigger)&&this.coordinator?this.assistant.tools(botId,job.roomId,assertBotCurrent,recordAwareness):[];
     const dailyTools=team.kind==='assistant'&&origin.sender?.kind==='user'&&!job.trigger?this.dailyWork?.tools(job.roomId,String(origin.messageId),assertBotCurrent)??[]:[];
     const evidenceTools=harness?[{permission:'prompt',definition:{name:'export_redacted_evidence',description:'将文本或 JSON 配置导出为脱敏证据副本，按凭据字段和已知密钥格式清除，不覆盖原文件和已有证据；使用专用测试配置，分享前核对业务敏感内容。',inputSchema:{type:'object',additionalProperties:false,required:['source','destination'],properties:{source:{type:'string'},destination:{type:'string'}}}},execute:async(input:unknown)=>{const core=await sharedRuntime();return JSON.stringify(await exportEvidence(input,profile(bot).workspace||process.env.HOME||process.cwd(),assertBotCurrent,toolScopePolicy(core,toolScope,this.store.root).assertFile,core.redactSecrets));}}]:[];
@@ -972,6 +976,21 @@ export class TeamAutomation {
      }catch{/* The card remains available via the scoped work record. */}
     }
     job.delivery='room';job.deliveryReason='room_reply';this.store.save(job);
+    // A shared note is secondary. A conflict must never cause a second room reply.
+    if(sharedContext&&routineWork(job)){
+     const event={id:'shared-publish-'+job.id,botId,name:'update_shared_context',startedAt:new Date().toISOString()};
+     let receipt;
+     try{
+      const published=await sharedContext.publish(message);
+      if(published)receipt={state:'completed',revision:published.shared.revision};
+     }catch(error){
+      receipt={state:'failed',code:error instanceof KTeamError?error.code:'shared_context_publish_failed'};
+     }
+     if(receipt){
+      job.toolTrace=[...(job.toolTrace??[]),{...event,...receipt,finishedAt:new Date().toISOString()}].slice(-100);
+      this.store.save(job);
+     }
+    }
     const attachments=this.conversations&&this.coordinator?await publishGeneratedAttachments({
      upstream:this.upstream,store:this.store,conversations:this.conversations,jobId:job.id,roomId:job.roomId,botId,
      replyMessageId:message.messageId,replyText:String(message.text),admission,
