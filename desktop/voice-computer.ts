@@ -6,10 +6,16 @@ import type {AssistText} from '../src/protocol/screen-assist.js';
 import {createAssistCapture,VoiceSelectionChanged} from './assist-capture.js';
 import {describeAction,verifyAction,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
-type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>;
-type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
+type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
+ Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'>>;
+type Observation=Awaited<ReturnType<Capture['observe']>>;
+type Warm={reading:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout};
+export type StepEvent='plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched';
+export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
 type Turn={generation:number;held?:Promise<void>;controller:AbortController;progress:Progress;decide?:(allow:boolean)=>void};
 type Input={
+ notify?:(value:Progress)=>void;
+ metric?:(name:StepEvent,ms?:number)=>void;
  sequence:number;controlId:string;previous?:AssistText&{question:string};
  guard:()=>void;revalidate:()=>Promise<void>;request:(value:Record<string,unknown>)=>Promise<unknown>;
 };
@@ -27,6 +33,55 @@ export class VoiceComputer{
  private choices?:Awaited<ReturnType<Capture['controlList']>>;
  private selected?:{windowId:string;identity:string};
  private turn?:Turn;
+ private warm?:Warm;
+ private lastWarm=-Infinity;
+ // A pause can overlap recognition with a local read. It never authorizes a
+ // plan. Use a single slot, no history, and discard on cancellation or expiry.
+ prefetch(stage?:(png:Buffer)=>void){
+  if(!this.ready||!this.selected||this.turn||!this.capture.checkControl)return;
+  if(this.warm?.reading||performance.now()-this.lastWarm<950)return;
+  this.lastWarm=performance.now();
+  this.discardWarm();
+  const windowId=this.selected.windowId,controller=new AbortController();
+  const read=this.capture.observe(windowId,controller.signal).catch(()=>undefined);
+  const warm:Warm=this.warm={controller,read,reading:true};
+  void read.then(observation=>{
+   warm.reading=false;
+   if(observation&&this.warm===warm&&this.selected?.identity===observation.surface.identity)stage?.(observation.frame.png);
+  }).catch(()=>{});
+  warm.expires=setTimeout(()=>{if(this.warm===warm)this.discardWarm();},2400).unref();
+ }
+ discardWarm(){
+  const warm=this.warm;if(!warm)return;
+  this.warm=undefined;clearTimeout(warm.expires);
+  if(warm.reading)warm.controller.abort();
+  void warm.read.then(result=>result?.frame.png.fill(0));
+ }
+ private async firstObservation(windowId:string,signal:AbortSignal,metric:Input['metric']){
+  const warm=this.warm;
+  if(warm){
+   this.warm=undefined;clearTimeout(warm.expires);
+   const claimedAt=performance.now();
+   const cancel=()=>warm.controller.abort();
+   signal.addEventListener('abort',cancel,{once:true});
+   const observation=await warm.read;
+   signal.removeEventListener('abort',cancel);
+   if(observation){
+    try{
+     signal.throwIfAborted();
+     await this.capture.checkControl!(windowId,signal);
+     const age=performance.now()-(observation.capturedAt??-Infinity);
+     // A slow tree can finish long after the screenshot. A shot actually
+     // captured after this turn asked for it is a regular fresh read.
+     const afterClaim=observation.capturedAt!==undefined&&observation.capturedAt>=claimedAt;
+     if(age>=0&&(afterClaim||age<1350)){metric?.('prefetched');return observation;}
+    }catch(error){observation.frame.png.fill(0);throw error;}
+    observation.frame.png.fill(0);
+   }
+  }
+  signal.throwIfAborted();
+  return this.capture.observe(windowId,signal);
+ }
  private lifetime=new AbortController();
  constructor(private capture:Capture=createAssistCapture()){}
  get ready(){return !!this.selected&&!this.lifetime.signal.aborted;}
@@ -50,6 +105,7 @@ export class VoiceComputer{
   return release;
  }
  interrupt(){
+  this.discardWarm();
   const turn=this.turn;
   this.turn=undefined;
   turn?.controller.abort();
@@ -59,6 +115,7 @@ export class VoiceComputer{
   this.choices=undefined;this.selected=undefined;
  }
  async preview(requested?:string){
+  this.discardWarm();
   const signal=this.lifetime.signal;
   this.selected=undefined;
   if(!this.choices)this.choices=await this.capture.controlList(signal);
@@ -82,18 +139,21 @@ export class VoiceComputer{
   if(!turn?.decide||turn.held||turn.progress.sequence!==sequence||turn.progress.approval?.id!==approvalId)throw failure('assist_stale');
   turn.decide(allow);
  }
- private confirm(turn:Turn,label:string){
+ private confirm(turn:Turn,label:string,input:Input){
+  const at=performance.now();
   const {signal}=turn.controller;
   return new Promise<boolean>(resolve=>{
    const finish=(allow:boolean)=>{
     clearTimeout(timer);signal.removeEventListener('abort',cancel);
     turn.decide=undefined;delete turn.progress.approval;
+    input.metric?.('approval',performance.now()-at);
     resolve(allow);
    };
    const cancel=()=>finish(false);
    const timer=setTimeout(cancel,25000).unref();
    turn.progress.approval={id:randomUUID(),label};
    turn.decide=finish;
+   input.notify?.({...turn.progress});
    signal.addEventListener('abort',cancel,{once:true});
   });
  }
@@ -115,13 +175,30 @@ export class VoiceComputer{
     while(turn.held)await turn.held;
     guard();
     turn.progress={sequence,step,message:pending?'正在核对操作结果':'正在查看窗口'};
-    const {surface,frame,app}=await this.capture.observe(windowId,signal);
+    input.notify?.({...turn.progress});
+    const observed=performance.now();
+    let observation=step===1?await this.firstObservation(windowId,signal,input.metric):await this.capture.observe(windowId,signal);
+    input.metric?.('observe',performance.now()-observed);
+    // A slow UI can expose the previous state once. Only re-read the same
+    // window. An uncertain side effect must never cause another dispatch.
+    if(pending&&observation.surface.identity===identity&&!verifyAction(pending.before,pending.action,observation.surface)){
+     observation.frame.png.fill(0);
+     guard();
+     await pause(180,undefined,{signal});
+     while(turn.held)await turn.held;
+     guard();
+     const retry=performance.now();
+     observation=await this.capture.observe(windowId,signal);
+     input.metric?.('observe',performance.now()-retry);
+    }
+    const {surface,frame,app}=observation;
     let png:string;
     try{
      guard();
      if(surface.identity!==identity)throw failure('assist_changed');
      if(pending){
       if(!verifyAction(pending.before,pending.action,surface))throw failure('assist_effect_unknown');
+      input.metric?.('verified');
       results.push(verifiedControlResult(pending.label));
       pending=undefined;
      }
@@ -146,6 +223,7 @@ export class VoiceComputer{
     while(turn.held)await turn.held;
     guard();
     const action=controlPlan.parse(response);
+    input.metric?.('plan');
     if(action.action==='answer')return answer(action.text);
     const {label,confirm}=describeAction(surface,action);
     const target=surface.controls.find(c=>c.id===action.id)!;
@@ -153,7 +231,7 @@ export class VoiceComputer{
     used.add(controlKey(target));
     if(confirm){
      turn.progress.message='等待确认';
-     const allowed=await this.confirm(turn,label);
+     const allowed=await this.confirm(turn,label,input);
      while(turn.held)await turn.held;
      guard();
      if(!allowed)return answer('未执行这一步，后续操作已取消。');
@@ -176,6 +254,7 @@ export class VoiceComputer{
        guard();
        if(generation!==turn.generation)throw held;
        passedDispatchCheck=true;
+       input.metric?.('dispatch');
       });
       break;
      }catch(error){
@@ -190,7 +269,7 @@ export class VoiceComputer{
        guard();
        // The old decision authorized a different image. A new approval ID
        // is required even when the radio choice is still identical.
-       const renewed=await this.confirm(turn,'画面已变化，请重新确认 · '+label);
+       const renewed=await this.confirm(turn,'画面已变化，请重新确认 · '+label,input);
        while(turn.held)await turn.held;
        guard();
        if(!renewed)return answer('未执行这一步，后续操作已取消。');
@@ -207,7 +286,6 @@ export class VoiceComputer{
      }
     }
     guard();
-    await pause(200,undefined,{signal});
    }
    return answer('已到本轮操作上限，请查看当前窗口。');
   }catch(error){

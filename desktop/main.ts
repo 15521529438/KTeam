@@ -173,7 +173,7 @@ if(locked){
   ];
   if(packagedMac){
    assist=new ScreenAssist(connectedRequest);
-   floating=installPointAssistPanel({controller:assist,call:connectedRequest,main:()=>window,api:()=>api,screenInChat:roomId=>{
+   floating=installPointAssistPanel({root,controller:assist,call:connectedRequest,main:()=>window,api:()=>api,screenInChat:roomId=>{
     pendingNotificationNavigation={roomId,screenAssist:true};
     void show().then(()=>window?.webContents.send('kteam:notification-open'));
    },settings:page=>{

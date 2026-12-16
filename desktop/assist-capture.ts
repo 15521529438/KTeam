@@ -1,7 +1,9 @@
 import {actionStep,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {realpath} from 'node:fs/promises';
+import {realpath,stat} from 'node:fs/promises';
+import type {Client} from '@modelcontextprotocol/client';
+import {AssistDriver} from './assist-driver.js';
 import {join} from 'node:path';
 import type {AssistBox} from '../src/protocol/screen-assist.js';
 import {findCuaDriver,parseCuaPermissions} from '../src/service/cua-driver.js';
@@ -150,10 +152,16 @@ async function driver(signal:AbortSignal){
  if(process.platform!=='darwin')return fail('assist_unavailable');
  const command=await realpath(findCuaDriver()).catch(()=>fail('assist_unavailable'));
  if(!command.endsWith('/CuaDriver.app/Contents/MacOS/cua-driver'))return fail('assist_unavailable');
+ const fingerprint=async()=>{
+  const {dev,ino,ctimeNs,size}=await stat(command,{bigint:true}).catch(()=>fail('assist_unavailable'));
+  return [dev,ino,ctimeNs,size].join(':');
+ };
+ const version=await fingerprint();
  await run('/usr/bin/codesign',['--verify','--strict','-R=identifier "com.trycua.driver" and anchor apple generic and certificate leaf[subject.OU] = "YCK386LBJ7"',command],signal);
  const status=parseCuaPermissions(await run(command,['permissions','status','--json'],signal));
  if(!status.accessibility||!status.screenRecording)return fail('assist_permission');
- return command;
+ if(version!==await fingerprint())return fail('assist_changed');
+ return {command,version};
 }
 
 // Large views may need several seconds to enumerate. The driver can report
@@ -203,17 +211,26 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
 }
 
 type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>)=>Promise<void>;
-async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect,beforeDispatch?:()=>void):Promise<AssistFrame>{
- const command=await driver(signal);
+async function connectDriver(command:string,signal:AbortSignal){
  const [{Client},{StdioClientTransport}]=await Promise.all([import('@modelcontextprotocol/client'),import('@modelcontextprotocol/client/stdio')]);
  check(signal);
  const client=new Client({name:'kteam-screen-assist',version:'1.0.0'},{capabilities:{}});
  const transport=new StdioClientTransport({command,args:['mcp'],stderr:'ignore',maxBufferSize:10*1024*1024});
+ try{
+  await client.connect(transport,{signal,timeout:5000});
+  return client;
+ }catch{
+  await client.close().catch(()=>{});
+  check(signal);
+  return fail();
+ }
+}
+
+async function sample(ref:WindowRef,client:Client,signal:AbortSignal,inspect?:Inspect,beforeDispatch?:()=>void){
  let png:Buffer|undefined;
  try{
   check(signal);
-  await client.connect(transport,{signal,timeout:5000});
-  const tools=await client.listTools(undefined,{signal,timeout:3000});
+  const tools=await client.listTools(undefined,{signal,timeout:3000,cacheMode:'refresh'});
   const schema=tools.tools.find(t=>t.name==='get_window_state')?.inputSchema.properties;
   if(!schema||!['display_only','pid','window_id','include_accessibility_tree','include_screenshot','max_dimension'].every(k=>Object.hasOwn(schema,k)))fail();
   const call=async(name:'get_window_state'|'get_recording_state',args:Item)=>{
@@ -233,6 +250,7 @@ async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect,beforeDi
   };
   const title=await guard();
   await verify(ref,!!ref.document,signal);
+  const capturedAt=performance.now();
   const {data,content}=await call('get_window_state',{...target,display_only:true,include_accessibility_tree:false,screenshot_format:'png',max_dimension:dimension});
   if(data.pid!==ref.pid||data.window_id!==ref.window||!sameFrame(data.window_bounds,ref)||data.window_title!==title||
      data.display_only!==true||data.screenshot_frame_valid!==true||data.screenshot_mime_type!=='image/png'||data.capture_id)fail();
@@ -265,13 +283,13 @@ async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect,beforeDi
       arguments:{...target,steps:[step]}},{signal,timeout:5000}));
     });
    }
-   return frame;
+   return {frame,capturedAt};
   }catch(error){frame.png.fill(0);throw error;}
  }catch(error){
   check(signal);
   if(error instanceof Error&&['assist_changed','assist_effect_unknown','assist_control_blocked','assist_held'].includes(error.message))throw error;
   return fail();
- }finally{png?.fill(0);await client.close().catch(()=>{});}
+ }finally{png?.fill(0);}
 }
 
 // Two identical new images with the original, complete accessibility tree
@@ -315,11 +333,20 @@ export function createAssistCapture(){
  let generation=0;
  const selected=(id:string)=>refs.get(id)??fail('assist_changed');
  const controlRefs=new Set<string>();
+ const controlDriver=new AssistDriver(connectDriver);
  const controlled=(id:string)=>controlRefs.has(id)?selected(id):fail('assist_changed');
+ function readControl(id:string,ref:WindowRef,signal:AbortSignal,inspect:Inspect,beforeDispatch?:()=>void){
+  if(ref!==controlled(id))return fail('assist_changed');
+  return controlDriver.run(ref,signal,async active=>{
+   const fresh=await verify(ref,'control',active);
+   if(fresh.document)ref.document=fresh.document;
+   return driver(active);
+  },(client,active)=>sample(ref,client,active,inspect,beforeDispatch));
+ }
  return {
   async controlList(signal?:AbortSignal){
    const active=signalFor(signal),version=++generation;
-   refs.clear();controlRefs.clear();
+   refs.clear();controlRefs.clear();void controlDriver.reset();
    const rows=await windows(['controlList'],active);
    check(active);
    if(generation!==version)return fail('assist_changed');
@@ -331,29 +358,34 @@ export function createAssistCapture(){
      return {id,app:row.app,label:row.app+' · '+ordinal,frontmost:row.frontmost===true};
     });
   },
-  async observe(id:string,signal:AbortSignal){
+  async checkControl(id:string,signal:AbortSignal){
    const ref=controlled(id),active=signalFor(signal);
-   const fresh=await verify(ref,'control',active);
-   if(fresh.document)ref.document=fresh.document;
+   try{
+    await verify(ref,'control',active);
+    check(active);
+    if(ref!==controlled(id))fail('assist_changed');
+   }catch(error){void controlDriver.reset();throw error;}
+  },
+  async observe(id:string,signal:AbortSignal):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number}>{
+   const ref=controlled(id),active=signalFor(signal);
    let surface:VoiceSurface|undefined;
-   const frame=await sample(ref,active,async current=>{surface=current;});
+   const {frame,capturedAt}=await readControl(id,ref,active,async current=>{surface=current;});
    if(!surface||active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
-   return {app:ref.app,frame,surface:surface as VoiceSurface};
+   return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt};
   },
   async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,beforeDispatch?:()=>void){
    const ref=controlled(id),active=signalFor(signal);
    await performWithRecheck(before,action,active,async inspect=>{
-    if(ref!==controlled(id))fail('assist_changed');
-    await verify(ref,'control',active);
-    return sample(ref,active,async(current,send)=>{
+    const {frame}=await readControl(id,ref,active,async(current,send)=>{
      if(ref!==controlled(id))fail('assist_changed');
      await inspect(current,send);
     },beforeDispatch);
+    return frame;
    });
   },
   async list(signal?:AbortSignal):Promise<{id:string;app:string;ordinal:number}[]>{
    const active=signalFor(signal);
-   const version=++generation;refs.clear();controlRefs.clear();
+   const version=++generation;refs.clear();controlRefs.clear();void controlDriver.reset();
    const items=await windows(['list'],active);
    check(active);
    if(version!==generation)return fail('assist_changed');
@@ -383,10 +415,12 @@ export function createAssistCapture(){
   async capture(id:string,signal?:AbortSignal){
    const ref=selected(id),active=signalFor(signal);
    await verify(ref,!!ref.document,active);
-   const result=await sample(ref,active);
-   if(active.aborted||refs.get(id)!==ref){result.png.fill(0);check(active);return fail('assist_changed');}
-   return result;
+   const {command}=await driver(active);
+   const client=await connectDriver(command,active);
+   const {frame}=await sample(ref,client,active).finally(()=>client.close().catch(()=>{}));
+   if(active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
+   return frame;
   },
-  close(){lifetime.abort();generation++;refs.clear();controlRefs.clear();},
+  close(){lifetime.abort();generation++;refs.clear();controlRefs.clear();void controlDriver.reset();},
  };
 }

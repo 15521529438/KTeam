@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {setImmediate as flush} from 'node:timers/promises';
+import {voiceBarTurns,type VoiceBarState} from '../desktop/renderer/src/voice-bar-turns.js';
+
+type Request=Parameters<typeof voiceBarTurns>[0]['request'];
+type Input=Parameters<Request>[0];
+function session(handle:(input:Input)=>ReturnType<Request>|undefined,streaming=true){
+ const controller=new AbortController(),actions:Input[]=[],errors:unknown[]=[],edges:string[]=[],states:VoiceBarState[]=[];
+ let stream=0;
+ const quiet:number[]=[],ends:number[]=[];
+ const turns=voiceBarTurns({signal:controller.signal,control:true,streaming,
+  update:state=>states.push(state),fail:e=>errors.push(e),
+  onSpeechStart:()=>edges.push('start'),onSpeechQuiet:()=>quiet.push(edges.length),
+  onSpeechEnd:ms=>{ends.push(ms);edges.push('end');},
+  async request(input){
+   actions.push(input);
+   const response=handle(input);
+   if(response)return response;
+   if(input.action==='audio'&&input.packet.action==='start')return {id:'stream-'+ ++stream};
+   if(input.action==='draft')return {answer:{draft:input.question,suggestion:'',tradeoff:''}};
+   return {ok:true};
+  }
+ });
+ async function feed(n:number,level:number){
+  for(let i=0;i<n;i++){
+   turns.receive(new Int16Array(320).fill(level));
+   if(i%5===4)await flush();
+  }
+  await flush();
+ }
+ return {...turns,feed,edges,quiet,ends,actions,states,controller,errors,
+  model:()=>actions.filter(a=>a.action!=='audio').map(x=>x.action),
+  packets:()=>actions.flatMap(a=>a.action==='audio'&&'pcm' in a.packet?[a.packet]:[])};
+}
+
+test('控制流在回包拥堵时合并最多十帧，逐字节保持顺序并只结束一次',async()=>{
+ let ack!:(result:{ok:boolean})=>void;
+ const stalled=new Promise<{ok:boolean}>(resolve=>{ack=resolve;});
+ const s=session(a=>a.action==='audio'&&a.packet.action==='audio'&&a.packet.sequence===0?stalled:undefined);
+ const original:Buffer[]=[];
+ for(let i=0;i<250;i++){
+  const frame=new Int16Array(320).fill(i<185?1200+i:0);
+  original.push(Buffer.from(new Uint8Array(frame.buffer)));
+  s.receive(frame);
+  if(i===4)await flush();
+ }
+ await flush();
+ assert.deepEqual(s.edges,['start','end']);
+ assert.equal(s.packets().length,1); // No overlapping requests on one stream.
+ ack({ok:true});await flush();
+ const packets=s.packets(),bytes=packets.map(p=>Buffer.from(p.pcm,'base64'));
+ assert.equal(bytes[0]?.length,3200);
+ assert.ok(bytes.some(b=>b.length===6400));
+ assert.ok(bytes.every(b=>b.length>0&&b.length<=6400));
+ assert.deepEqual(Buffer.concat(bytes),Buffer.concat(original));
+ assert.deepEqual(packets.map(p=>p.sequence),packets.map((_,i)=>i));
+ assert.ok(packets.slice(0,-1).every(p=>p.action==='audio'));
+ assert.equal(packets.at(-1)?.action,'finish');
+ assert.deepEqual(s.model(),[]);assert.deepEqual(s.errors,[]);s.controller.abort();
+});
+
+test('仅在转写稳定且连续静音时提前收尾，操作一定等待最终口令',async()=>{
+ let finish!:(result:{text:string})=>void;
+ const pending=new Promise<{text:string}>(resolve=>{finish=resolve;});
+ const s=session(a=>a.action==='audio'&&a.packet.action==='audio'?Promise.resolve({text:'翻到下一页。'}):
+  a.action==='audio'&&a.packet.action==='finish'?pending:undefined);
+ await s.feed(50,950);await s.feed(39,0);
+ assert.deepEqual(s.edges,['start']);
+ await s.feed(1,0);
+ assert.deepEqual(s.edges,['start','end']);
+ assert.equal(s.packets().at(-1)?.action,'finish');assert.deepEqual(s.ends,[800]);
+ assert.deepEqual(s.model(),[]);
+ finish({text:'改为翻到上一页。'});await flush();
+ assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'改为翻到上一页。'}]);
+ assert.deepEqual(s.model(),['draft','accept']);assert.deepEqual(s.errors,[]);s.controller.abort();
+});
+
+test('复合、未完、变动及滞后转写均保留长停顿',async()=>{
+ for(const text of ['先打开目录。','打开第一个，然后。','Open the report and.', '输入“会议记录。','下一项','变化','阻塞']){
+  let hold=false,release!:(result:{text:string})=>void;
+  const pending=new Promise<{text:string}>(resolve=>{release=resolve;});
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   const p=a.packet;
+   if(p.action==='finish')return Promise.resolve({text:'最终口令'});
+   if(p.action!=='audio')return;
+   if(text==='阻塞')return hold?pending:Promise.resolve({text:'下一项。'});
+   return Promise.resolve({text:text==='变化'?'这是第'+p.sequence+'项。':text});
+  });
+  await s.feed(45,980);hold=true;await s.feed(50,0);
+  assert.deepEqual(s.edges,['start']);assert.deepEqual(s.model(),[]);
+  await s.feed(10,920);await s.feed(65,0);release({text});await flush();
+  assert.deepEqual(s.edges,['start','end']);
+  assert.deepEqual(s.model(),['draft','accept']);assert.deepEqual(s.errors,[]);
+  s.controller.abort();
+ }
+});
+
+test('短候选静音后保留有限的噪声估计，相同弱声不再暂停，真实改口依然可以打断',async()=>{
+ for(const streaming of [true,false]){
+  let segments=0;
+  const s=session(a=>{
+   if(a.action==='draft'&&a.sequence===1)return new Promise(()=>{});
+   if(a.action==='audio'&&['finish','transcribe'].includes(a.packet.action))
+    return Promise.resolve({text:['原口令','','改口'][segments++]!});
+  },streaming);
+  function speak(count:number,amplitude:number){
+   for(let j=0;j<count;j++)s.receive(Int16Array.from({length:320},(_,i)=>{
+    const t=(320*j+i)/16000,phase=2*Math.PI*(165*t+280*t*t);
+    return amplitude*(Math.sin(phase)+.3*Math.sin(2*phase));
+   }));
+  }
+  speak(22,2600);await s.feed(65,0);
+  speak(4,600);await s.feed(65,0);
+  assert.deepEqual(s.model(),['draft','hold']);assert.equal(s.states.at(-1)?.phase,'acting');
+  speak(4,600);await s.feed(65,0);
+  assert.deepEqual(s.edges,['start','end','start','end']);
+  speak(9,1200);await s.feed(65,0);
+  assert.deepEqual(s.model(),['draft','hold','hold','interrupt','draft','accept']);
+  assert.equal(s.states.at(-1)?.text,'改口');assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});
+
+test('手动中断和关闭不伪造自然断句，迟到的回包不会刷新预取或发出终包',async()=>{
+ for(const mode of ['manual','abort']){
+  let resolve!:(result:{text:string})=>void;
+  const pending=new Promise<{text:string}>(r=>{resolve=r;});
+  const s=session(a=>a.action==='audio'&&a.packet.action==='audio'?pending:undefined);
+  await s.feed(2,1500);await s.feed(20,0);assert.deepEqual(s.edges,[]);
+  await s.feed(60,1600);
+  if(mode==='manual')s.interrupt();else s.controller.abort();
+  resolve({text:'过时。'});await s.feed(70,0);
+  assert.deepEqual(s.edges,['start']);assert.equal(s.packets().length,1);
+  assert.deepEqual(s.errors,[]);assert.deepEqual(s.model(),[]);s.controller.abort();
+ }
+});
+
+test('真实静音达到 260 毫秒只预取一次，续说再静音可重新预取，空闲和普通语音不触发',async()=>{
+ for(const streaming of [true,false]){
+  const s=session(()=>undefined,streaming);
+  await s.feed(85,0);assert.deepEqual(s.quiet,[]);
+  await s.feed(40,1050);await s.feed(12,0);assert.deepEqual(s.quiet,[]);
+  await s.feed(1,0);assert.deepEqual(s.quiet,[1]);
+  await s.feed(38,0);assert.deepEqual(s.quiet,[1]);assert.deepEqual(s.ends,[]);
+  await s.feed(30,1050);await s.feed(13,0);assert.deepEqual(s.quiet,[1,1]);
+  await s.feed(120,0);assert.deepEqual(s.quiet,[1,1]);assert.deepEqual(s.ends,[1300]);
+  await s.feed(10,900);await s.feed(40,0);assert.deepEqual(s.ends,[1300,660]);
+  assert.deepEqual(s.quiet,[1,1,3]);assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+ const controller=new AbortController(),ends:number[]=[];
+ let quiet=0;
+ const plain=voiceBarTurns({streaming:false,signal:controller.signal,request:async()=>({text:''}),
+  update:()=>{},fail:e=>assert.fail(String(e)),onSpeechQuiet:()=>{quiet++;},onSpeechEnd:n=>ends.push(n)});
+ for(let i=0;i<100;i++)plain.receive(new Int16Array(320).fill(i<10?1700:0));
+ await flush();controller.abort();
+ assert.equal(quiet,0);assert.deepEqual(ends,[660]);
+});

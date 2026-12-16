@@ -1,3 +1,4 @@
+import {mediaSignal,VoiceMedia} from './voice-media.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import type {Upstreams} from '../adapters/upstream.js';
@@ -36,6 +37,7 @@ const request=z.discriminatedUnion('action',[
   app:z.string().trim().min(1).max(128),png:z.string().min(1).max(5592408),
   controls:z.array(voiceControl).max(100).refine(items=>new Set(items.map(c=>c.id)).size===items.length),
   results:z.array(z.string().trim().min(1).max(240)).max(controlStepLimit-1),previous:previous.extend({question}).optional()}),
+ z.strictObject({action:z.literal('voiceMedia'),...authorize,offer:mediaSignal}),
  z.strictObject({action:z.literal('voiceAudio'),...authorize,packet:voicePacket,sequence:seq.optional(),tentative:z.literal(true).optional()}),
  z.strictObject({action:z.literal('voiceDraft'),...authorize,sequence:seq,question,previous:previous.extend({question}).optional()}),
  z.strictObject({action:z.literal('checkTarget'),...target,stamp:id}),
@@ -68,7 +70,7 @@ const local=(url?:string)=>{
 };
 type Target={roomId:string;botId:string};
 type Lease=Target&{assistId:string;key:string;stamp:string;continuous:boolean;liveStarted:boolean;controller:AbortController;
- voice?:AssistVoiceAudio;control?:VoiceControlSession;turn?:{kind:z.infer<typeof turnKind>;controller:AbortController};
+ voice?:AssistVoiceAudio;media?:VoiceMedia;control?:VoiceControlSession;turn?:{kind:z.infer<typeof turnKind>;controller:AbortController};
  hard:number;idle:number;beat:number;sequence:number;busy:boolean;sent:boolean;binding:number;roomRevision:number};
 export function parseAssistAnswer(text:string,hasImage:boolean){
  try{
@@ -200,7 +202,7 @@ export class ScreenAssistHost{
    this.current={...input,continuous,voice,control,liveStarted:false,controller,hard:now+600000,idle:now+60000,beat:now+3000,
     sequence:0,busy:false,sent:false,binding:s.binding.revision,roomRevision:s.settings.revision};
    this.timer=setInterval(()=>this.active(input.assistId,input.roomId),250).unref();
-   return {ok:true};
+   return {ok:true,...(control?{media:'rtc-v1'}:{})};
   }
   const l=this.current;
   if(!l||l.assistId!==input.assistId||l.key!==input.key){
@@ -215,8 +217,29 @@ export class ScreenAssistHost{
    this.verify(l);
    return {ok:true};
   }
+  if(input.action==='voiceMedia'){
+   if(!l.control||!l.voice||l.media)throw invalid();
+   const media=l.media=new VoiceMedia(l.controller.signal);
+   const answer=await media.answer(input.offer);
+   this.verify(l);
+   return {ok:true,answer};
+  }
+  const materialize=(kind:'audio'|'screen',value:string)=>{
+   if(!value.startsWith('rtc:'))return value;
+   if(!l.media||!/^rtc:[a-f0-9-]{36}:[a-f0-9]{64}$/.test(value))throw invalid();
+   return l.media.take(kind,value);
+  };
   if(input.action==='voiceAudio'){
    if(!l.voice)throw invalid();
+   const packet=input.packet;
+   // Return the missing-media receipt only BEFORE claiming any audio or
+   // plan. An unknown, stale or failed execution is never retried.
+   if('pcm' in packet||'audioBase64' in packet){
+    const raw=materialize('audio','pcm' in packet?packet.pcm:packet.audioBase64);
+    if(!raw)return {ok:true,mediaMissing:true};
+    if('pcm' in packet)packet.pcm=raw;
+    else packet.audioBase64=raw;
+   }
    const start=input.packet.action==='start'||input.packet.action==='transcribe';
    if((!!l.control&&start)!==(input.sequence!==undefined)||input.tentative&&(!start||!l.control))throw invalid();
    const recording=l.control?.audio(input.packet,l.sequence,input.sequence,input.tentative);
@@ -234,6 +257,13 @@ export class ScreenAssistHost{
     this.verify(l);
     if(input.packet.action==='finish'||input.packet.action==='transcribe')await this.revalidate(l);
     if(input.packet.action!=='cancel')l.idle=this.now()+60000;
+    // A punctuation-only ASR final is silence. Return the same empty text
+    // to the desktop so it can unhold the predecessor without redispatch.
+    if(l.control&&(input.packet.action==='finish'||input.packet.action==='transcribe')&&
+       'text' in result&&typeof result.text==='string'&&/^[\p{P}\s]+$/u.test(result.text)){
+     recording?.finish({text:''});
+     return {ok:true,text:''};
+    }
     const controlId=recording?.finish(result);
     if(controlId&&recording?.tentative)revoke();
     return controlId?{...result,controlId}:result;
@@ -264,6 +294,11 @@ export class ScreenAssistHost{
   }
   if(!('sequence' in input)||l.busy||!this.allowed(l,input.action)||
     (input.action!=='controlStep'&&input.sequence!==l.sequence+1))throw new KTeamError('assist_stale',409);
+  if(input.action==='controlStep'){
+   const png=materialize('screen',input.png);
+   if(!png)return {ok:true,mediaMissing:true};
+   input.png=png;
+  }
   const step=input.action==='controlStep'?l.control!.claim(input,l.sequence):undefined;
   if((input.action==='live')!==l.liveStarted)throw invalid();
   l.sequence=input.sequence;
@@ -290,7 +325,7 @@ export class ScreenAssistHost{
    const textOnly=input.action==='followup'||input.action==='voiceDraft';
    const png=textOnly?undefined:input.png;
    if(!textOnly&&!!png===!!ocr)throw invalid();
-   let images;
+   let images:Parameters<typeof nativeTurn>[0]['images'];
    if(png){
     if(!s.vision)throw new KTeamError('assist_no_vision',409);
     const bytes=Buffer.from(png,'base64');
@@ -299,28 +334,46 @@ export class ScreenAssistHost{
     images=[image.image];
    }
    signal.throwIfAborted();
+   const metrics={calls:0,inputTokens:0,outputTokens:0,usageReported:true,corrected:false,modelMs:0};
    if(step?.local){
     await this.revalidate(l);
     signal.throwIfAborted();
-    return {ok:true,plan:step.finish()};
+    return {ok:true,plan:step.finish(),metrics};
    }
    const prompt=input.action==='controlStep'?step!.prompt:JSON.stringify({question:input.action==='live'?transcript:input.question,
     context:input.action==='ask'?input.context:undefined,ocr,
     previous:input.action==='ask'?undefined:input.previous});
    const extra=input.action==='followup'?'\n本轮只根据可见的上轮文字和当前草稿回答新问题。未提供新画面，不推测当前窗口内容，保留用户未要求修改的内容。':
     input.action==='live'&&input.previous?'\n上轮文字只供理解追问，以当前画面和新问题为准。':'';
-   const budget=step?.budget??{id:'assist:'+randomUUID(),calls:0},priorCalls=budget.calls;
+   const budget=step?.budget??{id:'assist:'+randomUUID(),calls:0};
    const instructions=step?voiceControlSystem:input.action==='voiceDraft'?voiceSystem:system+extra;
-   const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,system:instructions,prompt,images,
-    tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',onRequest:async witness=>{
-     await this.revalidate(l);signal.throwIfAborted();
-     if(budget.calls!==priorCalls)throw step?new KTeamError('assist_control_provider',502):new KTeamError('assist_sent',409);
-     this.store.reserveCall(budget,s.settings,false,witness);
-    }});
-   await this.revalidate(l);
-   signal.throwIfAborted();
-   if(step)return {ok:true,plan:step.finish(result.text)};
-   return {ok:true,transcript,answer:parseAssistAnswer(result.text,!!images)};
+   const generate=async(hint?:string)=>{
+    signal.throwIfAborted();
+    const priorCalls=budget.calls;
+    if(hint)metrics.corrected=true;
+    const started=this.now();
+    try{
+     const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,
+      system:hint?instructions+'\n'+hint:instructions,prompt,images,
+      tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',onRequest:async witness=>{
+       await this.revalidate(l);signal.throwIfAborted();
+       if(budget.calls!==priorCalls)throw step?new KTeamError('assist_control_provider',502):new KTeamError('assist_sent',409);
+       this.store.reserveCall(budget,s.settings,false,witness);
+       metrics.calls++;
+      }});
+     metrics.inputTokens+=result.usage.inputTokens;
+     metrics.outputTokens+=result.usage.outputTokens;
+     metrics.usageReported&&=!!result.usageReported;
+     await this.revalidate(l);
+     signal.throwIfAborted();
+     return result.text;
+    }catch(error){
+     metrics.usageReported=false;
+     throw error;
+    }finally{metrics.modelMs+=Math.round(this.now()-started);}
+   };
+   if(step)return {ok:true,plan:await step.generate(generate),metrics};
+   return {ok:true,transcript,answer:parseAssistAnswer(await generate(),!!images)};
   }catch(error){
    // Consume the failed turn, without touching speech that superseded it.
    if(step)l.control!.interrupt(input.sequence);

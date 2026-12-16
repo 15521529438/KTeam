@@ -26,6 +26,8 @@ export class SpokenInterruption{
  private recent:Evidence[]=[];
  private history:number[]=[];
  constructor(public floor:number,private reference=0,private rejected=0){}
+ // A very short candidate can end before the first post-onset sample.
+ get onsetLevel(){return Math.max(0,...this.recent.map(f=>f.pitch?f.level:0));}
  push(frame:Int16Array){
   let sum=0,energy=0;
   for(const sample of frame){sum+=sample;energy+=sample*sample;}

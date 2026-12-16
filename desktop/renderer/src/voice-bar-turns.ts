@@ -12,12 +12,14 @@ type Input={action:'audio';packet:VoicePacket;tentative?:true}|{action:'draft';s
 type Transcript={text?:string};
 type Options={
  signal:AbortSignal;streaming:boolean;control?:boolean;
+ onSpeechStart?():void;onSpeechQuiet?():void;onSpeechEnd?(silentMs:number):void;
  request:(input:Input)=>Promise<Transcript&{id?:string;answer?:AssistText;partial?:PartialControlResult;ok?:boolean}>;
  update:(state:VoiceBarState)=>void;fail:(error:unknown)=>void;
 };
 type Draft={sequence?:number;answer?:AssistText};
 type Turn={
  frames:Int16Array[];count:number;ended:boolean;id?:string;next:number;sending:boolean;
+ boundary?:'open'|'sentence';boundaryFrame?:number;
  text:string;stable:number;previewClosed:boolean;final:boolean;draft?:Draft;
 };
 
@@ -25,6 +27,15 @@ type Turn={
 // negations, numeric punctuation and other edits must invalidate a preview.
 function comparable(text:string){
  return text.replace(/(\p{L})[。.]$/u,'$1');
+}
+// This hint only decides how long to listen. It never authorizes an action.
+// During dictation or a multi-clause request, keep the longer pause.
+function boundary(text:string,stable:boolean){
+ if(!text)return;
+ const stem=text.replace(/[。.!！?？]+$/u,'').trim();
+ if(/[，,、；;：:…“”「」"（()）。.！？!?]|(?:然后|接着|以及|并且|再把|\b(?:and|then|or|with|to))$/iu.test(stem)||
+    /(?:先|依次|顺序|\bfirst\b)/iu.test(stem))return 'open';
+ if(stable&&stem!==text&&/[\p{L}\p{N}]/u.test(stem))return 'sentence';
 }
 function clear(frames:Int16Array[]){
  for(const frame of frames)frame.fill(0);
@@ -45,7 +56,10 @@ function encode(frames:Int16Array[],wave:boolean){
 
 /** Audio keeps flowing while a provisional draft is in flight. Each lane has
  * its own handoff so a slow model can never hold up the next microphone frame. */
-export function voiceBarTurns({signal,streaming,control=false,request,update,fail}:Options){
+export function voiceBarTurns({signal,streaming,control=false,request,update,fail,onSpeechStart,onSpeechQuiet,onSpeechEnd}:Options){
+ // Preserve the 100 ms preview cadence. Control streams can catch up with
+ // at most 200 ms (6,400 bytes) per packet when a reply was delayed.
+ const packetFrames=control?10:5;
  let detector=new PauseDetector(650),current:Turn|undefined,running=!signal.aborted;
  // When the microphone picks up a possible correction, freeze future
  // dispatch first. The final ASR result decides which turn survives.
@@ -155,6 +169,11 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   if(current!==turn)return;
   const text=result.text?.trim()??'';
   if(text.length>2000)throw Error('voice_transcript_too_long');
+  if(control&&!final){
+   if(!text)turn.stable=0;
+   turn.boundary=boundary(text,text===turn.text&&turn.stable>=1);
+   turn.boundaryFrame=turn.count;
+  }
   if(held&&final){
    if(!text){
     // The main process released the same paused turn on confirmed silence.
@@ -199,9 +218,9 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   turn.sending=true;
   try{
    while(current===turn&&(turn.frames.length>=5||turn.ended)){
-    const final=turn.ended&&turn.frames.length<=5;
+    const final=turn.ended&&turn.frames.length<=packetFrames;
     const result=await request({action:'audio',packet:{
-     action:final?'finish':'audio',id,sequence:turn.next++,pcm:encode(turn.frames.splice(0,5),false)
+     action:final?'finish':'audio',id,sequence:turn.next++,pcm:encode(turn.frames.splice(0,packetFrames),false)
     }});
     if(final)turn.id=undefined;
     transcript(turn,result,final);
@@ -236,7 +255,12 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   // A replacement recording revokes the old control turn, including while
   // its final ASR packet is pending. Demand speech before discarding it.
   const replacing=control&&!!current?.ended;
-  const started=detector.started,ended=detector.push(pcm,replacing,control);
+  // A delayed partial may describe an earlier clause. Keep listening
+  // when acknowledgements stop or the unsent queue covers a full packet.
+  let hint=current?.ended?undefined:current?.boundary;
+  if(hint==='sentence'&&current&&(current.frames.length>=5||
+     current.count-(current.boundaryFrame??0)>=15))hint=undefined;
+  const started=detector.started,ended=detector.push(pcm,replacing,control,hint);
   if(!detector.started){
    lead.push(pcm);
    // Retain initial consonants while waiting for a voiced syllable. Trim
@@ -257,7 +281,16 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   if(!turn){pcm.fill(0);return;}
   turn.frames.push(pcm);
   if(++turn.count>1500){failed(Error('voice_audio_too_long'));return;}
+  const silentMs=detector.silentMs;
   if(ended){turn.ended=true;detector=control?detector.next():new PauseDetector(650);}
+  try{
+   if(!started)onSpeechStart?.();
+   // PCM advances in exact 20 ms increments. Only a new stretch of
+   // silence can cross the prefetch threshold again.
+   if(control&&silentMs===260)onSpeechQuiet?.();
+   if(ended)onSpeechEnd?.(silentMs);
+  }catch(error){failed(error);return;}
+  if(current!==turn)return;
   if(streaming)void drain(turn);
   else if(ended)void submitWave(turn);
  }

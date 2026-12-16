@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {KTeamError} from '../errors.js';
 import {parseJson} from '../protocol/json.js';
 import type {VoicePacket} from '../protocol/assist-voice.js';
-import {narrationOnly,navigationStep,spokenNavigation,type Navigation} from './spoken-navigation.js';
+import {narrationOnly,navigationStep,operationRequested,spokenNavigation,type Navigation} from './spoken-navigation.js';
 import {verifiedControlResult,clickLabel,controlPlan,controlStepLimit,type ControlPlan,type VoiceControl} from '../protocol/voice-control.js';
 
 export const voiceControlSystem=[
@@ -14,18 +14,30 @@ export const voiceControlSystem=[
  '每次只输出一个 JSON 对象。回答用 {"action":"answer","text":"简短答复"}。操作只可使用当前 controls 中该 id 的 actions 所列动作。点击用 {"action":"click","id":整数}，填写单行纯文本用 {"action":"setText","id":整数,"text":"内容"}，滚动用 {"action":"scroll","id":整数,"direction":"up或down"}。readOnly 为 true 时只能回答。'
 ].join('\n');
 
+const correction={
+ format:'上一份答复格式不完整，本步尚未执行。只按原始输入重新生成一个符合要求的 JSON 对象，不要调用工具或输出解释。',
+ action:'本步尚未执行。口述要求实际操作。若有唯一可用的安全目标，请给出对应的单步动作，由客户端处理确认。否则回答具体阻碍，不要声称已操作。'
+};
+class IncompletePlan extends KTeamError{
+ constructor(readonly reason:keyof typeof correction){super('assist_control_protocol',502);}
+}
+const impediment=/[?？]|抱歉|拒绝|禁止|不允许|不能|不可|无法|没法|不了|未能|没有|不存在|未找到|未显示|不明确|不确定|看不|找不到|缺少|未提供|不支持|无权|权限|受限|风险|安全|歧义|多个|请提供|请说明|请明确|无需|不需要|已(?:经)?(?:处于|选中|是)|\b(?:sorry|refuse|can['’]t|cannot|unable|unsafe|denied|already|missing|ambiguous|unavailable)\b/iu;
+
 export function parseControlPlan(raw:string,controls:VoiceControl[],readOnly:boolean):ControlPlan{
  try{
   const plan=controlPlan.parse(parseJson(raw.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1')));
   if(plan.action==='answer')return plan;
   const item=controls.find(c=>c.id===plan.id);
   if(!readOnly&&item?.actions.includes(plan.action))return plan;
- }catch{/* Reject the entire response. Never recover an action from surrounding prose. */}
+ }catch(error){
+  // Never salvage an action from prose, duplicate keys or invalid authority fields.
+  if(error instanceof KTeamError&&error.code==='invalid_json'&&!impediment.test(raw))throw new IncompletePlan('format');
+ }
  throw new KTeamError('assist_control_protocol',502);
 }
 
 type Step={controlId:string;sequence:number;step:number;app:string;controls:VoiceControl[];results:string[];previous?:unknown};
-type Instruction={id:string;clip:string;question:string;sequence:number;next:number;results:string[];navigation?:Navigation;
+type Instruction={id:string;clip:string;question:string;sequence:number;next:number;results:string[];navigation?:Navigation;corrected?:boolean;
  budget:{id:string;calls:number}};
 const stale=()=>new KTeamError('assist_stale',409);
 
@@ -102,15 +114,44 @@ export class VoiceControlSession{
    {...c,value:undefined,requiresConfirmation:true}:c);
   const prompt=JSON.stringify({question:item.question,app:input.app,controls,results:input.results,
    previous:input.previous,readOnly});
-  let completed=false;
   const local=item.navigation&&navigationStep(item.navigation,input.step,input.controls);
-  return {budget:item.budget,prompt,local:!!local,finish:(raw?:string)=>{
-   if(completed||this.latest!==item||item.next!==0)throw stale();
-   completed=true;
+  const operation=!local&&!readOnly&&operationRequested(item.question,input.step);
+  let started=false;
+  const current=()=>{if(this.latest!==item||item.next!==0)throw stale();};
+  const begin=()=>{
+   current();
+   if(started)throw stale();
+   started=true;
+  };
+  const complete=(raw?:string)=>{
+   current();
    const plan=local??parseControlPlan(raw??'',input.controls,readOnly);
-   if(plan.action==='answer'){this.latest=undefined;this.answered=item.sequence;}
-   else{item.next=input.step+1;item.results=input.results;}
+   if(plan.action==='answer'){
+    if(operation&&!impediment.test(plan.text)){
+     if(controls.some(c=>c.actions.length))throw new IncompletePlan('action');
+     plan.text='当前窗口没有可操作的控件，未执行这一步。';
+    }
+    this.latest=undefined;this.answered=item.sequence;
+   }else{item.next=input.step+1;item.results=input.results;}
    return plan;
-  }};
+  };
+  return {budget:item.budget,prompt,local:!!local,
+   finish:(raw?:string)=>{begin();return complete(raw);},
+   generate:async(request:(hint?:string)=>Promise<string>)=>{
+    begin();
+    if(local)return complete();
+    try{return complete(await request());}
+    catch(error){
+     current();
+     // Only one regeneration per utterance, before the current plan leaves
+     // this host. Never retry a transport failure, tool refusal or dispatch.
+     const reason=error instanceof IncompletePlan?error.reason:
+      error instanceof KTeamError&&['model_response_protocol_invalid','model_response_incomplete'].includes(error.code)?'format':undefined;
+     if(!reason||item.corrected)throw error;
+     item.corrected=true;
+     return complete(await request(correction[reason]));
+    }
+   }
+  };
  }
 }

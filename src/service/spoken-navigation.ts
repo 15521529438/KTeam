@@ -8,7 +8,7 @@ const unclear=()=>blocked('没有找到唯一匹配的控件。请说出窗口�
 const direction=/^(?:左|右|上|下)(?:侧|边|方)(?:上方|下方)?(?:的)?/u;
 const change=/^(?:点击|点按|单击|点一下|点|切换至|切换到|切换回|切回到|切到|切回|换到|换回|回到|恢复到|恢复|选中|选择)/u;
 const expand=/^(展开|收起|折叠|显示|隐藏|打开)(.+)$/u;
-const question=/[?？]|吗|什么|怎么|呢|如何|是否|如果|假如|能否|可否|哪个|哪些|教我|解释|告诉我|举例|复述|引用|这句话|的意思/u;
+const question=/[?？]|吗|什么|怎么|呢|如何|是否|如果|假如|能否|可否|哪个|哪些|哪里|在哪|怎样|能不能|可不可以|会不会|请问|教我|解释|告诉我|举例|复述|引用|这句话|的意思/u;
 const negative=/不要|不用|不必|不准|不能|不得|不许|禁止|停止|暂停|保持(?:原样|不动)|先停|算了|(?:^|[,。!;])(?:请)?(?:先)?(?:勿|别|取消)/u;
 const stop=/^(?:请)?(?:先)?(?:停下来|停下|停住|暂停|停止|停|取消)(?:一下)?(?=$|[,。!]|不要|别)/u;
 const end=/[。.!！]+$/u;
@@ -16,6 +16,24 @@ const clean=(s:string)=>s.normalize('NFKC').replace(/\s+/gu,'');
 export function narrationOnly(speech:string){
  const text=clean(speech);
  return question.test(text)||stop.test(text)||negative.test(text)||/^["'「“【<]|(?:例如|比如|原话|示例|假设|写着|提到|转述|描述|读出|念出|说的是|意思是)/u.test(text);
+}
+
+// This identifies an unfulfilled instruction, never a target or permission.
+// In particular, merely mentioning an action in a question cannot trigger a retry.
+export function operationRequested(speech:string,step:number){
+ const text=clean(speech);
+ if(narrationOnly(text)||/发送|发布|支付|购买|删除|授权|批准|权限|安全设置|执行命令|提交|转账|安装|登录|密码|验证码/u.test(text))return false;
+ if(step===1)return imperative(text);
+ // A quoted or dictated field value may itself contain commas and verbs.
+ if(/["'「」“”【】<>]|填写|输入|写入|键入|填入|改成|改为/u.test(text))return false;
+ const clauses=parts(text).slice(0,step);
+ return clauses.length===step&&clauses.every(imperative);
+}
+function imperative(phrase:string){
+ const verb=phrase.replace(/^(?:现在)?(?:请|麻烦|劳驾)?(?:你)?(?:帮我|替我|给我)?(?:先|依次|直接)?/u,'');
+ return change.test(verb)||expand.test(verb)||
+  /^(?:按一下|勾选|选取|填写|填入|输入|键入|写入|滚动|滑动|翻到|翻页|下拉|上滑|下滑|[向往][上下](?:滚|滑|翻))/u.test(verb)||
+  /^(?:把|将|在).{1,100}(?:点击|点一下|切换|切到|展开|收起|勾选|选中|滚动|填写|填入|输入|键入|写入|改成|改为)/u.test(verb);
 }
 
 function names(raw:string){

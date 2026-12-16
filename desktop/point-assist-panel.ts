@@ -1,3 +1,4 @@
+import {VoicePerformance} from './voice-performance.js';
 import {app,BrowserWindow,ipcMain,screen} from 'electron';
 import {join} from 'node:path';
 import {VoiceBar} from './voice-bar.js';
@@ -7,6 +8,7 @@ import {MainMicrophone,panelRequest,panelVoice,sameTarget,voiceAssistChoices,ass
 
 type Panel={window:BrowserWindow;session:ScreenAssist;voice:VoiceBar;fromChat:boolean;target?:PointAssistTarget;choices?:PointAssistTarget[]};
 type Dependencies={
+ root:string;
  controller:ScreenAssist;
  call:(route:string,input:unknown)=>Promise<any>;
  main:()=>BrowserWindow|undefined;
@@ -18,6 +20,13 @@ type Dependencies={
 export function installPointAssistPanel(options:Dependencies){
  let panel:Panel|undefined;
  const microphone=new MainMicrophone();
+ const newVoice=(window:BrowserWindow)=>new VoiceBar(options.call,undefined,undefined,{
+  notify:(id,progress)=>{
+   if(panel?.window===window&&!window.isDestroyed()&&!window.webContents.isDestroyed())
+    window.webContents.send('kteam:voice-progress',{id,progress});
+  },
+  performance:new VoicePerformance(options.root)
+ });
  let mainVisible=false;
  ipcMain.on('kteam:assist-visible',(event,visible)=>{
   if(trustedFrame(event.senderFrame,options.main()?.webContents.mainFrame)&&typeof visible==='boolean')mainVisible=visible;
@@ -55,7 +64,7 @@ export function installPointAssistPanel(options:Dependencies){
      const chosen=active.choices?.find(choice=>choice.roomId===input);
      if(!chosen||session.occupied||voice.occupied)return deny;
      if(chosen!==target){
-      voice.close();active.voice=new VoiceBar(options.call);
+      voice.close();active.voice=newVoice(window);
       session.close();
       active.session=new ScreenAssist(options.call);
       active.target=chosen;
@@ -116,7 +125,7 @@ export function installPointAssistPanel(options:Dependencies){
    webPreferences:{preload:join(app.getAppPath(),'build','point-assist-preload.cjs'),
     sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true,devTools:false},
   });
-  panel={window,target,fromChat,voice:new VoiceBar(options.call),session:new ScreenAssist(options.call)};
+  panel={window,target,fromChat,voice:newVoice(window),session:new ScreenAssist(options.call)};
   const release=()=>{if(panel?.window===window)close();};
   const contents=window.webContents;
   window.setContentProtection(true);

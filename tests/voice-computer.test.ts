@@ -465,3 +465,35 @@ test('候选语音失败、取消、手动打断后迟到的空结果均不能�
   assert.equal(f.ops.length,0);
  }
 });
+
+test('本机预取单帧只供本轮规划，校验授权后才用，过期、变窗或停止时清空',async()=>{
+ for(const mode of ['fresh','stale','changed','cancel'] as const){
+  const id=randomUUID(),images:Buffer[]=[],plans:string[]=[];
+  let checks=0;
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+   async checkControl(){checks++;if(mode==='changed')throw Error('assist_changed');},
+   async observe(){
+    const png=Buffer.from('image'+images.length);
+    images.push(png);
+    return {app:'试验',surface:view([button]).surface,frame:{png,width:12,height:12},
+     capturedAt:performance.now()-(mode==='stale'?5000:0)};
+   },
+   async perform(){assert.fail('预读不应操作');},close(){}
+  });
+  computer.prefetch();
+  assert.equal(images.length,0);
+  await computer.preview();
+  computer.prefetch();computer.prefetch();
+  assert.equal(images.length,2);
+  if(mode==='cancel')computer.interrupt();
+  const result=computer.run({sequence:1,controlId:randomUUID(),guard:()=>{},revalidate:async()=>{},
+   request:async payload=>{plans.push(Buffer.from(String(payload.png),'base64').toString());return {action:'answer',text:'已查看'};}});
+  if(mode==='changed')await assert.rejects(result,/assist_changed/);
+  else await result;
+  assert.equal(checks,mode==='cancel'?0:1);
+  assert.deepEqual(plans,mode==='changed'?[]:[mode==='fresh'?'image1':'image2']);
+  assert.ok(images.every(png=>png.every(v=>v===0)));
+  computer.close();
+ }
+});

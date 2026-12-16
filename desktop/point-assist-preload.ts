@@ -14,6 +14,11 @@ contextBridge.exposeInMainWorld('pointAssist',Object.freeze({
  target:()=>invoke('target'),
  voiceBar:(input:unknown)=>invoke('voiceBar',input),
  screenInChat:()=>invoke('screenInChat'),
+ onVoiceProgress:(callback:(value:unknown)=>void)=>{
+  const accept=(_event:unknown,value:unknown)=>callback(value);
+  ipcRenderer.on('kteam:voice-progress',accept);
+  return ()=>{ipcRenderer.removeListener('kteam:voice-progress',accept);};
+ },
  onToggle:(callback:()=>void)=>{
   const trigger=()=>callback();
   ipcRenderer.on('kteam:voice-toggle',trigger);

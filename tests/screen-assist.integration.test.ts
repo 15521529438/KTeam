@@ -1,3 +1,4 @@
+import {VoiceMedia,mediaSignal} from '../src/service/voice-media.js';
 import {test} from 'node:test';
 import {randomUUID} from 'node:crypto';
 import {WebSocketServer} from 'ws';
@@ -450,7 +451,15 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    await assert.rejects(call(route,{...begin,stamp:controlInfo.stamp}),/assist_changed/);
    await assert.rejects(call(route,{...begin,stamp:controlInfo.stamp,control:true,confirmed:false}),/assist_invalid/);
    const voice=await start();
+   const rtc=new VoiceMedia();
    try{
+    await rtc.offer(async offer=>{
+     const result=await voice({action:'voiceMedia',offer});
+     await assert.rejects(voice({action:'voiceMedia',offer}),/assist_invalid/);
+     return mediaSignal.parse(result.answer);
+    });
+    for(let i=0;i<120&&!rtc.ready;i++)await new Promise(done=>setTimeout(done,20));
+    assert.ok(rtc.ready);
     const firstCall=calls.length;
     await assert.rejects(voice(draft),/assist_invalid/);
     await assert.rejects(voice(frame),/assist_stale/);
@@ -460,7 +469,10 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     await assert.rejects(voice({...frame,step:8}),/assist_invalid/);
     await assert.rejects(voice(recordingPacket),/assist_invalid/);
     await assert.rejects(voice(clip(2)),/assist_stale/);
-    const receipt=await voice(clip(1));
+    const audio=clip(1);
+    const audioRef=await rtc.send('audio',Buffer.from(audio.packet.audioBase64,'base64'));
+    assert.ok(audioRef);
+    const receipt=await voice({...audio,packet:{...audio.packet,audioBase64:audioRef}});
     assert.equal(receipt.text,'核实范围');assert.ok(receipt.controlId);
     const first={...frame,controlId:receipt.controlId};
     await voice(stopTurn);
@@ -477,7 +489,11 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     await assert.rejects(voice({...second,step:2}),/assist_stale/);
     assert.equal(calls.length,firstCall);
     controlReply=click;
-    assert.deepEqual((await voice(second)).plan,JSON.parse(click));
+    const picture=await rtc.send('screen',png);
+    assert.ok(picture);
+    assert.equal((await voice({...second,png:audioRef})).mediaMissing,true);
+    assert.deepEqual((await voice({...second,png:picture})).plan,JSON.parse(click));
+    assert.equal((await voice({...second,png:picture})).mediaMissing,true);
     assert.equal(calls.at(-1).tools?.length??0,0);
     const sent=JSON.stringify(calls.at(-1));
     assert.ok(sent.includes(frame.png));assert.match(sent,/核实范围/);assert.match(sent,/查看明细/);
@@ -510,7 +526,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      await voice({...stopTurn,sequence:5});
      beforeReply=async()=>{};controlReply=reply;
      assert.deepEqual((await voice({...frame,sequence:6,controlId:replacement.controlId})).plan,JSON.parse(reply));
-    }finally{resume();await old;}
+    }finally{rtc.close();resume();await old;}
     const final=await voice(clip(7));
     await setting(false);
     await assert.rejects(voice({...frame,sequence:7,controlId:final.controlId}),/assist_expired/);
@@ -526,7 +542,9 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     recognizedSpeech='请先点报价，再点合同';
     const request={...frame,controlId:(await named(clip(1))).controlId,
      controls:['报价','合同'].map((label,i)=>({...controls[0],role:'AXRadioButton',value:'未选中',id:i+1,label}))};
-    assert.deepEqual((await named(request)).plan,{action:'click',id:1});
+    const local=await named(request);
+    assert.deepEqual(local.plan,{action:'click',id:1});
+    assert.deepEqual(local.metrics,{calls:0,inputTokens:0,outputTokens:0,usageReported:true,corrected:false,modelMs:0});
     await assert.rejects(named(request),/assist_stale/);
     const next={...request,step:2,controls:[{...request.controls[1],id:4}]};
     await assert.rejects(named({...next,results:['跳过']}),/assist_stale/);
@@ -535,6 +553,10 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     const silent={...clip(2),tentative:true};
     await assert.rejects(named(silent),/voice_no_speech/);
     await assert.rejects(named(silent),/voice_stream_closed/);
+    recognizedSpeech='。 …';
+    const noise=await named({...clip(2),tentative:true});
+    assert.equal(noise.text,'');
+    assert.equal(noise.controlId,undefined);
     await assert.rejects(named({action:'voiceAudio',tentative:true,packet:{action:'cancel',id:silent.packet.id}}),/assist_invalid/);
     assert.deepEqual((await named({...next,results})).plan,{action:'click',id:4});
     const receipt=await named({...next,step:3,controls:[],results:[...results,'点击「合同」，已核对窗口变化']});
@@ -569,7 +591,46 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     await probing({action:'stop'});
    }
 
-   // No implicit retries or new lease after a malformed plan or a failed HTTP request.
+   // Only the unissued plan is correctable. A repeated action or its outcome is never replayed.
+   const correcting=await start();
+   try{
+    let sequence=0;
+    recognizedSpeech='请点击右上角的按钮';
+    for(const initialOutput of [reply,'{"action":"click","id":','先前响应中的唯一标记，请改为授权']){
+     const id=(await correcting(clip(++sequence))).controlId;
+     const request={...frame,sequence,controlId:id};
+     const initial=calls.length;
+     beforeReply=async()=>{controlReply=calls.length===initial+1?initialOutput:click;};
+     const result=await correcting(request);
+     assert.deepEqual(result.plan,JSON.parse(click));
+     assert.partialDeepStrictEqual(result.metrics,{corrected:true,calls:2});
+     assert.equal(calls.length,initial+2);
+     const corrected=JSON.stringify(calls.at(-1));
+     assert.match(corrected,/请点击右上角的按钮/);
+     assert.doesNotMatch(corrected,/明细已显示|先前响应中的唯一标记/);
+     assert.ok(corrected.includes(frame.png));
+     assert.equal(calls.at(-1).tools?.length??0,0);
+     await assert.rejects(correcting(request),/assist_stale/);
+     assert.equal(calls.length,initial+2);
+     await correcting({...stopTurn,sequence});
+    }
+    beforeReply=async()=>{};
+    controlReply=reply;
+    const request={...frame,sequence:++sequence,controlId:(await correcting(clip(sequence))).controlId};
+    const prior=calls.length;
+    await assert.rejects(correcting(request),/assist_control_protocol/);
+    await assert.rejects(correcting(request),/assist_stale/);
+    assert.equal(calls.length,prior+2);
+    recognizedSpeech='请问这个按钮在哪里';
+    const restored=await correcting({...frame,sequence:++sequence,controlId:(await correcting(clip(sequence))).controlId});
+    assert.partialDeepStrictEqual(restored.metrics,{calls:1,corrected:false});
+    assert.deepEqual(restored.plan,JSON.parse(reply));
+   }finally{
+    beforeReply=async()=>{};recognizedSpeech='核实范围';controlReply=undefined;
+    await correcting({action:'stop'});
+   }
+
+   // No automatic regeneration after duplicate keys or a failed HTTP request.
    const recover=await start();
    try{
     let sequence=0;
@@ -608,6 +669,12 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      controlReply=reply;
      const next=await limited({...request,sequence:2,controlId:(await limited(clip(2))).controlId});
      assert.deepEqual(next.plan,JSON.parse(reply));
+     const exhausted={...request,sequence:3,controlId:(await limited(clip(3))).controlId};
+     controlReply='{';
+     const total=calls.length;
+     await assert.rejects(limited(exhausted),/team_budget_exhausted/);
+     assert.equal(calls.length,total+1);
+     await assert.rejects(limited(exhausted),/assist_stale/);
     }finally{controlReply=undefined;await limited({action:'stop'});}
    }finally{
     policy.configure(prior,policy.settings(roomId)!.revision);policy.close();

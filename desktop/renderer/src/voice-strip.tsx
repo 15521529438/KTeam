@@ -11,7 +11,7 @@ type Props={
 };
 type Control={windows:{id:string;label:string}[];windowId:string;preview?:{png:string;width:number;height:number}};
 type Destination={stamp:string;provider:string;asr:string;model:string;streaming:boolean;control?:Control};
-type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
+export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
 type Recording={
  controller:AbortController;stamp:string;id?:string;interrupt?:()=>void;
  sequence?:number;progress?:Progress;decided?:string;
@@ -70,7 +70,7 @@ function Confirm({to,select,start}:{to:Destination;select:(id:string)=>void;star
   </>}
   <div><strong>语音识别</strong><span>{to.asr}</span></div>
   <div><strong>{c?'看屏模型':'起草'}</strong><span>{to.model} · {to.provider}</span></div>
-  <div><p>{c?'说出控件名称可在本机逐步导航。需要模型判断时，会发送此窗口的截图和控件。每轮最多 6 步，可随时打断。勾选、部分点击或覆盖文字须单次确认。发送、删除请手动操作。':
+  <div><p>{c?'讲话时在本机预读所选窗口，按需向模型发送截图和控件。每轮最多 6 步，可随时打断。勾选、部分点击或覆盖文字须单次确认。发送、删除请手动操作。':
     (to.streaming?'说话时就会提交转写片段起草，改口可能再次调用模型。':'停顿后提交本段录音，识别完再起草。')+'起草可参考上一轮文字，不读屏、不操作电脑。'}</p>
    <button className="strip-mic" {...caption(c?'确认并开始看屏操作':'确认并开始聆听')} disabled={!allowed} onClick={()=>{if(allowed)start();}}><Check size={18}/></button></div>
  </div>;
@@ -160,20 +160,32 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
    job.id=id;
    if(control)setDestination({...destination,control:{...control,preview:undefined}});
    if(document.hidden){stop();return;}
-   let lastBeat=performance.now(),waiting=false;
+   let lastBeat=performance.now(),waiting=false,version=0;
+   const show=(next?:Progress)=>{
+    if(!control||signal.aborted||job.sequence===undefined)return;
+    if(next&&(next.sequence!==job.sequence||next.approval&&next.approval.id===job.decided))return;
+    job.progress=next;setProgress(next);
+   };
+   const unsubscribe=panel.onVoiceProgress?.(event=>{
+    if(event.id!==id||signal.aborted)return;
+    version++;show(event.progress);
+   });
+   if(unsubscribe)signal.addEventListener('abort',unsubscribe,{once:true});
    const heartbeat=setInterval(()=>{
     if(performance.now()-lastBeat>=3000){fail(Error('assist_expired'));return;}
     if(waiting)return;
-    waiting=true;
+    waiting=true;const at=version;
     void panel.voiceBar({action:'heartbeat',id}).then(({progress:next}:{progress?:Progress})=>{
      waiting=false;lastBeat=performance.now();
-     if(!control||signal.aborted||job.sequence===undefined)return;
-     if(next&&(next.sequence!==job.sequence||next.approval&&next.approval.id===job.decided))return;
-     job.progress=next;setProgress(next);
+     if(at===version)show(next);
     },fail);
    },750);
    signal.addEventListener('abort',()=>clearInterval(heartbeat),{once:true});
-   const turns=voiceBarTurns({signal,streaming:destination.streaming,control:!!control,fail,
+   const mark=(action:string,quiet?:number)=>{
+    if(control&&!signal.aborted&&panel.onVoiceProgress)void panel.voiceBar({action,id,...(quiet===undefined?{}:{quiet})}).catch(()=>{});
+   };
+   const turns=voiceBarTurns({signal,onSpeechStart:()=>mark('speechStart'),onSpeechQuiet:()=>mark('speechQuiet'),
+    onSpeechEnd:ms=>mark('speechEnd',ms),streaming:destination.streaming,control:!!control,fail,
     request:input=>panel.voiceBar({...input,id}),
     update:next=>{
      if(signal.aborted)return;
@@ -188,7 +200,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
      setState(next);setCopied('');
     },
    });
-   job.interrupt=turns.interrupt;
+   job.interrupt=()=>{mark('speechCancel');turns.interrupt();};
    let at=0;
    await microphone(signal,pcm=>{
     if(performance.now()-at>=58){
