@@ -134,7 +134,36 @@ enum AssistCapture {
         return ["text":text,"lines":lines]
     }
 
+    // One private pipe per active control session. Each packet is a 32-bit
+    // sequence and byte count (big endian), followed by PNG in or UTF-8 out.
+    // No window access, OCR result cache, or recognition mode change.
+    private static func serveOCR() -> Never {
+        setvbuf(stdin,nil,_IONBF,0)
+        while true {
+            autoreleasepool {
+                var header = [UInt32](repeating:0,count:2)
+                let count = header.withUnsafeMutableBytes { fread($0.baseAddress,1,8,stdin) }
+                if count == 0 && feof(stdin) != 0 { exit(0) }
+                let length = Int(UInt32(bigEndian:header[1]))
+                guard count == 8, (8...4*1024*1024).contains(length) else { exit(1) }
+                var bytes = Data(count:length)
+                defer { bytes.resetBytes(in:bytes.indices) }
+                guard bytes.withUnsafeMutableBytes({ fread($0.baseAddress,1,length,stdin) }) == length,
+                      bytes.starts(with:[137,80,78,71,13,10,26,10]),
+                      let text = recognize(bytes)?["text"] as? String else { exit(1) }
+                var output = Data(text.utf8)
+                defer { output.resetBytes(in:output.indices) }
+                header[1] = UInt32(output.count).bigEndian
+                do {
+                    try FileHandle.standardOutput.write(contentsOf:header.withUnsafeBytes { Data($0) })
+                    try FileHandle.standardOutput.write(contentsOf:output)
+                } catch { exit(1) }
+            }
+        }
+    }
+
     static func run(_ arguments:[String]) -> [String:Any] {
+        if arguments == ["ocr-stream"] { serveOCR() }
         if arguments == ["controlList"] { return controlList() }
         if arguments.first == "controlCheck" {
             guard arguments.count == 3, !IsSecureEventInputEnabled(),

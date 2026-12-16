@@ -252,10 +252,12 @@ export class ScreenAssistHost{
     }
    };
    if(recording?.revoke)revoke();
+   let opened:string|undefined;
    try{
     // Authorize each new utterance. VoiceStream checks the pinned revision on every packet.
     if(start)await this.revalidate(l);
     const result=await l.voice.handle(input.packet);
+    if(input.packet.action==='start'&&'id' in result)opened=result.id;
     this.verify(l);
     if(input.packet.action==='finish'||input.packet.action==='transcribe')await this.revalidate(l);
     if(input.packet.action!=='cancel')l.idle=this.now()+60000;
@@ -269,7 +271,13 @@ export class ScreenAssistHost{
     const controlId=recording?.finish(result);
     if(controlId&&recording?.tentative)revoke();
     return controlId?{...result,controlId}:result;
-   }catch(error){recording?.abandon();throw error;}
+   }catch(error){
+    recording?.abandon();
+    // An interrupt during start can retire the tentative recording before
+    // finish publishes its stream ID. Only the host can cancel that stream.
+    if(opened&&!l.controller.signal.aborted)await l.voice.handle({action:'cancel',id:opened});
+    throw error;
+   }
   }
   if(l.voice&&input.action!=='interrupt'&&input.action!==(l.control?'controlStep':'voiceDraft'))throw invalid();
   if(input.action==='liveStart'){

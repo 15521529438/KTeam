@@ -1,12 +1,13 @@
-import {WindowStream} from './assist-stream.js';
+import {AssistGuide} from './assist-guide.js';
+import type {Guide} from './voice-guidance.js';
+import {WindowOCR,WindowStream} from './assist-stream.js';
 import {actionStep,canVerifyLocally,verifyLocalChange,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
-import {realpath,stat} from 'node:fs/promises';
+import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
 import {AssistDriver} from './assist-driver.js';
 import {join} from 'node:path';
 import type {AssistBox} from '../src/protocol/screen-assist.js';
-import {findCuaDriver,parseCuaPermissions} from '../src/service/cua-driver.js';
 
 export type AssistFrame={png:Buffer;width:number;height:number};
 type Region={crop?:AssistBox;masks?:AssistBox[]};
@@ -17,7 +18,6 @@ type WindowRef={
 type Item=Record<string,unknown>;
 const limit=4*1024*1024;
 const dimension=1152;
-const treeBudget=6000;
 const record=(value:unknown):value is Item=>!!value&&typeof value==='object'&&!Array.isArray(value);
 const fail=(code='assist_capture'):never=>{throw Error(code);};
 const check=(signal?:AbortSignal)=>{if(signal?.aborted)fail('assist_cancelled');};
@@ -149,22 +149,6 @@ async function verify(ref:WindowRef,bind:boolean|'control',signal:AbortSignal){
  return row;
 }
 
-async function driver(signal:AbortSignal){
- if(process.platform!=='darwin')return fail('assist_unavailable');
- const command=await realpath(findCuaDriver()).catch(()=>fail('assist_unavailable'));
- if(!command.endsWith('/CuaDriver.app/Contents/MacOS/cua-driver'))return fail('assist_unavailable');
- const fingerprint=async()=>{
-  const {dev,ino,ctimeNs,size}=await stat(command,{bigint:true}).catch(()=>fail('assist_unavailable'));
-  return [dev,ino,ctimeNs,size].join(':');
- };
- const version=await fingerprint();
- await run('/usr/bin/codesign',['--verify','--strict','-R=identifier "com.trycua.driver" and anchor apple generic and certificate leaf[subject.OU] = "YCK386LBJ7"',command],signal);
- const status=parseCuaPermissions(await run(command,['permissions','status','--json'],signal));
- if(!status.accessibility||!status.screenRecording)return fail('assist_permission');
- if(version!==await fingerprint())return fail('assist_changed');
- return {command,version};
-}
-
 // Large views may need several seconds to enumerate. The driver can report
 // a consistent count even when it stopped midway through the window.
 export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(args:Item)=>Promise<Item>){
@@ -228,6 +212,14 @@ async function together<A,B>(left:Promise<A>,right:Promise<B>){
 // normalized image that passed both checks. Never retain OCR text or tokens.
 export class AssistImageGuard{
  private last?:string;
+ private original?:{digest:string;until:number};
+ // A transient redraw may return to the exact approved pixels. Keep only
+ // that one digest for this short comparison, never an AX token or grant.
+ rechecking(before:VoiceSurface){
+  if(this.last===before.image&&this.observed?.revision===before.revision){
+   this.original={digest:before.image,until:this.observed.at+1350};
+  }else if(this.original?.digest!==before.image)this.original=undefined;
+ }
  private observed?:{revision:string;at:number};
  remember(surface:VoiceSurface,at:number){
   this.observed={revision:surface.revision,at};
@@ -244,7 +236,9 @@ export class AssistImageGuard{
   try{
    check(signal);
    const digest=createHash('sha256').update(frame.png).digest('hex');
-   const known=this.last===digest;
+   const prior=this.original;
+   this.original=undefined;
+   const known=this.last===digest||dispatch&&prior?.digest===digest&&prior.until>=performance.now();
    this.last=undefined;
    let result:T;
    if(known||dispatch){
@@ -258,48 +252,55 @@ export class AssistImageGuard{
    }
    check(signal);
    this.last=digest;
+   if(dispatch&&prior&&prior.until>=performance.now())this.original=prior;
    return result;
   }catch(error){this.last=undefined;throw error;}
  }
 }
 
-async function connectDriver(command:string,signal:AbortSignal){
- const [{Client},{StdioClientTransport}]=await Promise.all([import('@modelcontextprotocol/client'),import('@modelcontextprotocol/client/stdio')]);
- check(signal);
- const client=new Client({name:'kteam-screen-assist',version:'1.0.0'},{capabilities:{}});
- const transport=new StdioClientTransport({command,args:['mcp'],stderr:'ignore',maxBufferSize:10*1024*1024});
- try{
-  await client.connect(transport,{signal,timeout:5000});
-  return {client,images:new AssistImageGuard(),close:()=>client.close()};
- }catch{
-  await client.close().catch(()=>{});
-  check(signal);
-  return fail();
- }
+async function connectDriver(...args:Parameters<typeof connectTools>){
+ const driver=await connectTools(...args);
+ const ocr=new WindowOCR(pointProgram());
+ const images=new AssistImageGuard(async(frame,signal)=>{
+  const text=await ocr.recognize(frame.png,signal);
+  if(sensitiveText(text))return fail();
+  return text;
+ });
+ return {...driver,images,close(){ocr.close();return driver.close();}};
 }
-
 type Connection=Awaited<ReturnType<typeof connectDriver>>;
-async function guardTools(client:Connection['client'],signal:AbortSignal){
-  check(signal);
-  const tools=await client.listTools(undefined,{signal,timeout:3000,cacheMode:'refresh'});
-  const schema=tools.tools.find(t=>t.name==='get_window_state')?.inputSchema.properties;
-  if(!schema||!['display_only','pid','window_id','include_accessibility_tree','include_screenshot','max_dimension'].every(k=>Object.hasOwn(schema,k)))fail();
-  const call=async(name:'get_window_state'|'get_recording_state',args:Item)=>{
-   check(signal);
-   const timeout=name==='get_recording_state'?5000:args.include_screenshot===false?treeBudget+2500:6500;
-   const response=await client.callTool({name,arguments:args},{signal,timeout});
-   const data=response.structuredContent;
-   if(response.isError||!record(data)||data.screenshot_file_path)return fail();
-   return {data,content:response.content};
-  };
-  if((await call('get_recording_state',{})).data.enabled!==false)fail();
-  return call;
-}
 
 // Native capture is bound to a confirmed window. Legacy systems and a lost
 // transport can use the original guarded capture, never an unbound screen.
 class ControlStream{
  private stream?:WindowStream;
+ private pending?:string;
+ private title?:string;
+ frontmost?:boolean;
+ get boundTitle(){return this.stream?this.title:undefined;}
+ private animated=false;
+ dispatched(revision:string|undefined,animated:boolean){
+  this.pending=revision;
+  this.animated=animated;
+ }
+ async afterDispatch(signal:AbortSignal){
+  const revision=this.pending;
+  this.pending=undefined;
+  if(!this.stream||revision===undefined)return;
+  try{
+   await this.stream.waitForChange(revision,signal);
+   // Disclosures can report their new label before finishing the layout.
+   // Wait for a quiet interval, bounded even if unrelated content animates.
+   if(this.animated){
+    const end=performance.now()+240;
+    do{
+     const state=await this.stream.check(signal);
+     if(!state.revision||!await this.stream.waitForChange(state.revision,signal))break;
+    }while(performance.now()<end);
+   }
+  }
+  catch(error){this.fallback(error,signal);}
+ }
  constructor(readonly ref:WindowRef){
   if(process.platform==='darwin')this.stream=new WindowStream(pointProgram(),ref);
  }
@@ -314,11 +315,14 @@ class ControlStream{
    try{
     const state=await this.stream.check(signal);
     if(title!==undefined&&state.title!==title)fail('assist_changed');
+    this.frontmost=state.frontmost;
+    this.title=state.title;
     return state;
    }catch(error){this.fallback(error,signal);}
   }
+  this.frontmost=undefined;
   const row=await verify(this.ref,'control',signal);
-  return {title:undefined,document:row.document};
+  return {title:undefined,document:row.document,revision:undefined};
  }
  async frame(title:string,signal:AbortSignal){
   if(!this.stream)return;
@@ -339,14 +343,20 @@ async function sample(ref:WindowRef,{client,images}:Connection,signal:AbortSigna
   // A recent, fully checked observation can be the first tree. It only
   // supplies a comparison digest. The token always comes from a fresh tree
   // taken after the latest image and OCR, never from this earlier observation.
+  if(review&&'inspect' in review)images.rechecking(review.before);
   const prior=images.takeBaseline(review&&'inspect' in review?review.before:undefined);
-  const active=stream&&await stream.check(signal);
-  const first=prior&&active?.title!==undefined?undefined:await guard();
-  const title=first?.title??active?.title??fail();
+  await stream?.afterDispatch(signal);
+  const boundTitle=stream?.boundTitle;
+  // A bound, read-only observation never issues input. Inspect its entire
+  // tree alongside the local OCR pass. Actions still compare both revisions.
+  const observed=review&&'observe' in review;
+  const first=(prior||observed)&&boundTitle!==undefined?undefined:await guard();
+  const title=first?.title??boundTitle??fail();
   const binding=review?'control':!!ref.document;
   if(!stream)await verify(ref,binding,signal);
   const capturedAt=performance.now();
-  let frame:AssistFrame|undefined=await stream?.frame(title,signal);
+  const shot=await stream?.frame(title,signal);
+  let frame:AssistFrame|undefined=shot;
   const native=!!frame;
   if(!frame){
    const {data,content}=await call('get_window_state',{...target,display_only:true,include_accessibility_tree:false,screenshot_format:'png',max_dimension:dimension});
@@ -359,17 +369,19 @@ async function sample(ref:WindowRef,{client,images}:Connection,signal:AbortSigna
    frame=await redactAssistFrame({png,width:Number(data.screenshot_width),height:Number(data.screenshot_height)},{},signal);
   }
   const normalized=frame.png;
+  let revision:string|undefined;
   try{
    const last=await images.review(frame,signal,!!review&&'inspect' in review,async()=>{
     const tree=await guard();
     if(tree.title!==title)fail('assist_changed');
-    if(stream)await stream.check(signal,title);
+    if(stream)revision=(await stream.check(signal,title)).revision;
     else await verify(ref,binding,signal);
     return tree;
    });
    if(review){
     const {surface,tokens}=voiceSurface(ref.app,title,ref,last.nodes,frame.png,last.observations);
-    if('observe' in review){images.remember(surface,capturedAt);review.observe(surface);}
+    images.remember(surface,capturedAt);
+    if('observe' in review)review.observe(surface);
     else await review.inspect(surface,async action=>{
      // Compare complete trees straddling the image. For actions the second
      // tree is always read after image validation, so only it can issue input.
@@ -379,15 +391,21 @@ async function sample(ref:WindowRef,{client,images}:Connection,signal:AbortSigna
      }else if(!prior||prior.axRevision!==surface.axRevision)fail('assist_changed');
      if((await call('get_recording_state',{})).data.enabled!==false)fail();
      const step=actionStep(surface,tokens,action);
+     // Only a verifiable navigation has its own window-specific result
+     // check. The generic dialog delay is still required for other actions.
+     if(call.fastClick&&stream&&step.tool==='click'&&canVerifyLocally(surface,action)){
+      Object.assign(step.args,{post_action_wait:'none'});
+     }
      await dispatchVoiceStep(signal,review.beforeDispatch,()=>client.callTool({name:'run_steps',
       arguments:{...target,steps:[step]}},{signal,timeout:5000}));
+     stream?.dispatched(revision,surface.controls.some(c=>c.id===action.id&&c.role==='AXButton'));
     });
    }
-   return {frame,capturedAt,native};
+   return {frame,capturedAt,native,revision:shot?.revision};
   }catch(error){frame.png.fill(0);throw error;}
  }catch(error){
   check(signal);
-  if(error instanceof Error&&['assist_changed','assist_effect_unknown','assist_control_blocked','assist_held'].includes(error.message))throw error;
+  if(error instanceof Error&&['assist_changed','assist_effect_unknown','assist_control_blocked','assist_held','assist_permission'].includes(error.message))throw error;
   return fail();
  }finally{png?.fill(0);}
 }
@@ -404,13 +422,13 @@ export class VoiceSelectionChanged extends Error{
 // back to the old picture. Never retain a sender or token between samples.
 export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,signal:AbortSignal,
  read:(inspect:Inspect)=>Promise<AssistFrame>,supersededImage?:string){
- let alternate:VoiceSurface|undefined;
+ let alternate:VoiceSurface|undefined,settling=false;
  for(let pass=0;pass<3;pass++){
   check(signal);
   let changed:VoiceSurface|undefined;
   const frame=await read(async (current,send)=>{
    check(signal);
-   if(current.revision===before.revision)return send(action);
+   if(current.revision===before.revision&&!settling)return send(action);
    if(current.identity!==before.identity||current.axRevision!==before.axRevision||current.image===before.image||
       !describeAction(before,action).confirm)fail('assist_changed');
    changed=current;
@@ -419,10 +437,19 @@ export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,
   if(!changed)return;
   check(signal);
   if(!alternate){alternate=changed;continue;}
-  if(pass===2||alternate.revision!==changed.revision||action.action!=='click'||
-     !changed.controls.some(c=>c.id===action.id&&c.role==='AXRadioButton'&&c.value==='未选中'))return fail('assist_changed');
-  // Only an already observed two-image cycle gets one last read. An unknown
-  // third picture, a different tree or a second decision change must stop.
+  if(action.action!=='click'||!canVerifyLocally(changed,action))return fail('assist_changed');
+  if(alternate.revision!==changed.revision){
+   // Layout transitions can produce more than one intermediate image. The
+   // final read is strictly read-only and may only request a NEW decision
+   // on two identical consecutive samples with the original complete tree.
+   if(pass!==1||supersededImage!==undefined)return fail('assist_changed');
+   settling=true;
+   alternate=changed;
+   continue;
+  }
+  if(pass===2&&!settling)return fail('assist_changed');
+  // A renewed decision may encounter the superseded image. Only an exact
+  // return to the approved revision can dispatch, never a third image.
   if(supersededImage===changed.image)continue;
   throw new VoiceSelectionChanged(changed);
  }
@@ -439,13 +466,18 @@ export function createAssistCapture(){
  const controlDriver=new AssistDriver(connectDriver);
  const controlled=(id:string)=>controlRefs.has(id)?selected(id):fail('assist_changed');
  let feed:ControlStream|undefined;
- function stopFeed(){feed?.close();feed=undefined;}
+ let overlay:AssistGuide|undefined;
+ function stopFeed(){overlay?.close();overlay=undefined;feed?.close();feed=undefined;}
  function withControl<T extends {frame:AssistFrame|undefined}>(id:string,ref:WindowRef,signal:AbortSignal,
   run:(connection:Connection,active:AbortSignal,stream?:ControlStream)=>Promise<T>){
   if(ref!==controlled(id))return fail('assist_changed');
-  const stream=feed;
-  if(stream&&stream.ref!==ref)return fail('assist_changed');
+  // Resolve the pipe only when this read owns the queue. An interrupt
+  // may retire the preceding turn's pipe while a correction is waiting.
+  let stream:ControlStream|undefined;
+  const controlling=!!feed;
   return controlDriver.run(ref,signal,async active=>{
+   if(ref!==controlled(id)||feed&&feed.ref!==ref||controlling&&!feed)fail('assist_changed');
+   stream=feed;
    const [fresh,binary]=await together<{document?:string},Awaited<ReturnType<typeof driver>>>(stream?stream.check(active):verify(ref,'control',active),driver(active));
    if(fresh.document)ref.document=fresh.document;
    return binary;
@@ -481,11 +513,19 @@ export function createAssistCapture(){
    if(lifetime.signal.aborted||feed)fail('assist_stale');
    feed=new ControlStream(controlled(id));
   },
+  guide(id:string,value?:Guide){
+   if(!value){overlay?.close();return;}
+   const ref=refs.get(id);
+   if(!ref||feed?.ref!==ref||feed.frontmost===false||!controlRefs.has(id)||lifetime.signal.aborted||process.platform!=='darwin')return;
+   overlay??=new AssistGuide(pointProgram(),ref);
+   overlay.show(value);
+  },
   async localReceipt(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal){
    const ref=controlled(id);
    if(!feed||!canVerifyLocally(before,action))return false;
    const result=await withControl(id,ref,signalFor(signal),async({client,images},active,stream)=>{
     images.takeBaseline();
+    await stream?.afterDispatch(active);
     const call=await guardTools(client,active);
     const tree=await readAssistTree(ref,async args=>(await call('get_window_state',args)).data);
     if(!stream)return fail('assist_changed');
@@ -497,21 +537,24 @@ export function createAssistCapture(){
    });
    return result.verified;
   },
-  async checkControl(id:string,signal:AbortSignal){
+  async checkControl(id:string,signal:AbortSignal,revision?:string){
    const ref=controlled(id),active=signalFor(signal);
-   try{
-    if(feed&&feed.ref===ref)await feed.check(active);
-    else await verify(ref,'control',active);
-    check(active);
+   const result=await withControl(id,ref,active,async({client},live,stream)=>{
+    await guardTools(client,live);
+    const observed=await stream?.check(live);
+    check(live);
     if(ref!==controlled(id))fail('assist_changed');
-   }catch(error){stopFeed();void controlDriver.reset();throw error;}
+    return {frame:undefined,current:revision!==undefined&&observed?.revision===revision};
+   });
+   return result.current;
+
   },
-  async observe(id:string,signal:AbortSignal):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;native?:boolean}>{
+  async observe(id:string,signal:AbortSignal):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;native?:boolean;revision?:string}>{
    const ref=controlled(id),active=signalFor(signal);
    let surface:VoiceSurface|undefined;
-   const {frame,capturedAt,native}=await readControl(id,ref,active,{observe:current=>{surface=current;}});
+   const {frame,capturedAt,native,revision}=await readControl(id,ref,active,{observe:current=>{surface=current;}});
    if(!surface||active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
-   return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt,native};
+   return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt,native,revision};
   },
   async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,beforeDispatch?:()=>void,supersededImage?:string){
    const ref=controlled(id),active=signalFor(signal);
@@ -555,8 +598,8 @@ export function createAssistCapture(){
   async capture(id:string,signal?:AbortSignal){
    const ref=selected(id),active=signalFor(signal);
    await verify(ref,!!ref.document,active);
-   const {command}=await driver(active);
-   const client=await connectDriver(command,active);
+   const {command,version}=await driver(active);
+   const client=await connectDriver(command,active,version);
    const {frame}=await sample(ref,client,active).finally(()=>client.close().catch(()=>{}));
    if(active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
    return frame;

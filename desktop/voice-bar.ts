@@ -289,9 +289,9 @@ export class VoiceBar{
    localNavigation:s.localNavigation,
    metric:timing?.metric,
    notify:progress=>{if(this.current===s&&s.turn===turn&&!turn.hold)this.events?.notify(s.assistId,progress);},
-   sequence,controlId:instruction!.controlId,previous:s.previous,guard,
+   sequence,question,controlId:instruction!.controlId,previous:s.previous,guard,
    revalidate:async()=>{await this.remote(s,'heartbeat');guard();},
-   request:async(payload,signalLocal)=>{
+   request:async(payload,signalLocal,claimImage)=>{
     guard();
     let reply;
     if(s.localNavigation&&(payload.step===1||navigating)){
@@ -301,8 +301,10 @@ export class VoiceBar{
      // An explicit, unclaimed first-step response is the only case in which
      // a local probe can be followed by a model request.
      if(needsFrame.safeParse(candidate).success){
-      if(navigating||payload.step!==1)throw fail('assist_invalid');
-      reply=await this.visualStep(s,payload,guard);
+      if(navigating||payload.step!==1||!claimImage)throw fail('assist_invalid');
+      const image=await claimImage();
+      guard();
+      reply=await this.visualStep(s,{...payload,png:image},guard);
      }else{
       const local=navigationResult.safeParse(candidate).data;
       if(!local)throw fail('assist_invalid');
@@ -381,7 +383,8 @@ export class VoiceBar{
    case 'speechQuiet':
     if(!s.computer)throw fail('assist_invalid');
     if(input.action==='speechStart'){
-     s.timing?.start(s.media);s.computer.discardWarm();
+     s.computer.clearGuide();
+     s.timing?.start(s.media);
      if(!s.turn&&!s.interrupting)s.computer.prefetch(s.localNavigation?undefined:png=>s.media?.stageScreen(png));
     }else if(input.action==='speechEnd')s.timing?.end(input.quiet);
     else if(!s.turn&&!s.interrupting)s.computer.prefetch(s.localNavigation?undefined:png=>s.media?.stageScreen(png),true);
@@ -403,6 +406,7 @@ export class VoiceBar{
    case 'interrupt':return this.interrupt(s,input.sequence);
    case 'accept':
     if(!s.turn?.answer||s.turn.hold||s.sequence!==input.sequence)throw fail('assist_stale');
+    s.computer?.acceptGuide(input.sequence);
     s.previous={question:s.turn.question,...s.turn.answer};
     s.turn=undefined;
     return ok;

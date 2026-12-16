@@ -230,3 +230,18 @@ test('改口须等最终转写才撤销旧操作，重复或手动取消的候�
   assert.throws(()=>session.claim(step(first),1),/assist_stale/);
  }
 });
+
+test('明确发送请求在主机本地结束，只引导人工核对，不调用模型、不产生可执行步骤',async()=>{
+ const session=new VoiceControlSession();
+ const input=step(speak(session,'请帮我发消息给同事'));
+ const offer=session.claimNavigation(input,0);
+ assert.equal(offer?.local,true);
+ assert.equal(offer?.finalAction,false);
+ const plan=await offer!.generate(async()=>assert.fail('不应传送消息内容'));
+ assert.equal(plan.action,'answer');
+ if(plan.action==='answer')assert.match(plan.text,/未发送.*手动发送/);
+ assert.throws(()=>session.claim(input,0),/assist_stale/);
+ const next=step(speak(session,'怎么发消息？',2),2);
+ assert.equal(session.claimNavigation(next,1),undefined);
+ assert.equal(session.claim(next,1).local,false);
+});

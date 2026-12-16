@@ -43,6 +43,7 @@ test('操作只绑定当前窗口内唯一可见控件，驱动令牌、原有�
 
 const target={botId:'assistant',roomId:'r'};
 function fixture(frontmost=true,streaming=false,performance?:VoicePerformance){
+ const hints:({kind:string;text:string}|undefined)[]=[];
  const windowId=randomUUID(),ops:VoiceAction[]=[],requests:any[]=[],screens:Buffer[]=[];
  let text='原文',page=0,fail=false;
  const planner:any[]=[],transcripts:(()=>Promise<unknown>)[]=[];
@@ -64,6 +65,7 @@ function fixture(frontmost=true,streaming=false,performance?:VoicePerformance){
   }
   return {ok:true};
  },undefined,()=>new VoiceComputer({
+  guide(id,value){assert.equal(id,windowId);hints.push(value);},
   async controlList(){return [{id:windowId,label:'试验 · 1',app:'试验',frontmost}];},
   async observe(){
    const png=Buffer.from(String(page)+text);screens.push(png);
@@ -84,7 +86,7 @@ function fixture(frontmost=true,streaming=false,performance?:VoicePerformance){
  const start=(stamp:string)=>send({action:'begin',control:true,stamp,confirmed:true});
  const audio=(id:string)=>send({action:'audio',id,packet:{action:'transcribe',id:randomUUID(),audioBase64:Buffer.alloc(128).toString('base64')}});
  const draft=(id:string,sequence=1)=>send({action:'draft',id,question:'操作请求',sequence});
- return {bar,send,start,audio,draft,inspect,ops,requests,planner,screens,windowId,transcripts,change:()=>{text='人已修改';},unknown:()=>{fail=true;}};
+ return {bar,send,start,audio,draft,inspect,ops,hints,requests,planner,screens,windowId,transcripts,change:()=>{text='人已修改';},unknown:()=>{fail=true;}};
 }
 
 test('明确预览和确认窗口，凭最终口述逐步重新看屏，模型及前端均不能更换操作目标',async t=>{
@@ -474,7 +476,7 @@ test('本机预取单帧只供本轮规划，校验授权后才用，过期、�
   let checks=0;
   const computer=new VoiceComputer({
    async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
-   async checkControl(){checks++;if(mode==='changed')throw Error('assist_changed');},
+   async checkControl(){checks++;if(mode==='changed')throw Error('assist_changed');return true;},
    async observe(){
     const png=Buffer.from('image'+images.length);
     images.push(png);
@@ -559,7 +561,7 @@ test('停顿续用首个尚未完成的读取，继续停顿不能无限续期�
  let finish!:()=>void;
  const computer=new VoiceComputer({
   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
-  async checkControl(){},
+  async checkControl(){return true;},
   async observe(_id,signal){
    const png=Buffer.from('image'+images.length);
    images.push(png);signals.push(signal);
@@ -676,7 +678,7 @@ test('改口后允许立即为新指令预取，上一句未完成的读取不�
  let finish!:()=>void;
  const computer=new VoiceComputer({
   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
-  async checkControl(){},
+  async checkControl(){return true;},
   async observe(_id,signal){
    const png=Buffer.from('image'+images.length);
    images.push(png);signals.push(signal);
@@ -699,4 +701,141 @@ test('改口后允许立即为新指令预取，上一句未完成的读取不�
   }});
   assert.ok(images.every(png=>png.every(byte=>!byte)));
  }finally{computer.close();}
+});
+
+test('本地控件规划按需取图，只有首步未被认领时能在请求内读取一次',async()=>{
+ for(const mode of ['local','picture','hold','stop'] as const){
+  const id=randomUUID(),frames:Buffer[]=[];
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+   async observe(){
+    const png=Buffer.from('checked');
+    frames.push(png);
+    return {app:'试验',surface:view([button]).surface,frame:{png,width:8,height:8}};
+   },
+   async perform(){assert.fail('只读回合不能操作');},close(){}
+  });
+  let later:(()=>Promise<string>)|undefined;
+  await computer.preview();
+  const result=computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},localNavigation:true,
+   request:async(payload,_local,claim)=>{
+    assert.equal(payload.png,undefined);
+    assert.ok(claim);later=claim;
+    if(mode==='picture'||mode==='hold'){
+     const release=mode==='hold'?computer.hold(1):undefined;
+     const reading=claim();
+     if(release){
+      assert.equal(await Promise.race([reading,Promise.resolve('waiting')]),'waiting');
+      release();
+     }
+     assert.equal(Buffer.from(await reading,'base64').toString(),'checked');
+     await assert.rejects(claim,/assist_invalid/);
+    }
+    if(mode==='stop'){
+     computer.interrupt();
+     await assert.rejects(claim,/assist_cancelled/);
+    }
+    return {action:'answer',text:'结果'};
+   }});
+  if(mode==='stop')await assert.rejects(result,/assist_cancelled/);
+  else await result;
+  assert.ok(later);
+  await assert.rejects(later,/assist_cancelled|assist_invalid/);
+  assert.ok(frames.every(png=>png.every(b=>!b)));
+  computer.close();
+ }
+});
+
+test('本地连续导航只提前读取一次，结果须由目标选中状态证明，失败或改口不重放',async()=>{
+ for(const mode of ['ok','late','changed','interrupt','unknown','stale'] as const){
+  const id=randomUUID(),frames:Buffer[]=[];
+  let clicks=0,receipts=0,checks=0;
+  const radio={...button,role:'AXRadioButton',label:'项目'};
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+   startControl(){},
+   async checkControl(){checks++;return mode!=='stale';},
+   async observe(){
+    if(clicks&&mode==='changed')throw Error('assist_changed');
+    const png=Buffer.from('image'+frames.length);frames.push(png);
+    const chosen=clicks&&mode!=='unknown'&&!(mode==='late'&&frames.length===3);
+    return {app:'试验',frame:{png,width:8,height:8},native:true,revision:String(frames.length),capturedAt:performance.now(),
+     surface:view([{...radio,value:chosen?'1':'0'}],String(frames.length)).surface};
+   },
+   async perform(_id,_s,_a,_signal,dispatch){
+    dispatch!();clicks++;
+    await Promise.resolve();
+    if(mode==='interrupt')computer.interrupt();
+   },close(){}
+  });
+  await computer.preview();
+  computer.startControl();
+  try{
+   const result=computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},localNavigation:true,
+    notify(p){if(p.approval)computer.decide(1,p.approval.id,true);},
+    request:async(payload,local)=>{
+     assert.equal(payload.png,undefined);
+     if(payload.step===1){local!(true);return click;}
+     assert.equal((payload.results as string[]).length,1);
+     receipts++;
+     return {action:'answer',text:'已核验'};
+    }});
+   if(mode==='unknown')await assert.rejects(result,/assist_effect_unknown/);
+   else if(mode==='changed')await assert.rejects(result,/assist_changed/);
+   else if(mode==='interrupt')await assert.rejects(result,/assist_cancelled/);
+   else{
+    await result;
+    assert.equal(receipts,1);
+    assert.equal(frames.length,mode==='ok'?3:4);
+    assert.equal(checks,1);
+   }
+   assert.equal(clicks,1);
+  }finally{computer.close();await Promise.resolve();}
+  assert.ok(frames.every(png=>png.every(b=>!b)));
+ }
+});
+
+test('屏幕回答仅在本轮采纳后展示一次，改口、停止或拒绝立即移除指引',async t=>{
+ const f=fixture();t.after(()=>f.bar.close());
+ const {id}=await f.start((await f.inspect()).stamp);
+ await f.audio(id);
+ f.planner.push({action:'answer',text:'可用「下一页」继续。'});
+ await f.draft(id);
+ assert.equal(f.hints.filter(Boolean).length,0);
+ await assert.rejects(f.send({action:'accept',id,sequence:2}),/assist_stale/);
+ await f.send({action:'accept',id,sequence:1});
+ assert.equal(f.hints.at(-1)?.kind,'answer');
+ assert.equal(f.hints.filter(Boolean).length,1);
+ await assert.rejects(f.send({action:'accept',id,sequence:1}),/assist_stale/);
+ await f.audio(id);
+ f.planner.push({action:'setText',id:2,text:'新文'});
+ const result=f.draft(id,2);
+ await new Promise<void>(resolve=>setImmediate(resolve));
+ assert.equal(f.hints.at(-1)?.kind,'point');
+ assert.doesNotMatch(f.hints.at(-1)!.text,/新文/);
+ const {progress}=await f.send({action:'heartbeat',id});
+ await f.send({action:'decide',id,sequence:2,approvalId:progress.approval.id,allow:false});
+ await result;
+ assert.equal(f.hints.at(-1),undefined);
+ assert.deepEqual(f.ops,[]);
+});
+
+test('重绘期间只读等待两张一致的新图，原授权不能沿用，树改变或持续变化就停止',async()=>{
+ const sample=(image:string,value='0')=>view([{...button,role:'AXRadioButton',label:'视图',value}],image).surface;
+ const before=sample('A'),pending=sample('B'),after=sample('C');
+ for(const last of [after,before,sample('D'),sample('C','1')]){
+  const rows=[pending,after,last],buffers:Buffer[]=[];
+  const operation=performWithRecheck(before,click,new AbortController().signal,async inspect=>{
+   const png=Buffer.from('private');
+   buffers.push(png);
+   try{
+    await inspect(rows.shift()!,async()=>assert.fail('等待画面稳定时不得派发'));
+    return {png,width:8,height:8};
+   }catch(error){png.fill(0);throw error;}
+  });
+  if(last===after)await assert.rejects(operation,e=>e instanceof VoiceSelectionChanged&&e.surface===after);
+  else await assert.rejects(operation,e=>e instanceof Error&&e.message==='assist_changed'&&!(e instanceof VoiceSelectionChanged));
+  assert.equal(rows.length,0);
+  assert.ok(buffers.every(b=>b.every(v=>v===0)));
+ }
 });

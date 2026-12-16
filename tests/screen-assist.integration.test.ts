@@ -22,7 +22,7 @@ import {TeamCoordinator} from '../src/service/coordination.js';
 import {integrationDefaults} from '../src/service/integration-settings.js';
 import {TeamStore} from '../src/service/team-store.js';
 import {startHost} from '../src/service/server.js';
-import {parseAssistAnswer} from '../src/service/screen-assist.js';
+import {parseAssistAnswer,ScreenAssistHost} from '../src/service/screen-assist.js';
 import {realUpstreams} from './helpers/real-upstreams.js';
 
 test('screen advice refuses executable suggestions, invalid locations and invisible evidence',()=>{
@@ -820,7 +820,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    }finally{recognizedSpeech='核实范围';controlReply=undefined;bar.close();}
   });
 
-  await t.test('an in-flight voice draft does not block ASR, cancellation or the corrected draft',async()=>{
+  await t.test('an in-flight voice draft does not block ASR, cancellation or the corrected draft',async streams=>{
    const server=new WebSocketServer({server:provider});
    const endpoint=baseUrl.replace('http:','ws:');
    await api.saveIntegrationSettings({section:'voice',expectedRevision:(await api.integrationSettings()).revision,
@@ -910,6 +910,27 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      assert.match(message,/最终修改/);assert.doesNotMatch(message,/提早起草/);
      await assert.rejects(call(route,{...control,...step,sequence:3}),/assist_stale/);
     }finally{controlReply=undefined;await call(route,{...control,action:'stop'});}
+    await streams.test('打断尚未交付流编号的改口后，下一句可立即开始并完成识别',async()=>{
+     const db=new TeamStore(root);
+     const local=new ScreenAssistHost(f.upstream,db,new TeamCoordinator(f.upstream,db,host!.epoch),()=>{});
+     const auth=authorize();
+     const invoke=(body:object):Promise<Record<string,unknown>>=>local.invoke({...auth,...body});
+     const open=(sequence:number)=>invoke({action:'voiceAudio',packet:{action:'start'},sequence});
+     const finish=(id:unknown)=>invoke({action:'voiceAudio',packet:{...chunk,action:'finish',id}});
+     try{
+      await invoke({...target,action:'beginVoice',control:true,confirmed:true,stamp:info.stamp});
+      const first=await finish((await open(1)).id);
+      assert.ok(first.controlId);
+      // Direct entry puts the interrupt inside start's authorization await.
+      // Both recognitions use the same real loopback WebSocket provider.
+      const pending=assert.rejects(invoke({action:'voiceAudio',packet:{action:'start'},sequence:2,tentative:true}),/assist_cancelled/);
+      await invoke({action:'interrupt',kind:'controlStep',sequence:1});
+      await pending;
+      const next=await finish((await open(2)).id);
+      assert.equal(next.text,'最终修改');
+      assert.ok(next.controlId&&next.controlId!==first.controlId);
+     }finally{local.close();db.close();}
+    });
     assert.deepEqual(await history(),before);
    }finally{
     await voice({action:'stop'});

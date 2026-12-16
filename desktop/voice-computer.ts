@@ -1,13 +1,14 @@
+import {actionGuide,answerGuide,type Guide} from './voice-guidance.js';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as pause} from 'node:timers/promises';
 import {KTeamError} from '../src/errors.js';
 import {controlPlan,controlStepLimit,verifiedControlResult,type PartialControlResult} from '../src/protocol/voice-control.js';
 import type {AssistText} from '../src/protocol/screen-assist.js';
 import {createAssistCapture,VoiceSelectionChanged} from './assist-capture.js';
-import {describeAction,verifyAction,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyLocally,describeAction,verifyAction,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
- Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'>>;
+ Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'|'guide'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
 type Warm={reading:boolean;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout};
 export type StepEvent='plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan';
@@ -16,10 +17,10 @@ type Turn={generation:number;held?:Promise<void>;controller:AbortController;prog
 type Input={
  notify?:(value:Progress)=>void;
  metric?:(name:StepEvent,ms?:number)=>void;
- sequence:number;controlId:string;previous?:AssistText&{question:string};
+ sequence:number;controlId:string;question?:string;previous?:AssistText&{question:string};
  localNavigation?:boolean;
  guard:()=>void;revalidate:()=>Promise<void>;
- request:(value:Record<string,unknown>,signalLocal?:(finalAction:boolean)=>void)=>Promise<unknown>;
+ request:(value:Record<string,unknown>,signalLocal?:(finalAction:boolean)=>void,claimImage?:()=>Promise<string>)=>Promise<unknown>;
 };
 const failure=(code:string)=>new KTeamError(code,409);
 // IDs and image bytes change as the UI redraws. A spoken turn may act on a
@@ -35,6 +36,17 @@ export class VoiceComputer{
  private choices?:Awaited<ReturnType<Capture['controlList']>>;
  private selected?:{windowId:string;identity:string};
  private turn?:Turn;
+ private answerHint?:{sequence:number;guide:Guide};
+ clearGuide(){
+  this.answerHint=undefined;
+  if(this.selected)this.capture.guide?.(this.selected.windowId);
+ }
+ acceptGuide(sequence:number){
+  const hint=this.answerHint;
+  this.answerHint=undefined;
+  if(hint?.sequence===sequence&&this.selected&&this.ready&&!this.turn)
+   this.capture.guide?.(this.selected.windowId,hint.guide);
+ }
  private warm?:Warm;
  private lastWarm=-Infinity;
  // A pause can overlap recognition with a local read. It never authorizes a
@@ -84,12 +96,13 @@ export class VoiceComputer{
    if(observation){
     try{
      signal.throwIfAborted();
-     await this.capture.checkControl!(windowId,signal);
+     const current=await this.capture.checkControl!(windowId,signal,observation.revision);
+     const bound=!observation.native||observation.revision!==undefined;
      const age=performance.now()-(observation.capturedAt??-Infinity);
      // A slow tree can finish long after the screenshot. A shot actually
      // captured after this turn asked for it is a regular fresh read.
      const afterClaim=observation.capturedAt!==undefined&&observation.capturedAt>=claimedAt;
-     if(age>=0&&(afterClaim||age<1350)){metric?.('prefetched');return observation;}
+     if(bound&&current!==false&&age>=0&&(afterClaim||age<1350)){metric?.('prefetched');return observation;}
     }catch(error){observation.frame.png.fill(0);throw error;}
     observation.frame.png.fill(0);
    }
@@ -103,9 +116,18 @@ export class VoiceComputer{
  startControl(){
   if(!this.selected||!this.ready||this.turn)throw failure('assist_stale');
   this.capture.startControl?.(this.selected.windowId);
+  this.warmSelected();
+ }
+ private warmSelected(){
+  // One local read per confirmed selection or completed navigation. An
+  // idle session does not poll, and this cannot stage pixels for a model.
+  if(!this.capture.startControl||!this.capture.checkControl)return;
+  this.lastWarm=-Infinity;
+  this.prefetch();
  }
  get progress(){return this.turn?.held?undefined:this.turn?.progress;}
  hold(sequence:number){
+  this.clearGuide();
   const turn=this.turn;
   // The answer may already be on its way to the panel. VoiceBar still
   // fences acceptance using its own turn until the candidate is resolved.
@@ -124,6 +146,7 @@ export class VoiceComputer{
   return release;
  }
  interrupt(){
+  this.clearGuide();
   this.lastWarm=-Infinity;
   this.discardWarm();
   const turn=this.turn;
@@ -135,6 +158,7 @@ export class VoiceComputer{
   this.choices=undefined;this.selected=undefined;
  }
  async preview(requested?:string){
+  this.clearGuide();
   this.discardWarm();
   const signal=this.lifetime.signal;
   this.selected=undefined;
@@ -179,6 +203,7 @@ export class VoiceComputer{
  }
  async run(input:Input):Promise<AssistText|{partial:PartialControlResult}>{
   if(!this.selected||this.turn||!this.ready)throw failure('assist_stale');
+  this.clearGuide();
   const {windowId,identity}=this.selected;
   const {sequence,controlId,previous}=input;
   const turn:Turn={generation:0,controller:new AbortController(),progress:{sequence,step:1,message:'正在查看窗口'}};
@@ -190,7 +215,16 @@ export class VoiceComputer{
   };
   const results:string[]=[],used=new Set<string>();
   let pending:{before:VoiceSurface;action:VoiceAction;label:string;app:string;last:boolean}|undefined;
-  let navigating=false;
+  let navigating=false,completed=false;
+  let ahead:Promise<Observation|{error:unknown}|undefined>|undefined;
+  let reusable:Observation|undefined;
+  const read=async()=>{
+   const next=ahead;
+   ahead=undefined;
+   const result=await next;
+   if(result&&'error' in result)throw result.error;
+   return result??this.capture.observe(windowId,signal);
+  };
   try{
    for(let step=1;step<=controlStepLimit;step++){
     while(turn.held)await turn.held;
@@ -201,7 +235,7 @@ export class VoiceComputer{
     // Only a host-confirmed final navigation step can finish without another
     // picture. A missing predicate falls back to observation, never another click.
     const receiptOnly=pending?.last;
-    if(pending?.last&&this.capture.localReceipt){
+    if(pending?.last&&!ahead&&this.capture.localReceipt){
      const verified=await this.capture.localReceipt(windowId,pending.before,pending.action,signal);
      while(turn.held)await turn.held;
      guard();
@@ -216,14 +250,20 @@ export class VoiceComputer{
       guard();
       const receipt=controlPlan.parse(result);
       if(receipt.action!=='answer')throw failure('assist_invalid');
+      completed=true;
       return answer(receipt.text);
      }
     }
-    let observation=step===1?await this.firstObservation(windowId,signal,input.metric):await this.capture.observe(windowId,signal);
+    let observation=step===1?await this.firstObservation(windowId,signal,input.metric):await read();
+    const effect=(current:VoiceSurface)=>{
+     if(!pending)return false;
+     return navigating&&canVerifyLocally(pending.before,pending.action)?
+      verifyLocalChange(pending.before,pending.action,current):verifyAction(pending.before,pending.action,current);
+    };
     input.metric?.('observe',performance.now()-observed);
     // A slow UI can expose the previous state once. Only re-read the same
     // window. An uncertain side effect must never cause another dispatch.
-    if(pending&&observation.surface.identity===identity&&!verifyAction(pending.before,pending.action,observation.surface)){
+    if(pending&&observation.surface.identity===identity&&!effect(observation.surface)){
      observation.frame.png.fill(0);
      guard();
      await pause(180,undefined,{signal});
@@ -235,31 +275,44 @@ export class VoiceComputer{
     }
     const {surface,frame,app}=observation;
     if(observation.native)input.metric?.('native');
-    let png:string|undefined;
+    let response:unknown,last=false;
     try{
      guard();
      if(surface.identity!==identity)throw failure('assist_changed');
      if(pending){
-      if(!verifyAction(pending.before,pending.action,surface))throw failure('assist_effect_unknown');
+      if(!effect(surface))throw failure('assist_effect_unknown');
       input.metric?.('verified');
       results.push(verifiedControlResult(pending.label));
       pending=undefined;
      }
-     if(!navigating)png=frame.png.toString('base64');
-    }finally{frame.png.fill(0);}
-    while(turn.held)await turn.held;
-    guard();
-    turn.progress.message=step===1?'正在理解画面':'正在核对下一步';
-    const controls=receiptOnly?[]:surface.controls.filter(c=>!used.has(controlKey(c)));
-    let response:unknown,last=false;
-    try{
-     response=await input.request({sequence,step,controlId,app,...(png?{png}:{}),controls,results:[...results],previous},final=>{
-      if(input.localNavigation){
-       input.metric?.('localPlan');
-       navigating=true;
-       last=final;
-      }
-     });
+     while(turn.held)await turn.held;
+     guard();
+     turn.progress.message=step===1?'正在理解画面':'正在核对下一步';
+     const controls=receiptOnly?[]:surface.controls.filter(c=>!used.has(controlKey(c)));
+     // Keep the original checked frame local. Only an unclaimed first step
+     // can request its bytes, exactly once, within this live request.
+     let available=input.localNavigation&&step===1;
+     const claimImage=async()=>{
+      // A tentative interruption can overlap the host's needsFrame reply.
+      // Wait for silence or cancellation before exposing this one frame.
+      while(turn.held)await turn.held;
+      guard();
+      if(!available||navigating)throw failure('assist_invalid');
+      available=false;
+      return frame.png.toString('base64');
+     };
+     const png=!navigating&&!available?frame.png.toString('base64'):undefined;
+     if(!available&&!receiptOnly)frame.png.fill(0);
+     try{
+      response=await input.request({sequence,step,controlId,app,...(png?{png}:{}),controls,results:[...results],previous},final=>{
+       if(input.localNavigation){
+        input.metric?.('localPlan');
+        navigating=true;
+        last=final;
+       }
+      },available?claimImage:undefined);
+     }finally{available=false;}
+     if(receiptOnly&&navigating&&this.capture.checkControl)reusable=observation;
     }catch(error){
      while(turn.held)await turn.held;
      guard();
@@ -268,17 +321,25 @@ export class VoiceComputer{
       return {partial:{verifiedSteps:results.length,issue:error.message==='assist_control_protocol'?'protocol':'provider'}};
      }
      throw error;
-    }
+    }finally{if(reusable!==observation)frame.png.fill(0);}
     while(turn.held)await turn.held;
     guard();
     const action=controlPlan.parse(response);
     input.metric?.('plan');
-    if(action.action==='answer')return answer(action.text);
+    if(action.action==='answer'){
+     completed=!!receiptOnly;
+     if(!results.length&&input.question&&this.capture.guide){
+      const guide=answerGuide(surface,input.question,action.text);
+      if(guide)this.answerHint={sequence,guide};
+     }
+     return answer(action.text);
+    }
     if(receiptOnly)throw failure('assist_invalid');
     const {label,confirm}=describeAction(surface,action);
     const target=surface.controls.find(c=>c.id===action.id)!;
     if(step===controlStepLimit||used.has(controlKey(target)))return answer('已停止重复操作，请核对当前窗口。');
     used.add(controlKey(target));
+    this.capture.guide?.(windowId,actionGuide(surface,action));
     if(confirm){
      turn.progress.message='等待确认';
      const allowed=await this.confirm(turn,label,input);
@@ -305,20 +366,32 @@ export class VoiceComputer{
        if(generation!==turn.generation)throw held;
        passedDispatchCheck=true;
        input.metric?.('dispatch');
+       // The production capture serializes reads behind the running action.
+       // Queue at most one result, never a second action or an approval.
+       if(navigating&&this.capture.startControl&&this.capture.checkControl&&canVerifyLocally(approved,action)){
+        ahead=Promise.resolve().then(()=>{
+         guard();
+         if(turn.held||generation!==turn.generation)return;
+         return this.capture.observe(windowId,signal);
+        }).catch((error:unknown)=>({error}));
+       }
       },approved===surface?undefined:surface.image);
+      guard();
+      this.capture.guide?.(windowId);
       break;
      }catch(error){
       if(error instanceof VoiceSelectionChanged){
        if(passedDispatchCheck)throw failure('assist_effect_unknown');
        pending=undefined;
        const fresh=error.surface;
-       if(approved!==surface||!confirm||target.role!=='AXRadioButton'||target.value!=='未选中'||
+       if(approved!==surface||!confirm||!canVerifyLocally(approved,action)||
           action.action!=='click'||fresh.identity!==surface.identity||fresh.axRevision!==surface.axRevision||
           fresh.image===surface.image||describeAction(fresh,action).label!==label)throw failure('assist_changed');
        while(turn.held)await turn.held;
        guard();
        // The old decision authorized a different image. A new approval ID
        // is required even when the radio choice is still identical.
+       this.capture.guide?.(windowId,actionGuide(fresh,action));
        const renewed=await this.confirm(turn,'画面已变化，请重新确认 · '+label,input);
        while(turn.held)await turn.held;
        guard();
@@ -345,6 +418,21 @@ export class VoiceComputer{
    if(pending)throw failure('assist_effect_unknown');
    if(error instanceof Error&&error.message==='assist_control_blocked')return answer('无法唯一、安全地定位这个控件，请手动选择。');
    throw error;
-  }finally{if(this.turn===turn)this.turn=undefined;}
+  }finally{
+   if(ahead)void ahead.then(result=>{if(result&&'frame' in result)result.frame.png.fill(0);});
+   if(this.turn===turn){
+    this.capture.guide?.(windowId);
+    this.turn=undefined;
+    if(completed&&navigating&&!signal.aborted){
+     if(reusable&&reusable.revision!==undefined){
+      this.lastWarm=performance.now();
+      this.warm={controller:new AbortController(),reading:false,read:Promise.resolve(reusable)};
+      this.expireWarm(this.warm);
+      reusable=undefined;
+     }else this.warmSelected();
+    }
+   }
+   reusable?.frame.png.fill(0);
+  }
  }
 }

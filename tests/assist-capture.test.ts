@@ -211,13 +211,13 @@ test('被动悬停提示只平移索引，保留新令牌，遮挡、越权和�
 });
 
 
-test('只对控件完全一致但画面持续更新的单选项提出新确认，原批准绝不派发',async()=>{
+test('只对控件完全一致且新画面稳定的单选项提出新确认，原批准绝不派发',async()=>{
  const f=readback();
  await assert.rejects(f.run([f.blink,f.blink]),e=>e instanceof VoiceSelectionChanged&&e.surface===f.blink);
  assert.deepEqual(f.sent,[]);
  for(const alternative of [f.snapshot('C','new'),f.snapshot('B','new','其它内容')]){
   const g=readback();
-  await assert.rejects(g.run([g.blink,alternative]),e=>e instanceof Error&&e.message==='assist_changed'&&!(e instanceof VoiceSelectionChanged));
+  await assert.rejects(g.run([g.blink,alternative,g.snapshot('D','newer')]),e=>e instanceof Error&&e.message==='assist_changed'&&!(e instanceof VoiceSelectionChanged));
   assert.deepEqual(g.sent,[]);
  }
 });

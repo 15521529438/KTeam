@@ -1,3 +1,4 @@
+import {asksToSend,manualSendHint} from '../protocol/manual-send.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {KTeamError} from '../errors.js';
 import {parseJson} from '../protocol/json.js';
@@ -50,7 +51,7 @@ export function parseControlPlan(raw:string,controls:VoiceControl[],readOnly:boo
 }
 
 type Step={controlId:string;sequence:number;step:number;app:string;controls:VoiceControl[];results:string[];previous?:unknown};
-type Instruction={id:string;clip:string;question:string;sequence:number;next:number;results:string[];navigation?:Navigation;corrected?:boolean;
+type Instruction={id:string;clip:string;question:string;sequence:number;next:number;results:string[];navigation?:Navigation;manualSend?:boolean;corrected?:boolean;
  awaitingFrame?:string;budget:{id:string;calls:number}};
 const scene=(input:Step)=>createHash('sha256').update(JSON.stringify([input.app,input.controls,input.previous])).digest('hex');
 const stale=()=>new KTeamError('assist_stale',409);
@@ -115,7 +116,7 @@ export class VoiceControlSession{
  claimNavigation(input:Step,sequence:number){
   const item=this.check(input,sequence);
   if(item.awaitingFrame)throw stale();
-  if(!item.navigation){
+  if(!item.navigation&&!item.manualSend){
    if(input.step!==1)throw stale();
    item.awaitingFrame=scene(input);
    return;
@@ -135,7 +136,10 @@ export class VoiceControlSession{
      item.sequence!==input.sequence||input.sequence!==(input.step===1?sequence+1:sequence)||
      item.results.some((v,i)=>input.results[i]!==v))throw stale();
   if(input.step===1){
-   if(!item.awaitingFrame)item.navigation=spokenNavigation(item.question,input.controls);
+   if(!item.awaitingFrame){
+    item.manualSend=asksToSend(item.question);
+    if(!item.manualSend)item.navigation=spokenNavigation(item.question,input.controls);
+   }
   }else if(item.navigation){
    const prior=item.navigation.targets[input.step-2];
    if(!prior||input.results.at(-1)!==verifiedControlResult(clickLabel(prior.label)))throw stale();
@@ -146,7 +150,7 @@ export class VoiceControlSession{
   item.next=0;
   this.app=input.app;
   const readOnly=input.step===controlStepLimit||(!item.navigation&&narrationOnly(item.question));
-  const local=item.navigation&&navigationStep(item.navigation,input.step,input.controls);
+  const local:ControlPlan|undefined=item.manualSend?{action:'answer',text:manualSendHint}:item.navigation&&navigationStep(item.navigation,input.step,input.controls);
   const operation=!local&&!readOnly&&operationRequested(item.question,input.step);
   let started=false;
   const current=()=>{if(this.latest!==item||item.next!==0)throw stale();};

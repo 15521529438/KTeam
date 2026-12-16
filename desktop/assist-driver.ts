@@ -11,7 +11,7 @@ export class AssistDriver<C extends Connection>{
  private current?:Binary&{client:C;expired?:boolean};
  private disarm?:()=>void;
 
- constructor(private connect:(command:string,signal:AbortSignal)=>Promise<C>,private idleMs=15000){}
+ constructor(private connect:(command:string,signal:AbortSignal,version:string)=>Promise<C>,private idleMs=15000){}
 
  private enqueue<T>(run:()=>Promise<T>){
   const result=this.tail.then(run);
@@ -45,7 +45,7 @@ export class AssistDriver<C extends Connection>{
     check(active);
     if(this.current&&(this.current.expired||this.current.command!==command||this.current.version!==version))await this.release();
     check(active);
-    if(!this.current)this.current={command,version,client:await this.connect(command,active)};
+    if(!this.current)this.current={command,version,client:await this.connect(command,active,version)};
     check(active);
     const current=this.current;
     const result=await sample(current.client,active);

@@ -28,6 +28,32 @@ function normal(value:unknown){
 }
 
 type Box={x:number;y:number;w:number;h:number};
+// Keep geometry off the serializable surface. Static text is used only for
+// exact local matches; the index retains no text, tokens or node references.
+type Guides={actions:Map<number,Box>;anchors:Map<string,Box|null>;send?:Box|null};
+const guides=new WeakMap<VoiceSurface,Guides>();
+export function localGuideTarget(surface:VoiceSurface,target:{id:number}|{phrase:string}|{send:true}){
+ const index=guides.get(surface);
+ if(!index)return;
+ if('id' in target)return index.actions.get(target.id);
+ if('send' in target)return index.send;
+ return index.anchors.get(hash(normal(target.phrase)));
+}
+
+function guidanceBox(box:Box,b:Rect,tip?:Box){
+ const {x,y,w,h}=box;
+ if(![x,y,w,h,b.x,b.y,b.width,b.height].every(Number.isFinite)||b.width<=0||b.height<=0||w<4||h<4||
+    x<b.x||y<b.y||x+w>b.x+b.width||y+h>b.y+b.height||
+    tip&&x+w>tip.x&&y+h>tip.y&&x<tip.x+tip.w&&y<tip.y+tip.h)return;
+ const left=(x-b.x)/b.width,top=(y-b.y)/b.height;
+ return {x:left,y:top,w:Math.min(1-left,w/b.width),h:Math.min(1-top,h/b.height)};
+}
+function anchor(index:Guides,label:string,box:Box){
+ if(!label||label.length>128||danger.test(label))return;
+ const key=hash(label);
+ index.anchors.set(key,index.anchors.has(key)?null:box);
+}
+
 // A native scroll view may be observation-only. Its scrollbar page segments
 // carry fresh driver tokens, even when the scroll view itself has none.
 // Only a unique vertical track contained in this view may receive a wheel.
@@ -59,6 +85,7 @@ function wheelTarget(area:Data,nodes:Data[]){
 // visible descriptions go to the planner. Field contents stay in the image.
 export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknown[],png:Buffer,observations:unknown[]=[]){
  const controls:VoiceControl[]=[],fields:VoiceSurface['fields']=[],tokens=new Map<number,string>();
+ const guide:Guides={actions:new Map(),anchors:new Map()};
  const stable:unknown[]=[];
  const nodes:Data[]=[];
  // readAssistTree validated the leading tooltip and checked all of its text.
@@ -72,6 +99,12 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   if(item.role==='AXMenuBar')break;
   if(inside(item.frame,bounds))nodes.push(item);
  }
+ const staticText=(node:Data)=>{
+  if(node.role!=='AXStaticText'||node.hidden===true||node.visible===false||node.is_password===true)return;
+  const box=guidanceBox(node.frame as Box,bounds,tip);
+  if(box)anchor(guide,normal(node.value)||normal(node.title)||normal(node.label),box);
+ };
+ for(const item of observations)if(record(item)&&inside(item.frame,bounds))staticText(item);
  const regions=observations.filter((o):o is Data=>record(o)&&o.role==='AXScrollArea'&&inside(o.frame,bounds));
  for(const node of [...nodes,...regions]){
   const {role,subrole}=node;
@@ -81,6 +114,15 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const frame=node.frame as Data;
   stable.push([index(node.element_index),index(node.parent_index),role,subrole,frame.x,frame.y,frame.w,frame.h,label,
    value,node.enabled,node.selected,node.actions,node.hidden,node.visible,node.help,node.identifier]);
+  if(role==='AXStaticText')staticText(node);
+  if(role==='AXButton'&&/^(?:发送|send)$/iu.test(normal(node.title)||normal(node.label)||normal(node.description))&&
+     node.enabled===true&&node.hidden!==true&&node.visible!==false&&node.is_password!==true&&
+     Array.isArray(node.actions)&&node.actions.includes('AXPress')&&
+     !/(?:Close|Zoom|Minimize|FullScreen|Secure|Toolbar|Window|Menu)/i.test(String(subrole))&&
+     !danger.test([node.title,node.label,node.description,node.help].map(normal).join(' ').replace(/发送|\bsend\b/giu,''))){
+   const box=guidanceBox(node.frame as Box,bounds,tip);
+   if(box)guide.send=guide.send===undefined?box:null;
+  }
   const action=allowedRole(role);
   const wheel=action==='scroll'?wheelTarget(node,nodes):undefined;
   const token=wheel?.token??node.element_token;
@@ -100,13 +142,20 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const box=node.frame as Box;
   if(!tip||box.x+box.w<=tip.x||box.y+box.h<=tip.y||box.x>=tip.x+tip.w||box.y>=tip.y+tip.h)
    tokens.set(id,token);
+  const location=tokens.has(id)&&guidanceBox(box,bounds,tip);
+  if(location){
+   guide.actions.set(id,location);
+   if(action==='click')anchor(guide,label,location);
+  }
   fields.push({id,role,label,digest:hash(value),blank,checked,scroll:wheel?.scroll});
  }
  const identity=hash(JSON.stringify([app,title]));
  const image=hash(png);
  const axRevision=hash(JSON.stringify([identity,stable,controls,fields]));
  const revision=hash(JSON.stringify([axRevision,image]));
- return {surface:{identity,image,axRevision,revision,controls,fields},tokens};
+ const surface={identity,image,axRevision,revision,controls,fields};
+ guides.set(surface,guide);
+ return {surface,tokens};
 }
 function find(surface:VoiceSurface,plan:VoiceAction){
  const field=surface.fields.find(f=>f.id===plan.id)??fail();
