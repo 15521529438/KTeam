@@ -608,6 +608,65 @@ test('本机回执只认同一窗口的唯一状态转换，重绘、消失、�
  assert.equal(verifyLocalChange(view([collapse,expand]).surface,click,closed),false);
 });
 
+test('连续展开再隐藏须等反向按钮连续两次稳定，审批使用最后一帧，失稳或换窗不重派',async()=>{
+ const show={...button,label:'显示边栏'},hide={...button,label:'隐藏边栏'};
+ for(const [mode,positions] of [
+  ['stable',[20,20]],['moving',[12,20,20]],['late',[0,20,20]],
+  ['unstable',[12,16,20]],['changed',[12,12]],['ambiguous',[20,20,20]]
+ ] as const){
+  const id=randomUUID(),frames:Buffer[]=[],approvals:string[]=[],plans:number[]=[];
+  const succeeds=mode==='stable'||mode==='moving'||mode==='late';
+  let sent=0,reads=0,verified=0,stableImage='';
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+   async observe(windowId){
+    assert.equal(windowId,id);
+    const image='picture-'+frames.length,png=Buffer.from(image);
+    frames.push(png);
+    const x=sent===1?positions[reads++]:0;
+    assert.notEqual(x,undefined);
+    const nodes=x?[{...hide,frame:{...frame,x}}]:[show];
+    if(mode==='ambiguous'&&reads===2)nodes.push({...hide,element_token:'another'});
+    const {surface}=view(nodes,image);
+    if(mode==='changed'&&reads===2)surface.identity='another';
+    if(sent===1&&reads===positions.length)stableImage=surface.image;
+    return {app:'试验',surface,frame:{png,width:8,height:8}};
+   },
+   async perform(windowId,before,action,_signal,dispatch){
+    assert.equal(windowId,id);
+    assert.deepEqual(action,click);
+    assert.equal(approvals.length,sent+1);
+    if(sent===1)assert.equal(before.image,stableImage);
+    dispatch!();sent++;
+   },close(){}
+  });
+  try{
+   await computer.preview();
+   const result=computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},localNavigation:true,
+    metric(name){if(name==='verified')verified++;},
+    notify({approval}){
+     if(!approval)return;
+     approvals.push(approval.label);
+     computer.decide(1,approval.id,true);
+    },
+    async request(payload,local){
+     plans.push(reads);
+     if(payload.step===3)return {action:'answer',text:'已核验'};
+     local!(payload.step===2);
+     return click;
+    }});
+   if(succeeds)await result;
+   else await assert.rejects(result,{message:mode==='changed'?'assist_changed':'assist_effect_unknown'});
+   assert.equal(reads,positions.length,mode);
+   assert.deepEqual(plans,succeeds?[0,reads,reads]:[0],mode);
+   assert.deepEqual(approvals,succeeds?['点击「显示边栏」','点击「隐藏边栏」']:['点击「显示边栏」'],mode);
+   assert.equal(sent,succeeds?2:1,mode);
+   assert.equal(verified,succeeds?2:0,mode);
+  }finally{computer.close();}
+  assert.ok(frames.every(png=>png.every(b=>!b)),mode);
+ }
+});
+
 test('只有同一连接中最近核对的图和控件树能用作下一次比较，过期或不匹配都会消耗基线',async()=>{
  const guard=new AssistImageGuard(async()=>{}),signal=new AbortController().signal;
  const surface=view([button]).surface;

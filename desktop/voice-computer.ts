@@ -261,12 +261,25 @@ export class VoiceComputer{
       verifyLocalChange(pending.before,pending.action,current):verifyAction(pending.before,pending.action,current);
     };
     input.metric?.('observe',performance.now()-observed);
-    // A slow UI can expose the previous state once. Only re-read the same
-    // window. An uncertain side effect must never cause another dispatch.
-    if(pending&&observation.surface.identity===identity&&!effect(observation.surface)){
+    // A disclosure can expose its reverse button while the panel is still
+    // changing layout. Require two consecutive matching trees before planning
+    // another step. Keep the most recent checked frame for the new approval.
+    const dispatched=pending;
+    const settle=dispatched&&!dispatched.last&&navigating&&canVerifyLocally(dispatched.before,dispatched.action)&&
+     dispatched.before.controls.some(c=>c.id===dispatched.action.id&&c.role==='AXButton');
+    let previousEffect:string|undefined;
+    for(let attempt=0;pending&&observation.surface.identity===identity;attempt++){
+     const changed=effect(observation.surface);
+     if(changed&&(!settle||previousEffect===observation.surface.axRevision))break;
+     if(attempt>=(settle?2:1)){
+      observation.frame.png.fill(0);
+      throw failure('assist_effect_unknown');
+     }
+     previousEffect=changed?observation.surface.axRevision:undefined;
      observation.frame.png.fill(0);
      guard();
-     await pause(180,undefined,{signal});
+     // All retries are read-only. Never resend an uncertain action.
+     await pause(changed?60:180,undefined,{signal});
      while(turn.held)await turn.held;
      guard();
      const retry=performance.now();
