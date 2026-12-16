@@ -1,0 +1,96 @@
+import {createHash} from 'node:crypto';
+import type {ControlPlan,VoiceControl} from '../src/protocol/voice-control.js';
+
+export type VoiceAction=Exclude<ControlPlan,{action:'answer'}>;
+export type VoiceSurface={
+ identity:string;revision:string;image:string;controls:VoiceControl[];
+ fields:{id:number;role:string;label:string;digest:string;blank:boolean;checked?:boolean}[];
+};
+type Rect={x:number;y:number;width:number;height:number};
+type Data=Record<string,unknown>;
+const hash=(value:string|Buffer)=>createHash('sha256').update(value).digest('hex');
+const record=(value:unknown):value is Data=>!!value&&typeof value==='object'&&!Array.isArray(value);
+const fail=():never=>{throw Error('assist_control_blocked');};
+const danger=/(?:发送|传送|提交|發送|提交订单|购买|支付|付款|下单|转账|汇款|删除|移除|清空|卸载|安装|执行|运行|终端|授权|同意|允许|批准|密码|验证码|登录|登出|退出|发布|分享|导出|重置|恢复出厂|启动|上传|保存|关闭|签署|签名|确认|连接|同步|邀请|拨打|下载|订阅|权限|隐私|安全|凭据|账户|账号|密钥|银行卡|卡号|\b(?:delete|erase|remove|send|compose|share|post|submit|publish|save|close|quit|clear|export|upload|download|run|execute|install|uninstall|transfer|buy|pay|purchase|order|auth\w*|password|allow|approve|accept|grant|sign|reset|login|connect|confirm|invite|commit|deploy|access|permissions?)\b)/iu;
+const safeNavigation=/^(?:[上下前后]一?(?:页|張|张|个|条|步|项)|(?:展开|收起|显示|隐藏)(?:详情|明细|更多|详细信息)?|放大|缩小|返回|前进|后退|刷新视图|(?:show|hide)(?: more| details)?|(?:next|previous)(?: page| item)?|back|forward|expand|collapse|zoom in|zoom out)$/iu;
+function allowedRole(role:string):VoiceControl['actions'][number]|undefined{
+ if(['AXButton','AXRadioButton','AXCheckBox','AXDisclosureTriangle','AXTab'].includes(role))return 'click';
+ if(['AXTextField','AXTextArea','AXSearchField'].includes(role))return 'setText';
+ if(role==='AXScrollArea')return 'scroll';
+}
+function inside(frame:unknown,b:Rect){
+ if(!record(frame))return false;
+ const {x,y,w,h}=frame;
+ return typeof x==='number'&&typeof y==='number'&&typeof w==='number'&&typeof h==='number'&&w>=4&&h>=4&&
+  x>=b.x-1&&y>=b.y-1&&x+w<=b.x+b.width+1&&y+h<=b.y+b.height+1;
+}
+function normal(value:unknown){
+ return typeof value==='string'?value.normalize('NFKC').replace(/[\p{C}]/gu,'').replace(/\s+/gu,' ').trim():'';
+}
+
+// Driver tokens are single-snapshot capabilities. Only the opaque indices and
+// visible descriptions go to the planner. Field contents stay in the image.
+export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknown[],png:Buffer){
+ const controls:VoiceControl[]=[],fields:VoiceSurface['fields']=[],tokens=new Map<number,string>();
+ const stable:unknown[]=[];
+ for(const node of elements){
+  if(!record(node))continue;
+  const {role,subrole,element_token:token}=node;
+  if(role==='AXMenuBar')break;
+  if(typeof role!=='string'||!inside(node.frame,bounds))continue;
+  const label=normal(node.title)||normal(node.label)||normal(node.placeholder)||normal(node.description);
+  const value=String(node.value??'');
+  const frame=node.frame as Data;
+  stable.push([role,subrole,frame.x,frame.y,frame.w,frame.h,label,value,node.enabled,node.selected]);
+  const action=allowedRole(role);
+  if(!action||node.enabled!==true||node.hidden===true||node.visible===false||
+     typeof token!=='string'||!token||controls.length>=100||label.length>160||
+     (action==='click'&&(!label||!Array.isArray(node.actions)||!node.actions.includes('AXPress')))||
+     /(?:Close|Zoom|Minimize|FullScreen|Secure|Toolbar|Window|Menu)/i.test(String(subrole))||
+     danger.test([label,node.title,node.description,node.placeholder,node.help].map(normal).join(' ')))continue;
+  const id=controls.length+1;
+  const checked=role==='AXCheckBox'||role==='AXRadioButton'?
+   value==='1'||value==='true'?true:value==='0'||value==='false'?false:undefined:undefined;
+  const blank=node.value===''&&role!=='AXTextArea';
+  const display=action==='setText'?(blank?'空白':'需确认填写'):checked===undefined?undefined:checked?'已选中':'未选中';
+  controls.push({id,role,label:label||(action==='scroll'?'滚动区':'文本框'),actions:[action],...(display?{value:display}:{})});
+  tokens.set(id,token);
+  fields.push({id,role,label,digest:hash(value),blank,checked});
+ }
+ const identity=hash(JSON.stringify([app,title]));
+ const image=hash(png);
+ const revision=hash(JSON.stringify([identity,image,stable]));
+ return {surface:{identity,image,revision,controls,fields},tokens};
+}
+function find(surface:VoiceSurface,plan:VoiceAction){
+ const field=surface.fields.find(f=>f.id===plan.id)??fail();
+ const control=surface.controls.find(c=>c.id===plan.id)??fail();
+ if(!control.actions.includes(plan.action)||surface.fields.filter(f=>f.role===field.role&&f.label===field.label).length!==1)fail();
+ return {field,control};
+}
+export function describeAction(surface:VoiceSurface,plan:VoiceAction){
+ const {field,control}=find(surface,plan);
+ const label='「'+control.label+'」';
+ if(plan.action==='scroll')return {label:'向'+(plan.direction==='down'?'下':'上')+'滚动'+label,confirm:false};
+ if(plan.action==='setText'){
+  if(!plan.text.trim()||/[\p{C}]/u.test(plan.text)||field.digest===hash(plan.text))return fail();
+  return {label:'将'+label+'填写为「'+plan.text+'」',confirm:!field.blank||!field.label};
+ }
+ const toggle=['AXCheckBox','AXRadioButton','AXDisclosureTriangle','AXTab'].includes(control.role);
+ return {label:'点击'+label,confirm:!toggle&&!safeNavigation.test(control.label)};
+}
+export function actionStep(surface:VoiceSurface,tokens:Map<number,string>,plan:VoiceAction){
+ describeAction(surface,plan);
+ const element_token=tokens.get(plan.id)??fail();
+ if(plan.action==='setText')return {tool:'set_value',args:{element_token,value:plan.text}};
+ if(plan.action==='scroll')return {tool:'scroll',args:{element_token,direction:plan.direction,amount:4,delivery_mode:'background'}};
+ return {tool:'click',args:{element_token,delivery_mode:'background'}};
+}
+export function verifyAction(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
+ if(before.identity!==after.identity||before.revision===after.revision)return false;
+ const {field}=find(before,plan);
+ const matches=after.fields.filter(f=>f.role===field.role&&f.label===field.label);
+ if(plan.action==='setText')return matches.length===1&&matches[0]?.digest===hash(plan.text);
+ if(field.checked!==undefined)return matches.length===1&&matches[0]?.checked===!field.checked;
+ return before.image!==after.image;
+}

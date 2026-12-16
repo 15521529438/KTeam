@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {test} from 'node:test';
+import {controlStepLimit,type VoiceControl} from '../src/protocol/voice-control.js';
+import {parseControlPlan,VoiceControlSession} from '../src/service/voice-control.js';
+
+const controls:VoiceControl[]=[
+ {id:3,role:'AXButton',label:'明细',actions:['click']},
+ {id:7,role:'AXTextField',label:'备注',actions:['setText']},
+ {id:9,role:'AXScrollArea',label:'清单',actions:['scroll']}
+];
+const click={action:'click',id:3};
+const answer={action:'answer',text:'明细已显示'};
+const step=(controlId:string,sequence=1)=>({sequence,controlId,step:1,controls,app:'清单',results:[] as string[]});
+const speak=(session:VoiceControlSession,text='查看明细')=>{
+ const id=session.audio({action:'transcribe',id:randomUUID(),audioBase64:''}).finish({text});
+ assert.ok(id);return id;
+};
+
+test('单步规划只接受当前控件允许的操作，拒绝额外字段、坐标、多个动作和越界写入',()=>{
+ for(const action of [click,answer,{action:'setText',id:7,text:'周三复核'},{action:'scroll',id:9,direction:'up'}]){
+  assert.deepEqual(parseControlPlan('```json\n'+JSON.stringify(action)+'\n```',controls,false),action);
+ }
+ assert.deepEqual(parseControlPlan(JSON.stringify(answer),[],true),answer);
+ for(const invalid of [
+  null,[click],{...click,id:0},{...click,id:3.5},{...click,id:4},{...click,id:9},
+  {...click,x:.8,y:.7},{...click,confirmed:true},{...click,command:'open'},
+  {...answer,text:''},{...answer,action:'approve'},{...answer,plan:click},
+  {action:'scroll',id:9,direction:'left'},{action:'setText',id:7,text:'写入\n换行'},
+  {action:'setText',id:7,text:'x'.repeat(501)}
+ ])assert.throws(()=>parseControlPlan(JSON.stringify(invalid),controls,false),/assist_model/);
+ for(const invalid of ['请执行'+JSON.stringify(click),JSON.stringify(click).repeat(2),'[]','```js\n{"action":"click","id":3}\n```'])
+  assert.throws(()=>parseControlPlan(invalid,controls,false),/assist_model/);
+ assert.throws(()=>parseControlPlan(JSON.stringify(click),controls,true),/assist_model/);
+});
+
+test('控制凭据仅由未被取消的最终转写产生，禁止用旧片段复活已经替换的任务',()=>{
+ const session=new VoiceControlSession();
+ const first=speak(session);
+ const recording=session.audio({action:'start'}),id=randomUUID();
+ assert.ok(recording.revoke);
+ assert.throws(()=>session.claim(step(first),0),/assist_stale/);
+ assert.equal(recording.finish({id}),undefined);
+ const body={id,pcm:'',sequence:0};
+ assert.equal(session.audio({...body,action:'audio'}).finish({text:'准备操作'}),undefined);
+ const late=session.audio({...body,action:'finish',sequence:1});
+ assert.equal(session.audio({action:'cancel',id:randomUUID()}).revoke,false);
+ assert.equal(session.audio({action:'cancel',id}).revoke,true);
+ const next=speak(session,'新问题');
+ assert.throws(()=>late.finish({text:'过期问题'}),/assist_cancelled/);
+ const turn=session.claim(step(next),0);
+ assert.equal(JSON.parse(turn.prompt).question,'新问题');
+ const final=session.audio({action:'transcribe',id:randomUUID(),audioBase64:''});
+ assert.equal(final.finish({text:'  '}),undefined);
+ assert.throws(()=>turn.finish(JSON.stringify(click)),/assist_stale/);
+ assert.throws(()=>session.claim(step(next,2),1),/assist_stale/);
+});
+
+test('每次口述按序消耗步骤和既往回执，第七步只能回答，违规终止后可重新发问',()=>{
+ const session=new VoiceControlSession();
+ const input=step(speak(session));
+ const first=session.claim(input,0);
+ assert.throws(()=>session.claim(input,1),/assist_stale/);
+ assert.deepEqual(first.finish(JSON.stringify(click)),click);
+ assert.throws(()=>first.finish(JSON.stringify(click)),/assist_stale/);
+ for(let n=2;n<=controlStepLimit;n++){
+  const results=Array.from({length:n-1},(_,i)=>'已核对 '+i);
+  const request={...input,step:n,results};
+  for(const other of [{sequence:2},{app:'其他应用'},{results:[]},{step:n+1},{controlId:randomUUID()}])
+   assert.throws(()=>session.claim({...request,...other},1),/assist_stale/);
+  if(n>2)assert.throws(()=>session.claim({...request,results:['替换回执',...results.slice(1)]},1),/assist_stale/);
+  const turn=session.claim(request,1);
+  assert.equal(first.budget,turn.budget);
+  assert.equal(JSON.parse(turn.prompt).readOnly,n===controlStepLimit);
+  if(n===controlStepLimit)assert.throws(()=>turn.finish(JSON.stringify(click)),/assist_model/);
+  else assert.deepEqual(turn.finish(JSON.stringify(click)),click);
+  assert.throws(()=>session.claim(request,1),/assist_stale/);
+ }
+ const next=step(speak(session),2);
+ const final=session.claim(next,1);
+ assert.deepEqual(final.finish(JSON.stringify(answer)),answer);
+ assert.throws(()=>session.claim({...next,step:2,results:['继续']},2),/assist_stale/);
+});

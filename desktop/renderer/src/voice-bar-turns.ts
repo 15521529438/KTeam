@@ -3,14 +3,14 @@ import type {AssistText} from '../../../src/protocol/screen-assist.js';
 import {encodeMonoWav,PauseDetector} from './voice-audio.js';
 
 export type VoiceBarState={
- phase:'listening'|'speaking'|'drafting'|'preview'|'ready'|'interrupted';
- text:string;answer?:AssistText;
+ phase:'listening'|'speaking'|'drafting'|'acting'|'preview'|'ready'|'interrupted';
+ text:string;answer?:AssistText;sequence?:number;control?:boolean;
 };
 type Input={action:'audio';packet:VoicePacket}|{action:'draft';sequence:number;question:string}|
  {action:'interrupt'|'accept';sequence:number};
-type Transcript={text?:string;localPending?:boolean;localAnswer?:AssistText};
+type Transcript={text?:string};
 type Options={
- signal:AbortSignal;streaming:boolean;
+ signal:AbortSignal;streaming:boolean;control?:boolean;
  request:(input:Input)=>Promise<Transcript&{id?:string;answer?:AssistText;ok?:boolean}>;
  update:(state:VoiceBarState)=>void;fail:(error:unknown)=>void;
 };
@@ -44,7 +44,7 @@ function encode(frames:Int16Array[],wave:boolean){
 
 /** Audio keeps flowing while a provisional draft is in flight. Each lane has
  * its own handoff so a slow model can never hold up the next microphone frame. */
-export function voiceBarTurns({signal,streaming,request,update,fail}:Options){
+export function voiceBarTurns({signal,streaming,control=false,request,update,fail}:Options){
  let detector=new PauseDetector(650),current:Turn|undefined,running=!signal.aborted;
  const lead:Int16Array[]=[];
  let audioGate=Promise.resolve(),modelGate=Promise.resolve(),sequence=0;
@@ -90,17 +90,18 @@ export function voiceBarTurns({signal,streaming,request,update,fail}:Options){
   turn.draft=undefined;
   modelGate=request({action:'accept',sequence:number}).then(()=>{
    if(current!==turn)return;
-   current=undefined;update({phase:'ready',text:turn.text,answer});
+   current=undefined;update({phase:'ready',text:turn.text,answer,...(control?{control:true}:{})});
   }).catch(failed);
  }
  async function draft(turn:Turn){
   const job:Draft={};
   turn.draft=job;
-  update({phase:'drafting',text:turn.text});
+  if(!control)update({phase:'drafting',text:turn.text});
   await modelGate;
   if(current!==turn||turn.draft!==job)return;
   try{
    job.sequence=++sequence;
+   if(control)update({phase:'acting',sequence:job.sequence,text:turn.text});
    const result=await request({action:'draft',sequence,question:turn.text});
    if(current!==turn||turn.draft!==job)return;
    if(!result.answer)throw Error('assist_model');
@@ -112,24 +113,8 @@ export function voiceBarTurns({signal,streaming,request,update,fail}:Options){
   if(current!==turn)return;
   const text=result.text?.trim()??'';
   if(text.length>2000)throw Error('voice_transcript_too_long');
-  if(!final&&(result.localPending||result.localAnswer)){
-   // A local question may still be corrected. Wait for the final ASR packet.
-   const changed=turn.text!==text||!!turn.draft;
-   discardDraft(turn);
-   turn.previewClosed=true;turn.text=text;
-   if(changed)update({phase:'speaking',text});
-   return;
-  }
   if(!text){
    if(final){discard();update({phase:'listening',text:''});}
-   return;
-  }
-  if(final&&result.localAnswer){
-   // Local answers stay in the panel. They never consume a model sequence
-   // or become accepted context for a later request.
-   discardDraft(turn);
-   current=undefined;
-   update({phase:'ready',text,answer:result.localAnswer});
    return;
   }
   if(comparable(turn.text)!==comparable(text)){
@@ -141,8 +126,8 @@ export function voiceBarTurns({signal,streaming,request,update,fail}:Options){
    turn.final=true;
    if(turn.draft)publish(turn);
    else void draft(turn);
-  }else if(!turn.ended&&!turn.previewClosed&&turn.stable>=3&&text.replace(/[^\p{L}\p{N}]/gu,'').length>=4){
-   // Three unchanged 100 ms packets. Never speculate twice in one utterance.
+  }else if(!control&&!turn.ended&&!turn.previewClosed&&turn.stable>=3&&text.replace(/[^\p{L}\p{N}]/gu,'').length>=4){
+   // Screen actions can only start from final speech. Text-only drafts can preview once.
    turn.previewClosed=true;void draft(turn);
   }
  }

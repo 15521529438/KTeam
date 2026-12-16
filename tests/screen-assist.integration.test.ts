@@ -47,7 +47,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
  const calls:any[]=[];
  let beforeReply:()=>Promise<void>=async()=>{};
  let beforeRecognition:()=>Promise<void>=async()=>{};
- let badReply=false;
+ let badReply=false,controlReply:string|undefined;
  const provider=createServer(async(req,res)=>{
   let raw='';
   for await(const chunk of req)raw+=chunk;
@@ -58,7 +58,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
   calls.push(JSON.parse(raw));await beforeReply();
   res.writeHead(200,{'content-type':'text/event-stream'});
   const chunk=(delta:object,finish_reason:string|null)=>'data: '+JSON.stringify({id:'image',object:'chat.completion.chunk',model:'fixture',choices:[{index:0,delta,finish_reason}]})+'\n\n';
-  res.end(chunk({role:'assistant',content:badReply?'?':JSON.stringify({...answer,box:{x:0,y:0,w:.01,h:.01},anchor:'本机标签'})},null)+chunk({},'stop')+'data: [DONE]\n\n');
+  res.end(chunk({role:'assistant',content:badReply?'?':controlReply??JSON.stringify({...answer,box:{x:0,y:0,w:.01,h:.01},anchor:'本机标签'})},null)+chunk({},'stop')+'data: [DONE]\n\n');
  });
  await new Promise<void>(done=>provider.listen(0,'127.0.0.1',done));
  let assist:ScreenAssist|undefined;
@@ -404,6 +404,129 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    }finally{bar.close();}
   });
 
+  await t.test('控制租约校验窗口授权和转写，仅对最终口述按序给出经过约束的单步计划',async()=>{
+   const inspect={...voiceTarget,control:true};
+   const setting=async(continuous:boolean)=>api.assistPreferences({...enable,continuous,expectedRevision:(await api.assistPreferences()).revision});
+   const start=async()=>{
+    const {stamp}=await call(route,inspect);
+    const auth=authorize();
+    await call(route,{...auth,...target,action:'beginVoice',control:true,stamp,confirmed:true});
+    return (request:object)=>call(route,{...auth,...request});
+   };
+   const controls=[{id:7,role:'AXButton',label:'查看明细',actions:['click']}];
+   const frame={action:'controlStep',sequence:1,step:1,app:'项目',controls,png:png.toString('base64'),results:[],controlId:randomUUID()};
+   const stopTurn={...interrupt,kind:'controlStep'};
+   const clip=()=>({...recordingPacket,packet:{...recordingPacket.packet,id:randomUUID()}});
+   const click=JSON.stringify({action:'click',id:7});
+   const reply=JSON.stringify({action:'answer',text:'明细已显示'});
+   const ordinary=await launch();
+   await assert.rejects(ordinary(frame),/assist_invalid/);
+   await assert.rejects(ordinary(stopTurn),/assist_stale/);
+   await ordinary({action:'stop'});
+   integrations(true);
+   await assert.rejects(call(route,inspect),/assist_opt_in/);
+   await setting(false);
+   await assert.rejects(call(route,inspect),/assist_opt_in/);
+   await setting(true);
+   integrations(false);
+   await assert.rejects(call(route,inspect),/assist_disabled/);
+   integrations(true,{asrEnabled:false});
+   await assert.rejects(call(route,inspect),/voice_asr_unconfigured/);
+   integrations(true,{defaultProfileId:'speech',profiles:{speech:{provider:'whisper',model:'private',baseUrl:'https://speech.example.invalid/hidden'}}});
+   const remote=await call(route,inspect);
+   assert.equal(remote.asr,'https://speech.example.invalid');assert.doesNotMatch(JSON.stringify(remote),/hidden|private/);
+   integrations(true);
+   await assert.rejects(call(route,{...inspect,roomId:other.roomId,botId:other.bot.id}),/assist_no_vision/);
+   await assert.rejects(hostRequest(root,'kteam-companion',route,inspect),/user_action_required/);
+   const voiceInfo=await call(route,voiceTarget),controlInfo=await call(route,inspect);
+   const begin={...target,...authorize(),action:'beginVoice',confirmed:true};
+   await assert.rejects(call(route,{...begin,stamp:voiceInfo.stamp,control:true}),/assist_changed/);
+   await assert.rejects(call(route,{...begin,stamp:controlInfo.stamp}),/assist_changed/);
+   await assert.rejects(call(route,{...begin,stamp:controlInfo.stamp,control:true,confirmed:false}),/assist_invalid/);
+   const voice=await start();
+   try{
+    const firstCall=calls.length;
+    await assert.rejects(voice(draft),/assist_invalid/);
+    await assert.rejects(voice(frame),/assist_stale/);
+    await assert.rejects(voice({...frame,question:'伪造口述'}),/assist_invalid/);
+    await assert.rejects(voice({...frame,controls:[...controls,...controls]}),/assist_invalid/);
+    await assert.rejects(voice({...frame,controls:[{...controls[0],pid:1}]}),/assist_invalid/);
+    await assert.rejects(voice({...frame,step:8}),/assist_invalid/);
+    const receipt=await voice(clip());
+    assert.equal(receipt.text,'核实范围');assert.ok(receipt.controlId);
+    const first={...frame,controlId:receipt.controlId};
+    await voice(stopTurn);
+    await assert.rejects(voice(first),/assist_stale/);
+    const second={...frame,controlId:(await voice(clip())).controlId,sequence:2};
+    await assert.rejects(voice({...second,controlId:first.controlId}),/assist_stale/);
+    await assert.rejects(voice({...second,step:2}),/assist_stale/);
+    assert.equal(calls.length,firstCall);
+    controlReply=click;
+    assert.deepEqual((await voice(second)).plan,JSON.parse(click));
+    assert.equal(calls.at(-1).tools?.length??0,0);
+    const sent=JSON.stringify(calls.at(-1));
+    assert.ok(sent.includes(frame.png));assert.match(sent,/核实范围/);assert.match(sent,/查看明细/);
+    assert.ok(!sent.includes(String(second.controlId)));
+    await assert.rejects(voice(second),/assist_stale/);
+    const next={...second,step:2,results:['明细已展开']};
+    await assert.rejects(voice({...next,app:'别的窗口'}),/assist_stale/);
+    controlReply=reply;
+    assert.deepEqual((await voice(next)).plan,JSON.parse(reply));
+    await assert.rejects(voice(next),/assist_stale/);
+    assert.match(JSON.stringify(calls.at(-1)),/明细已展开/);
+    await voice({...stopTurn,sequence:2});
+    const third={...frame,sequence:3,controlId:(await voice(clip())).controlId};
+    controlReply=click;await voice(third);
+    await voice({...stopTurn,sequence:3});
+    await assert.rejects(voice({...third,step:2,results:['撤销']}),/assist_stale/);
+    const fourth={...frame,sequence:4,controlId:(await voice(clip())).controlId};
+    controlReply=JSON.stringify({action:'click',id:404});
+    await assert.rejects(voice(fourth),/assist_model/);
+    await assert.rejects(voice(fourth),/assist_stale/);
+    let resume!:()=>void,ready!:()=>void;
+    const pending=new Promise<void>(done=>{resume=done;}),started=new Promise<void>(done=>{ready=done;});
+    beforeReply=async()=>{ready();await pending;};
+    const fifth={...frame,sequence:5,controlId:(await voice(clip())).controlId};
+    const old=assert.rejects(voice(fifth),/assist_cancelled/);
+    try{
+     await started;
+     await assert.rejects(voice(fifth),/assist_stale/);
+     const replacement=await voice(clip());
+     await voice({...stopTurn,sequence:5});
+     beforeReply=async()=>{};controlReply=reply;
+     assert.deepEqual((await voice({...frame,sequence:6,controlId:replacement.controlId})).plan,JSON.parse(reply));
+    }finally{resume();await old;}
+    const final=await voice(clip());
+    await setting(false);
+    await assert.rejects(voice({...frame,sequence:7,controlId:final.controlId}),/assist_expired/);
+    assert.deepEqual(await history(),before);
+   }finally{
+    beforeReply=async()=>{};controlReply=undefined;
+    await voice({action:'stop'});await setting(true);
+   }
+
+   // A new frame is still part of the same utterance and its model-call limit.
+   const policy=new TeamStore(root),prior=policy.settings(roomId)!;
+   try{
+    policy.configure({...prior,maxRuns:1},prior.revision);
+    const limited=await start();
+    try{
+     const request={...frame,controlId:(await limited(clip())).controlId};
+     const initial=calls.length;
+     controlReply=click;
+     await limited(request);
+     assert.equal(calls.length,initial+1);
+     await assert.rejects(limited({...request,step:2,results:['已展开']}),/assist_model|team_budget_exhausted/);
+     assert.equal(calls.length,initial+1);
+     controlReply=reply;
+     const next=await limited({...request,sequence:2,controlId:(await limited(clip())).controlId});
+     assert.deepEqual(next.plan,JSON.parse(reply));
+    }finally{controlReply=undefined;await limited({action:'stop'});}
+   }finally{
+    policy.configure(prior,policy.settings(roomId)!.revision);policy.close();
+   }
+  });
+
   await t.test('an in-flight voice draft does not block ASR, cancellation or the corrected draft',async()=>{
    const server=new WebSocketServer({server:provider});
    const endpoint=baseUrl.replace('http:','ws:');
@@ -462,6 +585,24 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     await audio({...chunk,id:third.id});
     await voice({action:'stop'});
     await assert.rejects(audio({...chunk,id:third.id,sequence:1}),/assist_expired/);
+    // The same WebSocket provider must only mint a control ID for its final packet.
+    holdFinal=false;
+    const control=authorize(),info=await call(route,{...voiceTarget,control:true});
+    await call(route,{...control,...target,action:'beginVoice',control:true,confirmed:true,stamp:info.stamp});
+    const stream=(packet:object)=>call(route,{...control,action:'voiceAudio',packet});
+    try{
+     const capture=await stream({action:'start'});
+     assert.equal(capture.controlId,undefined);
+     assert.equal((await stream({...chunk,id:capture.id})).controlId,undefined);
+     const final=await stream({...chunk,id:capture.id,action:'finish',sequence:1});
+     assert.equal(final.text,'最终修改');assert.ok(final.controlId);
+     controlReply=JSON.stringify({action:'answer',text:'已核对'});
+     const step={action:'controlStep',controlId:final.controlId,sequence:1,step:1,app:'清单',png:png.toString('base64'),controls:[],results:[]};
+     assert.deepEqual((await call(route,{...control,...step})).plan,JSON.parse(controlReply));
+     const message=JSON.stringify(calls.at(-1));
+     assert.match(message,/最终修改/);assert.doesNotMatch(message,/提早起草/);
+     await assert.rejects(call(route,{...control,...step,sequence:2}),/assist_stale/);
+    }finally{controlReply=undefined;await call(route,{...control,action:'stop'});}
     assert.deepEqual(await history(),before);
    }finally{
     await voice({action:'stop'});

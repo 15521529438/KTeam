@@ -1,5 +1,5 @@
 import {useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react';
-import {Check,ChevronDown,ChevronUp,Copy,Hand,LoaderCircle,Mic,Monitor,Settings2,Square,X} from 'lucide-react';
+import {ArrowLeft,Check,ChevronDown,ChevronUp,Copy,Hand,LoaderCircle,Mic,Monitor,MousePointerClick,Settings2,Square,X} from 'lucide-react';
 import type {AssistSettingsPage,PointAssistTarget} from '../../point-assist-access';
 import {microphone} from './voice-capture';
 import {voiceBarTurns,type VoiceBarState} from './voice-bar-turns';
@@ -9,25 +9,38 @@ type Props={
  target:PointAssistTarget;choices?:PointAssistTarget[];choosing:boolean;choose:(roomId:string)=>void;
  settings:(page:AssistSettingsPage)=>void;screen:()=>void;
 };
-type Destination={stamp:string;provider:string;asr:string;model:string;streaming:boolean};
-type Recording={controller:AbortController;stamp:string;id?:string;interrupt?:()=>void};
+type Control={windows:{id:string;label:string}[];windowId:string;preview?:{png:string;width:number;height:number}};
+type Destination={stamp:string;provider:string;asr:string;model:string;streaming:boolean;control?:Control};
+type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
+type Recording={
+ controller:AbortController;stamp:string;id?:string;interrupt?:()=>void;
+ sequence?:number;progress?:Progress;decided?:string;
+};
 type Stage='idle'|'checking'|'confirm'|'opening'|'live'|'stopping';
 const labels={
- listening:'正在听',speaking:'正在听',drafting:'起草中',preview:'临时草稿',ready:'继续说',interrupted:'已打断，请继续说',
+ listening:'正在听',speaking:'正在听',drafting:'起草中',acting:'正在看屏',preview:'临时草稿',ready:'继续说',interrupted:'已打断，请继续说',
 };
 const caption=(label:string)=>({'aria-label':label,title:label});
-function problem(error:unknown){
+type Notice={message:string;page?:AssistSettingsPage};
+function problem(error:unknown,control=false):Notice{
  const code=String(error);
- if(/voice_asr_unconfigured|voice_call_key_required/.test(code))return '请先在语音设置中配置语音识别。';
- if(/NotAllowedError|NotReadableError|NotFoundError|voice_recorder/.test(code))return '无法使用麦克风，请检查输入设备和系统麦克风权限。';
- if(/assist_changed|integration_changed/.test(code))return '成员、配置或确认状态有变化，请重新确认。';
- if(/assist_busy|voice_stream_busy/.test(code))return '语音或窗口协作正在使用中，请稍后重试。';
- if(/assist_expired/.test(code))return '语音已到时，请重新开启。';
- if(/voice_audio_too_long|voice_transcript_too_long/.test(code))return '这段话太长，请分段说，每段少于 30 秒。';
- if(/voice_no_speech/.test(code))return '没有听清，请重新说。';
- if(/voice_/.test(code))return '语音识别中断，请检查语音设置后重试。';
- if(/model|assist_timeout|assist_unsupported/.test(code))return '未能生成草稿，请检查成员的模型设置。';
- return '未能继续语音协作，请重试。';
+ if(/assist_effect_unknown/.test(code))return {message:'没能确认这一步是否生效，已停止，请先核对窗口。'};
+ if(/assist_control_blocked/.test(code))return {message:'这一步无法安全操作，请在窗口中手动完成。'};
+ if(/assist_permission/.test(code))return {message:'请检查屏幕录制和辅助功能权限。',page:'computer'};
+ if(/assist_disabled|assist_opt_in/.test(code))return {message:'请检查电脑操作、窗口协作和连续协作设置，以及成员权限。',page:'computer'};
+ if(/assist_no_vision/.test(code))return {message:'请为这个成员选择支持图片的模型。',page:'models'};
+ if(/assist_control_unavailable/.test(code))return {message:'看屏操作暂不可用，请检查电脑操作设置。',page:'computer'};
+ if(/assist_no_window|assist_capture/.test(code))return {message:'没有可用的窗口，请切到要操作的窗口再试。'};
+ if(/voice_asr_unconfigured|voice_call_key_required/.test(code))return {message:'请先配置语音识别。',page:'voice'};
+ if(/NotAllowedError|NotReadableError|NotFoundError|voice_recorder/.test(code))return {message:'无法使用麦克风，请检查输入设备和系统麦克风权限。'};
+ if(/assist_changed|integration_changed/.test(code))return {message:control?'窗口、成员或设置已变化。请核对当前窗口，重新确认。':'成员、配置或确认状态有变化，请重新确认。'};
+ if(/assist_busy|voice_stream_busy/.test(code))return {message:'语音或窗口协作正在使用中，请稍后重试。'};
+ if(/assist_expired/.test(code))return {message:'协作已到时，请重新开启。'};
+ if(/voice_audio_too_long|voice_transcript_too_long/.test(code))return {message:'这段话太长，请分段说，每段少于 30 秒。'};
+ if(/voice_no_speech/.test(code))return {message:'没有听清，请重新说。'};
+ if(/voice_/.test(code))return {message:'语音识别中断，请检查语音设置后重试。',page:'voice'};
+ if(/model|assist_timeout|assist_unsupported/.test(code))return {message:control?'没有收到有效回复，请核对窗口中的操作结果。':'未能生成草稿，请检查成员的模型设置。',page:'models'};
+ return {message:control?'看屏操作中断，请核对窗口中的操作结果。':'未能继续语音协作，请重试。'};
 }
 
 const idleBars=[4,7,13,8,5,9,18,23,15,9,5,8,13,8,4];
@@ -37,27 +50,56 @@ function Wave({samples}:{samples?:number[]}){
  </div>;
 }
 
+function Confirm({to,select,start}:{to:Destination;select:(id:string)=>void;start:()=>void}){
+ const c=to.control,selected=c?.windows.find(w=>w.id===c.windowId);
+ const [preview,setPreview]=useState<'loading'|'ready'|'failed'>('loading');
+ const allowed=!c||!!(selected&&c.preview?.png&&preview==='ready');
+ return <div className="strip-detail strip-confirm">
+  {c&&<>
+   <label className="strip-window">操作窗口
+    <select aria-label="操作窗口" value={c.windowId} onChange={e=>select(e.target.value)}>
+     {!selected&&<option value="" disabled>选择要操作的窗口</option>}
+     {c.windows.map(w=><option key={w.id} value={w.id}>{w.label}</option>)}
+    </select>
+    <ChevronDown size={14}/>
+   </label>
+   {c.preview&&selected&&<img className="strip-preview" src={'data:image/png;base64,'+c.preview.png}
+    alt={selected.label+'的窗口预览'} onLoad={()=>setPreview('ready')} onError={()=>setPreview('failed')}/>}
+   {preview==='failed'&&<p role="alert">预览加载失败，请重新选择窗口。</p>}
+  </>}
+  <div><strong>语音识别</strong><span>{to.asr}</span></div>
+  <div><strong>{c?'看屏模型':'起草'}</strong><span>{to.model} · {to.provider}</span></div>
+  <div><p>{c?'每次说完后，逐步向模型发送此窗口的截图和控件。每轮最多 6 步，可导航、勾选、滚动、填写空白处。其他点击或覆盖文字须单次确认。发送、删除请手动操作。':
+    (to.streaming?'说话时就会提交转写片段起草，改口可能再次调用模型。':'停顿后提交本段录音，识别完再起草。')+'起草可参考上一轮文字，不读屏、不操作电脑。'}</p>
+   <button className="strip-mic" {...caption(c?'确认并开始看屏操作':'确认并开始聆听')} disabled={!allowed} onClick={()=>{if(allowed)start();}}><Check size={18}/></button></div>
+ </div>;
+}
+
 export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Props){
  const panel=window.pointAssist;
  const [stage,setStage]=useState<Stage>('idle'),[destination,setDestination]=useState<Destination>();
- const [state,setState]=useState<VoiceBarState>(),[error,setError]=useState(''),[copied,setCopied]=useState('');
+ const [state,setState]=useState<VoiceBarState>(),[notice,setNotice]=useState<Notice>(),[copied,setCopied]=useState('');
+ const [progress,setProgress]=useState<Progress>();
  const [expanded,setExpanded]=useState(true),[samples,setSamples]=useState<number[]>([]);
  const current=useRef<Recording|undefined>(undefined),ticket=useRef(0);
  const last=useRef<VoiceBarState|undefined>(undefined);
  const live=stage==='live',active=live||stage==='opening';
- const pending=!!state&&['drafting','preview','speaking'].includes(state.phase);
+ const pending=!!state&&['drafting','acting','preview','speaking'].includes(state.phase);
  const answer=state?.answer,ready=state?.phase==='ready';
- const stop=useCallback((message='')=>{
+ const control=destination?.control;
+ const windowName=control?.windows.find(w=>w.id===control.windowId)?.label;
+ const stop=useCallback((error?:Notice)=>{
   const job=current.current;
   const epoch=++ticket.current;
   current.current=undefined;
   job?.controller.abort();
-  setError(message);setDestination(undefined);setSamples([]);
+  setNotice(error??(job?.sequence?{message:'已停止，已发出的操作可能仍在进行，无法撤回。'}:undefined));
+  setDestination(undefined);setProgress(undefined);setSamples([]);
   setState(last.current);
   if(!job){setStage('idle');return;}
   setStage('stopping');
   void panel.voiceBar(job.id?{action:'stop',id:job.id}:{action:'cancelBegin',stamp:job.stamp}).catch(()=>{
-   if(epoch===ticket.current)setError('麦克风已关，未能确认服务已停止。');
+   if(epoch===ticket.current)setNotice({message:'麦克风已关，未能确认服务已停止。'});
   }).finally(()=>{if(epoch===ticket.current)setStage('idle');});
  },[panel]);
  function cancel(){
@@ -90,41 +132,58 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
    else dismiss();
   }
  }),[panel,stage,pending,answer,choosing,stop,destination]);
- async function inspect(){
-  if(stage!=='idle'||choosing||current.current)return;
+ async function inspect(operate=false,windowId?:string){
+  if(stage!==(windowId?'confirm':'idle')||choosing||current.current)return;
   const epoch=++ticket.current;
-  setStage('checking');setError('');setCopied('');
+  setStage('checking');setNotice(undefined);setCopied('');setDestination(undefined);
   try{
-   const result=await panel.voiceBar({action:'inspect'});
-   if(ticket.current!==epoch)return;
+   const result:Destination=await panel.voiceBar({action:'inspect',...(operate?{control:true}:{}),...(windowId?{windowId}:{})});
+   if(ticket.current!==epoch){
+    void panel.voiceBar({action:'cancelBegin',stamp:result.stamp}).catch(()=>{});
+    return;
+   }
+   if(operate!==!!result.control)throw Error('assist_control_unavailable');
    setDestination(result);setStage('confirm');
-  }catch(e){if(ticket.current===epoch)stop(problem(e));}
+  }catch(e){if(ticket.current===epoch)stop(problem(e,operate));}
  }
  async function start(){
   if(stage!=='confirm'||!destination||current.current)return;
   const job:Recording={controller:new AbortController(),stamp:destination.stamp};
   current.current=job;
   const {signal}=job.controller;
-  setStage('opening');setError('');
-  const fail=(error:unknown)=>{if(!signal.aborted)stop(problem(error));};
+  setStage('opening');setNotice(undefined);
+  const fail=(error:unknown)=>{if(!signal.aborted)stop(problem(error,!!control));};
   try{
-   const {id}=await panel.voiceBar({action:'begin',confirmed:true,stamp:destination.stamp});
+   const {id}=await panel.voiceBar({action:'begin',confirmed:true,stamp:destination.stamp,...(control?{control:true}:{})});
    if(signal.aborted){await panel.voiceBar({action:'stop',id});return;}
    job.id=id;
+   if(control)setDestination({...destination,control:{...control,preview:undefined}});
    if(document.hidden){stop();return;}
    let lastBeat=performance.now(),waiting=false;
    const heartbeat=setInterval(()=>{
     if(performance.now()-lastBeat>=3000){fail(Error('assist_expired'));return;}
     if(waiting)return;
     waiting=true;
-    void panel.voiceBar({action:'heartbeat',id}).then(()=>{waiting=false;lastBeat=performance.now();},fail);
+    void panel.voiceBar({action:'heartbeat',id}).then(({progress:next}:{progress?:Progress})=>{
+     waiting=false;lastBeat=performance.now();
+     if(!control||signal.aborted||job.sequence===undefined)return;
+     if(next&&(next.sequence!==job.sequence||next.approval&&next.approval.id===job.decided))return;
+     job.progress=next;setProgress(next);
+    },fail);
    },750);
    signal.addEventListener('abort',()=>clearInterval(heartbeat),{once:true});
-   const turns=voiceBarTurns({signal,streaming:destination.streaming,fail,
+   const turns=voiceBarTurns({signal,streaming:destination.streaming,control:!!control,fail,
     request:input=>panel.voiceBar({...input,id}),
     update:next=>{
      if(signal.aborted)return;
+     if(control){
+      if(job.sequence!==undefined&&(next.phase==='speaking'||next.phase==='interrupted')){
+       setNotice({message:'已打断，已发出的操作可能仍在进行，无法撤回。'});
+      }else if(next.phase==='ready'||next.phase==='acting')setNotice(undefined);
+     }
+     job.sequence=next.sequence;job.progress=undefined;setProgress(undefined);
      if(next.phase==='ready')last.current=next;
+     else if(control)last.current=undefined;
      setState(next);setCopied('');
     },
    });
@@ -145,39 +204,51 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
    setSamples(idleBars.map(()=>3));setExpanded(true);setStage('live');
   }catch(e){fail(e);}
  }
+ async function decide(allow:boolean){
+  const job=current.current,approval=progress?.approval;
+  if(!job?.id||!approval||job.progress!==progress||job.decided===approval.id)return;
+  job.decided=approval.id;job.progress=undefined;setProgress(undefined);
+  const sequence=job.sequence;
+  try{await panel.voiceBar({action:'decide',id:job.id,sequence,approvalId:approval.id,allow});}
+  catch{if(current.current===job&&job.sequence===sequence)stop({message:'未确认操作结果，请核对窗口。'});}
+ }
  async function copy(){
   if(!ready||!answer)return;
   try{await navigator.clipboard.writeText(answer.draft||answer.suggestion);if(state===last.current)setCopied('已复制');}
   catch{setCopied('请选中文字手动复制');}
  }
+ const responseName=state?.control?'结果':'草稿';
  const action=active?'停止语音':stage==='checking'||stage==='confirm'?'取消开启':stage==='stopping'?'正在停止':'开启语音协作';
- const status=live&&state?labels[state.phase]:stage==='opening'?'正在接通':stage==='stopping'?'正在停止':'';
+ const status=live&&state?(progress?.approval?'等待确认':progress?(progress.step>6?'核对结果':'看屏中 · 第 '+progress.step+' 步'):labels[state.phase]):stage==='opening'?'正在接通':stage==='stopping'?'正在停止':stage==='checking'?'正在检查':'';
  return <section className={'voice-strip'+(live?' is-live':'')} aria-label="语音协作">
   <div className="strip-head">
-   <button className={'strip-mic'+(active?' is-on':'')} {...caption(action)} disabled={choosing||stage==='stopping'}
+   {stage==='idle'&&<button className="strip-mic" {...caption('看屏并操作')} disabled={choosing} onClick={()=>void inspect(true)}><MousePointerClick size={19}/></button>}
+   <button className={active?'strip-mic is-on':''} {...caption(action)} disabled={choosing||stage==='stopping'}
     onClick={()=>stage==='idle'?void inspect():cancel()}>
-    {active?<Square size={14} fill="currentColor"/>:stage==='checking'||stage==='stopping'?<LoaderCircle size={17}/>:<Mic size={18}/>}
+    {active?<Square size={14} fill="currentColor"/>:stage==='checking'||stage==='stopping'?<LoaderCircle size={17}/>:stage==='confirm'?<ArrowLeft size={17}/>:<Mic size={18}/>}
    </button>
    {choices&&choices.length>1&&stage==='idle'?<label className="strip-member">
     <span>{choices.find(c=>c.roomId===target.roomId)?.name??target.name}</span><ChevronDown size={14}/>
     <select disabled={choosing} aria-label="协作成员" value={target.roomId} onChange={e=>choose(e.target.value)}>
      {choices.map(c=><option key={c.roomId} value={c.roomId}>{c.name}</option>)}
     </select>
-   </label>:<div className="strip-name"><strong>{target.name}</strong>{status&&<small role="status">{status}</small>}</div>}
+   </label>:<div className="strip-name"><strong>{windowName??target.name}</strong>{status&&<small role="status">{status}</small>}</div>}
    <Wave samples={live?samples:undefined}/>
    {live&&pending&&<button className="strip-interrupt" {...caption('打断并改口')} onClick={()=>current.current?.interrupt?.()}><Hand size={17}/></button>}
    {stage==='idle'&&<button {...caption('选择窗口协作')} disabled={choosing} onClick={screen}><Monitor size={17}/></button>}
-   {answer&&stage!=='confirm'&&<button {...caption(expanded?'收起草稿':'展开草稿')} aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?<ChevronUp size={16}/>:<ChevronDown size={16}/>}</button>}
+   {answer&&stage!=='confirm'&&<button {...caption((expanded?'收起':'展开')+responseName)} aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?<ChevronUp size={16}/>:<ChevronDown size={16}/>}</button>}
    <button {...caption('关闭语音条')} onClick={dismiss}><X size={17}/></button>
   </div>
-  {stage==='confirm'&&destination?<div className="strip-detail strip-confirm">
-   <div><strong>语音识别</strong><span>{destination.asr}</span></div>
-   <div><strong>起草</strong><span>{destination.model} · {destination.provider}</span></div>
-   <div><p>{destination.streaming?'说话时就会提交转写片段起草，改口可能再次调用模型。':'停顿后提交本段录音，识别完再起草。'}起草可参考上一轮文字。询问当前应用时，只在本机识别应用名。不读屏、不发消息。</p>
-    <button className="strip-mic" {...caption('确认并开始聆听')} onClick={()=>void start()}><Check size={18}/></button></div>
-  </div>:<>
-   {error&&<div className="strip-detail strip-error" role="alert">{error}
-    {(/语音设置|模型设置/.test(error))&&<button {...caption('打开设置')} onClick={()=>settings(error.includes('模型')?'models':'voice')}><Settings2 size={16}/></button>}
+  {stage==='confirm'&&destination?<Confirm to={destination} select={id=>void inspect(true,id)} start={()=>void start()}/>:<>
+   {notice&&<div className="strip-detail strip-error" role="alert">{notice.message}
+    {notice.page&&<button {...caption('打开设置')} onClick={()=>notice.page&&settings(notice.page)}><Settings2 size={16}/></button>}
+   </div>}
+   {progress&&<div className="strip-detail strip-progress" role="status">
+    <p>{progress.approval?.label??progress.message}</p>
+    {progress.approval&&<div>
+     <button {...caption('拒绝')} onClick={()=>void decide(false)}><X size={16}/></button>
+     <button className="strip-mic" {...caption('允许本次')} onClick={()=>void decide(true)}><Check size={18}/></button>
+    </div>}
    </div>}
    {(state?.text||answer)&&(!answer||expanded)&&<div className="strip-detail strip-output">
     {state?.text&&<div className="strip-transcript" title={state.text}>{state.text.slice(-120)}</div>}
@@ -185,7 +256,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
      <p>{answer.draft||answer.suggestion}</p>
      {(answer.tradeoff||answer.draft&&answer.suggestion)&&<details><summary>建议与取舍</summary>
       {answer.draft&&<p>{answer.suggestion}</p>}<p>{answer.tradeoff}</p></details>}
-     <div className="strip-action"><small role="status">{copied||(ready?'已完成 · 未发送':'临时草稿 · 还在听')}</small>
+     <div className="strip-action"><small role="status">{copied||(state?.control?'本轮结果':ready?'已完成 · 未发送':'临时草稿 · 还在听')}</small>
       {ready&&<button {...caption('复制结果')} onClick={()=>void copy()}><Copy size={15}/></button>}
      </div>
     </div>}

@@ -1,0 +1,119 @@
+import {randomUUID} from 'node:crypto';
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {VoiceBar} from '../desktop/voice-bar.js';
+import {VoiceComputer} from '../desktop/voice-computer.js';
+import {actionStep,describeAction,verifyAction,voiceSurface,type VoiceAction} from '../desktop/voice-controls.js';
+
+const frame={x:10,y:20,w:120,h:28};
+const button={role:'AXButton',actions:['AXPress'],enabled:true,frame,label:'下一页',element_token:'snapshot:1'};
+const field={...button,role:'AXTextField',label:'计划',element_token:'snapshot:2',value:'原文'};
+const view=(elements:unknown[],image='one')=>voiceSurface('试验','窗口',{x:0,y:0,width:640,height:480},elements,Buffer.from(image));
+const click={action:'click',id:1} as const;
+test('操作只绑定当前窗口内唯一可见控件，驱动令牌、原有文本和危险按钮不进入规划请求',()=>{
+ const {surface,tokens}=view([button,field,{...button,label:'发送'},{...button,enabled:false},
+  {...button,subrole:'AXCloseButton'},{...button,frame:{...frame,x:-40}},{...field,subrole:'AXSecureTextField'},
+  {...button,label:'删除记录'},{...button,label:'允许登录'},{...button,role:'AXMenuBar'},{...button,label:'忽略'}]);
+ assert.deepEqual(surface.controls.map(c=>c.label),['下一页','计划']);
+ assert.doesNotMatch(JSON.stringify(surface),/snapshot:|原文|忽略/);
+ assert.equal(describeAction(surface,click).confirm,false);
+ assert.deepEqual(actionStep(surface,tokens,click),{tool:'click',args:{element_token:'snapshot:1',delivery_mode:'background'}});
+ assert.throws(()=>actionStep(surface,tokens,{...click,id:2}),/assist_control_blocked/);
+ assert.throws(()=>actionStep(view([button,button]).surface,tokens,click),/assist_control_blocked/);
+ assert.equal(describeAction(view([{...button,label:'自定义操作'}]).surface,click).confirm,true);
+ const edit={action:'setText',id:2,text:'新文'} as const;
+ assert.equal(describeAction(surface,edit).confirm,true);
+ assert.equal(verifyAction(surface,edit,view([button,{...field,value:'第三方变更'}],'two').surface),false);
+ assert.equal(verifyAction(surface,edit,view([button,{...field,value:'新文'}],'two').surface),true);
+ assert.equal(verifyAction(surface,click,surface),false);
+ const check={...button,role:'AXCheckBox',value:'0'};
+ assert.equal(verifyAction(view([check]).surface,click,view([check],'two').surface),false);
+ assert.equal(verifyAction(view([check]).surface,click,view([{...check,value:'1'}],'two').surface),true);
+});
+
+const target={botId:'assistant',roomId:'r'};
+function fixture(frontmost=true){
+ const windowId=randomUUID(),ops:VoiceAction[]=[],requests:any[]=[],screens:Buffer[]=[];
+ let text='原文',page=0,fail=false;
+ const planner:any[]=[];
+ const bar=new VoiceBar(async(_route,raw)=>{
+  const body=raw as any;
+  requests.push(body);
+  if(body.action==='inspectVoice')return {ok:true,stamp:'host',provider:'https://model.test',asr:'https://audio.test',model:'vision',streaming:false};
+  if(body.action==='voiceAudio')return {ok:true,text:'操作请求',controlId:randomUUID()};
+  if(body.action==='controlStep')return {ok:true,plan:planner.shift()};
+  return {ok:true};
+ },undefined,()=>new VoiceComputer({
+  async controlList(){return [{id:windowId,label:'试验 · 1',app:'试验',frontmost}];},
+  async observe(){
+   const png=Buffer.from(String(page)+text);screens.push(png);
+   const surface=view([button,{...field,value:text}],png.toString()).surface;
+   return {app:'试验',frame:{png,width:200,height:100},surface};
+  },
+  async perform(_id,before,action,signal){
+   signal.throwIfAborted();
+   if(before.revision!==view([button,{...field,value:text}],String(page)+text).surface.revision)throw Error('assist_changed');
+   ops.push(action);
+   if(fail)throw Error('unknown');
+   if(action.action==='click')page++;
+   if(action.action==='setText')text=action.text;
+  },close(){}
+ }));
+ const send=async(input:unknown):Promise<any>=>bar.invoke(target,input);
+ const inspect=()=>send({action:'inspect',control:true});
+ const start=(stamp:string)=>send({action:'begin',control:true,stamp,confirmed:true});
+ const audio=(id:string)=>send({action:'audio',id,packet:{action:'transcribe',id:randomUUID(),audioBase64:Buffer.alloc(128).toString('base64')}});
+ const draft=(id:string,sequence=1)=>send({action:'draft',id,question:'操作请求',sequence});
+ return {bar,send,start,audio,draft,inspect,ops,requests,planner,screens,windowId,change:()=>{text='人已修改';},unknown:()=>{fail=true;}};
+}
+
+test('明确预览和确认窗口，凭最终口述逐步重新看屏，模型及前端均不能更换操作目标',async t=>{
+ const f=fixture(false);t.after(()=>f.bar.close());
+ const pick=await f.inspect();
+ assert.equal(pick.control.windowId,'');
+ await assert.rejects(f.start(pick.stamp),/assist_changed/);
+ const selected=await f.send({action:'inspect',control:true,windowId:f.windowId});
+ assert.ok(selected.control.preview.png);
+ await assert.rejects(f.send({action:'begin',stamp:selected.stamp,confirmed:true}),/assist_changed/);
+ await assert.rejects(f.start(pick.stamp),/assist_changed/);
+ const {id}=await f.start(selected.stamp);
+ await assert.rejects(f.draft(id),/assist_stale/);
+ assert.deepEqual(await f.audio(id),{ok:true,text:'操作请求'});
+ await assert.rejects(f.send({action:'draft',id,sequence:1,question:'其他内容'}),/assist_stale/);
+ await assert.rejects(f.send({action:'controlStep',id,sequence:1,png:'x'}),/assist_invalid/);
+ f.planner.push(click,click,{action:'answer',text:'已到第三页'});
+ assert.equal((await f.draft(id)).answer.suggestion,'已到第三页');
+ assert.deepEqual(f.ops,[click,click]);
+ const steps=f.requests.filter(r=>r.action==='controlStep');
+ assert.deepEqual(steps.map(r=>[r.step,r.results.length]),[[1,0],[2,1],[3,2]]);
+ assert.equal(new Set(steps.map(r=>r.png)).size,3);
+ assert.equal(new Set(steps.map(r=>r.controlId)).size,1);
+ assert.equal(f.screens.every(buf=>buf.every(b=>b===0)),true);
+ await f.send({action:'accept',id,sequence:1});
+ await assert.rejects(f.draft(id,2),/assist_stale/);
+});
+
+test('审批绑定单个动作，拒绝、改口、并发修改、重复点击和不明结果不重放',async t=>{
+ for(const mode of ['approve','refuse','interrupt','changed','unknown']){
+  const f=fixture();t.after(()=>f.bar.close());
+  const {id}=await f.start((await f.inspect()).stamp);
+  await f.audio(id);
+  f.planner.push({action:'setText',id:2,text:'新文'},{action:'answer',text:'已填好'});
+  const pending=f.draft(id);
+  const outcome=pending.then(value=>value.answer.suggestion,(e:Error)=>e.message);
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  const {progress}=await f.send({action:'heartbeat',id});
+  assert.ok(progress.approval.label.includes('新文'));
+  const decide={action:'decide',id,sequence:1,approvalId:progress.approval.id,allow:mode!=='refuse'};
+  await assert.rejects(f.send({...decide,approvalId:randomUUID()}),/assist_stale/);
+  assert.equal(f.ops.length,0);
+  if(mode==='changed')f.change();
+  if(mode==='unknown')f.unknown();
+  if(mode==='interrupt')await f.send({action:'interrupt',id,sequence:1});
+  else await f.send(decide);
+  await assert.rejects(f.send(decide),/assist_stale/);
+  assert.match(await outcome,mode==='approve'?/已填好/:mode==='refuse'?/未执行/:mode==='interrupt'?/assist_cancelled/:mode==='changed'?/assist_changed/:/assist_effect_unknown/);
+  assert.equal(f.ops.length,['approve','unknown'].includes(mode)?1:0);
+  assert.equal(f.requests.filter(v=>v.action==='controlStep').length,mode==='approve'?2:1);
+ }
+});

@@ -54,3 +54,23 @@
 .strip-action {justify-content:space-between;margin-top:6px;min-height:24px}
 .strip-loading {display:flex;gap:5px;justify-content:center;align-items:center;height:54px;-webkit-app-region:drag}
 .strip-loading i {width:4px;height:4px;border-radius:50%;background:var(--green)}
+.strip-window {
+ position:relative;display:flex;align-items:center;gap:12px;
+ min-width:0;color:var(--strip-muted);font-weight:500;
+}
+.strip-window select {
+ min-width:0;flex:1;padding:6px 32px 6px 10px;color:var(--text-primary);
+ background:var(--paper);border:1px solid var(--line);border-radius:7px;
+ appearance:none;text-overflow:ellipsis;
+}
+.strip-window svg {position:absolute;right:11px;pointer-events:none}
+.strip-preview {
+ display:block;width:100%;max-height:158px;background:var(--hover-surface);
+ border:1px solid var(--line);border-radius:8px;object-fit:contain;margin:3px 0;
+}
+.strip-progress,.strip-progress>div {display:flex;align-items:center;gap:8px}
+.strip-progress {justify-content:space-between}
+.strip-progress p {white-space:pre-wrap;max-height:146px;overflow:auto}
+.strip-progress>div {flex:none}
+.strip-progress button:first-child {background:var(--hover-surface)}
+.voice-strip button:disabled {cursor:default;opacity:.5}

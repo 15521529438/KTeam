@@ -27,6 +27,7 @@ type Input=z.infer<typeof request>;
 type Question=Extract<Input,{action:'ask'|'followup'|'liveAsk'}>;
 type LiveText=AssistText&{question:string};
 type Turn={revision:number;kind:'ask'|'followup'|'live';sequence?:number;prior?:LiveText;controller:AbortController};
+type Reader=Pick<ReturnType<typeof createAssistCapture>,'list'|'check'|'stable'|'capture'|'close'>;
 type Candidate={roomId:string;botId:string;stamp:string;expires:number;windows:Set<string>;live:boolean;liveReasons?:AssistLiveReason[]};
 type Session={controller:AbortController;windowId:string;assistId:string;key:string;revision:number;sequence:number;sent:boolean;busy:boolean;live:boolean;
  turn?:Turn;previous?:LiveText;
@@ -42,14 +43,14 @@ const screenError=(error:unknown)=>{
 /** No renderer-supplied pixels, process identifiers, raw driver calls or file paths. */
 export class ScreenAssist{
  private picker?:Candidate;
- private capture?:ReturnType<typeof createAssistCapture>;
+ private capture?:Reader;
  private current?:Session;
  private opening?:string;
  private timer?:NodeJS.Timeout;
  private deadline?:NodeJS.Timeout;
  private serial=0;
  constructor(private call:(route:string,input:unknown)=>Promise<any>,
-  private create=createAssistCapture,private now=()=>performance.now(),private ocr=getAssistText,private locate=getAssistAnchor){}
+  private create:()=>Reader=createAssistCapture,private now=()=>performance.now(),private ocr=getAssistText,private locate=getAssistAnchor){}
  get occupied(){return !!this.current||!!this.opening;}
  private clearFrame(s:Session){s.frame?.png.fill(0);s.frame=undefined;s.ocr=undefined;}
  private singleTurn(s:Session){

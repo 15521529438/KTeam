@@ -7,58 +7,9 @@ import {mkdtempSync,mkdirSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createAssistCapture,getAssistAnchor,getAssistText,readVoiceApp,redactAssistFrame} from '../desktop/assist-capture.js';
+import {createAssistCapture,getAssistAnchor,getAssistText,redactAssistFrame} from '../desktop/assist-capture.js';
 
 const root=fileURLToPath(new URL('../..',import.meta.url));
-test('语音只解析前台应用名称，拒绝敏感应用、伪造自身、额外字段和已取消的读取，失败后可恢复',
- {skip:process.platform!=='darwin',timeout:120_000},async()=>{
- const folder=mkdtempSync(join(tmpdir(),'kteam-voice-app-'));
- const prior=Object.getOwnPropertyDescriptor(process,'resourcesPath');
- const helper=join(folder,'Helpers','KTeamPoint'),main=join(folder,'main.swift');
- const unavailable={kind:'unavailable'};
- try{
-  for(const path of ['Resources','Helpers'])mkdirSync(join(folder,path));
-  Object.defineProperty(process,'resourcesPath',{value:join(folder,'Resources'),configurable:true});
-  const read=()=>readVoiceApp(new AbortController().signal);
-  assert.deepEqual(await read(),unavailable);
-  // Exercise the native policy and the helper protocol with synthetic metadata only.
-  writeFileSync(main,`import Foundation
-guard Array(CommandLine.arguments.dropFirst()) == ["--assist","frontmost"] else { exit(1) }
-precondition(AssistCapture.run(["frontmost","extra"])["failed"] as? Bool == true)
-let blocked = ["kind":"unavailable"]
-for bundle in ["com.apple.systempreferences","com.apple.SecurityAgent","com.apple.Passwords","com.apple.CoreAuthUI","com.kteam.desktop",""] {
-    precondition(AssistCapture.voiceApp(bundle:bundle,name:"Fixture",parent:false,regular:true) == blocked)
-}
-for name in ["密码","系统设置","", "a/b", "a\\nb", "a\\u{202e}b"] {
-    precondition(AssistCapture.voiceApp(bundle:"local.fixture",name:name,parent:false,regular:true) == blocked)
-}
-precondition(AssistCapture.voiceApp(bundle:"local.fixture",name:"Agent",parent:false,regular:false) == blocked)
-let result:[String:String]
-switch try String(contentsOfFile:CommandLine.arguments[0]+".mode",encoding:.utf8) {
-case "self": result = AssistCapture.voiceApp(bundle:"com.kteam.desktop",name:"KTeam",parent:true,regular:true)
-case "app": result = AssistCapture.voiceApp(bundle:"local.fixture",name:"测试应用",parent:false,regular:true)
-case "extra": result = ["kind":"app","name":"Fixture","title":"unexpected"]
-case "invalid": result = ["kind":"self","name":"Fixture"]
-default: print("not JSON");exit(0)
-}
-print(String(data:try JSONSerialization.data(withJSONObject:result),encoding:.utf8)!)`);
-  execFileSync('xcrun',['--sdk','macosx','swiftc','-swift-version','5',
-   join(root,'desktop','point-ask','AssistCapture.swift'),main,'-o',helper],{timeout:90_000});
-  for(const mode of ['extra','invalid','malformed']){
-   writeFileSync(helper+'.mode',mode);
-   assert.deepEqual(await read(),unavailable);
-  }
-  writeFileSync(helper+'.mode','self');
-  assert.deepEqual(await read(),{kind:'self'});
-  writeFileSync(helper+'.mode','app');
-  assert.deepEqual(await readVoiceApp(AbortSignal.abort()),unavailable);
-  assert.deepEqual(await read(),{kind:'app',name:'测试应用'});
- }finally{
-  if(prior)Object.defineProperty(process,'resourcesPath',prior);else Reflect.deleteProperty(process,'resourcesPath');
-  rmSync(folder,{recursive:true,force:true});
- }
-});
-
 // Run from a logged-in macOS desktop with the approved driver. No permission prompts in CI.
 test('真机单窗只读取独立原生夹具，遮挡后 OCR 不恢复文字，拒绝密码和纯图像支付窗且不能重用旧选项',
  {skip:process.platform!=='darwin'||process.env.KTEAM_ASSIST_CAPTURE_PROBE!=='1',timeout:180_000},async()=>{

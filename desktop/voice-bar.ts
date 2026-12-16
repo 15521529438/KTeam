@@ -1,7 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
-import {readVoiceApp} from './assist-capture.js';
-import {answerCurrentApp,asksForCurrentApp} from './voice-foreground.js';
+import {VoiceComputer} from './voice-computer.js';
 import {KTeamError} from '../src/errors.js';
 import {voicePacket,voiceSegmentLimit,type VoicePacket} from '../src/protocol/assist-voice.js';
 import type {AssistText} from '../src/protocol/screen-assist.js';
@@ -12,8 +11,9 @@ const origin=z.string().refine(value=>URL.canParse(value)&&new URL(value).origin
 const destination=z.object({ok:z.literal(true),stamp:z.string().min(1).max(256),provider:origin,
  model:z.string().min(1),asr:origin,streaming:z.boolean()});
 const request=z.discriminatedUnion('action',[
- z.strictObject({action:z.literal('inspect')}),
- z.strictObject({action:z.literal('begin'),stamp:id,confirmed:z.literal(true)}),
+ z.strictObject({action:z.literal('inspect'),control:z.literal(true).optional(),windowId:id.optional()}),
+ z.strictObject({action:z.literal('decide'),id,sequence,approvalId:id,allow:z.boolean()}),
+ z.strictObject({action:z.literal('begin'),stamp:id,confirmed:z.literal(true),control:z.literal(true).optional()}),
  z.strictObject({action:z.literal('cancelBegin'),stamp:id}),
  z.strictObject({action:z.enum(['stop','heartbeat']),id}),
  z.strictObject({action:z.literal('audio'),id,packet:voicePacket}),
@@ -21,12 +21,13 @@ const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.enum(['accept','interrupt']),id,sequence})
 ]);
 type Target={roomId:string;botId:string};
-type Candidate=Target&{stamp:string;hostStamp:string;streaming:boolean;expires:number};
+type Candidate=Target&{computer?:VoiceComputer;stamp:string;hostStamp:string;streaming:boolean;expires:number};
 type Context=AssistText&{question:string};
 type Session=Target&{
  assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;idle:number;hard:number;
  sequence:number;turn?:{question:string;answer?:AssistText};previous?:Context;interrupting:boolean;
- stream?:{id?:string;next:number;pending:boolean;lookup?:AbortController};segments:Set<string>;
+ computer?:VoiceComputer;instruction?:{question:string;controlId:string};
+ stream?:{id?:string;next:number;pending:boolean};segments:Set<string>;
 };
 const fail=(code:string)=>new KTeamError(code,409);
 const same=(a:Target,b:Target)=>a.roomId===b.roomId&&a.botId===b.botId;
@@ -38,7 +39,7 @@ export class VoiceBar{
  private inspection=0;
  private current?:Session;
  private timer?:NodeJS.Timeout;
- constructor(private call:(route:string,input:unknown)=>Promise<any>,private now=()=>performance.now(),private readApp=readVoiceApp){}
+ constructor(private call:(route:string,input:unknown)=>Promise<any>,private now=()=>performance.now(),private createComputer=()=>new VoiceComputer()){}
  get occupied(){return !!this.current;}
  private async remote(s:Session,action:string,payload:Record<string,unknown>={}){
   const result=await this.call(route,{...payload,action,assistId:s.assistId,key:s.key});
@@ -46,10 +47,10 @@ export class VoiceBar{
   return result;
  }
  private revoke(){
-  this.inspection++;this.candidate=undefined;
+  this.inspection++;this.candidate?.computer?.close();this.candidate=undefined;
   const s=this.current;
   this.current=undefined;clearInterval(this.timer);
-  if(s){s.turn=undefined;s.previous=undefined;s.stream?.lookup?.abort();s.stream=undefined;s.segments.clear();}
+  if(s){s.turn=undefined;s.previous=undefined;s.computer?.close();s.instruction=undefined;s.stream=undefined;s.segments.clear();}
   return s;
  }
  private async stop(){
@@ -64,28 +65,37 @@ export class VoiceBar{
   if(this.current!==s)throw fail('assist_cancelled');
   if(this.expired(s)){this.close();throw fail('assist_expired');}
  }
- private async inspect({roomId,botId}:Target){
+ private async inspect(target:Target,control?:true,windowId?:string){
   if(this.occupied)throw fail('assist_busy');
+  const {roomId,botId}=target,prior=this.candidate;
+  if(windowId&&(!control||!prior?.computer||!same(prior,target)||this.now()>=prior.expires))throw fail('assist_changed');
   const ticket=++this.inspection;
   this.candidate=undefined;
-  const info=destination.safeParse(await this.call(route,{action:'inspectVoice',roomId,botId})).data;
-  if(ticket!==this.inspection)throw fail('assist_cancelled');
-  if(!info)throw fail('assist_unavailable');
-  const stamp=randomUUID();
-  this.candidate={roomId,botId,stamp,hostStamp:info.stamp,streaming:info.streaming,expires:this.now()+60000};
-  return {...info,stamp};
+  if(!windowId)prior?.computer?.close();
+  const computer=control?(windowId?prior!.computer:this.createComputer()):undefined;
+  try{
+   const info=destination.safeParse(await this.call(route,{action:'inspectVoice',roomId,botId,...(control?{control}:{})})).data;
+   if(ticket!==this.inspection)throw fail('assist_cancelled');
+   if(!info)throw fail('assist_unavailable');
+   const selection=await computer?.preview(windowId);
+   if(ticket!==this.inspection)throw fail('assist_cancelled');
+   const stamp=randomUUID();
+   this.candidate={roomId,botId,stamp,hostStamp:info.stamp,streaming:info.streaming,expires:this.now()+60000,computer};
+   return {...info,stamp,...(selection?{control:selection}:{})};
+  }catch(error){computer?.close();throw error;}
  }
- private async begin({roomId,botId}:Target,stamp:string){
+ private async begin({roomId,botId}:Target,stamp:string,control?:true){
   if(this.occupied)throw fail('assist_busy');
   const c=this.candidate,now=this.now();
-  if(!c||stamp!==c.stamp||!same(c,{roomId,botId})||now>=c.expires)throw fail('assist_changed');
+  if(!c||stamp!==c.stamp||!same(c,{roomId,botId})||now>=c.expires||
+     !!control!==!!c.computer||(c.computer&&!c.computer.ready))throw fail('assist_changed');
   this.candidate=undefined;
-  const s:Session={roomId,botId,assistId:randomUUID(),key:randomUUID(),stamp,ready:false,streaming:c.streaming,segments:new Set(),
+  const s:Session={roomId,botId,assistId:randomUUID(),key:randomUUID(),stamp,ready:false,computer:c.computer,streaming:c.streaming,segments:new Set(),
    sequence:0,interrupting:false,beat:now+15000,idle:now+60000,hard:now+600000};
   this.current=s;
   this.timer=setInterval(()=>{if(this.current===s&&this.expired(s))this.close();},250).unref();
   try{
-   await this.remote(s,'beginVoice',{roomId,botId,stamp:c.hostStamp,confirmed:true});
+   await this.remote(s,'beginVoice',{roomId,botId,stamp:c.hostStamp,confirmed:true,...(control?{control}:{})});
    this.check(s);
    s.ready=true;s.beat=this.now()+3000;
    return {...ok,id:s.assistId};
@@ -102,17 +112,16 @@ export class VoiceBar{
    this.check(s);
    return result;
   };
-  // Only host ASR responses can request local context. Do not turn the answer
-  // into a draft or a previous turn that could reach a model.
-  const transcript=async(text:string,capture:NonNullable<Session['stream']>)=>{
+  // Only a final response from this audio stream can authorize a planner
+  // request. The renderer never receives the single-use host receipt.
+  const transcript=(result:{text?:string;controlId?:string},capture:NonNullable<Session['stream']>)=>{
    if(s.stream!==capture)throw fail('assist_cancelled');
-   if(!asksForCurrentApp(text))return {...ok,text};
-   if(packet.action==='audio')return {...ok,text,localPending:true};
-   const lookup=capture.lookup=new AbortController();
-   const localAnswer=await answerCurrentApp(this.readApp,lookup.signal);
-   this.check(s);
-   if(s.stream!==capture)throw fail('assist_cancelled');
-   return {...ok,text,localAnswer};
+   const text=result.text;
+   if(s.computer&&packet.action!=='audio'&&text?.trim()){
+    if(!result.controlId||!id.safeParse(result.controlId).success)throw fail('assist_invalid');
+    s.instruction={question:text.trim(),controlId:result.controlId};
+   }
+   return {...ok,text};
   };
   const stream=s.stream;
   if(!s.streaming&&(packet.action==='cancel'||packet.action==='transcribe')&&
@@ -120,10 +129,13 @@ export class VoiceBar{
   if(packet.action==='cancel'){
    if(!s.streaming)s.segments.add(packet.id);
    if(stream?.id===packet.id){
-    stream.lookup?.abort();s.stream=undefined;
+    s.stream=undefined;
     await send();
    }
    return ok;
+  }
+  if(s.computer&&(packet.action==='start'||packet.action==='transcribe')&&!stream){
+   s.computer.interrupt();s.instruction=undefined;
   }
   if(packet.action==='transcribe'){
    if(s.streaming)throw fail('assist_invalid');
@@ -133,7 +145,7 @@ export class VoiceBar{
    const recording=s.stream={id:packet.id,next:0,pending:true};
    try{
     const result=await send();
-    return await transcript(result.text,recording);
+    return transcript(result,recording);
    }finally{if(s.stream===recording)s.stream=undefined;}
   }
   if(!s.streaming)throw fail('assist_invalid');
@@ -152,7 +164,7 @@ export class VoiceBar{
   stream.pending=true;
   try{
    const result=await send();
-   const reply=await transcript(result.text,stream);
+   const reply=transcript(result,stream);
    stream.next++;
    return reply;
   }finally{
@@ -162,22 +174,37 @@ export class VoiceBar{
  }
  private async draft(s:Session,sequence:number,question:string){
   if(s.interrupting||s.turn||sequence!==s.sequence+1)throw fail('assist_stale');
+  const instruction=s.instruction;
+  if(s.computer&&instruction?.question!==question)throw fail('assist_stale');
+  s.instruction=undefined;
   s.sequence=sequence;s.idle=this.now()+60000;
   const turn:Session['turn']={question};
   s.turn=turn;
-  const result=await this.remote(s,'voiceDraft',{sequence,question,previous:s.previous});
-  this.check(s);
-  if(s.turn!==turn)throw fail('assist_cancelled');
-  const {suggestion,tradeoff,draft}=result.answer;
+  const guard=()=>{
+   this.check(s);
+   if(s.turn!==turn)throw fail('assist_cancelled');
+  };
+  const result=s.computer?await s.computer.run({
+   sequence,controlId:instruction!.controlId,previous:s.previous,guard,
+   revalidate:async()=>{await this.remote(s,'heartbeat');guard();},
+   request:async payload=>{
+    guard();
+    const reply=await this.remote(s,'controlStep',payload);
+    guard();s.idle=this.now()+60000;
+    return reply.plan;
+   }
+  }):(await this.remote(s,'voiceDraft',{sequence,question,previous:s.previous})).answer;
+  guard();
+  const {suggestion,tradeoff,draft}=result;
   turn.answer={suggestion,tradeoff,draft};
   return {...ok,answer:{...turn.answer}};
  }
  private async interrupt(s:Session,sequence:number){
   // A cancellation may beat the draft IPC, or arrive while its answer is in transit.
   if(s.interrupting||sequence!==(s.turn?s.sequence:s.sequence+1))throw fail('assist_stale');
-  s.turn=undefined;s.sequence=sequence;s.interrupting=true;
+  s.computer?.interrupt();s.turn=undefined;s.sequence=sequence;s.interrupting=true;
   try{
-   await this.remote(s,'interrupt',{kind:'voiceDraft',sequence});
+   await this.remote(s,'interrupt',{kind:s.computer?'controlStep':'voiceDraft',sequence});
    this.check(s);s.idle=this.now()+60000;
    return ok;
   }catch(error){
@@ -189,11 +216,11 @@ export class VoiceBar{
   const parsed=request.safeParse(raw);
   if(!parsed.success)throw fail('assist_invalid');
   const input=parsed.data;
-  if(input.action==='inspect')return this.inspect(target);
-  if(input.action==='begin')return this.begin(target,input.stamp);
+  if(input.action==='inspect')return this.inspect(target,input.control,input.windowId);
+  if(input.action==='begin')return this.begin(target,input.stamp,input.control);
   const s=this.current;
   if(input.action==='cancelBegin'){
-   if(this.candidate?.stamp===input.stamp&&same(this.candidate,target))this.candidate=undefined;
+   if(this.candidate?.stamp===input.stamp&&same(this.candidate,target)){this.candidate.computer?.close();this.candidate=undefined;}
    if(s?.stamp===input.stamp&&same(s,target))return this.stop();
    return ok;
   }
@@ -206,8 +233,12 @@ export class VoiceBar{
   switch(input.action){
    case 'heartbeat':
     s.beat=this.now()+3000;
-    try{await this.remote(s,'heartbeat');this.check(s);return ok;}
+    try{await this.remote(s,'heartbeat');this.check(s);return s.computer?.progress?{...ok,progress:s.computer.progress}:ok;}
     catch(error){if(s===this.current)this.close();throw error;}
+   case 'decide':
+    if(!s.computer)throw fail('assist_invalid');
+    s.computer.decide(input.sequence,input.approvalId,input.allow);
+    return ok;
    case 'audio':return this.audio(s,input.packet);
    case 'draft':return this.draft(s,input.sequence,input.question);
    case 'interrupt':return this.interrupt(s,input.sequence);

@@ -12,6 +12,8 @@ import type {TeamCoordinator} from './coordination.js';
 import {integrationRevision,readIntegrations} from './integration-settings.js';
 import {transcribeAudio} from './voice.js';
 import {voicePacket} from '../protocol/assist-voice.js';
+import {voiceControl,controlStepLimit} from '../protocol/voice-control.js';
+import {VoiceControlSession,voiceControlSystem} from './voice-control.js';
 import {AssistVoiceAudio,voiceRoute} from './assist-voice.js';
 
 const id=z.string().min(1).max(256),target={roomId:id,botId:id};
@@ -25,11 +27,15 @@ const audio=z.string().min(60).max(1280060);
 const question=z.string().trim().min(1).max(2000);
 const str=z.string().trim().max(2400);
 const previous=z.strictObject({suggestion:str,tradeoff:str,draft:str});
-const turnKind=z.enum(['ask','live','followup','voiceDraft']);
+const turnKind=z.enum(['ask','live','followup','voiceDraft','controlStep']);
 const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.literal('inspect'),...target}),
- z.strictObject({action:z.literal('inspectVoice'),...target}),
- z.strictObject({action:z.literal('beginVoice'),...target,...authorize,stamp:id,confirmed:z.literal(true)}),
+ z.strictObject({action:z.literal('inspectVoice'),...target,control:z.literal(true).optional()}),
+ z.strictObject({action:z.literal('beginVoice'),...target,...authorize,stamp:id,confirmed:z.literal(true),control:z.literal(true).optional()}),
+ z.strictObject({action:z.literal('controlStep'),...authorize,sequence:seq,step:seq.max(controlStepLimit),controlId:z.string().uuid(),
+  app:z.string().trim().min(1).max(128),png:z.string().min(1).max(5592408),
+  controls:z.array(voiceControl).max(100).refine(items=>new Set(items.map(c=>c.id)).size===items.length),
+  results:z.array(z.string().trim().min(1).max(240)).max(controlStepLimit-1),previous:previous.extend({question}).optional()}),
  z.strictObject({action:z.literal('voiceAudio'),...authorize,packet:voicePacket}),
  z.strictObject({action:z.literal('voiceDraft'),...authorize,sequence:seq,question,previous:previous.extend({question}).optional()}),
  z.strictObject({action:z.literal('checkTarget'),...target,stamp:id}),
@@ -62,7 +68,7 @@ const local=(url?:string)=>{
 };
 type Target={roomId:string;botId:string};
 type Lease=Target&{assistId:string;key:string;stamp:string;continuous:boolean;liveStarted:boolean;controller:AbortController;
- voice?:AssistVoiceAudio;turn?:{kind:z.infer<typeof turnKind>;controller:AbortController};
+ voice?:AssistVoiceAudio;control?:VoiceControlSession;turn?:{kind:z.infer<typeof turnKind>;controller:AbortController};
  hard:number;idle:number;beat:number;sequence:number;busy:boolean;sent:boolean;binding:number;roomRevision:number};
 export function parseAssistAnswer(text:string,hasImage:boolean){
  try{
@@ -119,9 +125,9 @@ export class ScreenAssistHost{
  private verify(l:Lease){
   if(this.current!==l||!this.active(l.assistId,l.roomId))throw new KTeamError('assist_expired',409);
  }
- private async scope({roomId,botId}:Target,voiceOnly=false){
+ private async scope({roomId,botId}:Target,mode:'screen'|'voice'|'control'='screen'){
   const prefs=this.settings();
-  if(!voiceOnly&&!prefs.enabled)throw new KTeamError('assist_opt_in',403);
+  if(mode!=='voice'&&(!prefs.enabled||mode==='control'&&!prefs.continuous))throw new KTeamError('assist_opt_in',403);
   const settings=this.store.settings(roomId),binding=this.store.binding(botId);
   if(!settings||settings.paused||this.store.workPaused()||!['direct','assistant'].includes(settings.kind??'')||
    settings.delivery==='external-agent'||this.store.state('deleted-conversation:'+roomId)||binding?.kind!=='xiaok-hosted')
@@ -135,15 +141,16 @@ export class ScreenAssistHost{
   const bot=(roster.agents as any[]).find(b=>b.id===botId&&!b.archivedAt);
   if(this.settings().revision!==prefs.revision||!bot||model.fingerprint!==binding.fingerprint||!roomRevision||revision!==await integrationRevision()||
    this.store.settings(roomId)?.revision!==settings.revision||this.store.binding(botId)?.revision!==binding.revision)throw changed();
-  if(!voiceOnly&&(!config.cua.enabled||config.tools.disabled.includes(computerUseTool)||
+  if(mode!=='voice'&&(!config.cua.enabled||config.tools.disabled.includes(computerUseTool)||
    !toolScopePolicy(model.core,parseToolScope(profile(bot).toolScope)).permits(computerUseTool,{},this.store.root)))
    throw new KTeamError('assist_disabled',403);
   const voice=config.voice,asr=voice.defaultProfileId?voice.profiles[voice.defaultProfileId]:voice;
   const vision=model.adapter.getCapabilities?.().supportsImageInput===true;
-  const stamp=createHash('sha256').update(JSON.stringify([roomId,botId,roomRevision,settings.revision,binding.revision,model.fingerprint,revision,vision,prefs.revision,voiceOnly])).digest('hex');
+  const stamp=createHash('sha256').update(JSON.stringify([roomId,botId,roomRevision,settings.revision,binding.revision,model.fingerprint,revision,vision,prefs.revision,mode])).digest('hex');
   const localModel=local(model.origin);
   if(!localModel&&!model.origin.startsWith('https://'))throw new KTeamError('assist_unsupported',403);
-  const audioRoute=voiceOnly?voiceRoute(voice):undefined;
+  if(mode==='control'&&!vision)throw new KTeamError('assist_no_vision',409);
+  const audioRoute=mode==='screen'?undefined:voiceRoute(voice);
   const liveReasons:AssistLiveReason[]=[];
   if(!prefs.continuous)liveReasons.push('continuous_disabled');
   if(!voice.asrEnabled||!asr?.model||!asr.baseUrl)liveReasons.push('asr_missing');
@@ -156,7 +163,7 @@ export class ScreenAssistHost{
  private async revalidate(l:Lease){
   this.verify(l);
   try{
-   const s=await this.scope(l,!!l.voice);
+   const s=await this.scope(l,l.control?'control':l.voice?'voice':'screen');
    this.verify(l);
    if(s.stamp!==l.stamp)throw changed();
    return s;
@@ -174,7 +181,7 @@ export class ScreenAssistHost{
    return {ok:true};
   }
   if(input.action==='inspectVoice'){
-   const s=await this.scope(input,true);
+   const s=await this.scope(input,input.control?'control':'voice');
    return {ok:true,stamp:s.stamp,provider:s.model.origin,model:s.model.model,...s.audioRoute};
   }
   if(input.action==='inspect'){
@@ -183,13 +190,14 @@ export class ScreenAssistHost{
    return {ok:true,stamp:s.stamp,...s.display,live:s.live,canWrite:false,writeReason:'unverified_target'};
   }
   if(input.action==='begin'||input.action==='beginVoice'){
-   const s=await this.scope(input,input.action==='beginVoice');
+   const s=await this.scope(input,input.action==='begin'?'screen':input.control?'control':'voice');
    const continuous=input.action==='begin'&&input.continuous;
    if(input.stamp!==s.stamp||continuous&&!s.live)throw changed();
    if(this.current&&this.active(this.current.assistId,this.current.roomId))throw new KTeamError('assist_busy',409);
    const now=this.now(),controller=new AbortController();
    const voice=s.audioRoute&&new AssistVoiceAudio(s.revision,s.audioRoute.streaming,controller.signal);
-   this.current={...input,continuous,voice,liveStarted:false,controller,hard:now+600000,idle:now+60000,beat:now+3000,
+   const control=input.action==='beginVoice'&&input.control?new VoiceControlSession():undefined;
+   this.current={...input,continuous,voice,control,liveStarted:false,controller,hard:now+600000,idle:now+60000,beat:now+3000,
     sequence:0,busy:false,sent:false,binding:s.binding.revision,roomRevision:s.settings.revision};
    this.timer=setInterval(()=>this.active(input.assistId,input.roomId),250).unref();
    return {ok:true};
@@ -209,15 +217,22 @@ export class ScreenAssistHost{
   }
   if(input.action==='voiceAudio'){
    if(!l.voice)throw invalid();
+   const recording=l.control?.audio(input.packet);
+   if(recording?.revoke&&l.turn?.kind==='controlStep'&&l.busy){
+    // A correction must fence the previous plan even before its interrupt arrives.
+    l.turn.controller.abort();
+    l.busy=false;
+   }
    // Authorize each new utterance. VoiceStream checks the pinned revision on every packet.
    if(input.packet.action==='start'||input.packet.action==='transcribe')await this.revalidate(l);
    const result=await l.voice.handle(input.packet);
    this.verify(l);
    if(input.packet.action==='finish'||input.packet.action==='transcribe')await this.revalidate(l);
    if(input.packet.action!=='cancel')l.idle=this.now()+60000;
-   return result;
+   const controlId=recording?.finish(result);
+   return controlId?{...result,controlId}:result;
   }
-  if(l.voice&&input.action!=='voiceDraft'&&input.action!=='interrupt')throw invalid();
+  if(l.voice&&input.action!=='interrupt'&&input.action!==(l.control?'controlStep':'voiceDraft'))throw invalid();
   if(input.action==='liveStart'){
    if(!l.continuous||l.liveStarted||l.sequence||l.busy)throw invalid();
    l.busy=true;
@@ -235,11 +250,14 @@ export class ScreenAssistHost{
     l.sequence=input.sequence;
     if(input.kind==='ask')l.sent=true;
    }else if(input.sequence!==l.sequence||l.turn?.kind!==input.kind)throw new KTeamError('assist_stale',409);
+   l.control?.interrupt(input.sequence);
    l.turn?.controller.abort();
    l.turn=undefined;l.busy=false;l.idle=this.now()+60000;
    return {ok:true};
   }
-  if(!('sequence' in input)||input.sequence!==l.sequence+1||l.busy||!this.allowed(l,input.action))throw new KTeamError('assist_stale',409);
+  if(!('sequence' in input)||l.busy||!this.allowed(l,input.action)||
+    (input.action!=='controlStep'&&input.sequence!==l.sequence+1))throw new KTeamError('assist_stale',409);
+  const step=input.action==='controlStep'?l.control!.claim(input,l.sequence):undefined;
   if((input.action==='live')!==l.liveStarted)throw invalid();
   l.sequence=input.sequence;
   l.busy=true;
@@ -274,20 +292,22 @@ export class ScreenAssistHost{
     images=[image.image];
    }
    signal.throwIfAborted();
-   const prompt=JSON.stringify({question:input.action==='live'?transcript:input.question,
+   const prompt=input.action==='controlStep'?step!.prompt:JSON.stringify({question:input.action==='live'?transcript:input.question,
     context:input.action==='ask'?input.context:undefined,ocr,
     previous:input.action==='ask'?undefined:input.previous});
    const extra=input.action==='followup'?'\n本轮只根据可见的上轮文字和当前草稿回答新问题。未提供新画面，不推测当前窗口内容，保留用户未要求修改的内容。':
     input.action==='live'&&input.previous?'\n上轮文字只供理解追问，以当前画面和新问题为准。':'';
-   const budget={id:'assist:'+randomUUID(),calls:0};
-   const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,system:input.action==='voiceDraft'?voiceSystem:system+extra,prompt,images,
+   const budget=step?.budget??{id:'assist:'+randomUUID(),calls:0},priorCalls=budget.calls;
+   const instructions=step?voiceControlSystem:input.action==='voiceDraft'?voiceSystem:system+extra;
+   const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,system:instructions,prompt,images,
     tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',onRequest:async witness=>{
      await this.revalidate(l);signal.throwIfAborted();
-     if(budget.calls)throw new KTeamError('assist_sent',409);
+     if(budget.calls!==priorCalls)throw new KTeamError('assist_sent',409);
      this.store.reserveCall(budget,s.settings,false,witness);
     }});
    await this.revalidate(l);
    signal.throwIfAborted();
+   if(step)return {ok:true,plan:step.finish(result.text)};
    return {ok:true,transcript,answer:parseAssistAnswer(result.text,!!images)};
   }catch(error){
    if(error instanceof KTeamError&&error.code==='assist_changed')throw error;
@@ -297,7 +317,7 @@ export class ScreenAssistHost{
   }finally{if(l.turn===turn)l.busy=false;}
  }
  private allowed(l:Lease,action:'transcribe'|z.infer<typeof turnKind>){
-  if(l.voice)return action==='voiceDraft';
+  if(l.voice)return action===(l.control?'controlStep':'voiceDraft');
   if(l.liveStarted)return action==='live';
   return l.sent?action==='followup':action==='ask'||action==='transcribe';
  }

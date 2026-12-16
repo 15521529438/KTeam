@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {asksForCurrentApp} from '../desktop/voice-foreground.js';
 import {VoiceBar} from '../desktop/voice-bar.js';
 
 const target={roomId:'direct',botId:'assistant'};
@@ -12,8 +11,7 @@ function gate(){
  const promise=new Promise<void>(resolve=>{resume=resolve;});
  return {promise,resume};
 }
-function fixture(before?:(body:any)=>Promise<void>,streaming=true,
- readApp?:ConstructorParameters<typeof VoiceBar>[2],transcript=()=> '草稿'){
+function fixture(before?:(body:any)=>Promise<void>,streaming=true){
  const requests:any[]=[];
  let now=0;
  const bar=new VoiceBar(async(route,input)=>{
@@ -24,9 +22,9 @@ function fixture(before?:(body:any)=>Promise<void>,streaming=true,
   if(body.action==='inspectVoice')return {ok:true,stamp:'frozen',provider:'https://model.example',model:'voice',
    asr:'https://audio.example',streaming,secret:'hidden'};
   if(body.action==='voiceDraft')return {ok:true,answer:{...answer,draft:body.question,extra:'hidden'}};
-  if(body.action==='voiceAudio')return body.packet.action==='start'?{ok:true,id:randomUUID()}:{ok:true,text:transcript(),extra:'hidden'};
+  if(body.action==='voiceAudio')return body.packet.action==='start'?{ok:true,id:randomUUID()}:{ok:true,text:'草稿',extra:'hidden'};
   return {ok:true,key:'hidden'};
- },()=>now,readApp);
+ },()=>now);
  const send=(input:unknown)=>bar.invoke(target,input);
  const inspect=async()=>{
   const info=await send({action:'inspect'});
@@ -226,59 +224,4 @@ test('关闭途中创建的租约、心跳过期、打断失败均可重新开�
  await begin();
  assert.equal(requests.filter(r=>r.action==='voiceDraft').length,1);
  assert.equal(requests.filter(r=>r.action==='stop').length,3);
-});
-
-test('只识别询问当前应用的完整语句，指令、历史、窗口内容和代写都不能触发',()=>{
- for(const text of ['打开的是哪个应用','我现在打开的是哪个应用？','我现在打开的是哪一个应用程序。',
-  '请问，我现在用的是什么软件呀？','能告诉我这是哪个 APP 吗？','你能看到我打开了什么应用吗',
-  '当前前台应用叫什么名字','现在打开着哪个程序','Which app am I using right now?']){
-  assert.equal(asksForCurrentApp(text),true,text);
- }
- for(const text of ['请打开计算器','我昨天打开的是哪个应用','我应该打开哪个应用','什么软件','哪个应用可以看文档',
-  '帮我写一条消息，我现在打开的是哪个应用？','打开的是哪个应用，帮我发一下','我现在打开的文件叫什么名字','现在屏幕上有什么']){
-  assert.equal(asksForCurrentApp(text),false,text);
- }
-});
-
-test('仅凭确认会话的最终转写识别本机应用。结果不进入模型或后续上下文',async t=>{
- for(const live of [true,false]){
-  let reads=0;
-  const text='我现在打开的是哪个应用？';
-  const {bar,begin,send,requests}=fixture(undefined,live,async()=>{reads++;return {kind:'app',name:'测试应用'};},()=>text);
-  t.after(()=>bar.close());
-  const id=await begin(),audio=(packet:unknown)=>send({action:'audio',id,packet});
-  const pcm=Buffer.alloc(640).toString('base64');
-  const start=live?await audio({action:'start'}):{id:randomUUID()};
-  assert.ok(start&&'id' in start&&start.id);
-  if(live)assert.deepEqual(await audio({action:'audio',sequence:0,pcm,id:start.id}),{ok:true,text,localPending:true});
-  assert.equal(reads,0);
-  const packet=live?{action:'finish',sequence:1,pcm,id:start.id}:{action:'transcribe',id:start.id,audioBase64:pcm};
-  assert.deepEqual(await audio(packet),{ok:true,text,localAnswer:{suggestion:'当前前台应用是「测试应用」。',tradeoff:'',draft:''}});
-  await assert.rejects(audio(packet),/voice_stream_closed|assist_cancelled/);
-  assert.equal(reads,1);
-  assert.equal(requests.some(r=>r.action==='voiceDraft'),false);
-  await send({action:'draft',id,sequence:1,question:'帮我写个通知'});
-  assert.equal(requests.at(-1).previous,undefined);
-  assert.doesNotMatch(JSON.stringify(requests),/测试应用/);
- }
-});
-
-test('停止时取消本地读取，迟到的应用名不出现在重开的语音条里，读取失败可以重新提问',async t=>{
- const hold=gate();
- let pending:AbortSignal|undefined;
- let count=0;
- const {bar,begin,send}=fixture(undefined,false,async signal=>{
-  if(++count===1){pending=signal;await hold.promise;return {kind:'app',name:'旧应用'};}
-  if(count===2)throw Error('unavailable');
-  return {kind:'self'};
- },()=> '当前应用是什么');
- t.after(()=>bar.close());
- const ask=(id:string)=>send({action:'audio',id,packet:{action:'transcribe',id:randomUUID(),audioBase64:Buffer.alloc(96).toString('base64')}});
- const id=await begin(),late=ask(id);
- await new Promise<void>(resolve=>setImmediate(resolve));
- await send({action:'stop',id});assert.ok(pending?.aborted);
- hold.resume();await assert.rejects(late,/assist_cancelled/);
- const fresh=await begin();
- assert.match(JSON.stringify(await ask(fresh)),/没能确认/);
- assert.match(JSON.stringify(await ask(fresh)),/「KTeam」/);
 });

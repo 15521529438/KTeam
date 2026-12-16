@@ -67,25 +67,14 @@ enum AssistCapture {
             !["kteam","密码","钥匙串","系统设置"].contains(where:name.lowercased().contains)
     }
 
-    static func voiceApp(bundle:String, name:String, parent:Bool, regular:Bool) -> [String:String] {
-        if parent && bundle == "com.kteam.desktop" { return ["kind":"self"] }
-        guard regular, !bundle.isEmpty, !name.isEmpty, name.utf16.count <= 128,
-              name == name.trimmingCharacters(in:.whitespacesAndNewlines),
-              name.rangeOfCharacter(from:.controlCharacters.union(.newlines)) == nil,
-              !name.contains("/"), !name.contains("\\"), allowedApp(bundle,name),
-              !["authorizationhost","coreauth","coreservicesuiagent","usernotification","systemuiserver","controlcenter","screensaver","authenticationservices","securityui","tcc.ui"].contains(where:bundle.lowercased().contains)
-        else { return ["kind":"unavailable"] }
-        return ["kind":"app","name":name]
-    }
-
-    // Ask only for the application receiving key events. Never enumerate
-    // windows or look behind a secure prompt to infer a different app.
-    private static func frontmost() -> [String:String] {
-        guard !IsSecureEventInputEnabled(), let app = NSWorkspace.shared.frontmostApplication,
-              !app.isTerminated, !app.isHidden, app.isFinishedLaunching,
-              let bundle = app.bundleIdentifier, let name = app.localizedName
-        else { return ["kind":"unavailable"] }
-        return voiceApp(bundle:bundle,name:name,parent:app.processIdentifier == getppid(),regular:app.activationPolicy == .regular)
+    private static func controlList() -> [String:Any] {
+        guard !IsSecureEventInputEnabled() else { return ["failed":true] }
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        var choices = windows(target:nil,pid:nil,bind:false)
+        if let front, let first = choices.firstIndex(where: { $0["pid"] as? pid_t == front }) {
+            choices[first]["frontmost"] = true
+        }
+        return ["windows":choices]
     }
 
     private static func windows(target:CGWindowID?, pid:pid_t?, bind:Bool) -> [[String:Any]] {
@@ -137,7 +126,12 @@ enum AssistCapture {
     }
 
     static func run(_ arguments:[String]) -> [String:Any] {
-        if arguments == ["frontmost"] { return frontmost() }
+        if arguments == ["controlList"] { return controlList() }
+        if arguments.first == "controlCheck" {
+            guard arguments.count == 3, !IsSecureEventInputEnabled(),
+                  let pid = pid_t(arguments[1]), pid > 0, let id = CGWindowID(arguments[2]), id > 0 else { return ["failed":true] }
+            return ["windows":windows(target:id,pid:pid,bind:true)]
+        }
         if arguments == ["list"] { return ["windows":windows(target:nil,pid:nil,bind:false)] }
         if arguments == ["ocr"] {
             if let result = recognize(FileHandle.standardInput.readDataToEndOfFile()) { return result }

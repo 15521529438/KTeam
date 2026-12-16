@@ -1,3 +1,4 @@
+import {actionStep,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {realpath} from 'node:fs/promises';
@@ -8,7 +9,7 @@ import {findCuaDriver,parseCuaPermissions} from '../src/service/cua-driver.js';
 export type AssistFrame={png:Buffer;width:number;height:number};
 type Region={crop?:AssistBox;masks?:AssistBox[]};
 type WindowRef={
- pid:number;window:number;bundle:string;stamp:string;app:string;
+ pid:number;window:number;bundle:string;stamp:string;app:string;frontmost?:boolean;
  x:number;y:number;width:number;height:number;document?:string;
 };
 type Item=Record<string,unknown>;
@@ -93,20 +94,6 @@ function sensitiveText(value:unknown){
  return sensitive.test(normalized)||sensitive.test(normalized.replace(/(\p{Script=Han}) (?=\p{Script=Han})/gu,'$1'));
 }
 
-export type VoiceApp={kind:'app';name:string}|{kind:'self'}|{kind:'unavailable'};
-export async function readVoiceApp(signal:AbortSignal):Promise<VoiceApp>{
- const unavailable={kind:'unavailable'} as const;
- const active=AbortSignal.any([signal,AbortSignal.timeout(1000)]);
- const result=await point(pointProgram(),['frontmost'],active).catch(()=>undefined);
- if(!result||active.aborted)return unavailable;
- const fields=Object.keys(result).length;
- if(result.kind==='self'&&fields===1)return {kind:'self'};
- const {name}=result;
- if(result.kind!=='app'||fields!==2||typeof name!=='string'||!name||name!==name.trim()||name.length>128||
-    /[\p{C}\p{Zl}\p{Zp}/\\]/u.test(name)||sensitiveText(name))return unavailable;
- return {kind:'app',name};
-}
-
 async function recognized(frame:AssistFrame,signal?:AbortSignal){
  const {text}=await point(pointProgram(),['ocr'],signal,frame.png);
  if(typeof text!=='string')return fail('assist_ocr');
@@ -151,8 +138,8 @@ function sameFrame(bounds:unknown,ref:WindowRef){
  return record(bounds)&&bounds.x===ref.x&&bounds.y===ref.y&&bounds.width===ref.width&&bounds.height===ref.height;
 }
 
-async function verify(ref:WindowRef,bind:boolean,signal:AbortSignal){
- const rows=await windows([bind?'bind':'check',String(ref.pid),String(ref.window)],signal);
+async function verify(ref:WindowRef,bind:boolean|'control',signal:AbortSignal){
+ const rows=await windows([bind==='control'?'controlCheck':bind?'bind':'check',String(ref.pid),String(ref.window)],signal);
  const row=rows[0];
  if(rows.length!==1||!row||row.pid!==ref.pid||row.window!==ref.window||row.stamp!==ref.stamp||row.bundle!==ref.bundle||
     !sameFrame(row,ref)||(ref.document&&ref.document!==row.document))return fail('assist_changed');
@@ -181,7 +168,9 @@ function safeWindow(value:Item,ref:WindowRef){
  return String(value.window_title??'');
 }
 
-async function sample(ref:WindowRef,signal:AbortSignal):Promise<AssistFrame>{
+type Dispatch=(step:ReturnType<typeof actionStep>)=>Promise<void>;
+type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>)=>Promise<void>;
+async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect):Promise<AssistFrame>{
  const command=await driver(signal);
  const [{Client},{StdioClientTransport}]=await Promise.all([import('@modelcontextprotocol/client'),import('@modelcontextprotocol/client/stdio')]);
  check(signal);
@@ -203,7 +192,13 @@ async function sample(ref:WindowRef,signal:AbortSignal):Promise<AssistFrame>{
   };
   if((await call('get_recording_state',{})).data.enabled!==false)fail();
   const target={pid:ref.pid,window_id:ref.window};
-  const guard=async()=>safeWindow((await call('get_window_state',{...target,tree_format:'elements',max_elements:2000,include_screenshot:false})).data,ref);
+  let nodes:unknown[]=[];
+  const guard=async()=>{
+   const {data}=await call('get_window_state',{...target,tree_format:'elements',max_elements:2000,include_screenshot:false});
+   const title=safeWindow(data,ref);
+   nodes=data.elements as unknown[];
+   return title;
+  };
   const title=await guard();
   await verify(ref,!!ref.document,signal);
   const {data,content}=await call('get_window_state',{...target,display_only:true,include_accessibility_tree:false,screenshot_format:'png',max_dimension:dimension});
@@ -221,11 +216,32 @@ async function sample(ref:WindowRef,signal:AbortSignal):Promise<AssistFrame>{
    // The raw OCR result never leaves this check. User OCR runs on the final preview.
    await recognized(frame,signal);
    check(signal);
+   if(inspect){
+    const {surface}=voiceSurface(ref.app,title,ref,nodes,frame.png);
+    const dispatch:Dispatch=async step=>{
+     check(signal);
+     const result=await client.callTool({name:'run_steps',arguments:{...target,steps:[step],observe:{
+      include_screenshot:false,tree_format:'elements',max_elements:2000
+     }}},{signal,timeout:5000}).catch(()=>fail('assist_effect_unknown'));
+     const response=result.structuredContent;
+     if(result.isError||!record(response)||response.ok!==true||response.executed!==1)fail('assist_effect_unknown');
+    };
+    await inspect(surface,async action=>{
+     // Re-read the exact window for a new driver token after OCR. Never reuse a
+     // token from the model's frame, or issue a second attempt on an unknown result.
+     if(await guard()!==title)fail('assist_changed');
+     const current=voiceSurface(ref.app,title,ref,nodes,frame.png);
+     if(surface.revision!==current.surface.revision)fail('assist_changed');
+     await verify(ref,'control',signal);
+     if((await call('get_recording_state',{})).data.enabled!==false)fail();
+     await dispatch(actionStep(current.surface,current.tokens,action));
+    });
+   }
    return frame;
   }catch(error){frame.png.fill(0);throw error;}
  }catch(error){
   check(signal);
-  if(error instanceof Error&&error.message==='assist_changed')throw error;
+  if(error instanceof Error&&['assist_changed','assist_effect_unknown','assist_control_blocked'].includes(error.message))throw error;
   return fail();
  }finally{png?.fill(0);await client.close().catch(()=>{});}
 }
@@ -236,10 +252,45 @@ export function createAssistCapture(){
  const signalFor=(signal?:AbortSignal)=>signal?AbortSignal.any([signal,lifetime.signal]):lifetime.signal;
  let generation=0;
  const selected=(id:string)=>refs.get(id)??fail('assist_changed');
+ const controlRefs=new Set<string>();
+ const controlled=(id:string)=>controlRefs.has(id)?selected(id):fail('assist_changed');
  return {
+  async controlList(signal?:AbortSignal){
+   const active=signalFor(signal),version=++generation;
+   refs.clear();controlRefs.clear();
+   const rows=await windows(['controlList'],active);
+   check(active);
+   if(generation!==version)return fail('assist_changed');
+   const counts=new Map<string,number>();
+   return rows.filter(row=>!/(?:terminal|iterm|alacritty|wezterm|kitty|ghostty|warp-terminal|keychain|authentication|securityagent|coreauth|loginwindow|controlcenter|systemuiserver)/i.test(row.bundle))
+    .slice(0,100).map(row=>{
+     const id=randomUUID(),ordinal=(counts.get(row.app)??0)+1;
+     counts.set(row.app,ordinal);refs.set(id,row);controlRefs.add(id);
+     return {id,app:row.app,label:row.app+' · '+ordinal,frontmost:row.frontmost===true};
+    });
+  },
+  async observe(id:string,signal:AbortSignal){
+   const ref=controlled(id),active=signalFor(signal);
+   const fresh=await verify(ref,'control',active);
+   if(fresh.document)ref.document=fresh.document;
+   let surface:VoiceSurface|undefined;
+   const frame=await sample(ref,active,async current=>{surface=current;});
+   if(!surface||active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
+   return {app:ref.app,frame,surface:surface as VoiceSurface};
+  },
+  async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal){
+   const ref=controlled(id),active=signalFor(signal);
+   await verify(ref,'control',active);
+   const frame=await sample(ref,active,async(current,send)=>{
+    if(ref!==controlled(id)||current.revision!==before.revision)fail('assist_changed');
+    check(active);
+    await send(action);
+   });
+   frame.png.fill(0);
+  },
   async list(signal?:AbortSignal):Promise<{id:string;app:string;ordinal:number}[]>{
    const active=signalFor(signal);
-   const version=++generation;refs.clear();
+   const version=++generation;refs.clear();controlRefs.clear();
    const items=await windows(['list'],active);
    check(active);
    if(version!==generation)return fail('assist_changed');
@@ -273,6 +324,6 @@ export function createAssistCapture(){
    if(active.aborted||refs.get(id)!==ref){result.png.fill(0);check(active);return fail('assist_changed');}
    return result;
   },
-  close(){lifetime.abort();generation++;refs.clear();},
+  close(){lifetime.abort();generation++;refs.clear();controlRefs.clear();},
  };
 }
