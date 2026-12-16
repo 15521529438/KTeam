@@ -24,14 +24,20 @@ function period(frame:Int16Array,mean:number){
 type Evidence={level:number;pitch:number;slope:number};
 export class SpokenInterruption{
  private recent:Evidence[]=[];
- constructor(public floor:number,private reference=0){}
+ private history:number[]=[];
+ constructor(public floor:number,private reference=0,private rejected=0){}
  push(frame:Int16Array){
   let sum=0,energy=0;
   for(const sample of frame){sum+=sample;energy+=sample*sample;}
   const mean=sum/frame.length,level=Math.sqrt(Math.max(0,energy/frame.length-mean*mean));
   // Reject distant sound relative to the last phrase. Bound the reference
   // so a loud first phrase doesn't prevent a much softer correction.
-  const limit=Math.max(180,this.floor*1.8,Math.min(480,this.reference*.18));
+  // A sustained background can itself be periodic. Estimate its quiet
+  // level over half a second without storing any microphone samples.
+  this.history.push(level);
+  if(this.history.length>25)this.history.shift();
+  const ambient=this.history.length===25?[...this.history].sort((a,b)=>a-b)[6]!:0;
+  const limit=Math.max(240,this.rejected,this.floor*1.8,ambient*2,Math.min(640,this.reference*.21));
   const pitch=level>limit?period(frame,mean):0;
   // Learn rising non-speech noise too. Bound each increase so a consonant
   // before a quiet correction cannot raise the floor to the speaker's level.
@@ -55,7 +61,7 @@ export class SpokenInterruption{
   // A tap can ring for several frames. Reject a decaying tail, a low
   // rumble, and unrelated pitches that don't form a continuous syllable.
   const decaying=levels.slice(1).every((v,i)=>v<levels[i]!*.98);
-  if(Math.max(...highBand)<24)return false;
+  if(Math.max(...highBand)<24||Math.min(...slopes)>.48)return false;
   const related=periods.slice(1).filter((v,i)=>Math.max(v,periods[i]!)<=Math.min(v,periods[i]!)*1.2);
   if(related.length<2)return false;
   const pitchRatio=Math.max(...periods)/Math.min(...periods);

@@ -7,22 +7,24 @@ export function base64(bytes:Uint8Array){
  return btoa(result);
 }
 
-export async function microphone(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void){
+export async function microphone(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void,mode:'conversation'|'control'='conversation'){
  const reserve=window.kteam&&Object.hasOwn(window.kteam,'mainMicrophone')?window.kteam.mainMicrophone:undefined;
- if(!reserve)return capture(signal,receive,onFailure);
+ if(!reserve)return capture(signal,receive,onFailure,mode);
  const token=await reserve();
  if(!token)throw Error('voice_panel_busy');
  const release=()=>{void reserve(token).catch(()=>{});};
  try{
   signal.throwIfAborted();
-  await capture(signal,receive,onFailure);
+  await capture(signal,receive,onFailure,mode);
   if(signal.aborted)release();
   else signal.addEventListener('abort',release,{once:true});
  }catch(error){release();throw error;}
 }
 
-async function capture(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void){
- const audio=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+async function capture(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void,mode:'conversation'|'control'){
+ // Keep the mic gain stable while comparing a speaker against a quiet gap.
+ // Automatic gain can amplify room noise while the computer is acting.
+ const audio=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:mode!=='control'}});
  let context:AudioContext|undefined,node:AudioWorkletNode|undefined;
  const release=()=>{
   if(node){node.port.onmessage=null;node.disconnect();node.port.close();}

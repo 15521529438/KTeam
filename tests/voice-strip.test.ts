@@ -48,7 +48,8 @@ test('顶部语音条在确认前不打开麦克风或选窗，开启途中取�
      return {ok:true};
     },
    },
-   capture:async(s:AbortSignal,feed:typeof receive)=>{
+   capture:async(s:AbortSignal,feed:typeof receive,_fail:unknown,mode:string)=>{
+    assert.equal(mode,'conversation');
     if(attempt===2)throw new Error('NotAllowedError');
     signal=s;receive=feed;
    }
@@ -136,7 +137,7 @@ test('看屏入口展示窗口预览和去向，确认后才开麦，单次确�
      return {ok:true};
     }
    },
-   capture:async(signal:AbortSignal,feed:typeof receive)=>{capture=signal;receive=feed;}
+   capture:async(signal:AbortSignal,feed:typeof receive,_fail:unknown,mode:string)=>{assert.equal(mode,'control');capture=signal;receive=feed;}
   });
   await dom.mount(createElement(VoiceStrip,{target}));
   assert.equal(actions.length,0);

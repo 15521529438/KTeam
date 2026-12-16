@@ -198,7 +198,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
      setSamples(prev=>[...prev.slice(1),level]);
     }
     turns.receive(pcm);
-   },()=>fail(Error('voice_recorder_unavailable')));
+   },()=>fail(Error('voice_recorder_unavailable')),control?'control':'conversation');
    if(signal.aborted)return;
    last.current=undefined;
    setSamples(idleBars.map(()=>3));setExpanded(true);setStage('live');

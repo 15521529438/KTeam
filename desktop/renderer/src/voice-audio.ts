@@ -31,20 +31,30 @@ export class PauseDetector {
  started=false;
  private foreground=0;
  private samples=0;
- constructor(private pauseMs=1600,private floor=80,private reference=0){}
+ constructor(private pauseMs=1600,private floor=80,private reference=0,private rejected=0){}
  next(){return new PauseDetector(this.pauseMs,this.floor,this.foreground);}
+ afterSilence(candidate:PauseDetector){
+  // The rejected segment is not a new speaker. Keep the previous reference
+  // and discard accumulated onset frames. Bound the noise correction so
+  // even after repeated silence a deliberate short word can still interrupt.
+  const background=Math.min(640,this.reference*.255,candidate.reference*1.4);
+  return new PauseDetector(this.pauseMs,this.floor,this.reference,background);
+ }
  push(frame:Int16Array,interrupting=false){
   if(interrupting&&!this.started){
-   const gate=this.interruption??=new SpokenInterruption(this.floor,this.reference);
+   const gate=this.interruption??=new SpokenInterruption(this.floor,this.reference,this.rejected);
    this.started=gate.push(frame);
    this.floor=gate.floor;
    return false;
   }
-  this.interruption=undefined;
+  if(!this.started)this.interruption=undefined;
   let energy=0;
   for(const sample of frame)energy+=sample*sample;
   const rms=Math.sqrt(energy/frame.length);
-  const speech=rms>Math.max(240,this.floor*3);
+  // Release below the onset threshold so background sound after a
+  // correction cannot keep a suspended operation waiting for silence.
+  const release=this.interruption?Math.min(640,this.reference*.18):0;
+  const speech=rms>Math.max(240,this.floor*3,release);
   // A scalar from the last utterance, never the microphone samples. Ignore
   // the trailing silence so the replacement threshold won't decay with it.
   if(speech)this.foreground+=(rms-this.foreground)/++this.samples;

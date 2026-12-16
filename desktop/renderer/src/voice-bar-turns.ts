@@ -49,7 +49,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
  let detector=new PauseDetector(650),current:Turn|undefined,running=!signal.aborted;
  // When the microphone picks up a possible correction, freeze future
  // dispatch first. The final ASR result decides which turn survives.
- let held:{turn:Turn;settled:Promise<void>;release:()=>void}|undefined;
+ let held:{turn:Turn;onset:PauseDetector;settled:Promise<void>;release:()=>void}|undefined;
  const lead:Int16Array[]=[];
  let audioGate=Promise.resolve(),modelGate=Promise.resolve(),sequence=0;
  function stop(){
@@ -73,7 +73,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
  function hold(turn:Turn,number:number){
   let release!:()=>void;
   const settled=new Promise<void>(resolve=>{release=resolve;});
-  held={turn,settled,release};
+  held={turn,onset:detector,settled,release};
   const paused=request({action:'hold',sequence:number}).then(reply=>{
    if(reply.ok!==true)throw Error('assist_stale');
   });
@@ -160,7 +160,8 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
     // The main process released the same paused turn on confirmed silence.
     // Reconnect its in-flight promise. Do not issue another draft or approval.
     const old=held;held=undefined;current=old.turn;
-    clear(turn.frames);old.release();
+    detector=old.onset.afterSilence(detector);
+    clear(lead);clear(turn.frames);old.release();
     update({phase:'acting',sequence:current.draft!.sequence,text:current.text});
     return;
    }

@@ -502,3 +502,31 @@ test('手动打断、关闭、转写错误均不得恢复已暂停动作，迟�
   f.control.abort();
  }
 });
+
+test('连续空转写不能把背景音学成新的说话音量，真正的改口仍能立即暂停',async()=>{
+ for(const streaming of [false,true]){
+  const old=deferred();
+  let segments=0;
+  const f=fixture(streaming,input=>{
+   if(input.action==='draft'&&input.sequence===1)return old.promise;
+   if(input.action==='audio'&&['finish','transcribe'].includes(input.packet.action)){
+    segments++;
+    return Promise.resolve({text:segments===1?'原指令':segments===4?'停':''});
+   }
+  },true);
+  f.speak(22,3200);f.pause();await flush();
+  for(const level of [1600,2800]){
+   f.speak(16,level);f.frames(33,310);await flush();
+   assert.equal(f.last()?.phase,'acting');
+   const count=f.calls.length;
+   for(let i=0;i<10;i++){f.speak(14,370);f.pause();}
+   await flush();assert.equal(f.calls.length,count);
+  }
+  f.speak(10,2100);await flush();assert.equal(f.last()?.phase,'checking');
+  f.pause();await flush();
+  old.resolve(answer('旧结果'));await flush();
+  assert.equal(segments,4);assert.equal(f.last()?.answer?.draft,'停');
+  assert.deepEqual(f.model().map(a=>a.action),['draft','hold','hold','hold','interrupt','draft','accept']);
+  assert.deepEqual(f.errors,[]);f.control.abort();
+ }
+});
