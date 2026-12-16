@@ -225,3 +225,11 @@ test('关闭途中创建的租约、心跳过期、打断失败均可重新开�
  assert.equal(requests.filter(r=>r.action==='voiceDraft').length,1);
  assert.equal(requests.filter(r=>r.action==='stop').length,3);
 });
+
+test('普通语音会话不允许暂停电脑操作或冒充候选语音流',async t=>{
+ const f=fixture();t.after(()=>f.bar.close());
+ const id=await f.begin();
+ await assert.rejects(f.send({action:'hold',id,sequence:1}),/assist_stale/);
+ await assert.rejects(f.send({action:'audio',id,tentative:true,packet:{action:'start'}}),/assist_invalid/);
+ assert.equal(f.requests.length,2);
+});

@@ -33,22 +33,35 @@ const stale=()=>new KTeamError('assist_stale',409);
 // observation and one new execution receipt. An unknown step is never retried.
 export class VoiceControlSession{
  private app?:string;
- private capture?:{id?:string;sequence:number};
+ private capture?:{id?:string;sequence:number;tentative:boolean};
+ private answered?:number;
  private latest?:Instruction;
- audio(packet:VoicePacket,committed:number,sequence?:number){
+ audio(packet:VoicePacket,committed:number,sequence?:number,tentative=false){
   const start=packet.action==='start'||packet.action==='transcribe';
-  const cancel=packet.action==='cancel'&&(this.capture?.id===packet.id||this.latest?.clip===packet.id);
+  const cancel=packet.action==='cancel'&&(this.latest?.clip===packet.id||
+   this.capture?.id===packet.id&&!this.capture.tentative);
+  if(tentative&&!start)throw stale();
   if(start){
    // A replacement recording can race the interrupt for an outstanding
    // transcript. Bind the new turn now, before either ASR or planning returns.
    const next=committed+1,pending=this.capture?.sequence??this.latest?.sequence??0;
    if(sequence===undefined||sequence<pending||
       (sequence!==next&&!(sequence===next+1&&pending>=next)))throw stale();
-   this.latest=undefined;
-   this.capture={sequence,id:packet.action==='transcribe'?packet.id:undefined};
+   // The desktop suspends dispatch while checking for speech. Bind a
+   // candidate to exactly one predecessor, including an unclaimed first step
+   // or an answer still in transit. It cannot start a lease by itself.
+   if(tentative){
+    if(this.capture||sequence-1!==(this.latest?.sequence??this.answered)||
+       packet.action==='transcribe'&&packet.id===this.latest?.clip)throw stale();
+   }else{this.latest=undefined;this.answered=undefined;}
+   this.capture={sequence,id:packet.action==='transcribe'?packet.id:undefined,tentative};
   }else if(cancel){this.latest=undefined;this.capture=undefined;}
+  else if(packet.action==='cancel'&&this.capture?.id===packet.id)this.capture=undefined;
   const capture=this.capture;
-  return {revoke:start||cancel,finish:(result:{id?:unknown;text?:unknown})=>{
+  return {revoke:start&&!tentative||cancel,tentative:!!capture?.tentative,abandon:()=>{
+   if(capture?.tentative&&capture===this.capture&&(start||packet.action==='finish'&&packet.id===capture.id))
+    this.capture=undefined;
+  },finish:(result:{id?:unknown;text?:unknown})=>{
    if(packet.action==='audio'||packet.action==='cancel')return;
    if(!capture||this.capture!==capture)throw new KTeamError('assist_cancelled',409);
    if(packet.action==='start'){
@@ -61,12 +74,14 @@ export class VoiceControlSession{
    if(!question)return;
    if(question.length>2000)throw new KTeamError('voice_transcript_too_long');
    const id=randomUUID();
+   this.answered=undefined;
    this.latest={id,clip:packet.id,sequence:capture.sequence,question,next:1,results:[],budget:{id:'assist:'+randomUUID(),calls:0}};
    return id;
   }};
  }
  interrupt(sequence:number){
-  if(this.capture?.sequence===sequence)this.capture=undefined;
+  if(this.capture?.sequence===sequence||this.capture?.tentative&&this.capture.sequence===sequence+1)this.capture=undefined;
+  if(this.answered===sequence)this.answered=undefined;
   if(this.latest?.sequence===sequence)this.latest=undefined;
  }
  claim(input:Step,sequence:number){
@@ -93,7 +108,7 @@ export class VoiceControlSession{
    if(completed||this.latest!==item||item.next!==0)throw stale();
    completed=true;
    const plan=local??parseControlPlan(raw??'',input.controls,readOnly);
-   if(plan.action==='answer')this.latest=undefined;
+   if(plan.action==='answer'){this.latest=undefined;this.answered=item.sequence;}
    else{item.next=input.step+1;item.results=input.results;}
    return plan;
   }};

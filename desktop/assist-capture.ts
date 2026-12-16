@@ -168,9 +168,23 @@ function safeWindow(value:Item,ref:WindowRef){
  return String(value.window_title??'');
 }
 
-type Dispatch=(step:ReturnType<typeof actionStep>)=>Promise<void>;
+// The last check must be synchronous. Once the driver has been called, even
+// a matching error from the transport is an unknown effect, never a hold.
+export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>void)|undefined,
+ send:()=>Promise<{isError?:boolean;structuredContent?:unknown}>){
+ check(signal);
+ beforeDispatch?.();
+ check(signal);
+ try{
+  const result=await send();
+  const response=result.structuredContent;
+  if(!result.isError&&record(response)&&response.ok===true&&response.executed===1)return;
+ }catch{/* A synchronous transport failure can also follow a side effect. */}
+ fail('assist_effect_unknown');
+}
+
 type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>)=>Promise<void>;
-async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect):Promise<AssistFrame>{
+async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect,beforeDispatch?:()=>void):Promise<AssistFrame>{
  const command=await driver(signal);
  const [{Client},{StdioClientTransport}]=await Promise.all([import('@modelcontextprotocol/client'),import('@modelcontextprotocol/client/stdio')]);
  check(signal);
@@ -219,14 +233,6 @@ async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect):Promise
    check(signal);
    if(inspect){
     const {surface}=voiceSurface(ref.app,title,ref,nodes,frame.png,observations);
-    const dispatch:Dispatch=async step=>{
-     check(signal);
-     const result=await client.callTool({name:'run_steps',arguments:{...target,steps:[step],observe:{
-      include_screenshot:false,tree_format:'elements',max_elements:2000
-     }}},{signal,timeout:5000}).catch(()=>fail('assist_effect_unknown'));
-     const response=result.structuredContent;
-     if(result.isError||!record(response)||response.ok!==true||response.executed!==1)fail('assist_effect_unknown');
-    };
     await inspect(surface,async action=>{
      // Re-read the exact window for a new driver token after OCR. Never reuse a
      // token from the model's frame, or issue a second attempt on an unknown result.
@@ -235,14 +241,17 @@ async function sample(ref:WindowRef,signal:AbortSignal,inspect?:Inspect):Promise
      if(surface.revision!==current.surface.revision)fail('assist_changed');
      await verify(ref,'control',signal);
      if((await call('get_recording_state',{})).data.enabled!==false)fail();
-     await dispatch(actionStep(current.surface,current.tokens,action));
+     const step=actionStep(current.surface,current.tokens,action);
+     await dispatchVoiceStep(signal,beforeDispatch,()=>client.callTool({name:'run_steps',arguments:{...target,steps:[step],observe:{
+      include_screenshot:false,tree_format:'elements',max_elements:2000
+     }}},{signal,timeout:5000}));
     });
    }
    return frame;
   }catch(error){frame.png.fill(0);throw error;}
  }catch(error){
   check(signal);
-  if(error instanceof Error&&['assist_changed','assist_effect_unknown','assist_control_blocked'].includes(error.message))throw error;
+  if(error instanceof Error&&['assist_changed','assist_effect_unknown','assist_control_blocked','assist_held'].includes(error.message))throw error;
   return fail();
  }finally{png?.fill(0);await client.close().catch(()=>{});}
 }
@@ -301,7 +310,7 @@ export function createAssistCapture(){
    if(!surface||active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
    return {app:ref.app,frame,surface:surface as VoiceSurface};
   },
-  async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal){
+  async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,beforeDispatch?:()=>void){
    const ref=controlled(id),active=signalFor(signal);
    await performWithRecheck(before,action,active,async inspect=>{
     if(ref!==controlled(id))fail('assist_changed');
@@ -309,7 +318,7 @@ export function createAssistCapture(){
     return sample(ref,active,async(current,send)=>{
      if(ref!==controlled(id))fail('assist_changed');
      await inspect(current,send);
-    });
+    },beforeDispatch);
    });
   },
   async list(signal?:AbortSignal):Promise<{id:string;app:string;ordinal:number}[]>{

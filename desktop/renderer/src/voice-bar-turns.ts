@@ -4,11 +4,11 @@ import type {AssistText} from '../../../src/protocol/screen-assist.js';
 import {encodeMonoWav,PauseDetector} from './voice-audio.js';
 
 export type VoiceBarState={
- phase:'listening'|'speaking'|'drafting'|'acting'|'preview'|'ready'|'interrupted'|'unanswered';
+ phase:'listening'|'checking'|'speaking'|'drafting'|'acting'|'preview'|'ready'|'interrupted'|'unanswered';
  text:string;answer?:AssistText;sequence?:number;control?:boolean;issue?:PartialControlResult['issue'];verifiedSteps?:number;
 };
-type Input={action:'audio';packet:VoicePacket}|{action:'draft';sequence:number;question:string}|
- {action:'interrupt'|'accept';sequence:number};
+type Input={action:'audio';packet:VoicePacket;tentative?:true}|{action:'draft';sequence:number;question:string}|
+ {action:'interrupt'|'accept'|'hold';sequence:number};
 type Transcript={text?:string};
 type Options={
  signal:AbortSignal;streaming:boolean;control?:boolean;
@@ -47,10 +47,14 @@ function encode(frames:Int16Array[],wave:boolean){
  * its own handoff so a slow model can never hold up the next microphone frame. */
 export function voiceBarTurns({signal,streaming,control=false,request,update,fail}:Options){
  let detector=new PauseDetector(650),current:Turn|undefined,running=!signal.aborted;
+ // When the microphone picks up a possible correction, freeze future
+ // dispatch first. The final ASR result decides which turn survives.
+ let held:{turn:Turn;settled:Promise<void>;release:()=>void}|undefined;
  const lead:Int16Array[]=[];
  let audioGate=Promise.resolve(),modelGate=Promise.resolve(),sequence=0;
  function stop(){
   running=false;clear(lead);
+  held?.release();held=undefined;
   if(current)clear(current.frames);
   current=undefined;
  }
@@ -66,7 +70,22 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   turn.draft=undefined;
   if(number!==undefined)modelGate=request({action:'interrupt',sequence:number}).then(()=>{}).catch(failed);
  }
+ function hold(turn:Turn,number:number){
+  let release!:()=>void;
+  const settled=new Promise<void>(resolve=>{release=resolve;});
+  held={turn,settled,release};
+  const paused=request({action:'hold',sequence:number}).then(reply=>{
+   if(reply.ok!==true)throw Error('assist_stale');
+  });
+  audioGate=Promise.all([audioGate,paused]).then(()=>{}).catch(failed);
+ }
+ function retireHeld(){
+  if(!held)return;
+  const old=held;held=undefined;
+  discardDraft(old.turn);old.release();
+ }
  function discard(){
+  retireHeld();
   const old=current;
   if(!old)return;
   current=undefined;
@@ -104,6 +123,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
    job.sequence=++sequence;
    if(control)update({phase:'acting',sequence:job.sequence,text:turn.text});
    const result=await request({action:'draft',sequence,question:turn.text});
+   if(held?.turn===turn)await held.settled;
    if(current!==turn||turn.draft!==job)return;
    if(result.partial){
     const {issue,verifiedSteps}=result.partial;
@@ -118,6 +138,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
    job.answer=result.answer;
    publish(turn);
   }catch(error){
+   if(held?.turn===turn)await held.settled;
    if(current!==turn||turn.draft!==job)return;
    const code=error instanceof Error?error.message:String(error);
    if(control&&turn.final&&(code==='assist_control_protocol'||code==='assist_control_provider')){
@@ -134,6 +155,17 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   if(current!==turn)return;
   const text=result.text?.trim()??'';
   if(text.length>2000)throw Error('voice_transcript_too_long');
+  if(held&&final){
+   if(!text){
+    // The main process released the same paused turn on confirmed silence.
+    // Reconnect its in-flight promise. Do not issue another draft or approval.
+    const old=held;held=undefined;current=old.turn;
+    clear(turn.frames);old.release();
+    update({phase:'acting',sequence:current.draft!.sequence,text:current.text});
+    return;
+   }
+   retireHeld();
+  }
   if(!text){
    if(final){discard();update({phase:'listening',text:''});}
    return;
@@ -141,7 +173,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   if(comparable(turn.text)!==comparable(text)){
    discardDraft(turn);
    turn.text=text;turn.stable=0;
-   if(!final)update({phase:'speaking',text});
+   if(!final)update({phase:held?'checking':'speaking',text});
   }else{turn.text=text;turn.stable++;}
   if(final){
    turn.final=true;
@@ -154,7 +186,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
  }
  function audioError(turn:Turn,error:unknown){
   if(current!==turn)return;
-  if(error instanceof Error&&error.message==='voice_no_speech'){
+  if(!held&&error instanceof Error&&error.message==='voice_no_speech'){
    if(!turn.ended)detector=new PauseDetector(650);
    transcript(turn,{},true);
   }
@@ -180,7 +212,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
  function startStream(turn:Turn){
   audioGate=audioGate.then(async()=>{
    if(current!==turn)return;
-   const {id}=await request({action:'audio',packet:{action:'start'}});
+   const {id}=await request({action:'audio',packet:{action:'start'},...(held?{tentative:true}:{})});
    if(!id)throw Error('voice_stream_closed');
    turn.id=id;
    if(current===turn)void drain(turn);
@@ -192,7 +224,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   try{
    const id=turn.id=crypto.randomUUID();
    const audioBase64=encode(turn.frames,true);
-   const result=await request({action:'audio',packet:{action:'transcribe',id,audioBase64}});
+   const result=await request({action:'audio',packet:{action:'transcribe',id,audioBase64},...(held?{tentative:true}:{})});
    turn.id=undefined;
    transcript(turn,result,true);
   }catch(error){audioError(turn,error);}
@@ -212,11 +244,13 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
    return;
   }
   if(!started){
-   discard();
+   const number=current?.draft?.sequence;
+   if(replacing&&current&&number!==undefined)hold(current,number);
+   else discard();
    const frames=lead.splice(0);
    current={frames,count:frames.length,ended:false,next:0,sending:false,text:'',stable:0,previewClosed:false,final:false};
    if(streaming)startStream(current);
-   update({phase:'speaking',text:''});
+   update({phase:held?'checking':'speaking',text:''});
   }
   const turn=current;
   if(!turn){pcm.fill(0);return;}

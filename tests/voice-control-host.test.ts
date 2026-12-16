@@ -134,3 +134,54 @@ test('每次口述按序消耗步骤和既往回执，第七步只能回答，�
  assert.deepEqual(final.finish(JSON.stringify(answer)),answer);
  assert.throws(()=>session.claim({...next,step:2,results:['继续']},2),/assist_stale/);
 });
+
+test('试探录音必须绑定旧回执，静音、取消和识别异常只丢弃本次候选',()=>{
+ for(const outcome of ['empty','cancel','no-speech']){
+  const session=new VoiceControlSession();
+  const begin={action:'start' as const};
+  assert.throws(()=>session.audio(begin,0,1,true),/assist_stale/);
+  const first=speak(session),id=randomUUID();
+  assert.throws(()=>session.audio(begin,0,1,true),/assist_stale/);
+  const candidate=session.audio(begin,0,2,true);
+  assert.equal(candidate.revoke,false);
+  assert.throws(()=>session.audio(begin,0,2,true),/assist_stale/);
+  candidate.finish({id});
+  const frame={id,pcm:'',sequence:0};
+  assert.throws(()=>session.audio({...frame,action:'audio'},0,2,true),/assist_stale/);
+  const partial=session.audio({...frame,action:'audio'},0);
+  assert.equal(partial.revoke,false);
+  assert.equal(partial.finish({text:'未完成的转写'}),undefined);
+  const old=session.claim(step(first),0);
+  const finish=session.audio({...frame,sequence:1,action:'finish'},1);
+  if(outcome==='cancel')assert.equal(session.audio({action:'cancel',id},1).revoke,false);
+  else if(outcome==='empty')assert.equal(finish.finish({text:' '}),undefined);
+  else finish.abandon();
+  assert.throws(()=>finish.finish({text:'迟到的口述'}),/assist_cancelled/);
+  assert.deepEqual(old.finish(JSON.stringify(click)),click);
+  assert.throws(()=>session.claim(step(first),1),/assist_stale/);
+  const next=session.claim({...step(first),step:2,results:['已核对']},1);
+  assert.deepEqual(next.finish(JSON.stringify(answer)),answer);
+ }
+});
+
+test('改口须等最终转写才撤销旧操作，重复或手动取消的候选不再签发回执',()=>{
+ for(const cancel of [true,false]){
+  const session=new VoiceControlSession(),first=speak(session);
+  const old=session.claim(step(first),0);
+  const clip={action:'transcribe' as const,id:randomUUID(),audioBase64:''};
+  const next=session.audio(clip,1,2,true);
+  assert.equal(next.revoke,false);
+  if(cancel)session.interrupt(1);
+  else{
+   const id=next.finish({text:'改口'});
+   assert.ok(id);
+   session.interrupt(1);
+   const input=step(id,2);
+   assert.equal(JSON.parse(session.claim(input,1).prompt).question,'改口');
+   assert.throws(()=>session.claim(input,1),/assist_stale/);
+  }
+  assert.throws(()=>next.finish({text:'迟到'}),/assist_cancelled/);
+  assert.throws(()=>old.finish(JSON.stringify(click)),/assist_stale/);
+  assert.throws(()=>session.claim(step(first),1),/assist_stale/);
+ }
+});

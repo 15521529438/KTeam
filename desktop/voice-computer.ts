@@ -8,7 +8,7 @@ import {describeAction,verifyAction,type VoiceAction,type VoiceSurface} from './
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>;
 type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
-type Turn={controller:AbortController;progress:Progress;decide?:(allow:boolean)=>void};
+type Turn={generation:number;held?:Promise<void>;controller:AbortController;progress:Progress;decide?:(allow:boolean)=>void};
 type Input={
  sequence:number;controlId:string;previous?:AssistText&{question:string};
  guard:()=>void;revalidate:()=>Promise<void>;request:(value:Record<string,unknown>)=>Promise<unknown>;
@@ -30,7 +30,25 @@ export class VoiceComputer{
  private lifetime=new AbortController();
  constructor(private capture:Capture=createAssistCapture()){}
  get ready(){return !!this.selected&&!this.lifetime.signal.aborted;}
- get progress(){return this.turn?.progress;}
+ get progress(){return this.turn?.held?undefined:this.turn?.progress;}
+ hold(sequence:number){
+  const turn=this.turn;
+  // The answer may already be on its way to the panel. VoiceBar still
+  // fences acceptance using its own turn until the candidate is resolved.
+  if(!turn)return ()=>{};
+  if(turn.progress.sequence!==sequence||turn.held)throw failure('assist_stale');
+  const {signal}=turn.controller;
+  let resolve!:()=>void;
+  const held=turn.held=new Promise<void>(done=>{resolve=done;});
+  turn.generation++;
+  const release=()=>{
+   signal.removeEventListener('abort',release);
+   if(turn.held===held)turn.held=undefined;
+   resolve();
+  };
+  signal.addEventListener('abort',release,{once:true});
+  return release;
+ }
  interrupt(){
   const turn=this.turn;
   this.turn=undefined;
@@ -61,7 +79,7 @@ export class VoiceComputer{
  }
  decide(sequence:number,approvalId:string,allow:boolean){
   const turn=this.turn;
-  if(!turn?.decide||turn.progress.sequence!==sequence||turn.progress.approval?.id!==approvalId)throw failure('assist_stale');
+  if(!turn?.decide||turn.held||turn.progress.sequence!==sequence||turn.progress.approval?.id!==approvalId)throw failure('assist_stale');
   turn.decide(allow);
  }
  private confirm(turn:Turn,label:string){
@@ -83,7 +101,7 @@ export class VoiceComputer{
   if(!this.selected||this.turn||!this.ready)throw failure('assist_stale');
   const {windowId,identity}=this.selected;
   const {sequence,controlId,previous}=input;
-  const turn:Turn={controller:new AbortController(),progress:{sequence,step:1,message:'正在查看窗口'}};
+  const turn:Turn={generation:0,controller:new AbortController(),progress:{sequence,step:1,message:'正在查看窗口'}};
   this.turn=turn;
   const {signal}=turn.controller;
   const guard=()=>{
@@ -94,6 +112,7 @@ export class VoiceComputer{
   let pending:{before:VoiceSurface;action:VoiceAction;label:string}|undefined;
   try{
    for(let step=1;step<=controlStepLimit;step++){
+    while(turn.held)await turn.held;
     guard();
     turn.progress={sequence,step,message:pending?'正在核对操作结果':'正在查看窗口'};
     const {surface,frame,app}=await this.capture.observe(windowId,signal);
@@ -108,12 +127,15 @@ export class VoiceComputer{
      }
      png=frame.png.toString('base64');
     }finally{frame.png.fill(0);}
+    while(turn.held)await turn.held;
+    guard();
     turn.progress.message=step===1?'正在理解画面':'正在核对下一步';
     const controls=surface.controls.filter(c=>!used.has(controlKey(c)));
     let response:unknown;
     try{
      response=await input.request({sequence,step,controlId,app,png,controls,results:[...results],previous});
     }catch(error){
+     while(turn.held)await turn.held;
      guard();
      // Only locally verified effects count. A failed plan never authorizes another action.
      if(results.length&&error instanceof Error&&(error.message==='assist_control_protocol'||error.message==='assist_control_provider')){
@@ -121,6 +143,7 @@ export class VoiceComputer{
      }
      throw error;
     }
+    while(turn.held)await turn.held;
     guard();
     const action=controlPlan.parse(response);
     if(action.action==='answer')return answer(action.text);
@@ -131,18 +154,38 @@ export class VoiceComputer{
     if(confirm){
      turn.progress.message='等待确认';
      const allowed=await this.confirm(turn,label);
+     while(turn.held)await turn.held;
      guard();
      if(!allowed)return answer('未执行这一步，后续操作已取消。');
     }
     turn.progress.message=label;
-    await input.revalidate();guard();
-    pending={before:surface,action,label};
-    await this.capture.perform(windowId,surface,action,signal);
+    // A hold can arrive inside either permission or driver checks. Only
+    // our own pre-dispatch exception proves the action was never sent.
+    for(;;){
+     while(turn.held)await turn.held;
+     guard();
+     const generation=turn.generation;
+     await input.revalidate();guard();
+     if(generation!==turn.generation)continue;
+     const held=new Error('assist_held');
+     pending={before:surface,action,label};
+     try{
+      await this.capture.perform(windowId,surface,action,signal,()=>{
+       guard();
+       if(generation!==turn.generation)throw held;
+      });
+      break;
+     }catch(error){
+      if(error!==held)throw error;
+      pending=undefined;
+     }
+    }
     guard();
     await pause(200,undefined,{signal});
    }
    return answer('已到本轮操作上限，请查看当前窗口。');
   }catch(error){
+   while(turn.held)await turn.held;
    guard();
    if(error instanceof Error&&error.message==='assist_changed')throw failure('assist_changed');
    if(pending)throw failure('assist_effect_unknown');

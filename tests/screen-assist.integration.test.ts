@@ -425,6 +425,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    const reply=JSON.stringify({action:'answer',text:'明细已显示'});
    const ordinary=await launch();
    await assert.rejects(ordinary(clip(1)),/assist_invalid/);
+   await assert.rejects(ordinary({...recordingPacket,tentative:true}),/assist_invalid/);
    await assert.rejects(ordinary(frame),/assist_invalid/);
    await assert.rejects(ordinary(stopTurn),/assist_stale/);
    await ordinary({action:'stop'});
@@ -530,12 +531,43 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     const next={...request,step:2,controls:[{...request.controls[1],id:4}]};
     await assert.rejects(named({...next,results:['跳过']}),/assist_stale/);
     const results=['点击「报价」，已核对窗口变化'];
+    recognizedSpeech=' ';
+    const silent={...clip(2),tentative:true};
+    await assert.rejects(named(silent),/voice_no_speech/);
+    await assert.rejects(named(silent),/voice_stream_closed/);
+    await assert.rejects(named({action:'voiceAudio',tentative:true,packet:{action:'cancel',id:silent.packet.id}}),/assist_invalid/);
     assert.deepEqual((await named({...next,results})).plan,{action:'click',id:4});
     const receipt=await named({...next,step:3,controls:[],results:[...results,'点击「合同」，已核对窗口变化']});
     assert.deepEqual(receipt.plan,{action:'answer',text:'已逐步核对 2 步操作。「报价」 → 「合同」'});
     await assert.rejects(named({...next,results}),/assist_stale/);
     assert.equal(calls.length,initial);
    }finally{recognizedSpeech='核实范围';await named({action:'stop'});}
+
+   const probing=await start();
+   try{
+    const old={...frame,controlId:(await probing(clip(1))).controlId};
+    let resume!:()=>void,ready!:()=>void;
+    const pending=new Promise<void>(done=>{resume=done;}),started=new Promise<void>(done=>{ready=done;});
+    beforeReply=async()=>{ready();await pending;};
+    controlReply=click;
+    const response=assert.rejects(probing(old),/assist_cancelled/);
+    try{
+     await started;
+     recognizedSpeech='';
+     await assert.rejects(probing({...clip(2),tentative:true}),/voice_no_speech/);
+     recognizedSpeech='停';
+     const correction=await probing({...clip(2),tentative:true});
+     assert.ok(correction.controlId);
+     await response;
+     await probing(stopTurn);
+     const corrected={...frame,sequence:2,controlId:correction.controlId};
+     assert.deepEqual((await probing(corrected)).plan,{action:'answer',text:'已停止本轮，不会继续操作。'});
+     await assert.rejects(probing(corrected),/assist_stale/);
+    }finally{resume();}
+   }finally{
+    beforeReply=async()=>{};recognizedSpeech='核实范围';controlReply=undefined;
+    await probing({action:'stop'});
+   }
 
    // No implicit retries or new lease after a malformed plan or a failed HTTP request.
    const recover=await start();
@@ -588,13 +620,13 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    await api.saveIntegrationSettings({section:'voice',expectedRevision:(await api.integrationSettings()).revision,
     value:{...integrationDefaults().voice,asrEnabled:true,defaultProfileId:'live',profiles:{live:{name:'测试',provider:'volcengine',
      model:'bigmodel',resourceId:'fixture',apiKey:'FICTIONAL_VOICE_KEY',baseUrl:endpoint+'/private'}}}});
-   let holdFinal=false,received!:()=>void;
+   let holdFinal=false,emptyFinal=false,received!:()=>void;
    const held=new Promise<void>(done=>{received=done;});
    server.on('connection',socket=>socket.on('message',(data:Buffer)=>{
     if(data[1]!>>4!==2)return;
     const final=!!(data[1]!&2);
     if(final&&holdFinal){received();return;}
-    const payload=Buffer.from(JSON.stringify({result:{text:final?'最终修改':'提早起草'}})),header=Buffer.alloc(8);
+    const payload=Buffer.from(JSON.stringify({result:{text:final?(emptyFinal?'':'最终修改'):'提早起草'}})),header=Buffer.alloc(8);
     header.set([0x11,final?0x92:0x90,0x10,0]);header.writeUInt32BE(payload.length,4);
     socket.send(Buffer.concat([header,payload]));
    }));
@@ -656,6 +688,14 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      await call(route,{...control,action:'interrupt',kind:'controlStep',sequence:1});
      const final=await stream({...chunk,id:capture.id,action:'finish',sequence:1});
      assert.equal(final.text,'最终修改');assert.ok(final.controlId);
+     const candidate=()=>call(route,{...control,action:'voiceAudio',packet:{action:'start'},sequence:3,tentative:true});
+     const cancelled=await candidate();
+     await stream({action:'cancel',id:cancelled.id});
+     const silent=await candidate();
+     assert.equal((await stream({...chunk,id:silent.id})).controlId,undefined);
+     emptyFinal=true;
+     await assert.rejects(stream({...chunk,id:silent.id,action:'finish',sequence:1}),/voice_no_speech/);
+     emptyFinal=false;
      controlReply=JSON.stringify({action:'answer',text:'已核对'});
      const step={action:'controlStep',controlId:final.controlId,sequence:2,step:1,app:'清单',png:png.toString('base64'),controls:[],results:[]};
      await assert.rejects(call(route,{...control,...step,controlId:discarded.controlId}),/assist_stale/);

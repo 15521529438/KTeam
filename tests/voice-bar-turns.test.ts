@@ -10,8 +10,9 @@ const answer=(draft:string)=>({answer:{draft,suggestion:'建议',tradeoff:''}});
 const text='起草一份会议议程';
 function deferred(){
  let resolve!:(value:Awaited<ReturnType<Request>>)=>void;
- const promise=new Promise<Awaited<ReturnType<Request>>>(res=>{resolve=res;});
- return {resolve,promise};
+ let reject!:(error:Error)=>void;
+ const promise=new Promise<Awaited<ReturnType<Request>>>((res,fail)=>{resolve=res;reject=fail;});
+ return {resolve,reject,promise};
 }
 // Constant PCM is a DC offset. Use voiced audio with changing pitch for a
 // spoken correction, so these tests exercise the same gate as real speech.
@@ -264,15 +265,15 @@ test('看屏执行中改口先打断，旧结果不能覆盖新口述，停止�
   f.frames(20);f.pause();await flush();
   assert.equal(f.last()?.phase,'acting');
   f.speak(15);await flush();
-  assert.deepEqual(f.model().at(-1),{action:'interrupt',sequence:1});
+  assert.deepEqual(f.model().at(-1),{action:'hold',sequence:1});
   old.resolve(answer('过期结果'));f.pause();await flush();
-  assert.equal(f.model().length,2);
+  assert.deepEqual(f.model().map(r=>r.action),['draft','hold','interrupt']);
   cancel.resolve({ok:true});await flush();
   assert.deepEqual(f.model().at(-1),{action:'draft',sequence:2,question:text});
   f.control.abort();
   next.resolve(answer('尚未确认'));await flush();
   assert.equal(f.states.some(s=>s.answer),false);
-  assert.deepEqual(f.model().map(r=>r.action),['draft','interrupt','draft']);
+  assert.deepEqual(f.model().map(r=>r.action),['draft','hold','interrupt','draft']);
   assert.deepEqual(f.errors,[]);
  }
 });
@@ -357,9 +358,9 @@ test('看屏执行时短促声音不撤销动作，持续改口和手动打断�
    if(manual)f.interrupt();
    else f.speak(9);
    await flush();
-   assert.deepEqual(f.model().map(i=>i.action),['draft','interrupt']);
+   assert.deepEqual(f.model().map(i=>i.action),['draft',manual?'interrupt':'hold']);
    old.resolve(answer('迟到的结果'));await flush();
-   assert.equal(f.last()?.phase,manual?'interrupted':'speaking');
+   assert.equal(f.last()?.phase,manual?'interrupted':'checking');
    f.control.abort();assert.deepEqual(f.errors,[]);
   }
  }
@@ -390,9 +391,9 @@ test('执行中持续噪声、恒定提示音和敲击不触发音频请求，�
   const initial=new Int16Array(320).fill(55);
   f.receive(initial);
   f.speak(6,450);await flush();
-  assert.deepEqual(f.model().map(c=>c.action),['draft','interrupt']);
+  assert.deepEqual(f.model().map(c=>c.action),['draft','hold']);
   f.pause();await flush();pending.resolve(answer('迟到结果'));await flush();
-  assert.deepEqual(f.model().map(c=>c.action),['draft','interrupt','draft','accept']);
+  assert.deepEqual(f.model().map(c=>c.action),['draft','hold','interrupt','draft','accept']);
   const packets=f.calls.slice(requests).flatMap(c=>c.action==='audio'?[c.packet]:[]);
   const audio=Buffer.concat(packets.flatMap(p=>'pcm' in p?[Buffer.from(p.pcm,'base64')]:
    p.action==='transcribe'?[Buffer.from(p.audioBase64,'base64').subarray(44)]:[]));
@@ -423,9 +424,9 @@ test('上一句后的远处小声、衰减提示音和持续低频不能撤销�
   }
   await flush();assert.equal(f.calls.length,requests);assert.equal(f.last()?.phase,'acting');
   f.speak(6,760);await flush();
-  assert.deepEqual(f.model().map(c=>c.action),['draft','interrupt']);
+  assert.deepEqual(f.model().map(c=>c.action),['draft','hold']);
   f.pause();pending.resolve(answer('过期结果'));await flush();
-  assert.deepEqual(f.model().map(c=>c.action),['draft','interrupt','draft','accept']);
+  assert.deepEqual(f.model().map(c=>c.action),['draft','hold','interrupt','draft','accept']);
   assert.deepEqual(f.errors,[]);
  }
 });
@@ -447,5 +448,57 @@ test('最终转写仍在等待时抗噪，手动打断立即生效并擦除前�
   pending.resolve({text:'已经被打断的口令'});await flush();
   assert.deepEqual(f.model(),[]);assert.deepEqual(f.errors,[]);
   assert.equal(f.last()?.phase,'interrupted');
+ }
+});
+
+test('疑似插话先暂停，空转写只继续同一执行，不重发、重批或丢弃暂停期间抵达的回执',async()=>{
+ for(const streaming of [true,false])for(const early of [true,false]){
+  const old=deferred(),asr=deferred();
+  let attempt=0;
+  const f=fixture(streaming,input=>{
+   if(input.action==='draft')return old.promise;
+   if(input.action==='audio'&&['finish','transcribe'].includes(input.packet.action)&&++attempt===2)return asr.promise;
+  },true);
+  f.speak(14);f.pause();await flush();
+  const original=f.last();
+  f.speak(12);await flush();
+  assert.equal(f.last()?.phase,'checking');
+  assert.deepEqual(f.model().map(i=>i.action),['draft','hold']);
+  f.pause();await flush();
+  assert.deepEqual(f.calls.flatMap(i=>i.action==='audio'&&i.tentative?[i.packet.action]:[]),[streaming?'start':'transcribe']);
+  if(early)old.resolve(answer('原来的回执'));
+  await flush();assert.equal(f.last()?.phase,'checking');
+  asr.resolve({ok:true,text:''});await flush();
+  if(!early){
+   assert.deepEqual(f.last(),original);
+   old.resolve(answer('原来的回执'));await flush();
+  }
+  assert.deepEqual(f.model().map(i=>i.action),['draft','hold','accept']);
+  assert.deepEqual(f.model().at(-1),{action:'accept',sequence:1});
+  assert.equal(f.last()?.answer?.draft,'原来的回执');assert.deepEqual(f.errors,[]);
+  f.control.abort();
+ }
+});
+
+test('手动打断、关闭、转写错误均不得恢复已暂停动作，迟到结果不能进入下一轮',async()=>{
+ for(const mode of ['manual','stop','failure'])for(const streaming of [true,false]){
+  const old=deferred(),asr=deferred();
+  let second=false;
+  const f=fixture(streaming,input=>{
+   if(input.action==='draft'&&input.sequence===1)return old.promise;
+   if(input.action==='audio'&&second&&['finish','transcribe'].includes(input.packet.action))return asr.promise;
+  },true);
+  f.speak(12);f.pause();await flush();second=true;
+  f.speak(12);f.pause();await flush();
+  old.resolve(answer('过期'));await flush();
+  if(mode==='manual')f.interrupt();
+  if(mode==='stop')f.control.abort();
+  if(mode==='failure')asr.reject(Error('voice_stream_closed'));
+  else asr.resolve({ok:true,text:''});
+  await flush();
+  assert.equal(f.errors.length,mode==='failure'?1:0);
+  assert.equal(f.states.some(s=>s.answer),false);
+  assert.deepEqual(f.model().map(i=>i.action),mode==='manual'?['draft','hold','interrupt']:['draft','hold']);
+  f.control.abort();
  }
 });

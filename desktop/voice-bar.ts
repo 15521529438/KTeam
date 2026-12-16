@@ -16,18 +16,19 @@ const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.literal('begin'),stamp:id,confirmed:z.literal(true),control:z.literal(true).optional()}),
  z.strictObject({action:z.literal('cancelBegin'),stamp:id}),
  z.strictObject({action:z.enum(['stop','heartbeat']),id}),
- z.strictObject({action:z.literal('audio'),id,packet:voicePacket}),
+ z.strictObject({action:z.literal('audio'),id,packet:voicePacket,tentative:z.literal(true).optional()}),
  z.strictObject({action:z.literal('draft'),id,sequence,question:z.string().trim().min(1).max(2000)}),
- z.strictObject({action:z.enum(['accept','interrupt']),id,sequence})
+ z.strictObject({action:z.enum(['accept','interrupt','hold']),id,sequence})
 ]);
 type Target={roomId:string;botId:string};
 type Candidate=Target&{computer?:VoiceComputer;stamp:string;hostStamp:string;streaming:boolean;expires:number};
 type Context=AssistText&{question:string};
+type Hold={release:()=>void;started:boolean};
 type Session=Target&{
  assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;idle:number;hard:number;
- sequence:number;failedControl?:number;turn?:{question:string;answer?:AssistText};previous?:Context;interrupting:boolean;
+ sequence:number;failedControl?:number;turn?:{question:string;answer?:AssistText;hold?:Hold};previous?:Context;interrupting:boolean;
  computer?:VoiceComputer;instruction?:{question:string;controlId:string;clip:string;sequence:number};
- stream?:{id?:string;next:number;pending:boolean;sequence:number};segments:Set<string>;
+ stream?:{id?:string;next:number;pending:boolean;sequence:number;hold?:Hold};segments:Set<string>;
 };
 const fail=(code:string)=>new KTeamError(code,409);
 const same=(a:Target,b:Target)=>a.roomId===b.roomId&&a.botId===b.botId;
@@ -105,11 +106,21 @@ export class VoiceBar{
    throw error;
   }
  }
- private async audio(s:Session,packet:VoicePacket){
+ private async audio(s:Session,packet:VoicePacket,tentative=false){
+  const start=packet.action==='start'||packet.action==='transcribe';
+  const hold=s.turn?.hold;
+  if(tentative&&(!start||!s.computer||!hold||hold.started))throw fail('assist_invalid');
+  if(start&&hold&&!tentative)throw fail('assist_stale');
   const send=async()=>{
    if(packet.action!=='cancel')s.idle=this.now()+60000;
-   const start=s.computer&&(packet.action==='start'||packet.action==='transcribe');
-   const result=await this.remote(s,'voiceAudio',{packet,...(start?{sequence:s.sequence+1}:{})});
+   if(tentative&&hold)hold.started=true;
+   const capture=s.stream;
+   const result=await this.remote(s,'voiceAudio',{packet,...(start&&s.computer?{sequence:s.sequence+1}:{}),
+    ...(tentative?{tentative:true}:{})}).catch((error:unknown)=>{
+     if(capture?.hold&&(packet.action==='finish'||packet.action==='transcribe')&&
+        error instanceof Error&&error.message==='voice_no_speech')return {...ok,text:''};
+     throw error;
+    });
    this.check(s);
    return result;
   };
@@ -117,6 +128,20 @@ export class VoiceBar{
   // request. The renderer never receives the single-use host receipt.
   const transcript=(result:{text?:string;controlId?:string},capture:NonNullable<Session['stream']>)=>{
    if(s.stream!==capture)throw fail('assist_cancelled');
+   if(capture.hold){
+    const turn=s.turn;
+    if(!turn||turn.hold!==capture.hold)throw fail('assist_cancelled');
+    if(packet.action==='transcribe'||packet.action==='finish'){
+     // A failed, cancelled or superseded recording must never resume dispatch.
+     if(typeof result.text!=='string')throw fail('assist_invalid');
+     if(!result.text.trim()){
+      if(result.controlId!==undefined)throw fail('assist_invalid');
+      turn.hold=undefined;
+      capture.hold.release();
+      return {...ok,text:''};
+     }
+    }
+   }
    const text=result.text;
    if(s.computer&&packet.action!=='audio'&&text?.trim()){
     if(!result.controlId||!id.safeParse(result.controlId).success)throw fail('assist_invalid');
@@ -137,7 +162,7 @@ export class VoiceBar{
    }
    return ok;
   }
-  if(s.computer&&(packet.action==='start'||packet.action==='transcribe')&&!stream){
+  if(s.computer&&start&&!stream&&!tentative){
    s.computer.interrupt();s.instruction=undefined;
   }
   if(packet.action==='transcribe'){
@@ -145,7 +170,7 @@ export class VoiceBar{
    if(s.stream)throw fail('voice_stream_busy');
    if(s.segments.has(packet.id))throw fail('assist_cancelled');
    s.segments.add(packet.id);
-   const recording=s.stream={id:packet.id,next:0,pending:true,sequence:s.sequence+1};
+   const recording=s.stream={id:packet.id,next:0,pending:true,sequence:s.sequence+1,hold};
    try{
     const result=await send();
     return transcript(result,recording);
@@ -154,7 +179,7 @@ export class VoiceBar{
   if(!s.streaming)throw fail('assist_invalid');
   if(packet.action==='start'){
    if(s.stream)throw fail('voice_stream_busy');
-   const capture:NonNullable<Session['stream']>={next:0,pending:false,sequence:s.sequence+1};
+   const capture:NonNullable<Session['stream']>={next:0,pending:false,sequence:s.sequence+1,hold};
    s.stream=capture;
    try{
     const result=await send();
@@ -257,11 +282,15 @@ export class VoiceBar{
     if(!s.computer)throw fail('assist_invalid');
     s.computer.decide(input.sequence,input.approvalId,input.allow);
     return ok;
-   case 'audio':return this.audio(s,input.packet);
+   case 'hold':
+    if(!s.computer||!s.turn||s.sequence!==input.sequence||s.turn.hold||s.stream||s.interrupting)throw fail('assist_stale');
+    s.turn.hold={release:s.computer.hold(input.sequence),started:false};
+    return ok;
+   case 'audio':return this.audio(s,input.packet,input.tentative);
    case 'draft':return this.draft(s,input.sequence,input.question);
    case 'interrupt':return this.interrupt(s,input.sequence);
    case 'accept':
-    if(!s.turn?.answer||s.sequence!==input.sequence)throw fail('assist_stale');
+    if(!s.turn?.answer||s.turn.hold||s.sequence!==input.sequence)throw fail('assist_stale');
     s.previous={question:s.turn.question,...s.turn.answer};
     s.turn=undefined;
     return ok;

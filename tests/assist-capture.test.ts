@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import sharp from 'sharp';
 import {actionStep,voiceSurface} from '../desktop/voice-controls.js';
-import {createAssistCapture,performWithRecheck,redactAssistFrame} from '../desktop/assist-capture.js';
+import {createAssistCapture,dispatchVoiceStep,performWithRecheck,redactAssistFrame} from '../desktop/assist-capture.js';
 
 const full={x:0,y:0,w:1,h:1};
 async function picture(){
@@ -122,5 +122,39 @@ test('复核取消或读取异常立即停止，发送结果不明时绝不重�
   await assert.rejects(f.run(transient?[f.blink,f.same,f.same]:[f.same,f.same],{unknown:true}),/assist_effect_unknown/);
   assert.equal(f.frames.length,transient?2:1);
   assert.deepEqual(f.sent,[transient?'read-2':'read-1']);
+ }
+});
+
+test('派发前最后一次检查能同步拦住动作，重新核对放行与派发之间没有异步间隙',async()=>{
+ const signal=new AbortController(),held=Error('assist_held');
+ const events:string[]=[];
+ const send=async()=>{
+  events.push('发送');
+  return {structuredContent:{ok:true,executed:1}};
+ };
+ await assert.rejects(dispatchVoiceStep(signal.signal,()=>{throw held;},send),error=>error===held);
+ assert.equal(events.length,0);
+ await dispatchVoiceStep(signal.signal,()=>{
+  events.push('放行');
+  queueMicrotask(()=>{events.push('下一拍');});
+ },send);
+ assert.deepEqual(events,['放行','发送','下一拍']);
+ await assert.rejects(dispatchVoiceStep(signal.signal,()=>signal.abort(),send),/assist_cancelled/);
+ await assert.rejects(dispatchVoiceStep(signal.signal,undefined,send),/assist_cancelled/);
+ assert.equal(events.length,3);
+});
+
+test('驱动异常即使与派发前的暂停错误同名也只能报告结果未知',async()=>{
+ for(const kind of ['同步抛错','异步抛错','次数不符','驱动失败']){
+  const held=Error('assist_held');
+  let calls=0;
+  const result=dispatchVoiceStep(new AbortController().signal,()=>{},()=>{
+   calls++;
+   if(kind==='同步抛错')throw held;
+   if(kind==='异步抛错')return Promise.reject(held);
+   return Promise.resolve({isError:kind==='驱动失败',structuredContent:{ok:true,executed:kind==='次数不符'?2:1}});
+  });
+  await assert.rejects(result,/assist_effect_unknown/);
+  assert.equal(calls,1);
  }
 });

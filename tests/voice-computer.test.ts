@@ -40,15 +40,20 @@ test('操作只绑定当前窗口内唯一可见控件，驱动令牌、原有�
 });
 
 const target={botId:'assistant',roomId:'r'};
-function fixture(frontmost=true){
+function fixture(frontmost=true,streaming=false){
  const windowId=randomUUID(),ops:VoiceAction[]=[],requests:any[]=[],screens:Buffer[]=[];
  let text='原文',page=0,fail=false;
- const planner:any[]=[];
+ const planner:any[]=[],transcripts:(()=>Promise<unknown>)[]=[];
  const bar=new VoiceBar(async(_route,raw)=>{
   const body=raw as any;
   requests.push(body);
-  if(body.action==='inspectVoice')return {ok:true,stamp:'host',provider:'https://model.test',asr:'https://audio.test',model:'vision',streaming:false};
-  if(body.action==='voiceAudio')return {ok:true,text:'操作请求',controlId:randomUUID()};
+  if(body.action==='inspectVoice')return {ok:true,stamp:'host',provider:'https://model.test',asr:'https://audio.test',model:'vision',streaming};
+  if(body.action==='voiceAudio'){
+   if(body.packet.action==='start')return {ok:true,id:randomUUID()};
+   if(body.packet.action==='audio'||body.packet.action==='cancel')return {ok:true};
+   const transcript=transcripts.shift();
+   return transcript?transcript():{ok:true,text:'操作请求',controlId:randomUUID()};
+  }
   if(body.action==='controlStep'){
    const plan=planner.shift();
    if(typeof plan==='function')return plan();
@@ -77,7 +82,7 @@ function fixture(frontmost=true){
  const start=(stamp:string)=>send({action:'begin',control:true,stamp,confirmed:true});
  const audio=(id:string)=>send({action:'audio',id,packet:{action:'transcribe',id:randomUUID(),audioBase64:Buffer.alloc(128).toString('base64')}});
  const draft=(id:string,sequence=1)=>send({action:'draft',id,question:'操作请求',sequence});
- return {bar,send,start,audio,draft,inspect,ops,requests,planner,screens,windowId,change:()=>{text='人已修改';},unknown:()=>{fail=true;}};
+ return {bar,send,start,audio,draft,inspect,ops,requests,planner,screens,windowId,transcripts,change:()=>{text='人已修改';},unknown:()=>{fail=true;}};
 }
 
 test('明确预览和确认窗口，凭最终口述逐步重新看屏，模型及前端均不能更换操作目标',async t=>{
@@ -253,4 +258,119 @@ test('翻页改变画面后重复提议相同动作只执行一次，下一句�
  await f.audio(id);
  assert.equal((await f.draft(id,2)).answer.suggestion,'完成');
  assert.deepEqual(f.ops,[click,click]);
+});
+
+test('可疑声音先冻结审批，仅确认无语音时恢复原卡，改口后不能再用旧卡',async t=>{
+ for(const streaming of [false,true]){
+  const f=fixture(true,streaming);t.after(()=>f.bar.close());
+  const {id}=await f.start((await f.inspect()).stamp);
+  const speak=async(tentative:boolean)=>{
+   const flags=tentative?{tentative:true}:{};
+   if(!streaming)return f.send({action:'audio',id,...flags,packet:{action:'transcribe',id:randomUUID(),audioBase64:Buffer.alloc(128).toString('base64')}});
+   const start=await f.send({action:'audio',id,...flags,packet:{action:'start'}});
+   const packet={action:'finish',id:start.id,sequence:0,pcm:'AAA='};
+   if(tentative)await assert.rejects(f.send({action:'audio',id,packet,tentative:true}),/assist_invalid/);
+   return f.send({action:'audio',id,packet});
+  };
+  const hold={action:'hold',sequence:1,id},heartbeat={action:'heartbeat',id};
+  await assert.rejects(f.send(hold),/assist_stale/);
+  await assert.rejects(speak(true),/assist_invalid/);
+  await speak(false);
+  f.planner.push({action:'setText',id:2,text:'新文'},{action:'answer',text:'已停止'});
+  const old=f.draft(id).then(()=>'',(e:Error)=>e.message);
+  await new Promise<void>(done=>setImmediate(done));
+  const {progress}=await f.send(heartbeat);
+  const decide={action:'decide',id,sequence:1,approvalId:progress.approval.id,allow:true};
+  await assert.rejects(f.send({...hold,sequence:2}),/assist_stale/);
+  for(const empty of [async()=>({ok:true,text:' '}),async()=>{throw Error('voice_no_speech');}]){
+   await f.send(hold);
+   await assert.rejects(f.send(hold),/assist_stale/);
+   assert.equal((await f.send(heartbeat)).progress,undefined);
+   await assert.rejects(f.send(decide),/assist_stale/);
+   await assert.rejects(speak(false),/assist_stale/);
+   f.transcripts.push(empty);
+   assert.deepEqual(await speak(true),{ok:true,text:''});
+   assert.equal((await f.send(heartbeat)).progress.approval.id,decide.approvalId);
+  }
+  await f.send(hold);
+  assert.deepEqual(await speak(true),{ok:true,text:'操作请求'});
+  assert.deepEqual(f.requests.filter(r=>r.tentative).map(r=>r.sequence),[2,2,2]);
+  await assert.rejects(speak(true),/assist_invalid/);
+  await assert.rejects(f.send(decide),/assist_stale/);
+  await assert.rejects(f.draft(id,2),/assist_stale/);
+  await f.send({action:'interrupt',sequence:1,id});
+  assert.equal(await old,'assist_cancelled');
+  assert.equal((await f.draft(id,2)).answer.suggestion,'已停止');
+  assert.equal(f.ops.length,0);
+ }
+});
+
+test('派发前挂起需重新校验，已派发或同名未知异常绝不重复',async()=>{
+ for(const mode of ['revalidate','before','after','unknown','stop']){
+  let pass=0,attempts=0,dispatched=0,done=false,release!:()=>void;
+  const row={id:randomUUID(),label:'测试',app:'测试',frontmost:true};
+  const computer=new VoiceComputer({
+   async controlList(){return [row];},
+   async observe(){
+    const png=Buffer.from(String(dispatched));
+    const surface=view([dispatched?{...button,label:'上一页'}:button],png.toString()).surface;
+    return {app:row.app,surface,frame:{png,width:200,height:100}};
+   },
+   async perform(_id,_surface,_action,_signal,check){
+    attempts++;
+    if(attempts===1&&mode==='before')release=computer.hold(1);
+    check!();
+    dispatched++;
+    if(mode==='unknown')throw Error('assist_held');
+    if(mode==='after')release=computer.hold(1);
+   },close(){}
+  });
+  await computer.preview();
+  const result=computer.run({sequence:1,controlId:randomUUID(),guard:()=>{},
+   revalidate:async()=>{if(++pass===1&&(mode==='revalidate'||mode==='stop'))release=computer.hold(1);},
+   request:async()=>dispatched?{action:'answer',text:'已核对'}:click,
+  }).then(()=>{done=true;return 'ok';},(e:Error)=>{done=true;return e.message;});
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  if(mode!=='unknown'){
+   assert.equal(done,false);assert.equal(dispatched,mode==='after'?1:0);
+   if(mode==='stop')computer.interrupt();
+   else release();
+  }
+  assert.equal(await result,mode==='unknown'?'assist_effect_unknown':mode==='stop'?'assist_cancelled':'ok');
+  assert.equal(dispatched,mode==='stop'?0:1);
+  assert.equal(pass,mode==='before'||mode==='revalidate'?2:1);
+  computer.close();
+ }
+});
+
+test('候选语音失败、取消、手动打断后迟到的空结果均不能恢复旧操作',async t=>{
+ for(const mode of ['failure','missing','cancel','interrupt','stop']){
+  const f=fixture();t.after(()=>f.bar.close());
+  const {id}=await f.start((await f.inspect()).stamp);
+  await f.audio(id);f.planner.push(click);
+  const old=f.draft(id).then(()=>'',(e:Error)=>e.message);
+  await f.send({action:'hold',id,sequence:1});
+  let publish!:(v:unknown)=>void;
+  f.transcripts.push(async()=>{
+   if(mode==='failure')throw Error('voice_request_timeout');
+   if(mode==='missing')return {ok:true};
+   return new Promise(resolve=>{publish=resolve;});
+  });
+  const packet={action:'transcribe',id:randomUUID(),audioBase64:Buffer.alloc(128).toString('base64')};
+  const candidate=f.send({action:'audio',id,tentative:true,packet});
+  const interrupt=()=>f.send({action:'interrupt',id,sequence:1});
+  if(mode==='failure'||mode==='missing'){
+   await assert.rejects(candidate,mode==='failure'?/voice_request_timeout/:/assist_invalid/);
+  }else{
+   if(mode==='interrupt')await interrupt();
+   if(mode==='stop')await f.send({action:'stop',id});
+   if(mode==='cancel')await f.send({action:'audio',id,packet:{action:'cancel',id:packet.id}});
+   publish({ok:true,text:''});
+   await assert.rejects(candidate,/assist_cancelled/);
+  }
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  if(mode!=='interrupt'&&mode!=='stop')await interrupt();
+  assert.equal(await old,'assist_cancelled');
+  assert.equal(f.ops.length,0);
+ }
 });

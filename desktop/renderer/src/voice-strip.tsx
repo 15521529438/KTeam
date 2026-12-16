@@ -18,7 +18,7 @@ type Recording={
 };
 type Stage='idle'|'checking'|'confirm'|'opening'|'live'|'stopping';
 const labels={
- listening:'正在听',speaking:'正在听',drafting:'起草中',acting:'正在看屏',preview:'临时草稿',ready:'继续说',unanswered:'继续说',interrupted:'已打断，请继续说',
+ listening:'正在听',checking:'已暂停，正在听',speaking:'正在听',drafting:'起草中',acting:'正在看屏',preview:'临时草稿',ready:'继续说',unanswered:'继续说',interrupted:'已打断，请继续说',
 };
 const caption=(label:string)=>({'aria-label':label,title:label});
 type Notice={message:string;page?:AssistSettingsPage};
@@ -84,7 +84,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
  const current=useRef<Recording|undefined>(undefined),ticket=useRef(0);
  const last=useRef<VoiceBarState|undefined>(undefined);
  const live=stage==='live',active=live||stage==='opening';
- const pending=!!state&&['drafting','acting','preview','speaking'].includes(state.phase);
+ const pending=!!state&&['drafting','acting','preview','speaking','checking'].includes(state.phase);
  const answer=state?.answer,ready=state?.phase==='ready';
  const control=destination?.control;
  const windowName=control?.windows.find(w=>w.id===control.windowId)?.label;
