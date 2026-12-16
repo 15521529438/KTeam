@@ -26,8 +26,8 @@ type Context=AssistText&{question:string};
 type Session=Target&{
  assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;idle:number;hard:number;
  sequence:number;turn?:{question:string;answer?:AssistText};previous?:Context;interrupting:boolean;
- computer?:VoiceComputer;instruction?:{question:string;controlId:string};
- stream?:{id?:string;next:number;pending:boolean};segments:Set<string>;
+ computer?:VoiceComputer;instruction?:{question:string;controlId:string;clip:string;sequence:number};
+ stream?:{id?:string;next:number;pending:boolean;sequence:number};segments:Set<string>;
 };
 const fail=(code:string)=>new KTeamError(code,409);
 const same=(a:Target,b:Target)=>a.roomId===b.roomId&&a.botId===b.botId;
@@ -108,7 +108,8 @@ export class VoiceBar{
  private async audio(s:Session,packet:VoicePacket){
   const send=async()=>{
    if(packet.action!=='cancel')s.idle=this.now()+60000;
-   const result=await this.remote(s,'voiceAudio',{packet});
+   const start=s.computer&&(packet.action==='start'||packet.action==='transcribe');
+   const result=await this.remote(s,'voiceAudio',{packet,...(start?{sequence:s.sequence+1}:{})});
    this.check(s);
    return result;
   };
@@ -119,7 +120,8 @@ export class VoiceBar{
    const text=result.text;
    if(s.computer&&packet.action!=='audio'&&text?.trim()){
     if(!result.controlId||!id.safeParse(result.controlId).success)throw fail('assist_invalid');
-    s.instruction={question:text.trim(),controlId:result.controlId};
+    if(!capture.id||capture.sequence!==s.sequence+1)throw fail('assist_cancelled');
+    s.instruction={question:text.trim(),controlId:result.controlId,clip:capture.id,sequence:capture.sequence};
    }
    return {...ok,text};
   };
@@ -128,7 +130,8 @@ export class VoiceBar{
    !s.segments.has(packet.id)&&s.segments.size>=voiceSegmentLimit)throw fail('voice_stream_closed');
   if(packet.action==='cancel'){
    if(!s.streaming)s.segments.add(packet.id);
-   if(stream?.id===packet.id){
+   if(s.instruction?.clip===packet.id){s.instruction=undefined;await send();}
+   else if(stream?.id===packet.id){
     s.stream=undefined;
     await send();
    }
@@ -142,7 +145,7 @@ export class VoiceBar{
    if(s.stream)throw fail('voice_stream_busy');
    if(s.segments.has(packet.id))throw fail('assist_cancelled');
    s.segments.add(packet.id);
-   const recording=s.stream={id:packet.id,next:0,pending:true};
+   const recording=s.stream={id:packet.id,next:0,pending:true,sequence:s.sequence+1};
    try{
     const result=await send();
     return transcript(result,recording);
@@ -151,7 +154,7 @@ export class VoiceBar{
   if(!s.streaming)throw fail('assist_invalid');
   if(packet.action==='start'){
    if(s.stream)throw fail('voice_stream_busy');
-   const capture:NonNullable<Session['stream']>={next:0,pending:false};
+   const capture:NonNullable<Session['stream']>={next:0,pending:false,sequence:s.sequence+1};
    s.stream=capture;
    try{
     const result=await send();
@@ -175,7 +178,7 @@ export class VoiceBar{
  private async draft(s:Session,sequence:number,question:string){
   if(s.interrupting||s.turn||sequence!==s.sequence+1)throw fail('assist_stale');
   const instruction=s.instruction;
-  if(s.computer&&instruction?.question!==question)throw fail('assist_stale');
+  if(s.computer&&(instruction?.question!==question||instruction.sequence!==sequence))throw fail('assist_stale');
   s.instruction=undefined;
   s.sequence=sequence;s.idle=this.now()+60000;
   const turn:Session['turn']={question};
@@ -202,6 +205,7 @@ export class VoiceBar{
  private async interrupt(s:Session,sequence:number){
   // A cancellation may beat the draft IPC, or arrive while its answer is in transit.
   if(s.interrupting||sequence!==(s.turn?s.sequence:s.sequence+1))throw fail('assist_stale');
+  if(s.instruction?.sequence===sequence)s.instruction=undefined;
   s.computer?.interrupt();s.turn=undefined;s.sequence=sequence;s.interrupting=true;
   try{
    await this.remote(s,'interrupt',{kind:s.computer?'controlStep':'voiceDraft',sequence});

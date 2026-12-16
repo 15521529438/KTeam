@@ -21,7 +21,7 @@ export function parseControlPlan(raw:string,controls:VoiceControl[],readOnly:boo
 }
 
 type Step={controlId:string;sequence:number;step:number;app:string;controls:VoiceControl[];results:string[];previous?:unknown};
-type Instruction={id:string;clip:string;question:string;sequence?:number;next:number;results:string[];
+type Instruction={id:string;clip:string;question:string;sequence:number;next:number;results:string[];
  budget:{id:string;calls:number}};
 const stale=()=>new KTeamError('assist_stale',409);
 
@@ -29,15 +29,20 @@ const stale=()=>new KTeamError('assist_stale',409);
 // observation and one new execution receipt. An unknown step is never retried.
 export class VoiceControlSession{
  private app?:string;
- private capture?:{id?:string};
+ private capture?:{id?:string;sequence:number};
  private latest?:Instruction;
- audio(packet:VoicePacket){
+ audio(packet:VoicePacket,committed:number,sequence?:number){
   const start=packet.action==='start'||packet.action==='transcribe';
   const cancel=packet.action==='cancel'&&(this.capture?.id===packet.id||this.latest?.clip===packet.id);
-  if(start||cancel){
+  if(start){
+   // A replacement recording can race the interrupt for an outstanding
+   // transcript. Bind the new turn now, before either ASR or planning returns.
+   const next=committed+1,pending=this.capture?.sequence??this.latest?.sequence??0;
+   if(sequence===undefined||sequence<pending||
+      (sequence!==next&&!(sequence===next+1&&pending>=next)))throw stale();
    this.latest=undefined;
-   this.capture=start?{id:packet.action==='transcribe'?packet.id:undefined}:undefined;
-  }
+   this.capture={sequence,id:packet.action==='transcribe'?packet.id:undefined};
+  }else if(cancel){this.latest=undefined;this.capture=undefined;}
   const capture=this.capture;
   return {revoke:start||cancel,finish:(result:{id?:unknown;text?:unknown})=>{
    if(packet.action==='audio'||packet.action==='cancel')return;
@@ -52,21 +57,21 @@ export class VoiceControlSession{
    if(!question)return;
    if(question.length>2000)throw new KTeamError('voice_transcript_too_long');
    const id=randomUUID();
-   this.latest={id,clip:packet.id,question,next:1,results:[],budget:{id:'assist:'+randomUUID(),calls:0}};
+   this.latest={id,clip:packet.id,sequence:capture.sequence,question,next:1,results:[],budget:{id:'assist:'+randomUUID(),calls:0}};
    return id;
   }};
  }
  interrupt(sequence:number){
+  if(this.capture?.sequence===sequence)this.capture=undefined;
   if(this.latest?.sequence===sequence)this.latest=undefined;
  }
  claim(input:Step,sequence:number){
   const item=this.latest;
   if(!item||input.controlId!==item.id||input.step!==item.next||input.results.length!==input.step-1||
      (this.app!==undefined&&this.app!==input.app)||
-     input.sequence!==(input.step===1?sequence+1:sequence)||item.results.some((v,i)=>input.results[i]!==v)||
-     (input.step>1&&item.sequence!==sequence))throw stale();
+     item.sequence!==input.sequence||input.sequence!==(input.step===1?sequence+1:sequence)||
+     item.results.some((v,i)=>input.results[i]!==v))throw stale();
   item.next=0;
-  item.sequence=input.sequence;
   this.app=input.app;
   const readOnly=input.step===controlStepLimit;
   const prompt=JSON.stringify({question:item.question,app:input.app,controls:input.controls,results:input.results,

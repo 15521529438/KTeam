@@ -12,8 +12,8 @@ const controls:VoiceControl[]=[
 const click={action:'click',id:3};
 const answer={action:'answer',text:'明细已显示'};
 const step=(controlId:string,sequence=1)=>({sequence,controlId,step:1,controls,app:'清单',results:[] as string[]});
-const speak=(session:VoiceControlSession,text='查看明细')=>{
- const id=session.audio({action:'transcribe',id:randomUUID(),audioBase64:''}).finish({text});
+const speak=(session:VoiceControlSession,text='查看明细',sequence=1)=>{
+ const id=session.audio({action:'transcribe',id:randomUUID(),audioBase64:''},sequence-1,sequence).finish({text});
  assert.ok(id);return id;
 };
 
@@ -37,23 +37,64 @@ test('单步规划只接受当前控件允许的操作，拒绝额外字段、�
 test('控制凭据仅由未被取消的最终转写产生，禁止用旧片段复活已经替换的任务',()=>{
  const session=new VoiceControlSession();
  const first=speak(session);
- const recording=session.audio({action:'start'}),id=randomUUID();
+ const recording=session.audio({action:'start'},0,1),id=randomUUID();
  assert.ok(recording.revoke);
  assert.throws(()=>session.claim(step(first),0),/assist_stale/);
  assert.equal(recording.finish({id}),undefined);
  const body={id,pcm:'',sequence:0};
- assert.equal(session.audio({...body,action:'audio'}).finish({text:'准备操作'}),undefined);
- const late=session.audio({...body,action:'finish',sequence:1});
- assert.equal(session.audio({action:'cancel',id:randomUUID()}).revoke,false);
- assert.equal(session.audio({action:'cancel',id}).revoke,true);
+ assert.equal(session.audio({...body,action:'audio'},0).finish({text:'准备操作'}),undefined);
+ const late=session.audio({...body,action:'finish',sequence:1},0);
+ assert.equal(session.audio({action:'cancel',id:randomUUID()},0).revoke,false);
+ assert.equal(session.audio({action:'cancel',id},0).revoke,true);
  const next=speak(session,'新问题');
  assert.throws(()=>late.finish({text:'过期问题'}),/assist_cancelled/);
  const turn=session.claim(step(next),0);
  assert.equal(JSON.parse(turn.prompt).question,'新问题');
- const final=session.audio({action:'transcribe',id:randomUUID(),audioBase64:''});
+ const final=session.audio({action:'transcribe',id:randomUUID(),audioBase64:''},1,2);
  assert.equal(final.finish({text:'  '}),undefined);
  assert.throws(()=>turn.finish(JSON.stringify(click)),/assist_stale/);
  assert.throws(()=>session.claim(step(next,2),1),/assist_stale/);
+});
+
+test('取消在规划前或转写过程中到达，原口述不得换序号使用',()=>{
+ const session=new VoiceControlSession();
+ const packet={action:'transcribe' as const,id:randomUUID(),audioBase64:''};
+ assert.throws(()=>session.audio(packet,0,2),/assist_stale/);
+ const first=speak(session);
+ assert.throws(()=>session.claim(step(first,2),1),/assist_stale/);
+ session.interrupt(1);
+ assert.throws(()=>session.claim(step(first,2),1),/assist_stale/);
+ assert.throws(()=>session.audio(packet,1,1),/assist_stale/);
+ const pending=session.audio(packet,1,2);
+ session.interrupt(2);
+ assert.throws(()=>pending.finish({text:'过期口述'}),/assist_cancelled/);
+ const clip=randomUUID();
+ const final=session.audio({...packet,id:clip},2,3).finish({text:'已取消'});
+ assert.ok(final);
+ assert.equal(session.audio({action:'cancel',id:clip},2).revoke,true);
+ assert.throws(()=>session.claim(step(final,3),2),/assist_stale/);
+ const current=speak(session,'继续',3);
+ assert.equal(session.audio({action:'cancel',id:clip},2).revoke,false);
+ assert.deepEqual(session.claim(step(current,3),2).finish(JSON.stringify(answer)),answer);
+});
+
+test('旧打断迟于新流的开始、分片或最终回执，仍然只能撤销旧口述',()=>{
+ for(const at of ['start','audio','finish']){
+  const session=new VoiceControlSession(),id=randomUUID();
+  const old=speak(session);
+  const begin=session.audio({action:'start'},0,2);
+  if(at==='start')session.interrupt(1);
+  begin.finish({id});
+  const chunk={id,pcm:'',sequence:0};
+  session.audio({...chunk,action:'audio'},at==='start'?1:0).finish({text:'新'});
+  if(at==='audio')session.interrupt(1);
+  assert.throws(()=>session.audio({action:'start'},0,1),/assist_stale/);
+  const final=session.audio({...chunk,action:'finish',sequence:1},at==='finish'?0:1).finish({text:'新问题'});
+  assert.ok(final);
+  if(at==='finish')session.interrupt(1);
+  assert.throws(()=>session.claim(step(old,2),1),/assist_stale/);
+  assert.equal(JSON.parse(session.claim(step(final,2),1).prompt).question,'新问题');
+ }
 });
 
 test('每次口述按序消耗步骤和既往回执，第七步只能回答，违规终止后可重新发问',()=>{
@@ -76,7 +117,7 @@ test('每次口述按序消耗步骤和既往回执，第七步只能回答，�
   else assert.deepEqual(turn.finish(JSON.stringify(click)),click);
   assert.throws(()=>session.claim(request,1),/assist_stale/);
  }
- const next=step(speak(session),2);
+ const next=step(speak(session,undefined,2),2);
  const final=session.claim(next,1);
  assert.deepEqual(final.finish(JSON.stringify(answer)),answer);
  assert.throws(()=>session.claim({...next,step:2,results:['继续']},2),/assist_stale/);

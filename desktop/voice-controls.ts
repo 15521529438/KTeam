@@ -3,7 +3,7 @@ import type {ControlPlan,VoiceControl} from '../src/protocol/voice-control.js';
 
 export type VoiceAction=Exclude<ControlPlan,{action:'answer'}>;
 export type VoiceSurface={
- identity:string;revision:string;image:string;controls:VoiceControl[];
+ identity:string;revision:string;image:string;scroll:string;controls:VoiceControl[];
  fields:{id:number;role:string;label:string;digest:string;blank:boolean;checked?:boolean}[];
 };
 type Rect={x:number;y:number;width:number;height:number};
@@ -11,7 +11,7 @@ type Data=Record<string,unknown>;
 const hash=(value:string|Buffer)=>createHash('sha256').update(value).digest('hex');
 const record=(value:unknown):value is Data=>!!value&&typeof value==='object'&&!Array.isArray(value);
 const fail=():never=>{throw Error('assist_control_blocked');};
-const danger=/(?:发送|传送|提交|發送|提交订单|购买|支付|付款|下单|转账|汇款|删除|移除|清空|卸载|安装|执行|运行|终端|授权|同意|允许|批准|密码|验证码|登录|登出|退出|发布|分享|导出|重置|恢复出厂|启动|上传|保存|关闭|签署|签名|确认|连接|同步|邀请|拨打|下载|订阅|权限|隐私|安全|凭据|账户|账号|密钥|银行卡|卡号|\b(?:delete|erase|remove|send|compose|share|post|submit|publish|save|close|quit|clear|export|upload|download|run|execute|install|uninstall|transfer|buy|pay|purchase|order|auth\w*|password|allow|approve|accept|grant|sign|reset|login|connect|confirm|invite|commit|deploy|access|permissions?)\b)/iu;
+const danger=/(?:发送|传送|提交|發送|提交订单|购买|支付|付款|下单|转账|汇款|删除|移除|清空|卸载|安装|执行|运行|终端|授权|同意|允许|批准|密码|验证码|登录|登出|退出|发布|分享|公开|对外|共享|永久|自动续|隐身|可见范围|陌生人|隐私|导出|重置|恢复出厂|启动|上传|保存|关闭|签署|签名|确认|连接|同步|邀请|拨打|下载|订阅|权限|隐私|安全|凭据|账户|账号|密钥|银行卡|卡号|\b(?:public|privacy|profile|permission|delete|erase|remove|send|compose|share|post|submit|publish|save|close|quit|clear|export|upload|download|run|execute|install|uninstall|transfer|buy|pay|purchase|order|auth\w*|password|allow|approve|accept|grant|sign|reset|login|connect|confirm|invite|commit|deploy|access|permissions?)\b)/iu;
 const safeNavigation=/^(?:[上下前后]一?(?:页|張|张|个|条|步|项)|(?:展开|收起|显示|隐藏)(?:详情|明细|更多|详细信息)?|放大|缩小|返回|前进|后退|刷新视图|(?:show|hide)(?: more| details)?|(?:next|previous)(?: page| item)?|back|forward|expand|collapse|zoom in|zoom out)$/iu;
 function allowedRole(role:string):VoiceControl['actions'][number]|undefined{
  if(['AXButton','AXRadioButton','AXCheckBox','AXDisclosureTriangle','AXTab'].includes(role))return 'click';
@@ -32,7 +32,7 @@ function normal(value:unknown){
 // visible descriptions go to the planner. Field contents stay in the image.
 export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknown[],png:Buffer){
  const controls:VoiceControl[]=[],fields:VoiceSurface['fields']=[],tokens=new Map<number,string>();
- const stable:unknown[]=[];
+ const stable:unknown[]=[],scrollValues:unknown[]=[];
  for(const node of elements){
   if(!record(node))continue;
   const {role,subrole,element_token:token}=node;
@@ -41,7 +41,9 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const label=normal(node.title)||normal(node.label)||normal(node.placeholder)||normal(node.description);
   const value=String(node.value??'');
   const frame=node.frame as Data;
-  stable.push([role,subrole,frame.x,frame.y,frame.w,frame.h,label,value,node.enabled,node.selected]);
+  stable.push([node.element_index,node.parent_index,role,subrole,frame.x,frame.y,frame.w,frame.h,label,
+   value,node.enabled,node.selected,node.actions,node.hidden,node.visible,node.help,node.identifier]);
+  if(role==='AXScrollBar')scrollValues.push(value);
   const action=allowedRole(role);
   if(!action||node.enabled!==true||node.hidden===true||node.visible===false||
      typeof token!=='string'||!token||controls.length>=100||label.length>160||
@@ -59,8 +61,8 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  }
  const identity=hash(JSON.stringify([app,title]));
  const image=hash(png);
- const revision=hash(JSON.stringify([identity,image,stable]));
- return {surface:{identity,image,revision,controls,fields},tokens};
+ const revision=hash(JSON.stringify([identity,image,stable,controls,fields]));
+ return {surface:{identity,image,revision,scroll:hash(JSON.stringify(scrollValues)),controls,fields},tokens};
 }
 function find(surface:VoiceSurface,plan:VoiceAction){
  const field=surface.fields.find(f=>f.id===plan.id)??fail();
@@ -76,8 +78,8 @@ export function describeAction(surface:VoiceSurface,plan:VoiceAction){
   if(!plan.text.trim()||/[\p{C}]/u.test(plan.text)||field.digest===hash(plan.text))return fail();
   return {label:'将'+label+'填写为「'+plan.text+'」',confirm:!field.blank||!field.label};
  }
- const toggle=['AXCheckBox','AXRadioButton','AXDisclosureTriangle','AXTab'].includes(control.role);
- return {label:'点击'+label,confirm:!toggle&&!safeNavigation.test(control.label)};
+ const toggle=['AXDisclosureTriangle','AXTab'].includes(control.role);
+ return {label:'点击'+label,confirm:!toggle&&(control.role!=='AXButton'||!safeNavigation.test(control.label))};
 }
 export function actionStep(surface:VoiceSurface,tokens:Map<number,string>,plan:VoiceAction){
  describeAction(surface,plan);
@@ -92,5 +94,12 @@ export function verifyAction(before:VoiceSurface,plan:VoiceAction,after:VoiceSur
  const matches=after.fields.filter(f=>f.role===field.role&&f.label===field.label);
  if(plan.action==='setText')return matches.length===1&&matches[0]?.digest===hash(plan.text);
  if(field.checked!==undefined)return matches.length===1&&matches[0]?.checked===!field.checked;
- return before.image!==after.image;
+ if(before.image===after.image)return false;
+ // Only a target-specific state change or navigation through a different
+ // set of controls is observable. Animations alone prove nothing.
+ if(plan.action==='scroll')return before.scroll!==after.scroll;
+ if(matches.length===0)return true;
+ if(matches.length!==1)return false;
+ const navigation=(s:VoiceSurface)=>s.controls.filter(c=>c.actions.includes('click')).map(c=>[c.role,c.label]);
+ return safeNavigation.test(field.label)&&JSON.stringify(navigation(before))!==JSON.stringify(navigation(after));
 }

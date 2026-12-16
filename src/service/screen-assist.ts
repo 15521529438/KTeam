@@ -36,7 +36,7 @@ const request=z.discriminatedUnion('action',[
   app:z.string().trim().min(1).max(128),png:z.string().min(1).max(5592408),
   controls:z.array(voiceControl).max(100).refine(items=>new Set(items.map(c=>c.id)).size===items.length),
   results:z.array(z.string().trim().min(1).max(240)).max(controlStepLimit-1),previous:previous.extend({question}).optional()}),
- z.strictObject({action:z.literal('voiceAudio'),...authorize,packet:voicePacket}),
+ z.strictObject({action:z.literal('voiceAudio'),...authorize,packet:voicePacket,sequence:seq.optional()}),
  z.strictObject({action:z.literal('voiceDraft'),...authorize,sequence:seq,question,previous:previous.extend({question}).optional()}),
  z.strictObject({action:z.literal('checkTarget'),...target,stamp:id}),
  z.strictObject({action:z.literal('begin'),...target,...authorize,stamp:id,continuous:z.boolean()}),
@@ -217,14 +217,16 @@ export class ScreenAssistHost{
   }
   if(input.action==='voiceAudio'){
    if(!l.voice)throw invalid();
-   const recording=l.control?.audio(input.packet);
+   const start=input.packet.action==='start'||input.packet.action==='transcribe';
+   if((!!l.control&&start)!==(input.sequence!==undefined))throw invalid();
+   const recording=l.control?.audio(input.packet,l.sequence,input.sequence);
    if(recording?.revoke&&l.turn?.kind==='controlStep'&&l.busy){
     // A correction must fence the previous plan even before its interrupt arrives.
     l.turn.controller.abort();
     l.busy=false;
    }
    // Authorize each new utterance. VoiceStream checks the pinned revision on every packet.
-   if(input.packet.action==='start'||input.packet.action==='transcribe')await this.revalidate(l);
+   if(start)await this.revalidate(l);
    const result=await l.voice.handle(input.packet);
    this.verify(l);
    if(input.packet.action==='finish'||input.packet.action==='transcribe')await this.revalidate(l);

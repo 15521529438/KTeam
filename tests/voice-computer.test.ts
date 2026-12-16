@@ -25,8 +25,16 @@ test('操作只绑定当前窗口内唯一可见控件，驱动令牌、原有�
  assert.equal(describeAction(surface,edit).confirm,true);
  assert.equal(verifyAction(surface,edit,view([button,{...field,value:'第三方变更'}],'two').surface),false);
  assert.equal(verifyAction(surface,edit,view([button,{...field,value:'新文'}],'two').surface),true);
+ const other={...button,label:'报名参加',element_token:'snapshot:3'};
+ for(const change of [{visible:false},{hidden:true},{actions:[]},{help:'发送'}]){
+  assert.notEqual(view([button,other]).surface.revision,view([{...button,...change},other]).surface.revision);
+ }
  assert.equal(verifyAction(surface,click,surface),false);
- const check={...button,role:'AXCheckBox',value:'0'};
+ assert.equal(verifyAction(surface,click,view([button,field],'animation').surface),false);
+ assert.equal(view([{...button,role:'AXCheckBox',label:'公开我的个人资料'}]).surface.controls.length,0);
+ const check={...button,role:'AXCheckBox',value:'0',label:'处理完成'};
+ assert.ok(describeAction(view([check]).surface,click).confirm);
+ assert.ok(describeAction(view([{...check,label:'下一页'}]).surface,click).confirm);
  assert.equal(verifyAction(view([check]).surface,click,view([check],'two').surface),false);
  assert.equal(verifyAction(view([check]).surface,click,view([{...check,value:'1'}],'two').surface),true);
 });
@@ -47,12 +55,12 @@ function fixture(frontmost=true){
   async controlList(){return [{id:windowId,label:'试验 · 1',app:'试验',frontmost}];},
   async observe(){
    const png=Buffer.from(String(page)+text);screens.push(png);
-   const surface=view([button,{...field,value:text}],png.toString()).surface;
+   const surface=view([button,{...field,value:text},{...button,label:'第'+String(page+1)+'页'}],png.toString()).surface;
    return {app:'试验',frame:{png,width:200,height:100},surface};
   },
   async perform(_id,before,action,signal){
    signal.throwIfAborted();
-   if(before.revision!==view([button,{...field,value:text}],String(page)+text).surface.revision)throw Error('assist_changed');
+   if(before.revision!==view([button,{...field,value:text},{...button,label:'第'+String(page+1)+'页'}],String(page)+text).surface.revision)throw Error('assist_changed');
    ops.push(action);
    if(fail)throw Error('unknown');
    if(action.action==='click')page++;
@@ -115,5 +123,21 @@ test('审批绑定单个动作，拒绝、改口、并发修改、重复点击�
   assert.match(await outcome,mode==='approve'?/已填好/:mode==='refuse'?/未执行/:mode==='interrupt'?/assist_cancelled/:mode==='changed'?/assist_changed/:/assist_effect_unknown/);
   assert.equal(f.ops.length,['approve','unknown'].includes(mode)?1:0);
   assert.equal(f.requests.filter(v=>v.action==='controlStep').length,mode==='approve'?2:1);
+ }
+});
+
+test('开始规划之前取消语音不能用新序号重放，下一次真实录音仍能恢复',async t=>{
+ for(const before of ['clip','interrupt']){
+  const f=fixture();t.after(()=>f.bar.close());
+  const {id}=await f.start((await f.inspect()).stamp),clip=randomUUID();
+  await f.send({action:'audio',id,packet:{action:'transcribe',id:clip,audioBase64:Buffer.alloc(128).toString('base64')}});
+  if(before==='clip')await f.send({action:'audio',id,packet:{action:'cancel',id:clip}});
+  else await f.send({action:'interrupt',id,sequence:1});
+  const sequence=before==='clip'?1:2;
+  await assert.rejects(f.draft(id,sequence),/assist_stale/);
+  assert.equal(f.requests.filter(r=>r.action==='controlStep').length,0);
+  f.planner.push({action:'answer',text:'新问题'});
+  await f.audio(id);
+  assert.equal((await f.draft(id,sequence)).answer.suggestion,'新问题');
  }
 });
