@@ -1,11 +1,13 @@
 import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import sharp from 'sharp';
 import {VoicePerformance} from '../desktop/voice-performance.js';
 import {VoiceBar} from '../desktop/voice-bar.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {AssistImageGuard,performWithRecheck,VoiceSelectionChanged} from '../desktop/assist-capture.js';
 import {actionStep,canVerifyLocally,describeAction,verifyAction,verifyLocalChange,voiceSurface,type VoiceAction} from '../desktop/voice-controls.js';
+import {recordControlRegions} from '../desktop/voice-region.js';
 
 const frame={x:10,y:20,w:120,h:28};
 const button={role:'AXButton',actions:['AXPress'],enabled:true,frame,label:'下一页',element_token:'snapshot:1'};
@@ -610,31 +612,44 @@ test('本机回执只认同一窗口的唯一状态转换，重绘、消失、�
 
 test('连续展开再隐藏须等反向按钮连续两次稳定，审批使用最后一帧，失稳或换窗不重派',async()=>{
  const show={...button,label:'显示边栏'},hide={...button,label:'隐藏边栏'};
- for(const [mode,positions] of [
-  ['stable',[20,20]],['moving',[12,20,20]],['late',[0,20,20]],
-  ['unstable',[12,16,20]],['changed',[12,12]],['ambiguous',[20,20,20]]
+ const bounds={x:0,y:0,width:240,height:80};
+ for(const [mode,positions,pixels,succeeds] of [
+  ['stable',[20,20],'AA',true],['moving',[12,20,20],'AAA',true],['late',[0,20,20],'AAA',true],
+  ['unstable',[12,16,20],'AAA',false],['changed',[12,12],'AA',false],['ambiguous',[20,20,20],'AAA',false],
+  ['fade',[20,20,20],'ABB',true],['renumbered',[20,20,20],'ABB',true],
+  ['settledFourth',[20,20,20,20],'ABCC',true],['flicker',[20,20,20,20],'ABCD',false],
+  ['missingSecond',[20,20,20,20],'AAAA',true],['exactFallback',[20,20],'AA',true]
  ] as const){
   const id=randomUUID(),frames:Buffer[]=[],approvals:string[]=[],plans:number[]=[];
-  const succeeds=mode==='stable'||mode==='moving'||mode==='late';
+  const reverseId=mode==='renumbered'?2:1;
   let sent=0,reads=0,verified=0,stableImage='';
   const computer=new VoiceComputer({
    async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
-   async observe(windowId){
+   async observe(windowId,signal){
     assert.equal(windowId,id);
-    const image='picture-'+frames.length,png=Buffer.from(image);
-    frames.push(png);
     const x=sent===1?positions[reads++]:0;
     assert.notEqual(x,undefined);
     const nodes=x?[{...hide,frame:{...frame,x}}]:[show];
     if(mode==='ambiguous'&&reads===2)nodes.push({...hide,element_token:'another'});
-    const {surface}=view(nodes,image);
+    if(x&&reverseId===2)nodes.unshift({...button,label:'显示帮助',frame:{x:160,y:20,w:40,h:28}});
+    const {width,height}=bounds;
+    const raw=Buffer.alloc(width*height*3,200);
+    // The background changes on every read, including inside the unrelated button.
+    if(mode!=='exactFallback')raw[(30*width+180)*3]=frames.length;
+    if(sent===1)raw[(30*width+40)*3]=pixels.charCodeAt(reads-1);
+    const png=await sharp(raw,{raw:{width,height,channels:3}}).png().toBuffer();
+    frames.push(png);
+    const {surface}=voiceSurface('试验','窗口',bounds,nodes,png);
+    if(mode!=='exactFallback'&&!(mode==='missingSecond'&&sent===1&&reads===2)){
+     await recordControlRegions(surface,{width,height,png},bounds,signal);
+    }
     if(mode==='changed'&&reads===2)surface.identity='another';
     if(sent===1&&reads===positions.length)stableImage=surface.image;
-    return {app:'试验',surface,frame:{png,width:8,height:8}};
+    return {app:'试验',surface,frame:{png,width,height}};
    },
    async perform(windowId,before,action,_signal,dispatch){
     assert.equal(windowId,id);
-    assert.deepEqual(action,click);
+    assert.deepEqual(action,{...click,id:sent===1?reverseId:1});
     assert.equal(approvals.length,sent+1);
     if(sent===1)assert.equal(before.image,stableImage);
     dispatch!();sent++;
@@ -653,7 +668,7 @@ test('连续展开再隐藏须等反向按钮连续两次稳定，审批使用�
      plans.push(reads);
      if(payload.step===3)return {action:'answer',text:'已核验'};
      local!(payload.step===2);
-     return click;
+     return {...click,id:payload.step===2?reverseId:1};
     }});
    if(succeeds)await result;
    else await assert.rejects(result,{message:mode==='changed'?'assist_changed':'assist_effect_unknown'});

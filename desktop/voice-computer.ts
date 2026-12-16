@@ -1,3 +1,4 @@
+import {sameControlRegion} from './voice-region.js';
 import {actionGuide,answerGuide,type Guide} from './voice-guidance.js';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as pause} from 'node:timers/promises';
@@ -5,7 +6,7 @@ import {KTeamError} from '../src/errors.js';
 import {controlPlan,controlStepLimit,verifiedControlResult,type PartialControlResult} from '../src/protocol/voice-control.js';
 import type {AssistText} from '../src/protocol/screen-assist.js';
 import {createAssistCapture,VoiceSelectionChanged} from './assist-capture.js';
-import {canVerifyLocally,describeAction,verifyAction,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyLocally,describeAction,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
  Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'|'guide'>>;
@@ -262,20 +263,27 @@ export class VoiceComputer{
     };
     input.metric?.('observe',performance.now()-observed);
     // A disclosure can expose its reverse button while the panel is still
-    // changing layout. Require two consecutive matching trees before planning
-    // another step. Keep the most recent checked frame for the new approval.
+    // changing layout. Even when the tree has settled, the inverse control
+    // can still be animating. Require consecutive matching views of it.
     const dispatched=pending;
     const settle=dispatched&&!dispatched.last&&navigating&&canVerifyLocally(dispatched.before,dispatched.action)&&
      dispatched.before.controls.some(c=>c.id===dispatched.action.id&&c.role==='AXButton');
-    let previousEffect:string|undefined;
+    let previousEffect:VoiceSurface|undefined;
     for(let attempt=0;pending&&observation.surface.identity===identity;attempt++){
-     const changed=effect(observation.surface);
-     if(changed&&(!settle||previousEffect===observation.surface.axRevision))break;
-     if(attempt>=(settle?2:1)){
+     const current=observation.surface;
+     const inverse=settle?verifiedLocalTarget(pending.before,pending.action,current):undefined;
+     const changed=settle?inverse!==undefined:effect(current);
+     if(changed&&!settle)break;
+     const stableTree=inverse!==undefined&&previousEffect?.axRevision===current.axRevision;
+     if(stableTree&&previousEffect&&(previousEffect.image===current.image||
+        sameControlRegion(previousEffect,{action:'click',id:inverse},current)))break;
+     // Only a verified, stationary tree with a moving image merits a fourth
+     // read. No extra dispatch or transfer of an existing approval.
+     if(attempt>=(stableTree?3:settle?2:1)){
       observation.frame.png.fill(0);
       throw failure('assist_effect_unknown');
      }
-     previousEffect=changed?observation.surface.axRevision:undefined;
+     previousEffect=changed?current:undefined;
      observation.frame.png.fill(0);
      guard();
      // All retries are read-only. Never resend an uncertain action.

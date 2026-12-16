@@ -290,30 +290,36 @@ export function canVerifyLocally(before:VoiceSurface,plan:VoiceAction){
  return (field.role==='AXRadioButton'&&field.checked===false)||(field.role==='AXButton'&&reversedButton.test(field.label));
 }
 export function verifyLocalChange(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
- if(plan.action!=='click'||before.identity!==after.identity||before.axRevision===after.axRevision)return false;
+ return verifiedLocalTarget(before,plan,after)!==undefined;
+}
+
+// The inverse control is identified in the NEW tree. The original button's
+// index can now belong to an unrelated item inserted by the disclosure.
+export function verifiedLocalTarget(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface):number|undefined{
+ if(plan.action!=='click'||before.identity!==after.identity||before.axRevision===after.axRevision)return;
  const {field}=find(before,plan);
  const matching=(s:VoiceSurface,label:string)=>s.fields.filter(f=>f.label===label&&f.role===field.role);
  if(field.role==='AXRadioButton'&&field.checked===false){
   const current=matching(after,field.label);
-  return current.length===1&&current[0]!.checked===true;
+  return current.length===1&&current[0]!.checked===true?current[0]!.id:undefined;
  }
- if(field.role!=='AXButton'||matching(after,field.label).length)return false;
+ if(field.role!=='AXButton'||matching(after,field.label).length)return;
  const change=reversedButton.exec(field.label);
- if(!change)return false;
+ if(!change)return;
  const verb:Record<string,string>={收起:'展开',展开:'收起',显示:'隐藏',隐藏:'显示'};
  const inverse=verb[change[1]!]!+change[2]!;
- if(matching(before,inverse).length)return false;
+ if(matching(before,inverse).length)return;
  const exact=matching(after,inverse);
- if(exact.length)return exact.length===1;
+ if(exact.length)return exact.length===1?exact[0]!.id:undefined;
  // Some panels move the subject into the group name and expose only a
  // bare collapse button. Require a new panel containing both control sites.
- if(change[1]!=='展开'&&change[1]!=='显示')return false;
+ if(change[1]!=='展开'&&change[1]!=='显示')return;
  const key=hash(change[2]!.trim()),group=guides.get(after)?.groups.get(key);
- if(!group||guides.get(before)?.groups.has(key))return false;
+ if(!group||guides.get(before)?.groups.has(key))return;
  const back=verb[change[1]!]!;
  const controls=matching(after,back);
- if(matching(before,back).length||controls.length!==1)return false;
+ if(matching(before,back).length||controls.length!==1)return;
  const contains=(b?:Box|null)=>!!b&&group.x<=b.x&&group.y<=b.y&&
   b.x+b.w<=group.x+group.w+Number.EPSILON&&b.y+b.h<=group.y+group.h+Number.EPSILON;
- return contains(localGuideTarget(before,plan))&&contains(localGuideTarget(after,controls[0]!));
+ if(contains(localGuideTarget(before,plan))&&contains(localGuideTarget(after,controls[0]!)))return controls[0]!.id;
 }
