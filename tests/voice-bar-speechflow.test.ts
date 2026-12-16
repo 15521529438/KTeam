@@ -220,6 +220,15 @@ test('迟到和变动的部分转写须在静音中重新稳定，关闭或打�
 
 test('流式转写逐步补全并在尾部稳定才缩短导航和完整多步口令，派发仍需终稿',async()=>{
  for(const [text,ms] of [
+  ['请把导航栏重新显示',400],['把它打开',1300],['把设置窗口打开之后',1300],
+  ['先隐藏工具栏，然后显示它',660],['先展开目录，再把它收起',660],
+  ['先折叠选项面板，然后把它展开，两个动作按顺序执行',660],
+  ['点击视图，再点击平铺这两个操作按顺序执行',660],
+  ['先收起目录，然后展开预览',1300],['先显示菜单，然后显示它',1300],
+  ['先打开菜单，再把它收起三个动作按顺序执行',1300],
+  ['点击视图，再点击平铺十二个操作按顺序执行',1300],
+  ['点击视图，再点击执行按钮，两个动作按顺序执行',1300],
+  ['把支付窗口打开',1300],['先显示菜单，再把它隐藏，两个操作按顺序执行吗',1300],
   ['请选中皮肤选项',400],['打开工具面板。',400],
   ['请先点击视图，然后点平铺，最后点击预览',660],
   ['依次点击文案、字号、边框这三个选项',660],
@@ -264,5 +273,29 @@ test('增长后出现续音、快照迟到或换词时撤销短停顿，旧指�
   assert.deepEqual(s.ends,[],mode);assert.deepEqual(s.model(),[]);
   s.controller.abort();release({text:partial});await flush();
   assert.deepEqual(s.model(),[]);assert.deepEqual(s.errors,[]);
+ }
+});
+
+test('换气后只有新包实际补全口令才可提前收尾，计数短语断句不影响新动词',async()=>{
+ for(const [before,after,ms] of [
+  ['请把工具栏','请把工具栏隐藏',400],
+  ['请把工具栏隐藏','请把工具栏隐藏',1300],
+  ['请把工具栏隐藏','请把工具栏隐藏。',1300],
+  ['先显示面板，再隐藏它，两个操作，按顺序','先显示面板，再隐藏它，两个操作按顺序执行',660],
+  ['先显示面板，再隐藏它，两个操作，按顺序','先显示面板，再隐藏它，三个操作按顺序执行',1300],
+ ] as const){
+  let partial:string=before;
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio')return Promise.resolve({text:partial});
+   if(a.packet.action==='finish')return Promise.resolve({text:'停止。'});
+  });
+  await s.feed(45,1000);await s.feed(15,0);
+  await s.feed(10,960);partial=after;await s.feed(10,960);
+  await s.feed(ms/20-1,0);
+  assert.deepEqual(s.ends,[],after);assert.deepEqual(s.model(),[]);
+  await s.feed(1,0);assert.deepEqual(s.ends,[ms],after);
+  assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'停止。'}]);
+  assert.deepEqual(s.errors,[]);s.controller.abort();
  }
 });

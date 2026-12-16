@@ -19,7 +19,7 @@ type Options={
 type Draft={sequence?:number;answer?:AssistText};
 type Turn={
  frames:Int16Array[];count:number;ended:boolean;id?:string;next:number;sending:boolean;
- boundary?:SpeechBoundary;boundaryFrame?:number;quietStableFrom?:number;grewAt?:number;paused?:boolean;
+ boundary?:SpeechBoundary;boundaryFrame?:number;quietStableFrom?:number;grewAt?:number;resumedAt?:number;
  text:string;stable:number;previewClosed:boolean;final:boolean;draft?:Draft;
 };
 
@@ -32,16 +32,41 @@ function comparable(text:string){
 // here is used to plan or authorize a step.
 const single=/^(?:请|麻烦)?(?:帮我)?(?:点击|单击|点按|选[择中]|切(?:换)?[到回至]|回到|恢复|打开|展开|折叠|收起|显示|隐藏)[\p{L}\p{N}]{0,20}(?:按钮|标签页|选项卡|选项|菜单|窗口|视图|工具栏|侧边栏|导航栏|面板|页面|目录)$/u;
 const command=/^(?:点击|单击|点按|点|选择|选中|切(?:换)?[到回至]|回到|打开|展开|折叠|收起|显示|隐藏)[\p{L}\p{N}]{2,20}$/u;
-function closedSequence(stem:string){
+const postfix=/^(?:请|麻烦)?(?:帮我)?把([\p{L}\p{N}]{0,18}(?:菜单|窗口|工具栏|侧边栏|导航栏|面板|目录)|它)(?:重新)?(展开|收起|折叠|显示|隐藏|打开)(?:来)?$/u;
+// ASR can move a comma inside the count suffix while appending the
+// final verb. Ignore that punctuation only for detecting text growth.
+const progressText=(text:string)=>text.replace(/(个(?:动作|操作))[，,](?=按顺序)/u,'$1');
+const stepCount=(n:string)=>n==='两'?2:Number(n)||'一二三四五六'.indexOf(n)+1;
+function inversePair(first:string,last:string){
+ const initial=/^(展开|收起|折叠|显示|隐藏|打开)([\p{L}\p{N}]{2,20})$/u.exec(first);
+ if(!initial||!/^(?:然后|接着|再|最后)/u.test(last))return false;
+ const rest=last.replace(/^(?:然后|接着|最后)?(?:再)?/u,'');
+ const after=postfix.exec(rest);
+ const action=after?.[1]==='它'?after[2]:/^(展开|收起|折叠|显示|隐藏|打开)它$/u.exec(rest)?.[1];
+ if(!action)return false;
+ const verbs:Record<string,string[]>={展开:['收起','折叠'],打开:['收起','折叠'],收起:['展开','打开'],折叠:['展开','打开'],显示:['隐藏'],隐藏:['显示']};
+ return verbs[initial[1]!]!.includes(action);
+}
+function closedSequence(stem:string,total?:number){
  // An unfinished enumeration can sound like a complete command. Require
  // an explicit final clause or an exact count, never just a pause after "再".
  const words=stem.replace(/^(?:请|麻烦)?(?:帮我)?(?:在[左右上下][侧边方])?(?:按顺序|依次|首先|先)?/u,'');
  const steps=words.split(/[，,、。]/u);
  if(steps.length<2||steps.length>=controlStepLimit||!command.test(steps[0]!))return false;
+ // A spoken action count closes the list only when every verb and the
+ // number of clauses agree. The suffix never authorizes execution.
+ if(total!==undefined){
+  return total===steps.length&&steps.every((part,i)=>{
+   const action=part.replace(/^(?:然后|接着|最后)?(?:再)?/u,'');
+   if(action.includes('它'))return i===1&&inversePair(steps[0]!,part);
+   return (command.test(action)||postfix.test(action))&&!/(?:再|然后|接着|切换到|点击|选择|[的到至个])$/u.test(action);
+  });
+ }
  const last=steps.pop()!;
+ if(steps.length===1&&inversePair(steps[0]!,last))return true;
  const counted=/^([\p{L}\p{N}]{2,20})这([二两三四五六2-6])个(?:按钮|标签页|选项卡|选项)$/u.exec(last);
  if(counted){
-  const count=counted[2]==='两'?2:Number(counted[2])||'一二三四五六'.indexOf(counted[2]!)+1;
+  const count=stepCount(counted[2]!);
   return count===steps.length+1&&steps.every(step=>/^[\p{L}\p{N}]{2,24}$/u.test(step));
  }
  return last.startsWith('最后')&&command.test(last.slice(2))&&!/(?:再|然后|接着|切换到|点击|选择|[的到至个])$/u.test(last)&&
@@ -49,17 +74,20 @@ function closedSequence(stem:string){
 }
 function boundary(text:string,stable:boolean,grew:boolean,paused:boolean):SpeechBoundary|undefined{
  if(!text)return;
- const stem=text.replace(/[。.!！?？]+$/u,'').trim();
+ const complete=text.replace(/[。.!！?？]+$/u,'').trim();
+ const count=/(?<![一二两三四五六七八九十百0-9])[，,、。]?这?([二两三四五六2-6])个(?:动作|操作)[，,]?按顺序执行$/u.exec(complete);
+ const stem=count?complete.slice(0,count.index):complete;
  const open=/[，,、；;：:…“”「」"（()）。.！？!?]|\b(?:and|or|with|to)$/iu.test(stem)||
     /(?:先|依次|顺序|然后|接着|以及|并且|再把|\b(?:first|then)\b)/iu.test(stem);
  const navigation=stable&&!/[?？]/u.test(text)&&!dangerousVoiceControl.test(stem)&&
     !/(?:并|和|与|及|或|也|之后|不要|不许|不是|别|取消|如果|之前|时候|输入|写入|填写)/u.test(stem);
- if(open)return navigation&&grew&&closedSequence(stem)?'sequence':'open';
- if(!stable||paused)return;
+ if(open||count)return navigation&&grew&&closedSequence(stem,count?stepCount(count[1]!):undefined)?'sequence':'open';
+ if(!stable||paused&&!grew)return;
  // A single snapshot repeated on every packet cannot prove freshness.
  // Keep the original wait unless speech progressed to a closed command.
- if(navigation&&!/(?:再|最后)/u.test(stem)&&single.test(stem))return grew?'navigation':'sentence';
- if(stem!==text&&/[\p{L}\p{N}]/u.test(stem))return 'sentence';
+ const tail=postfix.exec(stem);
+ if(navigation&&!/(?:再|最后|然后|接着)/u.test(stem)&&(single.test(stem)||tail&&tail[1]!=='它'))return grew?'navigation':'sentence';
+ if(!paused&&stem!==text&&/[\p{L}\p{N}]/u.test(stem))return 'sentence';
 }
 function clear(frames:Int16Array[]){
  for(const frame of frames)frame.fill(0);
@@ -200,15 +228,16 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
    const recent=!!text&&turn.count-sentThrough<5;
    if(!recent)turn.grewAt=undefined;
    else if(text!==turn.text){
-    if(turn.text.length<2||!text.startsWith(turn.text))turn.grewAt=undefined;
-    else if(/[\p{L}\p{N}]/u.test(text.slice(turn.text.length)))turn.grewAt=sentThrough;
+    const old=progressText(turn.text),next=progressText(text);
+    if(sentThrough<=(turn.resumedAt??0)||old.length<2||!next.startsWith(old))turn.grewAt=undefined;
+    else if(/[\p{L}\p{N}]/u.test(next.slice(old.length)))turn.grewAt=sentThrough;
    }
    if(!recent||sentThrough<=lastVoice)turn.quietStableFrom=undefined;
    else if(text!==turn.text||turn.quietStableFrom===undefined)turn.quietStableFrom=sentThrough;
    // Require 200 ms of matching replies during this uninterrupted tail.
    const stable=turn.quietStableFrom!==undefined&&sentThrough-turn.quietStableFrom>=10;
    const grew=turn.grewAt!==undefined&&turn.grewAt>=lastVoice-25;
-   turn.boundary=boundary(text,stable,grew,!!turn.paused);
+   turn.boundary=boundary(text,stable,grew,turn.resumedAt!==undefined);
    turn.boundaryFrame=sentThrough;
   }
   if(held&&final){
@@ -323,7 +352,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   if(++turn.count>1500){failed(Error('voice_audio_too_long'));return;}
   const silentMs=detector.silentMs;
   if(control&&priorQuiet&&silentMs===0){
-   if(priorQuiet>=260){turn.paused=true;turn.grewAt=undefined;}
+   if(priorQuiet>=260){turn.resumedAt=turn.count;turn.grewAt=undefined;}
    turn.boundary=undefined;turn.quietStableFrom=undefined;
   }
   if(ended){turn.ended=true;detector=control?detector.next():new PauseDetector(650);}
