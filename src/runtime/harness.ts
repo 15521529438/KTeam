@@ -189,6 +189,12 @@ export async function createHarness(input:HarnessContext){
   constructor(options:any,readonly base=cwd){super(options);const scope=permissionScope(base);if(scope&&!permissionEpochs.has(base))permissionEpochs.set(base,input.permissions!.store.revision(scope));}
   getRevision(){const scope=permissionScope(this.base);return super.getRevision()+(scope?input.permissions!.store.revision(scope):0);}
   denialMessage(name:string,args:Record<string,unknown>){
+   if(input.unattended&&name===gitInspectionName){
+    const fallback=toolPolicy.scope.network!=='off'&&!integrations.tools.disabled.includes('web_fetch')
+     ?'如任务指定了公开仓库，可用 web_fetch 核对其默认分支提交和对应源码，注明版本及范围。':'';
+    return 'Error: 权限不足: git_inspect。仅可查询工作目录内获准的仓库。'+fallback+
+     '无法核对时写明“本轮未核实”，不得据此断言未实现或把旧报告当作已核证据。';
+   }
    const key=requestKey(name,args,this.base);
    if(!deferredRequests.has(key))return;
    if(!reportedDeferrals.has(key)){
