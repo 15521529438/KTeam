@@ -127,7 +127,10 @@ function disclosureCandidate(verb:string,heard:string,controls:VoiceControl[]):N
  // The two single-edge rules must never be combined.
  const ending=/(?<=[aeiou])[bcdfghjklmnpqrstvwxyz]$/u;
  const prefix=label.replace(ending,'');
- const terminal=prefix!==label&&prefix.length>=3&&prefix===spoken.replace(ending,'');
+ // The recognizer may spell the final consonant with a silent e. Require
+ // the full initial cluster and the same vowel, with no other correction.
+ const finalSound=spoken.replace(/^([bcdfghjklmnpqrstvwxyz]{2}[aeiou][bcdfghjklmnpqrstvwxyz])e$/u,'$1');
+ const terminal=prefix!==label&&prefix.length>=3&&prefix===finalSound.replace(ending,'');
  if(!/[aeiou]/u.test(label)||label.length<3||
     label!==spoken&&!initial&&!terminal&&!matchingStops(label,spoken))return unclear();
  const conflict=new Set([word,heard,inverse[verb]+word,inverse[verb]+heard]);
