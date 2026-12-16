@@ -62,7 +62,13 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  const controls:VoiceControl[]=[],fields:VoiceSurface['fields']=[],tokens=new Map<number,string>();
  const stable:unknown[]=[];
  const nodes:Data[]=[];
+ // readAssistTree validated the leading tooltip and checked all of its text.
+ // Shift only the indexes used for comparison. Driver tokens stay untouched.
+ const first=elements[0];
+ const tip=record(first)&&first.role==='AXHelpTag'?first.frame as Box:undefined;
+ const index=(v:unknown)=>tip&&typeof v==='number'?v-1:v;
  for(const item of elements){
+  if(tip&&item===first)continue;
   if(!record(item))continue;
   if(item.role==='AXMenuBar')break;
   if(inside(item.frame,bounds))nodes.push(item);
@@ -74,7 +80,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const label=normal(node.title)||normal(node.label)||normal(node.placeholder)||normal(node.description);
   const value=String(node.value??'');
   const frame=node.frame as Data;
-  stable.push([node.element_index,node.parent_index,role,subrole,frame.x,frame.y,frame.w,frame.h,label,
+  stable.push([index(node.element_index),index(node.parent_index),role,subrole,frame.x,frame.y,frame.w,frame.h,label,
    value,node.enabled,node.selected,node.actions,node.hidden,node.visible,node.help,node.identifier]);
   const action=allowedRole(role);
   const wheel=action==='scroll'?wheelTarget(node,nodes):undefined;
@@ -90,7 +96,11 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const blank=node.value===''&&role!=='AXTextArea';
   const display=action==='setText'?(blank?'空白':'需确认填写'):checked===undefined?undefined:checked?'已选中':'未选中';
   controls.push({id,role,label:label||(action==='scroll'?'滚动区':'文本框'),actions:[action],...(display?{value:display}:{})});
-  tokens.set(id,token);
+  // Keep the full inventory so an overlay never looks like a successful
+  // navigation. Withhold the token if the target might be obscured.
+  const box=node.frame as Box;
+  if(!tip||box.x+box.w<=tip.x||box.y+box.h<=tip.y||box.x>=tip.x+tip.w||box.y>=tip.y+tip.h)
+   tokens.set(id,token);
   fields.push({id,role,label,digest:hash(value),blank,checked,scroll:wheel?.scroll});
  }
  const identity=hash(JSON.stringify([app,title]));

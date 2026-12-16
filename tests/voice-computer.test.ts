@@ -343,6 +343,36 @@ test('派发前挂起需重新校验，已派发或同名未知异常绝不重�
  }
 });
 
+test('同样的读取错误只在派发前能确认未执行，派发后或回读失败均保留未知结果且不重试',async t=>{
+ for(const stage of ['before','after','readback']){
+  const row={id:randomUUID(),label:'测试',app:'测试',frontmost:true};
+  let attempts=0,dispatched=0;
+  const computer=new VoiceComputer({
+   async controlList(){return [row];},
+   async observe(){
+    if(dispatched)throw Error('assist_capture');
+    const png=Buffer.from('窗口');
+    return {app:row.app,surface:view([button]).surface,frame:{png,width:200,height:100}};
+   },
+   async perform(_id,_surface,_action,_signal,check){
+    attempts++;
+    if(stage==='before')throw Error('assist_capture');
+    check!();
+    dispatched++;
+    if(stage==='after')throw Error('assist_capture');
+   },close(){}
+  });
+  t.after(()=>computer.close());
+  await computer.preview();
+  await assert.rejects(computer.run({sequence:1,controlId:randomUUID(),guard:()=>{},
+   revalidate:async()=>{},request:async()=>click,
+  }),{message:stage==='before'?'assist_recheck_failed':'assist_effect_unknown'});
+  assert.equal(attempts,1);
+  assert.equal(dispatched,stage==='before'?0:1);
+  assert.equal(computer.progress,undefined);
+ }
+});
+
 test('候选语音失败、取消、手动打断后迟到的空结果均不能恢复旧操作',async t=>{
  for(const mode of ['failure','missing','cancel','interrupt','stop']){
   const f=fixture();t.after(()=>f.bar.close());

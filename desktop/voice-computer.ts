@@ -168,14 +168,21 @@ export class VoiceComputer{
      await input.revalidate();guard();
      if(generation!==turn.generation)continue;
      const held=new Error('assist_held');
+     let passedDispatchCheck=false;
      pending={before:surface,action,label};
      try{
       await this.capture.perform(windowId,surface,action,signal,()=>{
        guard();
        if(generation!==turn.generation)throw held;
+       passedDispatchCheck=true;
       });
       break;
      }catch(error){
+      // The same read error after dispatch cannot prove the step was skipped.
+      if(!passedDispatchCheck&&error instanceof Error&&error.message==='assist_capture'){
+       pending=undefined;
+       throw failure('assist_recheck_failed');
+      }
       if(error!==held)throw error;
       pending=undefined;
      }

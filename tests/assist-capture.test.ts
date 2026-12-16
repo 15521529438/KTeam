@@ -179,3 +179,32 @@ test('大型窗口显式留出完整读取时间，计数一致但截断、降�
  assert.equal((await read({})).nodes.length,491);
  assert.equal(reads,6);
 });
+
+test('被动悬停提示只平移索引，保留新令牌，遮挡、越权和其他窗口仍不能操作',async()=>{
+ const root={role:'AXWindow',subrole:'AXStandardWindow',element_index:0,depth:0,frame:{x:0,y:0,w:400,h:240}};
+ const tip={role:'AXHelpTag',depth:0,actions:['AXRaise'],element_index:0,frame:{x:15,y:140,w:180,h:20}};
+ const button={role:'AXButton',depth:1,label:'详情',element_index:1,parent_index:0,actions:['AXPress'],enabled:true,
+  element_token:'old',frame:{x:15,y:40,w:90,h:24}};
+ const normal=[root,button];
+ const window={...root,element_index:1},next={...button,element_index:2,parent_index:1,element_token:'new'};
+ const read=async(elements:unknown[],observations:unknown[]=[])=>{
+  const tree=await readAssistTree({pid:5,window:8},async()=>({pid:5,window_id:8,truncated:false,
+   elements,observations,total_element_count:elements.length}));
+  return voiceSurface('应用','文稿',{x:0,y:0,width:400,height:240},tree.nodes,Buffer.from('same'),tree.observations);
+ };
+ const before=await read(normal),after=await read([tip,window,next]);
+ assert.deepEqual(after.surface,before.surface);
+ const action={action:'click',id:1} as const;
+ assert.equal(actionStep(after.surface,after.tokens,action).args.element_token,'new');
+ const blocked=await read([{...tip,frame:button.frame},window,next]);
+ assert.deepEqual(blocked.surface.controls,after.surface.controls);
+ assert.throws(()=>actionStep(blocked.surface,blocked.tokens,action),/assist_control_blocked/);
+ for(const bad of [{...tip,help:'验证码'},{...tip,role:'AXGroup'},{...tip,actions:['AXPress']},{...tip,frame:{}},
+  {...tip,role:'AXWindow',subrole:'AXStandardWindow'}]){
+  await assert.rejects(read([bad,window,next]),/assist_capture/);
+ }
+ await assert.rejects(read([tip,window,{...next,parent_index:0}]),/assist_capture/);
+ await assert.rejects(read([tip,window,next],[{role:'AXStaticText',description:'验证码'}]),/assist_capture/);
+ assert.notEqual((await read([tip,window,{...next,label:'别的页面'}])).surface.revision,before.surface.revision);
+ assert.deepEqual((await read(normal)).surface,before.surface);
+});

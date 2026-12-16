@@ -24,6 +24,7 @@ const caption=(label:string)=>({'aria-label':label,title:label});
 type Notice={message:string;page?:AssistSettingsPage};
 function problem(error:unknown,control=false):Notice{
  const code=String(error);
+ if(/assist_recheck_failed/.test(code))return {message:'未能复核窗口，这一步未执行，已停止。'};
  if(/assist_effect_unknown/.test(code))return {message:'没能确认这一步是否生效，已停止，请先核对窗口。'};
  if(/assist_control_blocked/.test(code))return {message:'这一步无法安全操作，请在窗口中手动完成。'};
  if(/assist_permission/.test(code))return {message:'请检查屏幕录制和辅助功能权限。',page:'computer'};

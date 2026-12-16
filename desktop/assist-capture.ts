@@ -162,12 +162,27 @@ export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(ar
  const value=await read({pid:ref.pid,window_id:ref.window,tree_format:'elements',max_elements:2000,
   include_screenshot:false,timeout_ms:4100});
  if(value.pid!==ref.pid||value.window_id!==ref.window||value.truncated!==false||value.degraded_reason||
-    !Array.isArray(value.elements)||value.elements[0]?.role!=='AXWindow'||value.elements[0]?.subrole!=='AXStandardWindow'||
+    !Array.isArray(value.elements)||
     value.elements.length!==value.total_element_count||sensitiveText(value.window_title))return fail();
  const nodes=[...value.elements,...(Array.isArray(value.observations)?value.observations:[])];
  for(const node of nodes){
   if(!record(node)||/AX(?:SecureTextField|Sheet|Dialog|SystemDialog|Popover|Drawer)/.test(String(node.role)+' '+String(node.subrole)))return fail();
-  if([node.label,node.value_description,node.title,node.placeholder,node.value].some(sensitiveText))return fail();
+  if([node.label,node.value_description,node.title,node.placeholder,node.value,node.description,node.help].some(sensitiveText))return fail();
+ }
+ // macOS can prepend a single, passive help bubble to the window.
+ // Validate it and the entire tree before treating it as a separate root.
+ const first=value.elements[0],tip=first?.role==='AXHelpTag';
+ const root=value.elements[tip?1:0];
+ if(root?.role!=='AXWindow'||root.subrole!=='AXStandardWindow'||
+    nodes.some(n=>n!==root&&n.role==='AXWindow'||n!==first&&n.role==='AXHelpTag'))return fail();
+ if(tip){
+  const box=first.frame;
+  if(first.depth!==0||first.parent_index!=null||first.element_index!==0||root.depth!==0||
+     root.parent_index!=null||root.element_index!==1||!Array.isArray(first.actions)||
+     first.actions.some((a:unknown)=>a!=='AXRaise')||!record(box)||
+     ![box.x,box.y,box.w,box.h].every(Number.isFinite)||Number(box.w)<=0||Number(box.h)<=0||
+     value.elements.some((n,i)=>n.element_index!==i)||
+     nodes.some(n=>n.parent_index===0||n.depth===0&&n!==first&&n!==root&&n.role!=='AXMenuBar'))return fail();
  }
  return {title:String(value.window_title??''),nodes:value.elements as unknown[],observations:Array.isArray(value.observations)?value.observations:[]};
 }
