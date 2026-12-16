@@ -190,7 +190,10 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
  function receive(pcm:Int16Array){
   if(!running){pcm.fill(0);return;}
   if(pcm.length!==320){pcm.fill(0);failed(Error('voice_audio_invalid'));return;}
-  const started=detector.started,ended=detector.push(pcm);
+  // A short noise burst must not cancel a pending computer action. The
+  // 12-frame pre-roll keeps the start of a spoken correction intact.
+  const onset=control&&current?.draft?9:5;
+  const started=detector.started,ended=detector.push(pcm,onset);
   if(!detector.started){
    lead.push(pcm);
    if(lead.length>12)lead.shift()!.fill(0);

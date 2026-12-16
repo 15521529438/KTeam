@@ -300,3 +300,24 @@ test('未确认动作、其他错误及普通语音失败仍立即停止，已�
  reject(Error('assist_control_protocol'));await flush();
  assert.equal(f.last()?.phase,'ready');assert.deepEqual(f.errors,[]);
 });
+
+test('看屏执行时短促声音不撤销动作，持续改口和手动打断仍会立即中止旧轮次',async()=>{
+ for(const streaming of [true,false]){
+  for(const manual of [false,true]){
+   const old=deferred();
+   const f=fixture(streaming,input=>input.action==='draft'&&input.sequence===1?old.promise:undefined,true);
+   f.frames(22);f.pause();await flush();
+   assert.equal(f.last()?.phase,'acting');
+   f.frames(7);f.frames(15,0);await flush();
+   assert.deepEqual(f.model().map(i=>i.action),['draft']);
+   assert.equal(f.last()?.phase,'acting');
+   if(manual)f.interrupt();
+   else f.frames(9);
+   await flush();
+   assert.deepEqual(f.model().map(i=>i.action),['draft','interrupt']);
+   old.resolve(answer('迟到的结果'));await flush();
+   assert.equal(f.last()?.phase,manual?'interrupted':'speaking');
+   f.control.abort();assert.deepEqual(f.errors,[]);
+  }
+ }
+});

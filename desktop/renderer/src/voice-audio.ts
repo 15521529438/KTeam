@@ -28,14 +28,14 @@ export class PauseDetector {
  private floor=80;
  started=false;
  constructor(private pauseMs=1600){}
- push(frame:Int16Array){
+ push(frame:Int16Array,startFrames=5){
   let energy=0;
   for(const sample of frame)energy+=sample*sample;
   const rms=Math.sqrt(energy/frame.length);
   const speech=rms>Math.max(240,this.floor*3);
   if(!speech)this.floor=this.floor*.95+Math.min(350,rms)*.05;
   this.voiced=speech?this.voiced+1:Math.max(0,this.voiced-1);
-  if(this.voiced>=5)this.started=true;
+  if(this.voiced>=startFrames)this.started=true;
   this.quiet=speech?0:this.quiet+20;
   return this.started&&this.quiet>=this.pauseMs;
  }
