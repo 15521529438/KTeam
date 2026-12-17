@@ -25,9 +25,13 @@ Tap and release either <kbd>⌥ Option</kbd> key on its own to open the voice ba
 3. **Check the preview before speaking.** Click the pointer icon (**看屏并操作**), select a window, check the speech service and vision model, and click the checkmark to begin. Ask what status the window shows. Then try a command using the actual button labels, such as “显示边栏，然后隐藏边栏” (show the sidebar, then hide it). A turn can take up to six steps. Review each prompt before clicking **Allow once**.
 4. **Interrupt or stop.** Speak up to change the instruction or click the hand icon to interrupt. Click the square to stop listening. An action already issued cannot be undone by stopping. Check the original window if the outcome is unclear. You handle actions such as sending or deleting yourself. An arrow pointing to Send is a visual cue only.
 
+KTeam checks the target control in the same window between steps. For example, when you ask it to show the sidebar and then hide it, KTeam verifies that the sidebar opened before proceeding. When dictating text, check the full text on the approval card before allowing the edit.
+
 **Shortcuts.** Under **Settings → General → Voice collaboration shortcut** or in the **KTeam** menu, choose <kbd>Ctrl</kbd> + <kbd>Space</kbd> alone or select **轻按 ⌥ Option 或 ⌃ 空格** to use either shortcut independently. If Ctrl + Space switches input sources, keep Option or change the binding in **System Settings → Keyboard → Keyboard Shortcuts → Input Sources**. You can disable the global shortcut and still use the icon or menu.
 
 **Privacy.** Microphone mode drafts text without reading the screen. Window control reads the selected window locally while you speak. The configured speech service processes audio, and the selected model may receive screenshots and control descriptions as needed. To share less, click the monitor icon (**选择窗口协作**), pick a window and choose **View once**. Crop or mask the local preview, or choose **Send recognized text only** before confirming the question.
+
+During window control, if the speech connection drops or the final transcript is empty or loses a navigation target, KTeam may submit the same short recording to the same speech service once more. Retrying transcription does not repeat an action.
 
 ### Find an app in KTeam Space
 
