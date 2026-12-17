@@ -157,7 +157,17 @@ export function bindAssistTools(client:Pick<Client,'listTools'|'callTool'|'close
    // A refused cosmetic setting keeps the private session's default.
    tools.prepareMotion=async active=>{
     tools.prepareMotion=undefined;
-    const args={timing:'fixed',glide_duration_ms:30,dwell_after_click_ms:0};
+    // The window guide has already animated the destination. Don't
+    // replay a second animation on dispatch. A zero glide selects the
+    // driver's long default, so use its smallest nonzero interval.
+    const effects=motion?.effects;
+    const flags=record(effects)&&record(effects.properties)?effects.properties:undefined;
+    const supported=['squish','ripple'].every(key=>{
+     const option=flags?.[key];
+     return record(option)&&Array.isArray(option.enum)&&option.enum.includes('off');
+    });
+    const args={timing:'fixed',glide_duration_ms:1,dwell_after_click_ms:0,
+     ...(supported?{effects:{squish:'off',ripple:'off'}}:{})};
     await tools.callTool({name:'set_agent_cursor_motion',arguments:args},{signal:active,timeout:3000});
    };
   },

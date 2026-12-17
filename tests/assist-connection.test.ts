@@ -210,10 +210,25 @@ test('短动画只作用于本连接的可见光标，派发同步沿用同一�
   assert.deepEqual(s.calls.map(c=>c.name),['start_session','check_permissions','get_recording_state','set_agent_cursor_motion',
    'get_window_state','check_permissions','get_recording_state','run_steps','end_session']);
   assert.ok(s.calls.every(c=>c.args.session===session));
-  assert.deepEqual(s.calls[3]!.args,{session,timing:'fixed',glide_duration_ms:30,dwell_after_click_ms:0});
+  assert.deepEqual(s.calls[3]!.args,{session,timing:'fixed',glide_duration_ms:1,dwell_after_click_ms:0});
   assert.equal(s.closed,1);
  }
  assert.equal(ids.size,2);
+});
+
+test('按驱动声明关闭重复点击动画，不影响其他会话或要求旧驱动支持新增字段',async()=>{
+ for(const supported of [false,true]){
+  const c=scopedClient();
+  const properties=c.tools.find(t=>t.name==='set_agent_cursor_motion')!.inputSchema.properties;
+  Object.assign(properties,{effects:{type:'object',properties:{
+   ripple:{enum:['on','off']},squish:{enum:supported?['on','off']:['on']}
+  }}});
+  await guardTools(c.client,live());await guardTools(c.client,live());
+  const motions=c.calls.filter(k=>k.name==='set_agent_cursor_motion');
+  assert.equal(motions.length,1);
+  assert.deepEqual(motions[0]!.args.effects,supported?{squish:'off',ripple:'off'}:undefined);
+  await c.close();
+ }
 });
 
 test('并行观察在同一连接内隔离令牌，只允许刚派发的一次点击读取同窗，关闭时回收两个会话',async()=>{

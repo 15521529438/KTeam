@@ -568,12 +568,16 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       const proof=independentReceipt(ref,stream,signal,surface,action,treeText,ready,Promise.resolve(),
        ()=>early&&isolated?Promise.resolve(review.watch?.check()).then(()=>isolated(ref.pid,ref.window,signal)):undefined,
        value=>{observed=value;});
-      const [sentAt,verified]=await together(ack,proof);
+      // As soon as the driver acknowledges the click we can recheck its
+      // privileges while the isolated reader finishes. Keep the final
+      // version comparison after both reads, never before the reply.
+      const authorized=together(ack,gate).then(async([at])=>{
+       if(early)await guardTools(client,signal);
+       return at;
+      });
+      const [sentAt,verified]=await together(authorized,proof);
       if(verified){
-       if(early){
-        const [current]=await together(bind(),guardTools(client,signal));
-        if(observed===undefined||current!==observed)return;
-       }
+       if(early&&(observed===undefined||await bind()!==observed))return;
        await review.watch?.check();
        check(signal);
        review.receipt(performance.now()-sentAt);
