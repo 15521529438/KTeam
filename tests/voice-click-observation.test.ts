@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {AssistTreeText,dispatchVoiceStep,verifiedClickObservation} from '../desktop/assist-capture.js';
+import {AssistTreeText,dispatchVoiceStep,receiptPath,verifiedClickObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {matchesReceiptTarget,navigationReceiptTarget,voiceSurface} from '../desktop/voice-controls.js';
 
@@ -14,6 +14,23 @@ const before=voiceSurface(ref.app,'单窗',ref,[root,show],Buffer.from('sample')
 const click={action:'click',id:1} as const;
 const full={pid:5,window_id:7,window_title:'单窗',snapshot_id:'fresh',elements:[root,hide],total_element_count:2,
  elements_complete:true,window_bounds:{x:0,y:0,width:640,height:480},truncated:false};
+
+test('快速回读沿用同窗按钮的祖先路径，不信任旧索引、循环或重复令牌',()=>{
+ const page={role:'AXWebArea',depth:2,element_index:1,parent_index:0};
+ const old={...show,element_index:2,parent_index:1,depth:3};
+ const first=receiptPath([root,page,old],old.element_token)!;
+ assert.equal(first.depth,2);
+ const fresh={...hide,element_index:3,parent_index:2,depth:3};
+ const shifted=[root,{}, {...page,element_index:2},fresh];
+ assert.deepEqual(receiptPath(shifted,fresh.element_token),first);
+ assert.notEqual(receiptPath([root,{...page,role:'AXToolbar'},old],old.element_token)?.key,first.key);
+ for(const diff of [{depth:10},{parent_index:2},{parent_index:-1},{enabled:false},{element_index:1},{role:'AXStaticText'}]){
+  assert.equal(receiptPath([root,page,{...old,...diff}],old.element_token),undefined);
+ }
+ assert.equal(receiptPath([root,page,old,old],old.element_token),undefined);
+ assert.equal(receiptPath([{...root,subrole:'AXDialog'},page,old],old.element_token),undefined);
+ assert.equal(receiptPath(shifted,old.element_token),undefined);
+});
 
 test('原生复核只绑定唯一可见的可逆按钮，保留屏幕原点和逆操作间距',()=>{
  const bounds={...ref,x:-1280,y:36};

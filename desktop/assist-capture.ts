@@ -377,10 +377,8 @@ class ControlStream{
   catch(error){this.fallback(error,signal);return false;}
  }
  async receiptWindow(revision:string,signal:AbortSignal){
-  // Occluded windows may have a current AX tree without any video change.
-  // Give the compositor one wakeup interval before a single isolated read.
   if(!this.stream)return false;
-  try{await this.stream.waitForChange(revision,signal);return true;}
+  try{return await this.stream.waitForChange(revision,signal);}
   catch(error){this.fallback(error,signal);return false;}
  }
  async afterDispatch(signal:AbortSignal,receiptOnly=false,settleDisclosure=false){
@@ -445,10 +443,37 @@ class ControlStream{
  }
 }
 
+// A window snapshot can flatten intermediate AX containers. Walk its
+// actual parent links rather than assuming that indexes are stable after
+// the click. A bounded projection must still contain this entire path.
+export function receiptPath(nodes:unknown[],token:string|undefined){
+ if(!token)return;
+ const matches=nodes.filter((n):n is Item=>record(n)&&n.element_token===token);
+ const target=matches[0];
+ if(matches.length!==1||!target||target.role!=='AXButton'||target.enabled!==true)return;
+ const path:string[]=[];
+ let node=target;
+ while(path.length<10){
+  const index=node.element_index,depth=node.depth;
+  if(typeof index!=='number'||!Number.isSafeInteger(index)||index<0||nodes[index]!==node||
+     typeof depth!=='number'||!Number.isSafeInteger(depth)||depth<0||depth>9||typeof node.role!=='string')return;
+  path.push(depth+'-'+node.role);
+  if(node.role==='AXWindow'){
+   if(depth!==0||node.subrole!=='AXStandardWindow'||node.parent_index!=null)return;
+   return {depth:Math.max(2,Number(target.depth)-1),key:JSON.stringify(path)};
+  }
+  const parent=node.parent_index;
+  if(typeof parent!=='number'||!Number.isSafeInteger(parent)||parent<0||parent>=index)return;
+  const next=nodes[parent];
+  if(!record(next)||typeof next.depth!=='number'||next.depth>=depth)return;
+  node=next;
+ }
+}
+
 async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:AbortSignal,
  before:VoiceSurface,action:VoiceAction,treeText:AssistTreeText,ready:Promise<Awaited<ReturnType<typeof guardTools>>|undefined>,
  repaint:Promise<unknown>=Promise.resolve(),isolated?:()=>Promise<Item|undefined>|undefined,
- remember?:(revision?:string)=>void){
+ remember?:(revision?:string)=>void,path?:ReturnType<typeof receiptPath>){
  let projection=false;
  const [tree]=await together(ready.then(async call=>{
   const pending=isolated?.();
@@ -468,6 +493,7 @@ async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:Abor
  const target=verifiedLocalTarget(before,action,surface);
  if(target===undefined||!tokens.has(target))return false;
  if(!projection)return true;
+ if(current.revision===undefined||path&&receiptPath(tree.nodes,tokens.get(target))?.key!==path.key)return false;
  // The standalone projection cannot establish absence or panel creation.
  // Require the inverse on the same button site; a new action still needs a
  // fresh guarded observation. Discard the isolated token with this snapshot.
@@ -560,6 +586,8 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget}:undefined;
      const isolated=candidate&&!pinned&&!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
       client.receiptReader:undefined;
+     const path=isolated&&candidate&&matchesReceiptTarget(candidate,surface,action,ref)?
+      receiptPath(last.nodes,step.args.element_token):undefined;
      const baseline=isolated&&stream?(await stream.check(signal,title)).revision:undefined;
      await review.watch?.check();
      const started=performance.now();
@@ -596,13 +624,14 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      // window before acknowledgement. The action queue must still pass
      // its own permission and recording checks after the click succeeds.
      if(submitted&&!observe&&review.receipt&&stream&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)){
-      let pending=true,early=false;
+      let pending=true;
       const ack=dispatch.then(()=>performance.now()).finally(()=>{pending=false;});
-      const gate=(async()=>{
-       if(!isolated||baseline===undefined)await stream.afterDispatch(signal,true);
-       else if(await stream.receiptWindow(baseline,signal)&&pending){early=true;return;}
-       await ack;
-      })();
+      // A timeout alone is not a reason to read the old button. Start
+      // the one-shot read on a repaint or ACK, whichever comes first.
+      // Drain the native wait before checking the same pipe again.
+      const wake=isolated&&baseline!==undefined?stream.receiptWindow(baseline,signal):undefined;
+      const gate:Promise<unknown>=wake?Promise.race([ack,wake.then(async changed=>{if(!changed)await ack;})]):
+       together(ack,stream.afterDispatch(signal,true));
       const bind=async()=>{
        const [window,current]=await together(stream.check(signal,title),driver(signal));
        if(current.command!==command||current.version!==version)fail('assist_changed');
@@ -610,23 +639,24 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       };
       const primary=guardTools(client,signal,ack);
       let separate=false;
-      const ready=gate.then(bind).then(()=>{
-       separate=early&&pending;
+      const ready=gate.then(()=>{
+       separate=!!wake&&(pending||!!path);
        return separate?undefined:primary;
       });
+      const binding=together(gate,Promise.resolve(wake)).then(bind);
       images.takeBaseline();
       let observed:string|undefined,concurrent=false;
-      const proof=independentReceipt(ref,stream,signal,surface,action,treeText,ready,Promise.resolve(),
+      const proof=independentReceipt(ref,stream,signal,surface,action,treeText,ready,binding,
        ()=>{
         if(!separate||!isolated)return;
         return Promise.resolve(review.watch?.check()).then(()=>{
          // An ACK can arrive during the permission and input checks.
          // Only reads actually started before it need the extra fence.
          concurrent=pending;
-         return isolated(ref.pid,ref.window,signal);
+         return isolated(ref.pid,ref.window,signal,path?.depth);
         });
        },
-       value=>{observed=value;});
+       value=>{observed=value;},path);
       // As soon as the driver acknowledges the click we can recheck its
       // privileges while the isolated reader finishes. Keep the final
       // version comparison after both reads, never before the reply.

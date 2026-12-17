@@ -89,7 +89,7 @@ type ToolClient=Pick<Client,'listTools'|'callTool'>&{
  catalog?:Catalog;
  startSession?:(signal:AbortSignal)=>Promise<void>;
  prepareMotion?:(signal:AbortSignal)=>Promise<void>;
- receiptReader?:(pid:number,windowId:number,signal:AbortSignal)=>Promise<Item|undefined>;
+ receiptReader?:(pid:number,windowId:number,signal:AbortSignal,depth?:number)=>Promise<Item|undefined>;
  receiptTree?:(pid:number,windowId:number,signal:AbortSignal)=>Promise<Item|undefined>;
 };
 
@@ -144,29 +144,33 @@ export function bindAssistTools(client:Transport,assertCurrent:ToolClient['asser
   warming=openReader(lifetime.signal).then(raw=>{
    if(closed)return raw;
    const isolated=readOnlyClient(raw,catalog,assertCurrent);
-   tools.receiptReader=async(p,w,signal)=>{
+   tools.receiptReader=async(p,w,signal,depth)=>{
     consume(p,w);
     const active=AbortSignal.any([signal,lifetime.signal]);
     check(active);
     if(p!==pid||w!==windowId)fail('assist_changed');
     const call=await guardTools(isolated,active);
+    const limit=isolated.catalog?.find(t=>t.name==='get_window_state')?.inputSchema.properties?.max_depth;
+    const bounded=depth!==undefined&&Number.isSafeInteger(depth)&&depth>=2&&depth<=8&&
+     record(limit)&&(limit.type==='number'||limit.type==='integer');
     const result=await call('get_window_state',{pid,window_id:windowId,tree_format:'elements',max_elements:2000,
-     include_screenshot:false,timeout_ms:treeBudget});
+     include_screenshot:false,timeout_ms:treeBudget,...(bounded?{max_depth:depth}:{})});
     check(active);
     await isolated.assertCurrent(active);
     check(active);
+    if(bounded&&result.data.pid===pid&&result.data.window_id===windowId&&result.data.truncated===true&&
+       result.data.truncation_reason==='max_depth')return;
     const data=receiptData(result.data,pid,windowId);
     if(data.truncated!==false||data.degraded_reason||data.degraded===true||data.observations_truncated===true||
        !Array.isArray(data.elements)||data.elements.length!==data.total_element_count||
        data.elements.length>2000||data.tree_diff!=null||data.error||data.isError)return fail();
-    // A standalone AX projection may lack an exhaustiveness guarantee
-    // even when it contains every reported row. Require a fresh, unfiltered,
-    // contiguous snapshot. Its caller can only use positive state evidence.
-    if(data.elements_complete!==true&&(
+    // Even a complete response to a bounded query is a projection. It
+    // cannot establish absence or supply input tokens to another action.
+    if((bounded||data.elements_complete!==true)&&(
        !data.elements.length||data.tree_format!=='elements'||typeof data.snapshot_id!=='string'||!data.snapshot_id||
        data.element_count!==data.elements.length||data.returned_element_count!==data.elements.length||
        data.elements.some((row,i)=>!record(row)||row.element_index!==i)))return;
-    return data;
+    return bounded?{...data,elements_complete:false}:data;
    };
    return raw;
   },error=>{

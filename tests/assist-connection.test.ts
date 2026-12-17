@@ -276,7 +276,7 @@ function receiptFixture(){
  const {tools,permissions}=scopedClient();
  const calls:string[]=[];
  let opened=0,closed=0;
- const state={changed:false,recording:false};
+ const state={changed:false,recording:false,depth:0};
  const tree:Record<string,unknown>={pid:5,window_id:7,elements:[{role:'AXWindow'}],total_element_count:1,elements_complete:true,truncated:false};
  const open:OpenReader=async()=>{
   opened++;
@@ -288,7 +288,7 @@ function receiptFixture(){
     calls.push(name);
     if(name==='get_window_state'){
      assert.deepEqual(args,{session:args?.session,pid:5,window_id:7,tree_format:'elements',
-      include_screenshot:false,max_elements:2000,timeout_ms:6000});
+      include_screenshot:false,max_elements:2000,timeout_ms:6000,...(state.depth?{max_depth:state.depth}:{})});
     }
     const data=name==='check_permissions'?permissions:name==='get_recording_state'?{enabled:state.recording}:tree;
     return {content:[],structuredContent:data};
@@ -301,6 +301,32 @@ function receiptFixture(){
 const treeArgs={pid:5,window_id:7,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:6000};
 const oneClick=(s:ReturnType<typeof scopedClient>,window_id=7)=>s.client.callTool({name:'run_steps',arguments:{
  pid:5,window_id,steps:[{tool:'click'}]}});
+
+test('限定深度的只读快照一律标记为投影，旧驱动或越界深度保持完整回读',async()=>{
+ for(const [supported,depth,expected] of [[true,2,2],[true,1,0],[true,9,0],[true,2.5,0],[false,3,0]] as const){
+  const r=receiptFixture(),s=scopedClient(r.open);
+  if(supported)for(const tools of [r.tools,s.tools])
+   tools.find(t=>t.name==='get_window_state')!.inputSchema.properties.max_depth={type:'integer'};
+  r.state.depth=expected;
+  Object.assign(r.tree,{tree_format:'elements',snapshot_id:'fresh',element_count:1,returned_element_count:1,
+   elements:[{role:'AXWindow',element_index:0}]});
+  const call=await guardTools(s.client,live());
+  await call('get_window_state',treeArgs);
+  await oneClick(s);
+  const read=s.client.receiptReader!;
+  assert.equal((await read(5,7,live(),depth))?.elements_complete,!expected);
+  await assert.rejects(read(5,7,live(),depth),/assist_changed/);
+  if(expected){
+   Object.assign(r.tree,{truncated:true,truncation_reason:'max_depth'});
+   await oneClick(s);
+   assert.equal(await read(5,7,live(),depth),undefined);
+   await oneClick(s);
+   r.tree.pid=9;
+   await assert.rejects(read(5,7,live(),depth),/assist_capture/);
+  }
+  await s.close();
+ }
+});
 
 test('独立回读的控件投影必须逐行对应快照，缺行、重排或计数不符则回退',async()=>{
  const r=receiptFixture(),s=scopedClient(r.open);
