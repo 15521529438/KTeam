@@ -86,6 +86,10 @@ test('性能文件独立限量，修正旧权限并从截断行和写入失败�
  writeFileSync(file,'{"sequence":');
  metrics.record({sequence:3});
  assert.deepEqual(read().map(x=>x.sequence),[3]);
+ const restored=readFileSync(file,'utf8');
+ metrics.record({sequence:4});
+ assert.ok(readFileSync(file,'utf8').startsWith(restored));
+ assert.deepEqual(read().map(x=>x.sequence),[3,4]);
  assert.deepEqual(readdirSync(root),['voice-performance.jsonl']);
 });
 

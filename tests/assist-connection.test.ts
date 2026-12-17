@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {chmod,mkdir,mkdtemp,rename,rm,symlink,writeFile} from 'node:fs/promises';
+import {chmod,mkdir,mkdtemp,rename,rm,symlink,utimes,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {bindAssistTools,connectDriver,driverVersion,guardTools} from '../desktop/assist-connection.js';
@@ -17,12 +17,14 @@ test('复用连接时核对整个签名包，替换同名文件、资源或签�
   await mkdir(join(contents,'_CodeSignature'));
   await writeFile(command,'test');
   await writeFile(seal,'seal');
+  const stamp=new Date('2026-01-01T00:00:00Z');
+  await utimes(seal,stamp,stamp);
   const version=()=>driverVersion(command,live());
   let last=await version();
   assert.ok(last);
   assert.equal(await version(),last);
   for(const change of [
-   ()=>writeFile(seal,'gone'),
+   async()=>{await writeFile(seal,'gone');await utimes(seal,stamp,stamp);},
    ()=>writeFile(join(contents,'Info.plist'),'info'),
    ()=>writeFile(command,'size'),
    async()=>{await writeFile(command+'.new','size');await rename(command+'.new',command);},

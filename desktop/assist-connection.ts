@@ -1,6 +1,7 @@
 import type {Client} from '@modelcontextprotocol/client';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
+import {createReadStream} from 'node:fs';
 import {lstat,readdir,realpath} from 'node:fs/promises';
 import {dirname,join} from 'node:path';
 import {isDeepStrictEqual,promisify} from 'node:util';
@@ -39,6 +40,15 @@ export async function driverVersion(command:string,signal:AbortSignal){
    if(entries.length+paths.length>128)return;
    for(const entry of entries.sort())paths.push(join(path,entry));
   }else if(!info.isFile())return;
+  else if(process.platform==='win32'){
+   // Consecutive same-size writes can share all NTFS timestamps. Keep
+   // content boundaries explicit and bound memory while reading the file.
+   const contents=createHash('sha256');
+   try{
+    for await(const bytes of createReadStream(path,{signal}))contents.update(bytes);
+   }catch(error){check(signal);throw error;}
+   digest.update(contents.digest());
+  }
   digest.update(path).update('\0').update([info.dev,info.ino,info.size,info.ctimeNs,info.mtimeNs,info.mode,info.nlink].join(':')).update('\0');
  }
  return digest.digest('hex');
