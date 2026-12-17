@@ -27,8 +27,14 @@ test('操作只绑定当前窗口内唯一可见控件，驱动令牌、原有�
  assert.equal(describeAction(view([{...button,label:'自定义操作'}]).surface,click).confirm,true);
  const edit={action:'setText',id:2,text:'新文'} as const;
  assert.equal(describeAction(surface,edit).confirm,true);
+ assert.equal(describeAction(view([button,{...field,role:'AXTextField',value:''}]).surface,edit).confirm,true);
  assert.equal(verifyAction(surface,edit,view([button,{...field,value:'第三方变更'}],'two').surface),false);
  assert.equal(verifyAction(surface,edit,view([button,{...field,value:'新文'}],'two').surface),true);
+ for(const change of [{identifier:'another'},{frame:{...frame,y:220}}]){
+  assert.equal(verifyAction(surface,edit,view([button,{...field,value:'新文',...change}],'two').surface),false);
+ }
+ const overflow=[button,{...field,value:'新文'},...Array.from({length:98},(_,i)=>({...button,label:'项目'+i})),{...field,role:'AXTextArea'}];
+ assert.equal(verifyAction(surface,edit,view(overflow,'two').surface),false);
  const other={...button,label:'报名参加',element_token:'snapshot:3'};
  for(const change of [{visible:false},{hidden:true},{actions:[]},{help:'发送'}]){
   assert.notEqual(view([button,other]).surface.revision,view([{...button,...change},other]).surface.revision);
@@ -957,4 +963,39 @@ test('短指令首次停顿刷新已完成的预读，连续静音不重复抓�
   }});
  assert.deepEqual(validated,['3']);
  assert.ok(images.every(png=>png.every(v=>v===0)));
+});
+
+test('明确口述填入空字段仍需本次确认，拒绝不写、批准一次后只读核对，回执不含截图',async()=>{
+ for(const allow of [false,true]){
+  const id=randomUUID(),calls:string[]=[];
+  const field={...button,role:'AXTextField',label:'备注'};
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+   async observe(){
+    const state=calls.length?'周三复核':'';
+    return {app:'试验',surface:view([{...field,value:state}]).surface,frame:{png:Buffer.from('frame'),width:12,height:12}};
+   },
+   async perform(_id,_before,plan,_signal,beforeDispatch){
+    beforeDispatch?.();assert.equal(plan.action,'setText');calls.push('write');
+   },close(){}
+  });
+  try{
+   await computer.preview();
+   const pending=computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},
+    localNavigation:true,quickNavigation:true,request:async(payload,local)=>{
+     assert.equal(payload.png,undefined);
+     if(payload.step===1){local!(true);return {action:'setText',id:1,text:'周三复核'};}
+     assert.deepEqual(payload.results,['将「备注」填写为「周三复核」，已核对窗口变化']);
+     return {action:'answer',text:'已核对。'};
+    }});
+   await new Promise<void>(resolve=>setImmediate(resolve));
+   const approval=computer.progress?.approval;
+   assert.equal(approval?.label,'将「备注」填写为「周三复核」');
+   assert.deepEqual(calls,[]);
+   computer.decide(1,approval!.id,allow);
+   await pending;
+   assert.deepEqual(calls,allow?['write']:[]);
+   assert.throws(()=>computer.decide(1,approval!.id,true),/assist_stale/);
+  }finally{computer.close();}
+ }
 });

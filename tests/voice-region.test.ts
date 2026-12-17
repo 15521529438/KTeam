@@ -136,6 +136,14 @@ test('超过规划条数上限的同名按钮也阻止复用，所在分组改�
  assert.notEqual(create('图表').axRevision,create('订单').axRevision);
 });
 
+test('文本框跨类型重名且超过规划条数上限时不能取得写入凭据',()=>{
+ const field={...button,role:'AXTextField',label:'摘要',value:'原文'};
+ const extras=Array.from({length:99},(_,i)=>({...button,label:'项目'+i}));
+ const build=(last:typeof field)=>voiceSurface('应用','视图',bounds,[field,...extras,last],Buffer.alloc(0));
+ assert.equal(build({...field,role:'AXTextArea',element_token:'late'}).tokens.has(1),false);
+ assert.equal(build({...field,role:'AXButton',element_token:'late'}).tokens.get(1),'old');
+});
+
 test('低幅色差只能用于等动画结束，不能沿用旧批准，跨窗、取消或释放后不能再比较',async()=>{
  const controller=new AbortController();
  async function snapshot(n:number,title='视图'){

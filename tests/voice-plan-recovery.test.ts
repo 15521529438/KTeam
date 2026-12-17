@@ -22,7 +22,7 @@ function start(text=prompt,controls=buttons){
 
 test('明确的操作请求遇到口头承诺或操作说明，只追加一次纠正，保留原控件范围',async()=>{
  for(const [speech,expected] of [
-  [prompt,click],['麻烦帮我在条件里输入本季度',{action:'setText',id:7,text:'本季度'}],
+  [prompt,click],['麻烦帮我在左侧的条件里输入本季度',{action:'setText',id:7,text:'本季度'}],
   ['请把列表向下滚动一点',{action:'scroll',id:4,direction:'down'}]
  ] as const){
   const {turn,input,session}=start(speech);

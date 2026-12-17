@@ -307,3 +307,43 @@ test('明确发送请求在主机本地结束，只引导人工核对，不调�
  assert.equal(session.claimNavigation(next,1),undefined);
  assert.equal(session.claim(next,1).local,false);
 });
+
+test('明确指定唯一文本字段与原文时只产生一笔待核对填写，复核不得换目标、换内容或复用',()=>{
+ for(const q of ['请在备注文本框里填写周三复核。','请把备注输入框里的内容改为周三复核。','把备注改成周三复核']){
+  const host=new VoiceControlSession();
+  const input=step(speak(host,q));
+  const first=host.claimNavigation(input,0)!;
+  assert.equal(first.finalAction,true);
+  assert.deepEqual(first.finish(),{action:'setText',id:7,text:'周三复核'});
+  assert.throws(()=>host.claimNavigation(input,1),/assist_stale/);
+  const receipt={...input,step:2,controls:[],results:['将「备注」填写为「周三复核」，已核对窗口变化']};
+  assert.throws(()=>host.claimNavigation({...receipt,results:['将「其他」填写为「周三复核」，已核对窗口变化']},1),/assist_stale/);
+  assert.throws(()=>host.claimNavigation({...receipt,results:['将「备注」填写为「周四复核」，已核对窗口变化']},1),/assist_stale/);
+  assert.deepEqual(host.claimNavigation(receipt,1)?.finish(),{action:'answer',text:'已核对「备注」中的文字。未提交。'});
+  assert.throws(()=>host.claimNavigation(receipt,1),/assist_stale/);
+ }
+});
+
+test('转述、否定、多步、重名、同音异字、无字段资格和取消不得从本机直接得出写入计划',()=>{
+ for(const q of ['他们说把备注改为周三','不要把备注改成周三','请在备注中输入周三，然后打开明细','请在备注里填写周三并且打印','请在背注里写入周四','把备注改成周六吗','请把备注改为','请把备注改为密码']){
+  const host=new VoiceControlSession();
+  const offer=host.claimNavigation(step(speak(host,q)),0);
+  assert.notEqual(offer?.finish().action,'setText');
+ }
+ for(const label of ['备注','备注输入框']){
+  const host=new VoiceControlSession();
+  const input={...step(speak(host,'请在备注输入框里填写周三')),controls:[...controls,{...controls[1]!,label,id:16}]};
+  assert.equal(host.claimNavigation(input,0)?.finish().action,'answer');
+  assert.throws(()=>host.claim(input,0),/assist_stale/);
+ }
+ for(const list of [[],[{...controls[1]!,actions:[]}]]) {
+  const host=new VoiceControlSession();
+  const input={...step(speak(host,'请在备注里填写周三')),controls:list};
+  assert.equal(host.claimNavigation(input,0),undefined);
+ }
+ const host=new VoiceControlSession();
+ const input=step(speak(host,'请在备注里填写周三'));
+ const claim=host.claimNavigation(input,0)!;
+ host.interrupt(1);
+ assert.throws(()=>claim.finish(),/assist_stale/);
+});

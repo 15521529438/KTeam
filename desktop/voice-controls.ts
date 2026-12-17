@@ -1,10 +1,10 @@
 import {createHash} from 'node:crypto';
-import {clickLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
+import {clickLabel,entryLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
 
 export type VoiceAction=Exclude<ControlPlan,{action:'answer'}>;
 export type VoiceSurface={
  identity:string;revision:string;axRevision:string;image:string;controls:VoiceControl[];
- fields:{id:number;role:string;label:string;digest:string;blank:boolean;checked?:boolean;scroll?:{area:string;position:number}}[];
+ fields:{id:number;role:string;label:string;digest:string;blank:boolean;anchor?:string;checked?:boolean;scroll?:{area:string;position:number}}[];
 };
 type Rect={x:number;y:number;width:number;height:number};
 type Data=Record<string,unknown>;
@@ -104,7 +104,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  const stable:unknown[]=[];
  const links=new Map<number,{row:number;node:Data}>();
  const variants:{parent:number;child:number;name:string;link:Box;width:number}[]=[];
- const clicks=new Map<string,number>();
+ const targets=new Map<string,number>();
  const nodes:Data[]=[];
  // readAssistTree validated the leading tooltip and checked all of its text.
  // Shift only the indexes used for comparison. Driver tokens stay untouched.
@@ -180,14 +180,14 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
      danger.test([label,node.title,node.description,node.placeholder,node.help].map(normal).join(' ')))continue;
   // Keep checking uniqueness after the planner's 100-control limit.
   let duplicate=false;
-  if(action==='click'){
-   const key=label.toLowerCase().replace(/\s+/gu,'');
-   const prior=clicks.get(key);
+  if(action==='click'||action==='setText'&&label){
+   const key=action+':'+label.toLowerCase().replace(/\s+/gu,'');
+   const prior=targets.get(key);
    if(prior!==undefined){
     guide.actions.delete(prior);
     tokens.delete(prior);
     duplicate=true;
-   }else if(controls.length<100)clicks.set(key,controls.length+1);
+   }else if(controls.length<100)targets.set(key,controls.length+1);
   }
   if(controls.length>=100)continue;
   const id=controls.length+1;
@@ -207,8 +207,11 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
    guide.actions.set(id,location);
    if(action==='click')anchor(guide,label,location);
   }
-  fields.push({id,role,label,digest:hash(value),blank,checked,scroll:wheel?.scroll});
+  const anchorKey=action==='setText'?hash(JSON.stringify([role,subrole,node.identifier,box.x,box.y])):undefined;
+  fields.push({id,role,label,digest:hash(value),blank,checked,scroll:wheel?.scroll,anchor:anchorKey});
  }
+ // Duplicates found past the inventory limit also invalidate the receipt.
+ for(const field of fields)if(field.anchor&&!tokens.has(field.id))delete field.anchor;
  const identity=hash(JSON.stringify([app,title]));
  const image=hash(png);
  const axRevision=hash(JSON.stringify([identity,stable,controls,fields]));
@@ -249,7 +252,7 @@ export function describeAction(surface:VoiceSurface,plan:VoiceAction){
  if(plan.action==='scroll')return {label:'向'+(plan.direction==='down'?'下':'上')+'滚动'+label,confirm:false};
  if(plan.action==='setText'){
   if(!plan.text.trim()||/[\p{C}]/u.test(plan.text)||field.digest===hash(plan.text))return fail();
-  return {label:'将'+label+'填写为「'+plan.text+'」',confirm:!field.blank||!field.label};
+  return {label:entryLabel(control.label,plan.text),confirm:true};
  }
  const toggle=['AXDisclosureTriangle','AXTab'].includes(control.role);
  return {label:clickLabel(control.label),confirm:!toggle&&(control.role!=='AXButton'||!safeNavigation.test(control.label))};
@@ -265,7 +268,7 @@ export function verifyAction(before:VoiceSurface,plan:VoiceAction,after:VoiceSur
  if(before.identity!==after.identity||before.revision===after.revision)return false;
  const {field}=find(before,plan);
  const matches=after.fields.filter(f=>f.role===field.role&&f.label===field.label);
- if(plan.action==='setText')return matches.length===1&&matches[0]?.digest===hash(plan.text);
+ if(plan.action==='setText')return !!field.anchor&&matches.length===1&&matches[0]?.anchor===field.anchor&&matches[0].digest===hash(plan.text);
  if(field.checked!==undefined)return matches.length===1&&matches[0]?.checked===!field.checked;
  if(before.image===after.image)return false;
  // Only a target-specific state change or navigation through a different

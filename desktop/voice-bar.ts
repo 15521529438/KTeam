@@ -356,7 +356,8 @@ export class VoiceBar{
      }else{
       const local=navigationResult.safeParse(candidate).data;
       if(!local)throw fail('assist_invalid');
-      if(local.plan.action==='click'){
+      if(local.plan.action==='click'||local.plan.action==='setText'){
+       if(local.plan.action==='setText'&&(!local.finalAction||payload.step!==1))throw fail('assist_invalid');
        navigating=true;
        signalLocal?.(local.finalAction);
       }else if(local.plan.action!=='answer'||local.finalAction)throw fail('assist_invalid');
