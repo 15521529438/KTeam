@@ -33,6 +33,8 @@ Tap and release either <kbd>⌥ Option</kbd> key on its own to open the voice ba
 
 Members can use the available computer tools to locate apps and windows. Supported lookups for command locations, exact process names and the basic status of a single process can run without repeated prompts. Your deny and ask rules still apply. Directory access does not grant permission to inspect system connections or window contents.
 
+On Mac, members can extract pages or table data from verified Space files. On Mac and Linux, eligible batches of file renames and recoverable cleanup can run without another prompt. Existing destinations are never overwritten. When a terminal command needs approval, the card identifies the part that triggered the request.
+
 ### Review follow-ups, routine replies and HTML versions
 
 - Open window collaboration from a built-in member’s direct chat and edit the suggested draft. With **Allow additions to personal follow-ups** enabled, choose **Append to existing follow-up**. Check the goal in that chat and review the text before saving. Only you can see the record.
