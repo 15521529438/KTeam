@@ -325,8 +325,12 @@ export async function createHarness(input:HarnessContext){
       if(await super.check('bash',shell)==='deny')return 'deny';
       if(matchApprovalRule(review,'bash',shell,effective)?.decision==='ask')ask=true;
      }
-     for(const [path,intent] of diagnostic.touched)
-      if(await super.check(intent,{file_path:path})==='deny')return 'deny';
+     for(const [path,intent] of diagnostic.touched){
+      const target={file_path:path};
+      if(integrations.tools.disabled.includes(intent)||!toolPolicy.permits(intent,target,effective)||
+         await super.check(intent,target)==='deny')return 'deny';
+      if(asks(intent,target,effective))ask=true;
+     }
      if(diagnostic.downloadRead&&await super.check('read',{file_path:diagnostic.downloadRead})==='deny')return 'deny';
      diagnosticAdmissions.set(diagnosticKey(command,effective),{plan:query!,command:diagnostic.command,ask});
      return 'allow';
