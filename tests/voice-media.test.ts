@@ -48,3 +48,30 @@ test('不使用外部信令、协商失败时关闭媒体通道并允许上层�
  assert.equal(await client.send('screen',Buffer.alloc(50)),undefined);
  assert.equal(client.stats.fallbacks,1);
 });
+
+test('迟到的媒体回执先排空再恢复，不能被同一份音频冒领，关闭时取消等待',async t=>{
+ const client=new VoiceMedia(),host=new VoiceMedia();
+ t.after(()=>{client.close();host.close();});
+ await client.offer(offer=>host.answer(offer));
+ for(let i=0;i<160&&(!client.ready||!host.ready);i++)await wait(20);
+ assert.ok(client.ready&&host.ready);
+ const channel=host['channels'].get('audio')!;
+ const send=channel.send.bind(channel);
+ let ack:Parameters<typeof send>[0]|undefined;
+ channel.send=raw=>{ack=raw;};
+ const raw=randomBytes(640);
+ assert.equal(await client.send('audio',raw),undefined);
+ assert.ok(ack);
+ assert.equal(await client.send('audio',raw),undefined);
+ channel.send=send;
+ send(ack);
+ for(let i=0;i<100&&client['pending'].has('audio');i++)await wait(10);
+ const fresh=await client.send('audio',raw);
+ assert.ok(fresh&&fresh!=='rtc:'+ack);
+ assert.equal(host.take('audio',fresh),raw.toString('base64'));
+ assert.equal(client.stats.fallbacks,2);
+ channel.send=()=>{};
+ assert.equal(await client.send('audio',raw),undefined);
+ client.close();
+ assert.equal(client['pending'].size,0);
+});

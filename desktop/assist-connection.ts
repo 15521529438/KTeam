@@ -204,6 +204,10 @@ export async function guardTools(client:ToolClient,signal:AbortSignal){
   return {data,content:response.content};
  };
  const fastClick=await capabilities(client,signal);
+ const observe=client.catalog?.find(tool=>tool.name==='run_steps')?.inputSchema.properties?.observe;
+ const tree=client.catalog?.find(tool=>tool.name==='get_window_state')?.inputSchema.properties;
+ const fullObservation=fastClick&&record(observe)&&observe.type==='object'&&!!tree&&
+  ['tree_format','max_elements','include_screenshot','timeout_ms','since'].every(k=>Object.hasOwn(tree,k));
  if((await read('get_recording_state',{})).data.enabled!==false)return fail();
  check(signal);
  await client.prepareMotion?.(signal);
@@ -213,5 +217,5 @@ export async function guardTools(client:ToolClient,signal:AbortSignal){
   if(name==='get_recording_state')await capabilities(client,signal);
   return read(name,args);
  };
- return Object.assign(call,{fastClick});
+ return Object.assign(call,{fastClick,fullObservation});
 }

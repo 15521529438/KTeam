@@ -28,6 +28,8 @@ test('AX 只复用检查过的文本块，末尾变更重新检查，结构和�
  }),review);
  await read();
  await assert.rejects(read({degraded:true}),/assist_capture/);
+ await assert.rejects(read({window_title:'安全码'}),{code:'assist_capture_sensitive',message:'assist_capture_sensitive'});
+ await assert.rejects(read({observations:[{role:'AXStaticText',value:'支付'}]}),{code:'assist_capture_sensitive'});
  await assert.rejects(read({observations:[{role:'AXTextField',is_password:true}]}),/assist_capture/);
  await assert.rejects(read({observations:[{role:'AXDialog'}]}),/assist_capture/);
  for(const name of ['label','value_description','title','placeholder','value','description','help']){

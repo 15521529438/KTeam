@@ -3,7 +3,7 @@ import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame} from './assist-stream.js';
 import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
-import {actionStep,canVerifyLocally,verifyLocalChange,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,canVerifyLocally,verifyLocalChange,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
@@ -22,7 +22,7 @@ type Item=Record<string,unknown>;
 const limit=4*1024*1024;
 const dimension=1152;
 const record=(value:unknown):value is Item=>!!value&&typeof value==='object'&&!Array.isArray(value);
-const fail=(code='assist_capture'):never=>{throw Error(code);};
+const fail=(code='assist_capture'):never=>{throw Object.assign(Error(code),{code});};
 const check=(signal?:AbortSignal)=>{if(signal?.aborted)fail('assist_cancelled');};
 const pointProgram=()=>join((process as NodeJS.Process&{resourcesPath?:string}).resourcesPath??'','..','Helpers','KTeamPoint');
 
@@ -103,7 +103,7 @@ function sensitiveText(value:unknown){
 async function recognized(frame:AssistFrame,signal?:AbortSignal){
  const {text}=await point(pointProgram(),['ocr'],signal,frame.png);
  if(typeof text!=='string')return fail('assist_ocr');
- if(sensitiveText(text))return fail();
+ if(sensitiveText(text))return fail('assist_capture_sensitive');
  return text.trim();
 }
 export async function getAssistText(frame:AssistFrame,signal?:AbortSignal):Promise<string>{
@@ -140,7 +140,7 @@ async function windows(args:string[],signal?:AbortSignal){
   (!row.document||typeof row.document==='string'));
 }
 
-function sameFrame(bounds:unknown,ref:WindowRef){
+function sameFrame(bounds:unknown,ref:Pick<WindowRef,'x'|'y'|'width'|'height'>){
  return record(bounds)&&bounds.x===ref.x&&bounds.y===ref.y&&bounds.width===ref.width&&bounds.height===ref.height;
 }
 
@@ -170,7 +170,7 @@ export class AssistTreeText {
    }
    const digest=createHash('sha256').update(JSON.stringify(text)).digest('hex');
    if(digest!==prior[next.length]){
-    if(text.some(sensitiveText))return fail();
+    if(text.some(sensitiveText))return fail('assist_capture_sensitive');
     inspected++;
    }
    next.push(digest);
@@ -188,7 +188,8 @@ export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(ar
  if(value.pid!==ref.pid||value.window_id!==ref.window||value.truncated!==false||value.degraded_reason||
     value.degraded===true||value.observations_truncated===true||
     !Array.isArray(value.elements)||
-    value.elements.length!==value.total_element_count||sensitiveText(value.window_title))return fail();
+    value.elements.length!==value.total_element_count)return fail();
+ if(sensitiveText(value.window_title))return fail('assist_capture_sensitive');
  const nodes=[...value.elements,...(Array.isArray(value.observations)?value.observations:[])];
  for(const node of nodes){
   if(!record(node)||node.is_password===true||/AX(?:SecureTextField|Sheet|Dialog|SystemDialog|Popover|Drawer)/.test(String(node.role)+' '+String(node.subrole)))return fail();
@@ -222,7 +223,33 @@ export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(ar
       Number(f.y)+Number(f.h)>Number(box.y)+Number(box.h))return fail();
   }
  }
- return {title:String(value.window_title??''),nodes:value.elements as unknown[],observations:Array.isArray(value.observations)?value.observations:[]};
+ return {title:String(value.window_title??''),nodes:value.elements as unknown[],observations:Array.isArray(value.observations)?value.observations:[],
+  snapshot:snapshotId(value.snapshot_id)};
+}
+
+function snapshotId(value:unknown){
+ return typeof value==='string'&&value.length>0&&value.length<=256?value:
+  typeof value==='number'&&Number.isSafeInteger(value)&&value>=0?String(value):undefined;
+}
+// Only the single, successful dispatch can supply this terminal receipt.
+// Never use a diff, filtered or partial tree, or the preceding snapshot.
+export async function verifiedClickObservation(response:Item,ref:Pick<WindowRef,'pid'|'window'|'app'|'x'|'y'|'width'|'height'>,
+ before:VoiceSurface,action:VoiceAction,previous:string,treeText:AssistTreeText){
+ const raw=response.observation??response.observe??response.window_state??response;
+ if(!record(raw)||response.ok!==true||response.executed!==1||raw.screenshot_file_path||raw.error||raw.isError||
+    raw.window_bounds!==undefined&&!sameFrame(raw.window_bounds,ref)||
+    raw.since!=null||raw.query!=null||raw.diff!=null||raw.since_status!=null||raw.truncation_reason||raw.ax_host_window_id!=null||
+    !Array.isArray(raw.elements)||raw.elements.length>2000||
+    raw.elements.some((element,i)=>!record(element)||element.element_index!==i||typeof element.role!=='string')||
+    raw.observations!==undefined&&!Array.isArray(raw.observations)||
+    typeof raw.window_title!=='string'||!previous)return false;
+ try{
+  const tree=await readAssistTree(ref,async()=>raw,treeText);
+  if(!tree.snapshot||tree.snapshot===previous)return false;
+  const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
+  const target=verifiedLocalTarget(before,action,surface);
+  return target!==undefined&&tokens.has(target);
+ }catch{return false;}
 }
 
 // The last check must be synchronous. Once the driver has been called, even
@@ -235,14 +262,14 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
  try{
   const result=await send();
   const response=result.structuredContent;
-  if(!result.isError&&record(response)&&response.ok===true&&response.executed===1)return;
+  if(!result.isError&&record(response)&&response.ok===true&&response.executed===1)return response;
  }catch{/* A synchronous transport failure can also follow a side effect. */}
- fail('assist_effect_unknown');
+ return fail('assist_effect_unknown');
 }
 
 type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>)=>Promise<void>;
-type Review={observe:(surface:VoiceSurface)=>void;video?:VideoSink;unavailable?:()=>void}|
- {inspect:Inspect;before:VoiceSurface;beforeDispatch?:()=>void;watch?:InputWatch};
+type Review={observe:(surface:VoiceSurface)=>void;video?:VideoSink;unavailable?:()=>void;settleDisclosure?:boolean}|
+ {inspect:Inspect;before:VoiceSurface;beforeDispatch?:()=>void;watch?:InputWatch;receipt?:(elapsed:number)=>void};
 
 // Keep a failed read serialized until both local tasks are finished. In
 // particular, the image cannot be discarded while OCR is using its bytes.
@@ -328,7 +355,7 @@ class ControlStream{
   this.pending=revision;
   this.animated=animated;
  }
- async afterDispatch(signal:AbortSignal,receiptOnly=false){
+ async afterDispatch(signal:AbortSignal,receiptOnly=false,settleDisclosure=false){
   const revision=this.pending;
   this.pending=undefined;
   if(!this.stream||revision===undefined)return;
@@ -337,7 +364,9 @@ class ControlStream{
    // Disclosures can report their new label before finishing the layout.
    // Wait for a quiet interval, bounded even if unrelated content animates.
    if(this.animated&&!receiptOnly){
-    const end=performance.now()+240;
+    // A reversible intermediate disclosure has a stricter two-sample
+    // test in VoiceComputer. Start it after one quiet-window probe.
+    const end=performance.now()+(settleDisclosure?0:240);
     do{
      const state=await this.stream.check(signal);
      if(!state.revision||!await this.stream.waitForChange(state.revision,signal))break;
@@ -389,7 +418,8 @@ class ControlStream{
 async function sample(ref:WindowRef,{client,images,treeText}:Connection,signal:AbortSignal,review?:Review,stream?:ControlStream){
  let png:Buffer|undefined;
  try{
-  const call=await guardTools(client,signal);
+  const settle=review&&'observe' in review&&review.settleDisclosure;
+  const [call]=await together(guardTools(client,signal),Promise.resolve(stream?.afterDispatch(signal,false,settle)));
   const target={pid:ref.pid,window_id:ref.window};
   const guard=()=>readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
   // A recent, fully checked observation can be the first tree. It only
@@ -397,7 +427,6 @@ async function sample(ref:WindowRef,{client,images,treeText}:Connection,signal:A
   // taken after the latest image and OCR, never from this earlier observation.
   if(review&&'inspect' in review)images.rechecking(review.before);
   const prior=images.takeBaseline(review&&'inspect' in review?review.before:undefined);
-  await stream?.afterDispatch(signal);
   const boundTitle=stream?.boundTitle;
   // A bound, read-only observation never issues input. Inspect its entire
   // tree alongside the local OCR pass. Actions still compare both revisions.
@@ -459,9 +488,18 @@ async function sample(ref:WindowRef,{client,images,treeText}:Connection,signal:A
       Object.assign(step.args,{post_action_wait:'none'});
      }
      await review.watch?.check();
-     await dispatchVoiceStep(signal,review.beforeDispatch,()=>client.callTool({name:'run_steps',
-      arguments:{...target,steps:[step]}},{signal,timeout:5000}));
+     const observe=review.receipt&&stream&&last.snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
+      {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget}:undefined;
+     const started=performance.now();
+     const response=await dispatchVoiceStep(signal,review.beforeDispatch,()=>client.callTool({name:'run_steps',
+      arguments:{...target,steps:[step],...(observe?{observe}:{})}},{signal,timeout:observe?treeBudget+5000:5000}));
      stream?.dispatched(revision,surface.controls.some(c=>c.id===action.id&&c.role==='AXButton'));
+     if(observe&&stream&&last.snapshot&&await verifiedClickObservation(response,ref,surface,action,last.snapshot,treeText)){
+      await together(guardTools(client,signal),stream.check(signal,title));
+      await review.watch?.check();
+      check(signal);
+      review.receipt?.(performance.now()-started);
+     }
     });
    }
    return {frame,capturedAt,native,revision:shot?.revision};
@@ -469,7 +507,7 @@ async function sample(ref:WindowRef,{client,images,treeText}:Connection,signal:A
   finally{shot?.video?.data.fill(0);}
  }catch(error){
   check(signal);
-  if(error instanceof Error&&['assist_changed','assist_effect_unknown','assist_control_blocked','assist_held','assist_permission','assist_taken_over'].includes(error.message))throw error;
+  if(error instanceof Error&&['assist_changed','assist_effect_unknown','assist_control_blocked','assist_held','assist_permission','assist_taken_over','assist_capture_sensitive'].includes(error.message))throw error;
   return fail();
  }finally{png?.fill(0);}
 }
@@ -599,8 +637,7 @@ export function createAssistCapture(){
    if(!feed||!canVerifyLocally(before,action))return false;
    const result=await withControl(id,ref,signalFor(signal),async({client,images,treeText},active,stream)=>{
     images.takeBaseline();
-    await stream?.afterDispatch(active,true);
-    const call=await guardTools(client,active);
+    const [call]=await together(guardTools(client,active),Promise.resolve(stream?.afterDispatch(active,true)));
     const tree=await readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
     if(!stream)return fail('assist_changed');
     await stream.check(active,tree.title);
@@ -623,12 +660,12 @@ export function createAssistCapture(){
    return result.current;
 
   },
-  async observe(id:string,signal:AbortSignal):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;native?:boolean;revision?:string}>{
+  async observe(id:string,signal:AbortSignal,settleDisclosure=false):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;native?:boolean;revision?:string}>{
    const ref=controlled(id),active=signalFor(signal);
    let surface:VoiceSurface|undefined;
    const sink=videoSink;
    const activeFeed=feed;
-   const {frame,capturedAt,native,revision}=await readControl(id,ref,active,{observe:current=>{surface=current;},
+   const {frame,capturedAt,native,revision}=await readControl(id,ref,active,{settleDisclosure,observe:current=>{surface=current;},
     video:sink&&activeFeed?.ref===ref?video=>{
      if(!active.aborted&&videoSink===sink&&refs.get(id)===ref&&feed===activeFeed)sink(video);
     }:undefined,
@@ -637,10 +674,11 @@ export function createAssistCapture(){
    if(!surface||active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
    return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt,native,revision};
   },
-  async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,beforeDispatch?:()=>void,supersededImage?:string,watch?:InputWatch){
+  async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,beforeDispatch?:()=>void,supersededImage?:string,watch?:InputWatch,
+   receipt?: (elapsed:number)=>void){
    const ref=controlled(id),active=signalFor(signal);
    await performWithRecheck(before,action,active,async inspect=>{
-    const {frame}=await readControl(id,ref,active,{before,beforeDispatch,watch,inspect:async(current,send)=>{
+    const {frame}=await readControl(id,ref,active,{before,beforeDispatch,watch,receipt,inspect:async(current,send)=>{
      if(ref!==controlled(id))fail('assist_changed');
      await inspect(current,send);
     }});

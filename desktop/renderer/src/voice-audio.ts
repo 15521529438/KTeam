@@ -81,8 +81,9 @@ export class PauseDetector {
   let kind:SpeechEndpoint='default';
   if(allowClausePause&&(this.samples>=25||boundary==='open'||boundary==='halt')){
    kind=boundary==='halt'?'sentence':boundary??'default';
-   if(boundary==='navigation'||boundary==='halt')endpoint=320;
-   else if(boundary==='sequence')endpoint=340;
+   if(boundary==='navigation')endpoint=240;
+   else if(boundary==='sequence')endpoint=260;
+   else if(boundary==='halt')endpoint=320;
    else endpoint=Math.max(endpoint,boundary==='sentence'?800:1300);
   }
   if(!this.started||this.quiet<endpoint)return false;

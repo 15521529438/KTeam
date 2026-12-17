@@ -237,27 +237,30 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
    // the dispatched packet, never at the time a delayed reply arrives.
    const lastVoice=turn.count-detector.silentMs/20;
    const recent=!!text&&turn.count-sentThrough<5;
+   // A sentence stop appended to an already growing label is neither a
+   // new word nor a correction. A question mark still resets stability.
+   const changed=comparable(text)!==comparable(turn.text);
    if(!recent){
     if(sentThrough>lastVoice&&turn.text)turn.tailRevised=true;
     turn.grewAt=undefined;
    }
-   else if(text!==turn.text){
+   else if(changed){
     const old=progressText(turn.text),next=progressText(text);
     if(sentThrough>lastVoice&&!next.startsWith(old))turn.tailRevised=true;
     if(sentThrough<=(turn.resumedAt??0)||old.length<2||!next.startsWith(old))turn.grewAt=undefined;
     else if(/[\p{L}\p{N}]/u.test(next.slice(old.length)))turn.grewAt=sentThrough;
    }
    if(!recent||sentThrough<=lastVoice)turn.quietStableFrom=undefined;
-   else if(text!==turn.text||turn.quietStableFrom===undefined)turn.quietStableFrom=sentThrough;
+   else if(changed||turn.quietStableFrom===undefined)turn.quietStableFrom=sentThrough;
    const unchanged=sentThrough-(turn.quietStableFrom??sentThrough);
    const stable=unchanged>=10;
    const grew=turn.grewAt!==undefined&&turn.grewAt>=lastVoice-25;
-   // An actual word added after 80 ms of quiet is stronger evidence than
-   // polling the same snapshot. Check it again after at least 80 ms. A
-   // revision, a breath, or a stalled reply must wait for full stability.
-   const lateWord=!turn.resumedAt&&!turn.tailRevised&&turn.grewAt!==undefined&&turn.grewAt===turn.quietStableFrom&&
-    turn.grewAt>=lastVoice+4&&unchanged>=4;
-   const hint=boundary(text,stable||lateWord,grew,turn.resumedAt!==undefined);
+   // A growing command already stable during speech can use the quiet tail
+   // for its final check. A new word in the tail still needs an identical
+   // later snapshot. A withdrawal or stalled reply keeps the full wait.
+   const freshWord=grew&&!turn.tailRevised&&turn.grewAt!==undefined&&
+    (turn.grewAt<=lastVoice?unchanged>=4:turn.grewAt===turn.quietStableFrom&&unchanged>=2);
+   const hint=boundary(text,stable||freshWord,grew,turn.resumedAt!==undefined);
    // A one-word stop may never produce an incremental transcript. It can
    // shorten only a held turn, where dispatch is already suspended.
    turn.boundary=held&&stable&&!turn.resumedAt&&/^(?:请)?(?:先)?(?:停|停止|暂停|停下|别动|取消)(?:一下)?[。.!！]?$/u.test(text)?
@@ -308,8 +311,11 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   turn.sending=true;
   try{
    while(current===turn){
-    const tail=control&&detector.silentMs>=80&&detector.silentMs<=400;
-    if(!turn.ended&&turn.frames.length<(tail?2:5))break;
+    const quiet=control?detector.silentMs:0;
+    // Poll once per 20 ms frame only around a potential early endpoint.
+    // Preserve all samples and the one-in-flight limit on a slow stream.
+    const minimum=quiet>=180&&quiet<=300?1:quiet>=40&&quiet<=600?2:5;
+    if(!turn.ended&&turn.frames.length<minimum)break;
     const final=turn.ended&&turn.frames.length<=packetFrames;
     const pcm=encode(turn.frames.splice(0,packetFrames),false);
     const sentThrough=turn.count-turn.frames.length;
@@ -352,6 +358,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   // A delayed partial may describe an earlier clause. Keep listening
   // when acknowledgements stop or the unsent queue covers a full packet.
   let hint=current?.ended?undefined:current?.boundary;
+  if((hint==='navigation'||hint==='sequence')&&current?.sending)hint=undefined;
   if(hint&&hint!=='open'&&current&&(current.frames.length>=5||
      current.count-(current.boundaryFrame??0)>=(hint==='sentence'?15:8)))hint=undefined;
   const priorQuiet=detector.silentMs;
@@ -378,7 +385,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   if(++turn.count>1500){failed(Error('voice_audio_too_long'));return;}
   const silentMs=detector.silentMs,kind=detector.endpointKind;
   if(control&&priorQuiet&&silentMs===0){
-   if(priorQuiet>=260){turn.resumedAt=turn.count;turn.grewAt=undefined;}
+   if(priorQuiet>=160){turn.resumedAt=turn.count;turn.grewAt=undefined;}
    turn.boundary=undefined;turn.quietStableFrom=undefined;turn.tailRevised=undefined;
   }
   if(ended){turn.ended=true;detector=control?detector.next():new PauseDetector(650);}

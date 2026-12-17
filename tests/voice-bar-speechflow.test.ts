@@ -225,25 +225,25 @@ test('迟到和变动的部分转写须在静音中重新稳定，关闭或打�
 
 test('流式转写逐步补全并在尾部稳定才缩短导航和完整多步口令，派发仍需终稿',async()=>{
  for(const [text,ms] of [
-  ['请展开 Map',320],['请点击展开 Map 按钮',320],['请隐藏边栏',320],
-  ['请先隐藏边栏，然后显示边栏。',340],['展开导航栏，再把导航栏收起',340],
-  ['请先展开工具栏然后再收起工具栏',340],['先显示面板再隐藏面板',340],
+  ['请展开 Map',240],['请点击展开 Map 按钮',240],['请隐藏边栏',240],
+  ['请先隐藏边栏，然后显示边栏。',260],['展开导航栏，再把导航栏收起',260],
+  ['请先展开工具栏然后再收起工具栏',260],['先显示面板再隐藏面板',260],
   ['请先展开工具栏然后收起菜单',1300],['请先展开工具栏然后收起工具栏再',1300],
   ['先隐藏边栏，然后显示工具栏',1300],['先打开窗口，然后隐藏窗口',1300],
   ['请展开 M ap',1300],['请展开 Map 之后。',1300],['请点击图例按钮再。',1300],
   ['请点击图例按钮不对。',1300],
-  ['请把导航栏重新显示',320],['把它打开',1300],['把设置窗口打开之后',1300],
-  ['先隐藏工具栏，然后显示它',340],['先展开目录，再把它收起',340],
-  ['先折叠选项面板，然后把它展开，两个动作按顺序执行',340],
-  ['点击视图，再点击平铺这两个操作按顺序执行',340],
+  ['请把导航栏重新显示',240],['把它打开',1300],['把设置窗口打开之后',1300],
+  ['先隐藏工具栏，然后显示它',260],['先展开目录，再把它收起',260],
+  ['先折叠选项面板，然后把它展开，两个动作按顺序执行',260],
+  ['点击视图，再点击平铺这两个操作按顺序执行',260],
   ['先收起目录，然后展开预览',1300],['先显示菜单，然后显示它',1300],
   ['先打开菜单，再把它收起三个动作按顺序执行',1300],
   ['点击视图，再点击平铺十二个操作按顺序执行',1300],
   ['点击视图，再点击执行按钮，两个动作按顺序执行',1300],
   ['把支付窗口打开',1300],['先显示菜单，再把它隐藏，两个操作按顺序执行吗',1300],
-  ['请选中皮肤选项',320],['打开工具面板。',320],
-  ['请先点击视图，然后点平铺，最后点击预览',340],
-  ['依次点击文案、字号、边框这三个选项',340],
+  ['请选中皮肤选项',240],['打开工具面板。',240],
+  ['请先点击视图，然后点平铺，最后点击预览',260],
+  ['依次点击文案、字号、边框这三个选项',260],
   ['点击视图，最后切换到',1300],['先展开目录，再点击文件',1300],
   ['依次点击文案、边框这三个选项',1300],['点击提交按钮',1300],
   ['点击蓝色按钮，然后不要打开预览，最后点击概述',1300]
@@ -260,11 +260,50 @@ test('流式转写逐步补全并在尾部稳定才缩短导航和完整多步�
   assert.deepEqual(s.ends,[],text);assert.deepEqual(s.model(),[]);
   await s.feed(1,0);
   assert.deepEqual(s.ends,[ms],text);assert.deepEqual(s.model(),[]);
-  if(ms<500)assert.deepEqual(s.kinds,[ms===320?'navigation':'sequence']);
+  if(ms<500)assert.deepEqual(s.kinds,[ms===240?'navigation':'sequence']);
   complete({text:'等一下，不要操作。'});await flush();
   assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'等一下，不要操作。'}]);
   assert.equal(s.packets().filter(p=>p.action==='finish').length,1);
   assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});
+
+test('导航补词后句号不重置稳定时长，末帧尾音、迟到和问号均撤销快速断句',async()=>{
+ for(const mode of ['complete','tail','late','question']){
+  let partial='请显示',wait=false,release!:(value:{text:string})=>void;
+  const pending=new Promise<{text:string}>(resolve=>{release=resolve;});
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio')return wait?pending:Promise.resolve({text:partial});
+   if(a.packet.action==='finish')return Promise.resolve({text:'请显示工具栏。'});
+  });
+  await s.feed(40,940);
+  for(let i=1;i<=12;i++){
+   if(i===8)partial='请显示工具栏';
+   if(i===10)partial+=mode==='question'?'？':'。';
+   if(i===11&&mode==='late')wait=true;
+   await s.feed(1,i===12&&mode==='tail'?900:0);
+  }
+  if(mode==='complete'){
+   assert.deepEqual(s.ends,[240]);
+   assert.deepEqual(s.kinds,['navigation']);
+   assert.equal(s.packets().filter(p=>p.action==='finish').length,1);
+  }else{
+   assert.deepEqual(s.ends,[],mode);
+   assert.deepEqual(s.model(),[],mode);
+   if(mode==='tail'){
+    partial='请显示工具栏，然后';
+    await s.feed(5,940);await s.feed(35,0);
+    assert.deepEqual(s.ends,[]);
+    partial='请显示工具栏，然后隐藏工具栏';
+    await s.feed(15,900);await s.feed(12,0);await s.feed(1,0);
+    assert.deepEqual(s.ends,[260]);assert.deepEqual(s.kinds,['sequence']);
+    const audio=Buffer.concat(s.packets().map(p=>Buffer.from(p.pcm,'base64')));
+    assert.equal(audio.length,(40+12+5+35+15+13)*640);
+    assert.equal(audio.readInt16LE((40+11)*640),900);
+   }
+  }
+  s.controller.abort();release({text:partial});await flush();assert.deepEqual(s.errors,[]);
  }
 });
 
@@ -279,26 +318,26 @@ test('停声后收到新的完整词才缩短复核，空包、撤回换词和�
    if(a.packet.action==='finish')return result;
   });
   await s.feed(45,970);
-  for(let i=1;i<=17;i++){
+  for(let i=1;i<=14;i++){
    if(i===6&&mode==='revised')text=closed+'再';
    if(i===6&&mode==='empty')text='';
    if(i===11)text=mode==='unfinished'?closed+'然后':closed;
-   await s.feed(1,i===16&&mode==='resume'?980:0);
-   if(i<17)assert.deepEqual(s.ends,[],mode);
+   await s.feed(1,i===13&&mode==='resume'?980:0);
+   if(i<14)assert.deepEqual(s.ends,[],mode);
   }
   assert.deepEqual(s.model(),[]);
   if(mode==='growth'){
-   assert.deepEqual(s.ends,[340]);assert.deepEqual(s.kinds,['sequence']);
+   assert.deepEqual(s.ends,[280]);assert.deepEqual(s.kinds,['sequence']);
    const packets=s.packets();
    assert.equal(packets.at(-1)?.action,'finish');
    assert.ok(packets.some(p=>Buffer.byteLength(p.pcm,'base64')===1280));
-   assert.equal(packets.reduce((n,p)=>n+Buffer.byteLength(p.pcm,'base64'),0),(45+17)*640);
+   assert.equal(packets.reduce((n,p)=>n+Buffer.byteLength(p.pcm,'base64'),0),(45+14)*640);
    final({text:'先别动'});await flush();
    assert.deepEqual(s.actions.filter(x=>x.action==='draft'),[{action:'draft',sequence:1,question:'先别动'}]);
   }else{
    assert.deepEqual(s.ends,[],mode);
    if(mode==='unfinished'){
-    await s.feed(48,0);assert.deepEqual(s.ends,[1300]);assert.deepEqual(s.kinds,['open']);
+    await s.feed(51,0);assert.deepEqual(s.ends,[1300]);assert.deepEqual(s.kinds,['open']);
    }
   }
   assert.deepEqual(s.errors,[]);s.controller.abort();final({text:''});await flush();
@@ -355,10 +394,10 @@ test('增长后出现续音、快照迟到或换词时撤销短停顿，旧指�
 
 test('换气后只有新包实际补全口令才可提前收尾，计数短语断句不影响新动词',async()=>{
  for(const [before,after,ms] of [
-  ['请把工具栏','请把工具栏隐藏',320],
+  ['请把工具栏','请把工具栏隐藏',240],
   ['请把工具栏隐藏','请把工具栏隐藏',1300],
   ['请把工具栏隐藏','请把工具栏隐藏。',1300],
-  ['先显示面板，再隐藏它，两个操作，按顺序','先显示面板，再隐藏它，两个操作按顺序执行',340],
+  ['先显示面板，再隐藏它，两个操作，按顺序','先显示面板，再隐藏它，两个操作按顺序执行',260],
   ['先显示面板，再隐藏它，两个操作，按顺序','先显示面板，再隐藏它，三个操作按顺序执行',1300],
  ] as const){
   let partial:string=before;

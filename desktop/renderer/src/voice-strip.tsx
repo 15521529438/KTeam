@@ -34,6 +34,7 @@ function problem(error:unknown,control=false):Notice{
  if(/assist_disabled|assist_opt_in/.test(code))return {message:'请检查电脑操作、窗口协作和连续协作设置，以及成员权限。',page:'computer'};
  if(/assist_no_vision/.test(code))return {message:'请为这个成员选择支持图片的模型。',page:'models'};
  if(/assist_control_unavailable/.test(code))return {message:'看屏操作暂不可用，请检查电脑操作设置。',page:'computer'};
+ if(/assist_capture_sensitive/.test(code))return {message:'窗口中检测到敏感内容，已停止看屏。请切到不含敏感信息的页面后重试。'};
  if(/assist_no_window|assist_capture/.test(code))return {message:'没有可用的窗口，请切到要操作的窗口再试。'};
  if(/voice_asr_unconfigured|voice_call_key_required/.test(code))return {message:'请先配置语音识别。',page:'voice'};
  if(/NotAllowedError|NotReadableError|NotFoundError|voice_recorder/.test(code))return {message:'无法使用麦克风，请检查输入设备和系统麦克风权限。'};

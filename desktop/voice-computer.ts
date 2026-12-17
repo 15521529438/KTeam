@@ -71,7 +71,10 @@ export class VoiceComputer{
    }
    return;
   }
-  if(performance.now()-this.lastWarm<(videoSample?150:950))return;
+  // The onset read of a short utterance can be stale by the time the
+  // final transcript arrives. Refresh during the first pause, keeping
+  // the same age and window-revision checks when a frame is claimed.
+  if(performance.now()-this.lastWarm<(videoSample?150:quiet?420:950))return;
   this.lastWarm=performance.now();
   const prior=videoSample?this.warm:undefined;
   if(!prior)this.discardWarm();
@@ -269,7 +272,8 @@ export class VoiceComputer{
    input.guard();
   };
   const results:string[]=[],used=new Set<string>();
-  let pending:{before:VoiceSurface;action:VoiceAction;label:string;app:string;last:boolean}|undefined;
+  let pending:{before:VoiceSurface;action:VoiceAction;label:string;app:string;last:boolean;
+   receipt?:{generation:number;elapsed:number}}|undefined;
   let navigating=false,completed=false;
   let ahead:Promise<Observation|{error:unknown}|undefined>|undefined;
   let reusable:Observation|undefined;
@@ -299,12 +303,13 @@ export class VoiceComputer{
     // picture. A missing predicate falls back to observation, never another click.
     const receiptOnly=pending?.last;
     if(pending?.last&&!ahead&&this.capture.localReceipt){
-     const verified=await this.capture.localReceipt(windowId,pending.before,pending.action,signal);
+     const local=pending.receipt?.generation===turn.generation?pending.receipt:undefined;
+     const verified=!!local||await this.capture.localReceipt(windowId,pending.before,pending.action,signal);
      while(turn.held)await turn.held;
      guard();
      if(verified){
       unverified=false;
-      input.metric?.('localReceipt',performance.now()-observed);
+      input.metric?.('localReceipt',local?.elapsed??performance.now()-observed);
       input.metric?.('verified');
       results.push(verifiedControlResult(pending.label));
       const app=pending.app;
@@ -452,6 +457,7 @@ export class VoiceComputer{
      const held=new Error('assist_held');
      let passedDispatchCheck=false;
      pending={before:approved,action,label,app,last};
+     const current=pending;
      try{
       await this.capture.perform(windowId,approved,action,signal,()=>{
        guard();
@@ -465,10 +471,14 @@ export class VoiceComputer{
         ahead=Promise.resolve().then(()=>{
          guard();
          if(turn.held||generation!==turn.generation)return;
-         return this.capture.observe(windowId,signal);
+         return this.capture.observe(windowId,signal,!last&&target.role==='AXButton');
         }).catch((error:unknown)=>({error}));
        }
-      },approved===surface?undefined:surface.image,watch);
+      },approved===surface?undefined:surface.image,watch,
+      last&&localStep&&this.capture.localReceipt&&canVerifyLocally(approved,action)?elapsed=>{
+       if(passedDispatchCheck&&pending===current&&generation===turn.generation&&!signal.aborted)
+        current.receipt={generation,elapsed};
+      }:undefined);
       guard();
       this.capture.guide?.(windowId);
       break;

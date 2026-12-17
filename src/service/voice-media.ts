@@ -147,8 +147,15 @@ export class VoiceMedia{
   }
   const hash=digest(raw);
   const ref=await new Promise<string|undefined>(resolve=>{
-   const done=(r?:string)=>{clearTimeout(timer);this.pending.delete(lane);resolve(r);};
-   const timer=setTimeout(this.close,lane==='audio'?200:450).unref();
+   // An ACK can stall behind desktop load. Fall back inline for this
+   // packet and fence the lane until that exact ACK drains. Reusing its
+   // slot early could attribute a late ticket to identical PCM.
+   let retire:NodeJS.Timeout|undefined;
+   const done=(r?:string)=>{clearTimeout(timer);clearTimeout(retire);this.pending.delete(lane);resolve(r);};
+   const timer=setTimeout(()=>{
+    resolve(undefined);
+    retire=setTimeout(this.close,1500).unref();
+   },lane==='audio'?120:450).unref();
    this.pending.set(lane,{hash,done});
    try{channel.send(raw);}catch{this.close();}
   });

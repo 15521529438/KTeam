@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {test} from 'node:test';
+import {AssistTreeText,verifiedClickObservation} from '../desktop/assist-capture.js';
+import {VoiceComputer} from '../desktop/voice-computer.js';
+import {voiceSurface} from '../desktop/voice-controls.js';
+
+const ref={pid:5,window:7,app:'测试',x:0,y:0,width:640,height:480};
+const root={role:'AXWindow',subrole:'AXStandardWindow',depth:0,element_index:0};
+const show={role:'AXButton',label:'显示边栏',enabled:true,actions:['AXPress'],frame:{x:10,y:10,w:80,h:28},
+ depth:1,parent_index:0,element_index:1,element_token:'old:1'};
+const hide={...show,label:'隐藏边栏',element_token:'fresh:1'};
+const before=voiceSurface(ref.app,'单窗',ref,[root,show],Buffer.from('sample')).surface;
+const click={action:'click',id:1} as const;
+const full={pid:5,window_id:7,window_title:'单窗',snapshot_id:'fresh',elements:[root,hide],total_element_count:2,truncated:false};
+
+test('随点击回传的 AX 必须是同窗新快照、未经筛选的完整树和唯一可见反向目标',async()=>{
+ const text=new AssistTreeText();
+ const verify=(observation:unknown,patch={})=>verifiedClickObservation(
+  {ok:true,executed:1,observation,...patch},ref,before,click,'old',text);
+ assert.ok(await verify(full));
+ for(const patch of [{ok:false},{executed:0},{executed:2}])assert.equal(await verify(full,patch),false);
+ for(const change of [
+  {pid:4},{window_id:8},{window_title:'另一窗'},{window_bounds:{...ref,width:650}},
+  {truncated:true},{snapshot_id:'old'},{snapshot_id:undefined},{total_element_count:3},
+  {since:'latest'},{query:'隐藏'},{diff:[]},{truncation_reason:'over_budget'},{degraded:true},
+  {observations_truncated:true},{observations:[{role:'AXTextField',is_password:true}]},
+  {observations:[{role:'AXSheet'}]},{observations:[{value:'验证码'}]},
+  {elements:[root,show]},{elements:[root,{...hide,element_index:2}]},
+  {elements:[root,{...hide,element_token:undefined}]},{elements:[root,{...hide,visible:false}]},
+  {elements:[root,hide,{...hide,element_index:2}],total_element_count:3},
+ ])assert.equal(await verify({...full,...change}),false,JSON.stringify(change));
+ assert.equal(await verify(undefined),false);
+});
+
+test('仅末步消费即时回执，缺证、打断后恢复或审批切换都只重读，不重发点击',async()=>{
+ for(const mode of ['immediate','missing','held','interrupt','noLocal'] as const){
+  const id=randomUUID();
+  let clicks=0,reads=0,receipts=0,confirmations=0;
+  const measured:number[]=[];
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,app:ref.app,label:ref.app,frontmost:true}];},
+   async observe(){
+    reads++;
+    const png=Buffer.from('frame'+reads);
+    const surface=voiceSurface(ref.app,'单窗',ref,[root,clicks?hide:show],png).surface;
+    return {app:ref.app,frame:{width:64,height:48,png},surface};
+   },
+   async perform(_id,_before,_action,_signal,dispatch,_old,_watch,receipt){
+    dispatch!();
+    clicks++;
+    if(mode==='noLocal'){assert.equal(receipt,undefined);return;}
+    assert.ok(receipt);
+    if(mode!=='missing')receipt(86);
+    if(mode==='held')computer.hold(1)();
+    if(mode==='interrupt')computer.interrupt();
+   },
+   async localReceipt(){receipts++;return true;},
+   close(){}
+  });
+  try{
+   await computer.preview();
+   const result=computer.run({sequence:1,controlId:randomUUID(),localNavigation:true,
+    guard(){},async revalidate(){},
+    notify({approval}){if(approval){confirmations++;computer.decide(1,approval.id,true);}},
+    metric(name,elapsed){if(name==='localReceipt')measured.push(elapsed!);},
+    async request(payload,local,claim){
+     if(payload.step===1){
+      if(mode==='noLocal')await claim!();else local!(true);
+      return click;
+     }
+     if(mode!=='noLocal')assert.deepEqual(payload.controls,[]);
+     return {action:'answer',text:'已核对'};
+    }});
+   if(mode==='interrupt')await assert.rejects(result,/assist_cancelled/);
+   else await result;
+   if(mode==='immediate')assert.deepEqual(measured,[86]);
+   assert.equal(receipts,mode==='missing'||mode==='held'?1:0);
+   assert.equal(confirmations,1);
+   assert.equal(clicks,1);
+   assert.equal(reads,mode==='noLocal'?3:2);
+  }finally{computer.close();}
+ }
+});
+
+test('中间展开步骤只提前启动首读，目标没有连续稳定即停止，末步不预读',async()=>{
+ for(const unstable of [false,true]){
+  const id=randomUUID(),probes:boolean[]=[];
+  let clicks=0,plans=0;
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,app:ref.app,label:ref.app,frontmost:true}];},
+   async checkControl(){return true;},startControl(){},
+   async observe(_id,_signal,settle=false){
+    if(clicks===1)probes.push(settle);
+    const png=Buffer.from('frame'+clicks);
+    const reverse=unstable?{...hide,frame:{...hide.frame,x:20+probes.length}}:hide;
+    const surface=voiceSurface(ref.app,'单窗',ref,[root,clicks===1?reverse:show],png).surface;
+    return {app:ref.app,frame:{width:64,height:48,png},surface,native:true,revision:String(clicks),capturedAt:performance.now()};
+   },
+   async perform(_id,_b,_a,_s,dispatch,_prior,_watch,receipt){
+    assert.equal(!!receipt,clicks===1);
+    dispatch!();
+    clicks++;
+    receipt?.(70);
+   },
+   async localReceipt(){assert.fail('已核对末步，不重复读');},close(){}
+  });
+  try{
+   await computer.preview();
+   computer.startControl();
+   const run=computer.run({sequence:1,controlId:randomUUID(),localNavigation:true,quickNavigation:true,
+    guard(){},async revalidate(){},
+    async request(payload,local){
+     plans++;
+     if(payload.step===3)return {action:'answer',text:'完成'};
+     local!(payload.step===2);
+     return click;
+    }});
+   if(unstable)await assert.rejects(run,/assist_effect_unknown/);
+   else await run;
+   assert.deepEqual(probes,unstable?[true,false,false]:[true,false]);
+   assert.equal(plans,unstable?1:3);
+   assert.equal(clicks,unstable?1:2);
+  }finally{computer.close();}
+ }
+});

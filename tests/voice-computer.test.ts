@@ -926,3 +926,35 @@ test('重绘期间只读等待两张一致的新图，原授权不能沿用，�
   assert.ok(buffers.every(b=>b.every(v=>v===0)));
  }
 });
+
+test('短指令首次停顿刷新已完成的预读，连续静音不重复抓图，仍要核对版本',async t=>{
+ let now=1;
+ t.mock.method(performance,'now',()=>now);
+ const id=randomUUID(),images:Buffer[]=[],validated:string[]=[];
+ const computer=new VoiceComputer({
+  async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+  async checkControl(_id,_signal,revision){validated.push(revision!);return false;},
+  async observe(){
+   const revision=String(images.length+1),png=Buffer.from(revision);images.push(png);
+   return {app:'试验',surface:view([button]).surface,frame:{png,width:12,height:12},capturedAt:now,native:true,revision};
+  },
+  async perform(){assert.fail('不允许派发');},close(){}
+ });
+ t.after(()=>computer.close());
+ await computer.preview();
+ computer.prefetch();
+ await new Promise<void>(resolve=>setImmediate(resolve));
+ now+=600;
+ computer.prefetch(undefined,true);
+ await new Promise<void>(resolve=>setImmediate(resolve));
+ now+=60;
+ computer.prefetch(undefined,true);
+ assert.equal(images.length,3);
+ await computer.run({sequence:1,controlId:randomUUID(),guard:()=>{},revalidate:async()=>{},
+  request:async input=>{
+   assert.equal(Buffer.from(String(input.png),'base64').toString(),'4');
+   return {action:'answer',text:'已查看'};
+  }});
+ assert.deepEqual(validated,['3']);
+ assert.ok(images.every(png=>png.every(v=>v===0)));
+});
