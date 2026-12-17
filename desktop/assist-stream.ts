@@ -1,6 +1,7 @@
 import {spawn,type ChildProcessByStdio} from 'node:child_process';
 import type {Readable,Writable} from 'node:stream';
 import {isWindowVideo,maxVideoBytes} from '../src/protocol/window-video.js';
+import {navigationInverse} from './voice-controls.js';
 
 export type StreamWindow={
  pid:number;window:number;stamp:string;bundle:string;app:string;document?:string;
@@ -14,12 +15,28 @@ type WindowFrame={
  video?:HardwareVideoFrame;videoUnavailable?:'hardware'|'encoding'
 };
 type Reply={header:Record<string,unknown>;pixels:Buffer;video:Buffer};
+type ButtonTarget={x:number;y:number;w:number;h:number;label:string;inverse:string};
 const invalid=()=>Error('assist_changed');
 const unavailable=()=>Error('assist_stream_unavailable');
 const maxHeader=16*1024;
 const dimension=1152;
 const isRevision=(value:unknown):value is string=>typeof value==='string'&&
  /^(?:0|[1-9][0-9]{0,19})$/u.test(value)&&BigInt(value)<=0xffffffffffffffffn;
+
+// The helper independently resolves a single AXButton in this window.
+// Never forward arbitrary AX attributes, caller-supplied JSON or commands.
+function encodeButton(target:ButtonTarget,ref:StreamWindow){
+ if(!target||typeof target!=='object'||Reflect.ownKeys(target).length!==6||
+    !['x','y','w','h','label','inverse'].every(key=>Object.hasOwn(target,key)))throw invalid();
+ const {x,y,w,h,label,inverse}=target;
+ const expected=typeof label==='string'&&navigationInverse(label);
+ const epsilon=1e-6;
+ if(!expected||inverse!==expected||
+    ![x,y,w,h].every(Number.isFinite)||w<4||h<4||w>1024||h>1024||
+    x<ref.x-epsilon||y<ref.y-epsilon||x+w>ref.x+ref.width+epsilon||y+h>ref.y+ref.height+epsilon)throw invalid();
+ return Buffer.from(JSON.stringify({x,y,w,h,label,inverse})).toString('base64');
+}
+const proofFields=new Set(['pid','window','stamp','bundle','app','x','y','width','height','title','document','revision','frontmost']);
 
 // The caller schedules one sample after the last acknowledgement. There is
 // no polling timer in a dormant window and no backlog of stale frames.
@@ -37,7 +54,9 @@ export class AdaptiveVideoCadence{
 export class WindowStream{
  private child?:ChildProcessByStdio<Writable,Readable,null>;
  private reject?:(err:Error)=>void;
- private binding?:{title:string;document?:string};
+ private binding?:{title:string;document?:string;active:boolean};
+ private pinSequence=0;
+ private pinned?:AbortSignal;
  private dead=false;
  constructor(private helper:string,private ref:StreamWindow){}
  private open(){
@@ -55,6 +74,7 @@ export class WindowStream{
  close(){
   if(this.dead)return;
   this.dead=true;
+  this.pinned=undefined;
   const child=this.child;
   this.child=undefined;
   this.reject?.(unavailable());
@@ -64,9 +84,10 @@ export class WindowStream{
    if(child.exitCode===null&&child.signalCode===null)child.kill();
   }
  }
- private async request(command:'check'|'frame'|'wait'|'video'|'prewarm',signal:AbortSignal,revision?:string){
+ private async request(command:'check'|'frame'|'wait'|'video'|'prewarm'|'pin'|'prove',signal:AbortSignal,argument?:string){
   if(signal.aborted)throw Error('assist_cancelled');
   if(this.reject)throw invalid();
+  if(command==='frame'||command==='video'||command==='prewarm')this.pinned=undefined;
   const child=this.open();
   return new Promise<Reply>((resolve,reject)=>{
    let line=Buffer.alloc(0),pixels=Buffer.alloc(0),video=Buffer.alloc(0),received=0;
@@ -102,8 +123,14 @@ export class WindowStream{
       if(typeof h.title!=='string'||this.ref.document&&this.ref.document!==h.document||
          h.document!==undefined&&typeof h.document!=='string')throw invalid();
       if(this.binding&&(this.binding.title!==h.title||this.binding.document!==h.document))throw invalid();
-      if((command==='wait'||h.revision!==undefined)&&!isRevision(h.revision))throw invalid();
-      this.binding??={title:h.title,document:h.document as string|undefined};
+      if((command==='wait'||command==='pin'||command==='prove'||h.revision!==undefined)&&!isRevision(h.revision))throw invalid();
+      if(command==='pin'||command==='prove'){
+       const key=command==='pin'?'pinned':'proven';
+       if(typeof h[key]!=='boolean'||h.frontmost!==undefined&&typeof h.frontmost!=='boolean'||
+          Object.keys(h).some(k=>k!==key&&!proofFields.has(k)))throw invalid();
+      }else if(h.pinned!==undefined||h.proven!==undefined)throw invalid();
+      this.binding??={title:h.title,document:h.document as string|undefined,active:false};
+      this.binding.active||=h.revision!==undefined;
       header=h;
       if(command==='frame'||command==='video'){
        const {pixelWidth:w,pixelHeight:hgt,bytes}=h;
@@ -133,7 +160,7 @@ export class WindowStream{
    };
    signal.addEventListener('abort',abort,{once:true});
    child.stdout.on('data',data);
-   child.stdin.write((command==='wait'?'wait '+revision:command)+'\n');
+   child.stdin.write((command==='wait'||command==='pin'?command+' '+argument:command)+'\n');
   });
  }
  async check(signal:AbortSignal){
@@ -141,6 +168,29 @@ export class WindowStream{
   return {title:header.title as string,document:header.document as string|undefined,
    ...(typeof header.frontmost==='boolean'?{frontmost:header.frontmost}:{}),
    ...(isRevision(header.revision)?{revision:header.revision}:{})};
+ }
+ // Invalidate before validation or I/O. Even a rejected replacement must
+ // prevent a late acknowledgement from restoring the previous target.
+ async pin(target:ButtonTarget,signal:AbortSignal):Promise<boolean>{
+  const sequence=++this.pinSequence;
+  this.pinned=undefined;
+  if(!this.binding?.active)throw invalid();
+  const {header}=await this.request('pin',signal,encodeButton(target,this.ref));
+  if(signal.aborted)throw Error('assist_cancelled');
+  if(this.dead||sequence!==this.pinSequence)throw invalid();
+  if(header.pinned!==true)return false;
+  this.pinned=signal;
+  return true;
+ }
+ async prove(signal:AbortSignal):Promise<boolean>{
+  const sequence=this.pinSequence,source=this.pinned;
+  this.pinned=undefined;
+  if(!this.binding||!source)throw invalid();
+  if(source.aborted)throw Error('assist_cancelled');
+  const {header}=await this.request('prove',signal);
+  if(source.aborted||signal.aborted)throw Error('assist_cancelled');
+  if(this.dead||sequence!==this.pinSequence)throw invalid();
+  return header.proven===true;
  }
  // A change can wake an observation early. Neither a wakeup nor a timeout
  // establishes an action's effect or authorizes input.

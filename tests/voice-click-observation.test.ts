@@ -3,7 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import {AssistTreeText,dispatchVoiceStep,verifiedClickObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
-import {voiceSurface} from '../desktop/voice-controls.js';
+import {navigationReceiptTarget,voiceSurface} from '../desktop/voice-controls.js';
 
 const ref={pid:5,window:7,app:'测试',x:0,y:0,width:640,height:480};
 const root={role:'AXWindow',subrole:'AXStandardWindow',depth:0,element_index:0};
@@ -14,6 +14,20 @@ const before=voiceSurface(ref.app,'单窗',ref,[root,show],Buffer.from('sample')
 const click={action:'click',id:1} as const;
 const full={pid:5,window_id:7,window_title:'单窗',snapshot_id:'fresh',elements:[root,hide],total_element_count:2,
  elements_complete:true,window_bounds:{x:0,y:0,width:640,height:480},truncated:false};
+
+test('原生复核只绑定唯一可见的可逆按钮，保留屏幕原点和逆操作间距',()=>{
+ const bounds={...ref,x:-1280,y:36};
+ const node={...show,label:'显示 边栏',frame:{x:-1200,y:80,w:80,h:28}};
+ const select=(...nodes:unknown[])=>navigationReceiptTarget(
+  voiceSurface(ref.app,'单窗',bounds,[root,...nodes],Buffer.alloc(0)).surface,click,bounds);
+ assert.deepEqual(select(node),{...node.frame,label:node.label,inverse:'隐藏 边栏'});
+ assert.equal(select(node,{...node,element_token:'other'}),undefined);
+ assert.equal(select(node,{...node,label:'隐藏边栏',element_token:'inverse'}),undefined);
+ for(const bad of [{role:'AXCheckBox'},{label:'展开订单'},{label:'确认发送'},{visible:false},
+  {enabled:false},{actions:[]},{element_token:undefined},{frame:{...node.frame,x:-1281}}]){
+  assert.equal(select({...node,...bad}),undefined);
+ }
+});
 
 test('点击回包显示部分失败或额外步骤时禁止进入独立取树',async()=>{
  for(const change of [{failed_step:0},{total:2}]){

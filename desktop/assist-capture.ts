@@ -4,7 +4,7 @@ import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame} from './assist-stream.js';
 import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
-import {actionStep,canVerifyLocally,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,canVerifyLocally,navigationReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
@@ -368,14 +368,20 @@ class ControlStream{
   this.pending=revision;
   this.animated=animated;
  }
- async changedSince(revision:string,signal:AbortSignal,pending:()=>boolean){
-  const deadline=performance.now()+500;
-  try{
-   while(this.stream&&pending()&&performance.now()<deadline){
-    if(await this.stream.waitForChange(revision,signal))return true;
-   }
-  }catch(error){this.fallback(error,signal);}
-  return false;
+ async pin(target:Parameters<WindowStream['pin']>[0],signal:AbortSignal){
+  try{return !!await this.stream?.pin(target,signal);}
+  catch(error){this.fallback(error,signal);return false;}
+ }
+ async prove(signal:AbortSignal){
+  try{return !!await this.stream?.prove(signal);}
+  catch(error){this.fallback(error,signal);return false;}
+ }
+ async receiptWindow(revision:string,signal:AbortSignal){
+  // Occluded windows may have a current AX tree without any video change.
+  // Give the compositor one wakeup interval before a single isolated read.
+  if(!this.stream)return false;
+  try{await this.stream.waitForChange(revision,signal);return true;}
+  catch(error){this.fallback(error,signal);return false;}
  }
  async afterDispatch(signal:AbortSignal,receiptOnly=false,settleDisclosure=false){
   const revision=this.pending;
@@ -532,11 +538,15 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       Object.assign(step.args,{post_action_wait:'none'});
      }
      const snapshot=sameFrame(last.bounds,ref)?last.snapshot:undefined;
-     const observe=review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
+     const button=review.receipt&&stream&&revision!==undefined&&step.tool==='click'?
+      navigationReceiptTarget(surface,action,ref):undefined;
+     const pinned=!!(button&&stream&&await stream.pin(button,signal));
+     const observe=!pinned&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
       {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget}:undefined;
-     const isolated=!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
+     const isolated=!pinned&&!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
       client.receiptTree:undefined;
-     const baseline=isolated&&stream?(await stream.check(signal,title)).revision:undefined;
+     const baseline=(isolated||button)&&stream?(await stream.check(signal,title)).revision:undefined;
+     if(button&&baseline!==revision)fail('assist_changed');
      await review.watch?.check();
      const started=performance.now();
      let submitted=false;
@@ -547,6 +557,27 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       return result;
      });
      if(submitted)stream?.dispatched(revision,surface.controls.some(c=>c.id===action.id&&c.role==='AXButton'));
+     // A successful driver reply is mandatory even when the native reader
+     // has a reference to the control. Missing proof falls back to a guarded
+     // read in VoiceComputer. Never resubmit a click to obtain its receipt.
+     if(submitted&&pinned&&stream&&review.receipt){
+      images.takeBaseline();
+      const ack=dispatch.then(()=>performance.now());
+      const proof=ack.then(async sentAt=>{
+       const [proven,current]=await together(stream.prove(signal),driver(signal));
+       if(current.command!==command||current.version!==version)fail('assist_changed');
+       return {proven,sentAt};
+      });
+      const [{proven,sentAt}]=await together(proof,guardTools(client,signal,ack));
+      if(proven){
+       const state=await stream.check(signal,title);
+       if(state.revision===undefined)return;
+       await review.watch?.check();
+       check(signal);
+       review.receipt(performance.now()-sentAt);
+      }
+      return;
+     }
      // Only a different, read-only session may sample a changed window
      // before acknowledgement. The click and the proof share one queue.
      if(submitted&&!observe&&review.receipt&&stream&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)){
@@ -554,7 +585,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       const ack=dispatch.then(()=>performance.now()).finally(()=>{pending=false;});
       const gate=(async()=>{
        if(!isolated||baseline===undefined)await stream.afterDispatch(signal,true);
-       else if(await stream.changedSince(baseline,signal,()=>pending)&&pending){early=true;return;}
+       else if(await stream.receiptWindow(baseline,signal)&&pending){early=true;return;}
        await ack;
       })();
       const bind=async()=>{
@@ -562,7 +593,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
        if(current.command!==command||current.version!==version)fail('assist_changed');
        return window.revision;
       };
-      const ready=together(gate.then(bind),guardTools(client,signal,gate)).then(([,tools])=>tools);
+      const ready=together(gate.then(bind),guardTools(client,signal,Promise.race([ack,gate]))).then(([,tools])=>tools);
       images.takeBaseline();
       let observed:string|undefined;
       const proof=independentReceipt(ref,stream,signal,surface,action,treeText,ready,Promise.resolve(),
@@ -577,7 +608,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       });
       const [sentAt,verified]=await together(authorized,proof);
       if(verified){
-       if(early&&(observed===undefined||await bind()!==observed))return;
+       if(early&&(observed===undefined||observed===baseline||await bind()!==observed))return;
        await review.watch?.check();
        check(signal);
        review.receipt(performance.now()-sentAt);

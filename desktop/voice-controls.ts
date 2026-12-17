@@ -295,15 +295,34 @@ export function canVerifyLocally(before:VoiceSurface,plan:VoiceAction){
 
 // Session opt-in only covers reversible changes to the window's chrome.
 // A radio item can have arbitrary business meaning, even if unselected.
-export function quickNavigationTarget(surface:VoiceSurface,plan:VoiceAction){
- if(plan.action!=='click'||!localGuideTarget(surface,plan))return false;
+const oppositeVerb:Record<string,string>={显示:'隐藏',隐藏:'显示',展开:'收起',收起:'展开'};
+export function navigationInverse(label:string){
+ const match=/^(显示|隐藏|展开|收起)( ?(?:(?:侧边|边|工具|标签|书签|状态|路径|导航|搜索|地址|收藏|预览|目录)栏|侧边面板|预览面板|检查器|缩略图))$/u.exec(label);
+ if(match)return oppositeVerb[match[1]!]!+match[2]!;
+}
+function navigationButton(surface:VoiceSurface,plan:VoiceAction){
+ if(plan.action!=='click')return;
+ const box=localGuideTarget(surface,plan);
+ if(!box)return;
  const {field}=find(surface,plan);
- if(field.role!=='AXButton'||danger.test(field.label))return false;
- const match=/^(显示|隐藏|展开|收起)\s*((?:侧边|边|工具|标签|书签|状态|路径|导航|搜索|地址|收藏|预览|目录)栏|侧边面板|预览面板|检查器|缩略图)$/u.exec(field.label);
- if(!match)return false;
- const inverse:Record<string,string>={显示:'隐藏',隐藏:'显示',展开:'收起',收起:'展开'};
- const opposite=inverse[match[1]!]!+match[2]!;
- return !surface.controls.some(c=>c.label.replace(/\s+/gu,'')===opposite);
+ if(field.role!=='AXButton'||danger.test(field.label))return;
+ const inverse=navigationInverse(field.label);
+ if(!inverse||surface.controls.some(c=>c.label.replace(/\s+/gu,'')===inverse.replace(' ','')))return;
+ return {label:field.label,inverse,box};
+}
+export function quickNavigationTarget(surface:VoiceSurface,plan:VoiceAction){
+ return !!navigationButton(surface,plan);
+}
+
+// Only the same unique, unobscured button that provided the driver token
+// is eligible. The OS reader receives coordinates, never an input token.
+export function navigationReceiptTarget(surface:VoiceSurface,plan:VoiceAction,ref:Rect){
+ const button=navigationButton(surface,plan);
+ if(!button)return;
+ const {box,label,inverse}=button;
+ const x=ref.x+box.x*ref.width,y=ref.y+box.y*ref.height,w=box.w*ref.width,h=box.h*ref.height;
+ if(![x,y,w,h].every(Number.isFinite)||w<4||h<4||w>1024||h>1024)return;
+ return {x,y,w,h,label,inverse};
 }
 export function verifyLocalChange(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
  return verifiedLocalTarget(before,plan,after)!==undefined;

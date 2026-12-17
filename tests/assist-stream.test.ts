@@ -14,7 +14,7 @@ const posix={skip:process.platform==='win32'};
 const ref:StreamWindow={pid:123,window:45,stamp:'launch',bundle:'test.app',app:'App',
  document:'file:///plan',x:-200,y:40,width:400,height:200};
 const title='视图',signal=new AbortController().signal;
-type Mode='reply'|'split'|'partial'|'eof'|'extra'|'alpha'|'invalid'|'long'|'wait'|'codec';
+type Mode='reply'|'split'|'partial'|'eof'|'extra'|'alpha'|'invalid'|'long'|'wait'|'codec'|'button';
 const packet=Buffer.from('000000016780000000016880000000016580','hex');
 
 function fixture(t:TestContext){
@@ -28,11 +28,14 @@ require('node:assert/strict').deepEqual(process.argv.slice(2),['--assist-stream'
 const {mode,patch,log}=require(__filename+'.json');
 require('node:readline').createInterface({input:process.stdin}).on('line',command=>{
  const video=command==='video',image=command==='frame'||video;
+ const pin=command.startsWith('pin '),prove=command==='prove';
  const frame=video&&!patch.videoUnavailable?Buffer.from(patch.hex??'${packet.toString("hex")}','hex'):Buffer.alloc(0);
  const header={...${JSON.stringify(ref)},title:${JSON.stringify(title)},
   ...(image?{pixelWidth:2,pixelHeight:1,bytes:8}:{}),
   ...(frame.length?{videoHardware:true,videoBytes:frame.length}:{}),
+  ...(mode==='button'?{revision:prove?'3':'2',frontmost:false}:{}),
   ...(mode==='codec'&&!video?command==='prewarm'?{videoHardware:!patch.videoUnavailable}:{}:
+      mode==='button'?pin?patch.pin??{pinned:true}:prove?patch.prove??{proven:true}:{}:
       mode==='wait'&&command==='check'?{revision:'2'}:patch)};
  const line=Buffer.from(JSON.stringify(header)+'\\n');
  const pixels=image?Buffer.from([30,20,10,255,90,80,70,mode==='alpha'?254:255]):Buffer.alloc(0);
@@ -40,6 +43,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',comman
  const mark=()=>appendFileSync(log,process.pid+' '+command+'\\n');
  if(mode==='partial')return process.stdout.write(packet.subarray(0,-1),mark);
  mark();
+ if(mode==='button'&&(pin&&patch.stall==='pin'||prove&&patch.stall==='prove'))return;
  if(mode==='wait'&&command.startsWith('wait ')&&patch.stall)return;
  if(mode==='eof')return process.stdout.end(packet.subarray(0,-1),()=>process.exit(0));
  if(mode==='invalid')return process.stdout.write('{bad}\\n');
@@ -200,6 +204,110 @@ test('事件等待拒绝窗口和权限变化、缺失或伪造的序号，取�
    await waitUntil(()=>readFileSync(log,'utf8').includes(' wait 2\n'));
    controller.abort();
   }
+  await pending;
+  await assert.rejects(stream.check(signal),/assist_stream_unavailable/);
+ }
+});
+
+const button={x:-180.5,y:48,w:28,h:24,label:'显示侧边栏',inverse:'隐藏侧边栏'};
+test('仅绑定且已启动的窗口流可核验可逆按钮，等待和检查保留绑定，结果只取一次',posix,async t=>{
+ const create=fixture(t);
+ const inactive=create('reply');
+ await inactive.stream.check(signal);
+ await assert.rejects(inactive.stream.pin(button,signal),/assist_changed/);
+ assert.match(readFileSync(inactive.log,'utf8'),/^\d+ check\n$/);
+ const {stream,log}=create('button');
+ await assert.rejects(stream.pin(button,signal),/assist_changed/);
+ await assert.rejects(stream.prove(signal),/assist_changed/);
+ assert.equal(existsSync(log),false);
+ await stream.check(signal);
+ assert.equal(await stream.pin(button,signal),true);
+ assert.equal(await stream.waitForChange('2',signal),false);
+ await stream.check(signal);
+ const pending=stream.prove(signal);
+ await assert.rejects(stream.prove(signal),/assist_changed/);
+ assert.equal(await pending,true);
+ await assert.rejects(stream.prove(signal),/assist_changed/);
+ const encoded=Buffer.from(JSON.stringify(button)).toString('base64');
+ assert.deepEqual(readFileSync(log,'utf8').trimEnd().split('\n').map(line=>line.replace(/^\d+ /u,'')),
+  ['check','pin '+encoded,'wait 2','check','prove']);
+});
+
+test('拒绝越界、任意命令、非反向按钮及附带属性，失败或取新帧立即作废旧绑定',posix,async t=>{
+ const {stream,log}=fixture(t)('button');
+ await stream.check(signal);
+ assert.equal(await stream.pin(button,signal),true);
+ for(const patch of [{x:-201},{y:39},{x:174},{y:220},{h:3},{w:0},{w:Infinity},{x:NaN},
+  {label:'显示侧边栏\nframe'},{inverse:'隐藏工具栏'},{label:'展开订单',inverse:'收起订单'},
+  {label:'发送',inverse:'撤回'},{role:'AXButton'},{toJSON:()=>({command:'frame'})}]){
+  await assert.rejects(stream.pin({...button,...patch},signal),/assist_changed/);
+  await assert.rejects(stream.prove(signal),/assist_changed/);
+ }
+ assert.equal(await stream.pin({...button,label:'展开 预览面板',inverse:'收起 预览面板'},signal),true);
+ await stream.frame(title,signal);
+ await assert.rejects(stream.prove(signal),/assist_changed/);
+ assert.match(readFileSync(log,'utf8'),/^(\d+) check\n\1 pin [A-Za-z0-9+/=]+\n\1 pin [A-Za-z0-9+/=]+\n\1 frame\n$/);
+});
+
+test('新绑定作废途中的旧结果，否定结果不可重试，后续可重新绑定',posix,async t=>{
+ const create=fixture(t);
+ const {stream}=create('button');
+ await stream.check(signal);
+ for(const proving of [false,true]){
+  if(proving)await stream.pin(button,signal);
+  const old=assert.rejects(proving?stream.prove(signal):stream.pin(button,signal),/assist_changed/);
+  await assert.rejects(stream.pin(button,signal),/assist_changed/);
+  await old;
+  await assert.rejects(stream.prove(signal),/assist_changed/);
+ }
+ assert.equal(await stream.pin(button,signal),true);
+ assert.equal(await stream.prove(signal),true);
+ for(const pinned of [true,false]){
+  const negative=create('button',{pin:{pinned},prove:{proven:false}}).stream;
+  await negative.check(signal);
+  assert.equal(await negative.pin(button,signal),pinned);
+  if(pinned)assert.equal(await negative.prove(signal),false);
+  await assert.rejects(negative.prove(signal),/assist_changed/);
+  await negative.check(signal);
+ }
+});
+
+test('按钮核验拒绝窗口、权限和文档变化及混淆应答，回收异常连接',posix,async t=>{
+ const create=fixture(t);
+ for(const [op,row] of [
+  ['pin',{}],['pin',{pinned:'true'}],['pin',{pinned:true,title:'其他'}],['pin',{pinned:true,bytes:0}],
+  ['prove',{proven:true,pinned:true}],['prove',{proven:1}],['prove',{proven:true,revision:'-1'}],
+  ['prove',{proven:true,window:46}],['prove',{proven:true,document:'file:///other'}],
+  ['prove',{proven:true,failed:true,changed:true}],['prove',{proven:true,command:'click'}]
+ ] as const){
+  const {stream}=create('button',{[op]:row});
+  await stream.check(signal);
+  if(op==='prove')await stream.pin(button,signal);
+  await assert.rejects(op==='pin'?stream.pin(button,signal):stream.prove(signal),/assist_changed/);
+  await assert.rejects(stream.check(signal),/assist_stream_unavailable/);
+ }
+});
+
+test('取消原绑定或核验不能重取结果，途中取消销毁管道',posix,async t=>{
+ const create=fixture(t);
+ const {stream}=create('button');
+ await stream.check(signal);
+ const source=new AbortController();
+ await stream.pin(button,source.signal);
+ source.abort();
+ await assert.rejects(stream.prove(signal),/assist_cancelled/);
+ await assert.rejects(stream.prove(signal),/assist_changed/);
+ await stream.pin(button,signal);
+ await assert.rejects(stream.pin(button,AbortSignal.abort()),/assist_cancelled/);
+ await assert.rejects(stream.prove(signal),/assist_changed/);
+ for(const stall of ['pin','prove']){
+  const {stream,log}=create('button',{stall});
+  await stream.check(signal);
+  if(stall==='prove')await stream.pin(button,signal);
+  const controller=new AbortController();
+  const pending=assert.rejects(stall==='pin'?stream.pin(button,controller.signal):stream.prove(controller.signal),/assist_cancelled/);
+  await waitUntil(()=>readFileSync(log,'utf8').includes(' '+stall));
+  controller.abort();
   await pending;
   await assert.rejects(stream.check(signal),/assist_stream_unavailable/);
  }
