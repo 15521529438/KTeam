@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import {existsSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,readFileSync,rmSync,symlinkSync,utimesSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {test} from 'node:test';
 import {createHarness} from '../src/runtime/harness.js';
 import {sharedRuntime} from '../src/runtime/native.js';
 import {defaultToolScope} from '../src/runtime/tool-scope.js';
-import {applicationDeclaration,applicationDiscovery,diagnosticShell,prepareDiagnosticShell} from '../src/service/terminal-diagnostics.js';
+import {spaceFileInspection,applicationDeclaration,applicationDiscovery,diagnosticShell,prepareDiagnosticShell} from '../src/service/terminal-diagnostics.js';
 import {terminalConfirmation} from '../src/service/terminal-permissions.js';
 import {toolDirectoryAccesses} from '../src/service/tool-access.js';
 import {TeamStore} from '../src/service/team-store.js';
@@ -211,4 +211,36 @@ test('Space checksums and formatted file metadata honor the resolved read target
  assert.equal(await asked.registryOptions.permissionManager.check('bash',a),'prompt');
  configure({tools:{disabled:['read'],descriptions:{}}});
  assert.equal(await (await createHarness(context)).registryOptions.permissionManager.check('bash',a),'deny');
+});
+
+test('Space separates bounded name searches from content reads and never follows a traversal into private data',
+ {skip:process.platform==='win32'},async t=>{
+ const {workspace,context,core,prompts,root}=await fixture(t);
+ const shared=join(workspace,'..','shared'),other=join(workspace,'..','other');
+ mkdirSync(shared);mkdirSync(other);
+ const file=join(shared,'reference.txt');
+ writeFileSync(file,'abc');utimesSync(file,1,1);
+ writeFileSync(join(other,'status.log'),'must not appear');
+ writeFileSync(join(other,'credentials.json'),'must not appear');
+ mkdirSync(join(other,'.private'));writeFileSync(join(other,'.private','hidden.log'),'hidden');
+ const outside=join(root,'unshared.txt');
+ writeFileSync(outside,'outside');
+ symlinkSync(root,join(other,'alias'));
+ const command='cd "'+shared+'" && cat reference.txt; echo ===; shasum -a 256 reference.txt; '+
+  'find "'+shared+'" "'+other+'" -maxdepth 2 -newer reference.txt \\( -name \'*.log\' -o -name \'*.json\' \\) 2>/dev/null; '+
+  "echo ===; grep -n -i -E 'abc|text' reference.txt | head -20";
+ const a={command,workdir:workspace},h=await createHarness(context);
+ const registry=new core.ToolRegistry(h.registryOptions,h.tools);
+ t.after(()=>registry.dispose());
+ assert.ok(spaceFileInspection(command));
+ assert.equal(await h.registryOptions.permissionManager.check('bash',a),'allow');
+ const result=await registry.executeTool('bash',a);
+ assert.match(result,/status\.log/);assert.match(result,/1:abc/);
+ assert.doesNotMatch(result,/hidden|credentials|must not appear/);
+ assert.deepEqual(prompts,[]);
+ for(const unsafe of [command.replace('-maxdepth 2','-maxdepth 1000'),command.replace('-o','-exec'),command.replace('-newer','-delete'),
+  command.replace('cat reference.txt','cat "'+outside+'"'),command.replace('reference.txt; echo','../unshared.txt; echo'),
+  command.replace('grep -n','grep --file=.env'),command.replace(' -o ',' -o -delete '),command+'; rm reference.txt']){
+  assert.notEqual(await h.registryOptions.permissionManager.check('bash',{...a,command:unsafe}),'allow',unsafe);
+ }
 });
