@@ -548,8 +548,8 @@ test('完整导航才提示识别器准备终稿，句中续音立即撤销提�
  }
 });
 
-test('动词先到时可以预取转写，补全目标后照常等续音，问句和否定均不能成为导航计划',async()=>{
- for(const mode of ['complete','question','reject','stale','stop']){
+test('只听到动词不能提前结束转写，目标开始出现后才可预取，问句和否定均不能成为导航计划',async()=>{
+ for(const mode of ['complete','verb','double','question','reject','stale','stop']){
   let text='请显';
   const s=session(a=>{
    if(a.action!=='audio')return;
@@ -557,19 +557,40 @@ test('动词先到时可以预取转写，补全目标后照常等续音，问�
    if(a.packet.action==='finish')return Promise.resolve({text:'这只是一个问题。'});
   });
   await s.feed(30,980);
-  text=mode==='question'?'请显示吗？':mode==='reject'?'不要点击':mode==='stop'?'停下':'请显示';
+  text=mode==='question'?'请显示吗？':mode==='reject'?'不要点击':mode==='stop'?'停下':
+   mode==='verb'?'请显示':mode==='double'?'请点击展开':'请显示菜';
   await s.feed(mode==='stale'?40:10,980);
-  for(let i=0;i<8;i++)await s.feed(1,0);
+  for(let i=0;i<9;i++)await s.feed(1,0);
   assert.equal(s.packets().some(p=>p.quietTail),mode==='complete',mode);
   assert.deepEqual(s.model(),[]);assert.deepEqual(s.ends,[]);
   if(mode==='complete'){
    text='请显示菜单。';
-   for(let i=0;i<10;i++)await s.feed(1,0);
+   for(let i=0;i<9;i++)await s.feed(1,0);
    assert.deepEqual(s.ends,[]);assert.deepEqual(s.model(),[]);
    await s.feed(1,0);
    assert.deepEqual(s.ends,[380]);
    assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'这只是一个问题。'}]);
   }
+  s.controller.abort();assert.deepEqual(s.errors,[]);
+ }
+});
+
+test('动词之后的弱尾音仍留给识别器，跨语言目标补齐前不取终稿',async()=>{
+ for(const [start,complete] of [['请展开','请展开 Tools'],['请点击展开','请点击展开菜单按钮']] as const){
+  let text:string='请';
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio')return Promise.resolve({text});
+   if(a.packet.action==='finish')return Promise.resolve({text:complete});
+  });
+  await s.feed(32,950);text=start;await s.feed(14,900);
+  for(let i=0;i<15;i++)await s.feed(1,120);
+  assert.ok(s.packets().every(p=>!p.quietTail));
+  assert.deepEqual(s.model(),[]);assert.deepEqual(s.ends,[]);
+  text=complete;
+  for(let i=0;i<12&&!s.ends.length;i++)await s.feed(1,0);
+  assert.equal(s.ends.length,1);
+  assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:complete}]);
   s.controller.abort();assert.deepEqual(s.errors,[]);
  }
 });

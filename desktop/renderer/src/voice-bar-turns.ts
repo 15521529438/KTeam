@@ -113,15 +113,14 @@ function prepareRecognition(turn:Turn,quiet:number){
     turn.count-(turn.boundaryFrame??0)>=5||turn.grewAt!==undefined&&turn.grewAt<turn.count-quiet/20-25)return false;
  const text=turn.text;
  if(turn.grewAt!==undefined&&navigationHint(boundary(text,true,true,turn.resumedAt!==undefined)))return true;
- // A verb at the end of the current snapshot may still acquire a target.
- // Restrict early recognition to a short, direct prefix. An open clause,
- // question, field or correction stays on the ordinary streaming path.
- if(quiet<120||dangerousVoiceControl.test(text)||/吗|么|呢|不|别|或者|取消|填写|输入|然后$|接着$/u.test(text))return false;
- if(/^(?:请|麻烦)?(?:帮我)?(?:点击|单击|点按|选择|展开|收起|隐藏|显示|折叠)[\p{L}]{0,3}$/u.test(text))return true;
+ // Never seal on a verb alone. A quiet or foreign-language object
+ // can still be arriving after the last loud syllable of the verb.
+ if(quiet<160||turn.grewAt===undefined||dangerousVoiceControl.test(text)||/吗|么|呢|不|别|或者|取消|填写|输入|然后$|接着$/u.test(text))return false;
+ if(/^(?:请|麻烦)?(?:帮我)?(?:点击|单击|点按|选择|展开|收起|隐藏|显示|折叠)(?!展开$|收起$|隐藏$|显示$|折叠$)[\p{L}]{1,3}$/u.test(text))return true;
  // A second, opposite verb can arrive before the ASR repeats the
  // object. Verify that the object so far matches the first one.
- const pair=/^(?:请|麻烦)?(?:帮我)?(?:先)?(显示|隐藏|展开|收起)([\p{L}\p{N}]{2,20})[，,]?(?:然后|再|接着)(显示|隐藏|展开|收起)([\p{L}\p{N}]{0,20})$/u.exec(text);
- return !!pair&&turn.grewAt!==undefined&&pair[2]!.startsWith(pair[4]!)&&
+ const pair=/^(?:请|麻烦)?(?:帮我)?(?:先)?(显示|隐藏|展开|收起)([\p{L}\p{N}]{2,20})[，,]?(?:然后|再|接着)(显示|隐藏|展开|收起)([\p{L}\p{N}]{1,20})$/u.exec(text);
+ return !!pair&&pair[2]!.startsWith(pair[4]!)&&
   inversePair(pair[1]!+pair[2]!,`然后${pair[3]}${pair[2]}`);
 }
 function clear(frames:Int16Array[]){
