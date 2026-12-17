@@ -105,6 +105,25 @@ function boundary(text:string,stable:boolean,grew:boolean,paused:boolean):Speech
  }
  if(!paused&&/[。.!！?？]$/u.test(text)&&/[\p{L}\p{N}]/u.test(stem))return 'sentence';
 }
+// ASR often emits the object of a command only after getting the last
+// audio packet. It can prepare a read-only transcription from a recent
+// navigation prefix. Never use this predicate to end speech or plan.
+function prepareRecognition(turn:Turn,quiet:number){
+ if(quiet<100||quiet>360||turn.tailRevised||turn.count>400||turn.count-quiet/20<30||
+    turn.count-(turn.boundaryFrame??0)>=5||turn.grewAt!==undefined&&turn.grewAt<turn.count-quiet/20-25)return false;
+ const text=turn.text;
+ if(turn.grewAt!==undefined&&navigationHint(boundary(text,true,true,turn.resumedAt!==undefined)))return true;
+ // A verb at the end of the current snapshot may still acquire a target.
+ // Restrict early recognition to a short, direct prefix. An open clause,
+ // question, field or correction stays on the ordinary streaming path.
+ if(quiet<120||dangerousVoiceControl.test(text)||/吗|么|呢|不|别|或者|取消|填写|输入|然后$|接着$/u.test(text))return false;
+ if(/^(?:请|麻烦)?(?:帮我)?(?:点击|单击|点按|选择|展开|收起|隐藏|显示|折叠)[\p{L}]{0,3}$/u.test(text))return true;
+ // A second, opposite verb can arrive before the ASR repeats the
+ // object. Verify that the object so far matches the first one.
+ const pair=/^(?:请|麻烦)?(?:帮我)?(?:先)?(显示|隐藏|展开|收起)([\p{L}\p{N}]{2,20})[，,]?(?:然后|再|接着)(显示|隐藏|展开|收起)([\p{L}\p{N}]{0,20})$/u.exec(text);
+ return !!pair&&turn.grewAt!==undefined&&pair[2]!.startsWith(pair[4]!)&&
+  inversePair(pair[1]!+pair[2]!,`然后${pair[3]}${pair[2]}`);
+}
 function clear(frames:Int16Array[]){
  for(const frame of frames)frame.fill(0);
  frames.length=0;
@@ -276,7 +295,6 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
    turn.boundary=held&&stable&&!turn.resumedAt&&/^(?:请)?(?:先)?(?:停|停止|暂停|停下|别动|取消)(?:一下)?[。.!！]?$/u.test(text)?
     'halt':hint==='sentence'&&!stable?undefined:hint;
    turn.boundaryFrame=sentThrough;
-   if(turn.quietTail&&changed&&!navigationHint(turn.boundary))turn.quietTail=false;
   }
   if(held&&final){
    if(!text){
@@ -336,9 +354,8 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
     const final=turn.ended&&turn.frames.length<=packetFrames;
     // Overlap server recognition only. The actual endpoint, all PCM,
     // approval and the single finish packet still follow the detector.
-    if(control&&!held&&!turn.ended&&turn.quietTail===undefined&&quiet>=140&&quiet<=360&&
-       turn.frames.length<=packetFrames&&turn.count<=400&&!turn.tailRevised&&turn.grewAt!==undefined&&
-       turn.count-(turn.boundaryFrame??0)<5&&navigationHint(turn.boundary)){
+    if(control&&!held&&!turn.ended&&turn.quietTail===undefined&&
+       turn.frames.length<=packetFrames&&prepareRecognition(turn,quiet)){
      turn.quietTail=true;
     }
     const pcm=encode(turn.frames.splice(0,packetFrames),false);

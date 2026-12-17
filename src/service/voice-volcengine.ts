@@ -55,6 +55,9 @@ export function openVolcengine(settings:{baseUrl:string;model:string},headers:Re
     if(text!==undefined&&(typeof text!=='string'||text.length>32000))throw Error();
     if(flags&2){
      if(!ended)throw Error();
+     // The quiet-tail candidate is still only an ASR preview. Its final
+     // receipt stays gated by the actual finish packet in VoiceStream.
+     partial=text??'';
      finish(text?.trim()?undefined:new KTeamError('voice_no_speech',502),text);
     }else if(text!==undefined)partial=text;
    }catch{finish(new KTeamError('voice_transcription_failed',502));}

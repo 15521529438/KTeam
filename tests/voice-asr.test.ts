@@ -269,8 +269,10 @@ test('静音尾部可预取识别结果，但只能用最终收音确认，续�
     continue;
    }
    if(mode==='long')for(let i=0;i<6;i++)await send(0);
+   if(enabled)await wait(()=>server.clients.size===0);
    const silent=await send(0);
-   assert.ok('text'in silent&&(silent.text===''||silent.text==='请隐藏'));
+   if(enabled)assert.deepEqual(silent,{ok:true,text:'请隐藏侧栏。'});
+   else assert.ok('text'in silent&&(silent.text===''||silent.text==='请隐藏'));
    if(mode==='cancel'){
     await audio.handle({action:'cancel',id});
     await assert.rejects(send(0,true,true),/voice_stream_closed/);

@@ -292,6 +292,7 @@ export class VoiceBar{
     // Recheck the cached frame while recognition is still running. A new
     // clip or pause cannot claim the pending refresh of a cancelled clip.
     speech.probing=true;
+    s.timing?.hint();
     s.computer.prepareTurn(()=>this.current===s&&s.speech===speech&&s.stream===stream&&
      !this.expired(s)&&!s.turn&&!s.interrupting);
    }

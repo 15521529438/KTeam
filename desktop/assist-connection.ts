@@ -163,7 +163,7 @@ export async function connectDriver(command:string,signal:AbortSignal,version:st
 
 // Never cache grants. Ask the process doing the work, with prompting and
 // direct capture explicitly disabled. Re-read its tools on every sample.
-async function capabilities(client:ToolClient,signal:AbortSignal){
+async function capabilities(client:ToolClient,signal:AbortSignal,afterDispatch?:Promise<unknown>){
  check(signal);
  const {tools}=await client.listTools(undefined,{signal,timeout:3000,cacheMode:'refresh'});
  const used=tools.filter(t=>t.name==='click'||sessionTools.includes(t.name))
@@ -183,6 +183,9 @@ async function capabilities(client:ToolClient,signal:AbortSignal){
   await client.startSession?.(signal);
  }
  check(signal);
+ // Only the catalog refresh may overlap an already submitted click. The
+ // permission, binary and recording probes still run after its success.
+ if(afterDispatch){await afterDispatch;check(signal);}
  const probe=permission.probe_direct_capture;
  if(probe!==undefined&&(!record(probe)||probe.type!=='boolean'))return fail('assist_permission');
  const options=probe===undefined?{prompt:false}:{prompt:false,probe_direct_capture:false};
@@ -193,7 +196,7 @@ async function capabilities(client:ToolClient,signal:AbortSignal){
  return fastClick;
 }
 
-export async function guardTools(client:ToolClient,signal:AbortSignal){
+export async function guardTools(client:ToolClient,signal:AbortSignal,afterDispatch?:Promise<unknown>){
  type Read='get_window_state'|'get_recording_state';
  const read=async(name:Read,args:Item)=>{
   check(signal);
@@ -203,7 +206,7 @@ export async function guardTools(client:ToolClient,signal:AbortSignal){
   if(response.isError||!record(data)||data.screenshot_file_path)return fail();
   return {data,content:response.content};
  };
- const fastClick=await capabilities(client,signal);
+ const fastClick=await capabilities(client,signal,afterDispatch);
  const observe=client.catalog?.find(tool=>tool.name==='run_steps')?.inputSchema.properties?.observe;
  const tree=client.catalog?.find(tool=>tool.name==='get_window_state')?.inputSchema.properties;
  const fullObservation=fastClick&&record(observe)&&observe.type==='object'&&!!tree&&

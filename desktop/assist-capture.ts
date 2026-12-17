@@ -274,7 +274,8 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
  try{
   const result=await send();
   const response=result.structuredContent;
-  if(!result.isError&&record(response)&&response.ok===true&&response.executed===1)return response;
+  if(!result.isError&&record(response)&&response.ok===true&&response.executed===1&&
+     response.failed_step==null&&(response.total===undefined||response.total===1))return response;
  }catch{/* A synchronous transport failure can also follow a side effect. */}
  return fail('assist_effect_unknown');
 }
@@ -350,7 +351,7 @@ async function connectDriver(...args:Parameters<typeof connectTools>){
   if(sensitiveText(text))return fail();
   return text;
  });
- return {...driver,images,treeText:new AssistTreeText(),close(){ocr.close();return driver.close();}};
+ return {...driver,images,treeText:new AssistTreeText(),command:args[0],version:args[2],close(){ocr.close();return driver.close();}};
 }
 type Connection=Awaited<ReturnType<typeof connectDriver>>;
 
@@ -429,7 +430,20 @@ class ControlStream{
  }
 }
 
-async function sample(ref:WindowRef,{client,images,treeText}:Connection,signal:AbortSignal,review?:Review,stream?:ControlStream){
+async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:AbortSignal,
+ before:VoiceSurface,action:VoiceAction,treeText:AssistTreeText,ready:Promise<Awaited<ReturnType<typeof guardTools>>>,
+ repaint=Promise.resolve()){
+ const [tree]=await together(ready.then(call=>
+  readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText)),repaint);
+ await stream.check(signal,tree.title);
+ check(signal);
+ const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
+ if(surface.identity!==before.identity)fail('assist_changed');
+ const target=verifiedLocalTarget(before,action,surface);
+ return target!==undefined&&tokens.has(target);
+}
+
+async function sample(ref:WindowRef,{client,images,treeText,command,version}:Connection,signal:AbortSignal,review?:Review,stream?:ControlStream){
  let png:Buffer|undefined;
  try{
   const settle=review&&'observe' in review&&review.settleDisclosure;
@@ -506,9 +520,35 @@ async function sample(ref:WindowRef,{client,images,treeText}:Connection,signal:A
      const observe=review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
       {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget}:undefined;
      const started=performance.now();
-     const response=await dispatchVoiceStep(signal,review.beforeDispatch,()=>client.callTool({name:'run_steps',
-      arguments:{...target,steps:[step],...(observe?{observe}:{})}},{signal,timeout:observe?treeBudget+5000:5000}));
-     stream?.dispatched(revision,surface.controls.some(c=>c.id===action.id&&c.role==='AXButton'));
+     let submitted=false;
+     const dispatch=dispatchVoiceStep(signal,review.beforeDispatch,()=>{
+      const result=client.callTool({name:'run_steps',
+       arguments:{...target,steps:[step],...(observe?{observe}:{})}},{signal,timeout:observe?treeBudget+5000:5000});
+      submitted=true;
+      return result;
+     });
+     if(submitted)stream?.dispatched(revision,surface.controls.some(c=>c.id===action.id&&c.role==='AXButton'));
+     // Keep the original driver's queue until both the click and its
+     // read-only probes settle. A new snapshot invalidates a live click
+     // token, so even an early repaint may never start the tree read.
+     if(submitted&&!observe&&review.receipt&&stream&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)){
+      const fresh=guardTools(client,signal,dispatch);
+      const sentAt=dispatch.then(()=>performance.now());
+      const repaint=stream.afterDispatch(signal,true);
+      const binding=together(sentAt,repaint).then(()=>together(stream.check(signal,title),driver(signal)));
+      const ready=together(binding,fresh).then(([[,current],tools])=>{
+       if(current.command!==command||current.version!==version)fail('assist_changed');
+       return tools;
+      });
+      images.takeBaseline();
+      if(await independentReceipt(ref,stream,signal,surface,action,treeText,ready)){
+       await review.watch?.check();
+       check(signal);
+       review.receipt(performance.now()-await sentAt);
+      }
+      return;
+     }
+     const response=await dispatch;
      if(observe&&stream&&snapshot&&await verifiedClickObservation(response,ref,surface,action,snapshot,treeText)){
       await together(guardTools(client,signal),stream.check(signal,title));
       await review.watch?.check();
@@ -686,15 +726,9 @@ export function createAssistCapture(){
     if(!stream)return fail('assist_changed');
     // A fresh, guarded AX read can overlap the native repaint wait. Join
     // both before revalidating the window. A wakeup alone proves nothing.
-    const [tree]=await together(guardTools(client,active).then(call=>
-     readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText)),
-     stream.afterDispatch(active,true));
-    await stream.check(active,tree.title);
-    check(active);
-    const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
-    if(surface.identity!==before.identity)fail('assist_changed');
-    const target=verifiedLocalTarget(before,action,surface);
-    return {frame:undefined,verified:target!==undefined&&tokens.has(target)};
+    const verified=await independentReceipt(ref,stream,active,before,action,treeText,
+     guardTools(client,active),stream.afterDispatch(active,true));
+    return {frame:undefined,verified};
    });
    return result.verified;
   },

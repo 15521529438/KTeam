@@ -74,8 +74,33 @@ function session(){
    return {structuredContent:{ok:true},content:[]};
   },
  };
- return {guard:(signal=live())=>guardTools(client,signal),log,controls,permissions,tools,prompt,wait};
+ return {guard:(signal=live(),dispatch?:Promise<unknown>)=>guardTools(client,signal,dispatch),log,controls,permissions,tools,prompt,wait};
 }
+
+test('点击回包前只刷新工具，拒绝、取消或撤权均不能提前读取或重发',async()=>{
+ for(const mode of ['success','failed','cancelled','revoked']){
+  const s=session(),controller=new AbortController();
+  await s.guard();
+  s.log.length=0;
+  let finish!:()=>void;
+  const dispatch=new Promise<void>((resolve,reject)=>{
+   finish=()=>mode==='failed'?reject(Error('assist_effect_unknown')):resolve();
+  });
+  const read=s.guard(controller.signal,dispatch).then(call=>call('get_window_state',{}));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(s.log,['list']);
+  if(mode==='cancelled')controller.abort();
+  if(mode==='revoked')s.permissions.accessibility=false;
+  finish();
+  if(mode==='success'){
+   await read;
+   assert.deepEqual(s.log,['list','check_permissions','get_recording_state','get_window_state']);
+  }else{
+   await assert.rejects(read,mode==='failed'?/assist_effect_unknown/:mode==='revoked'?/assist_permission/:/assist_cancelled/);
+   assert.deepEqual(s.log,mode==='revoked'?['list','check_permissions']:['list']);
+  }
+ }
+});
 
 test('授权始终取自当前驱动进程，权限撤销、来源变化、回报异常均阻止读取',async()=>{
  for(const revoke of [

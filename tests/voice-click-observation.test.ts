@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {AssistTreeText,verifiedClickObservation} from '../desktop/assist-capture.js';
+import {AssistTreeText,dispatchVoiceStep,verifiedClickObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {voiceSurface} from '../desktop/voice-controls.js';
 
@@ -14,6 +14,17 @@ const before=voiceSurface(ref.app,'单窗',ref,[root,show],Buffer.from('sample')
 const click={action:'click',id:1} as const;
 const full={pid:5,window_id:7,window_title:'单窗',snapshot_id:'fresh',elements:[root,hide],total_element_count:2,
  elements_complete:true,window_bounds:{x:0,y:0,width:640,height:480},truncated:false};
+
+test('点击回包显示部分失败或额外步骤时禁止进入独立取树',async()=>{
+ for(const change of [{failed_step:0},{total:2}]){
+  let sent=0;
+  await assert.rejects(dispatchVoiceStep(new AbortController().signal,undefined,async()=>{
+   sent++;
+   return {structuredContent:{ok:true,executed:1,...change}};
+  }),/assist_effect_unknown/);
+  assert.equal(sent,1);
+ }
+});
 
 test('随点击回传的 AX 必须是同窗新快照、未经筛选的完整树和唯一可见反向目标',async()=>{
  const text=new AssistTreeText();

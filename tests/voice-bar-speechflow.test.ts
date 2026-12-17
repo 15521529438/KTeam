@@ -547,3 +547,29 @@ test('完整导航才提示识别器准备终稿，句中续音立即撤销提�
   assert.deepEqual(s.errors,[]);s.controller.abort();
  }
 });
+
+test('动词先到时可以预取转写，补全目标后照常等续音，问句和否定均不能成为导航计划',async()=>{
+ for(const mode of ['complete','question','reject','stale','stop']){
+  let text='请显';
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio')return Promise.resolve({text});
+   if(a.packet.action==='finish')return Promise.resolve({text:'这只是一个问题。'});
+  });
+  await s.feed(30,980);
+  text=mode==='question'?'请显示吗？':mode==='reject'?'不要点击':mode==='stop'?'停下':'请显示';
+  await s.feed(mode==='stale'?40:10,980);
+  for(let i=0;i<8;i++)await s.feed(1,0);
+  assert.equal(s.packets().some(p=>p.quietTail),mode==='complete',mode);
+  assert.deepEqual(s.model(),[]);assert.deepEqual(s.ends,[]);
+  if(mode==='complete'){
+   text='请显示菜单。';
+   for(let i=0;i<10;i++)await s.feed(1,0);
+   assert.deepEqual(s.ends,[]);assert.deepEqual(s.model(),[]);
+   await s.feed(1,0);
+   assert.deepEqual(s.ends,[380]);
+   assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'这只是一个问题。'}]);
+  }
+  s.controller.abort();assert.deepEqual(s.errors,[]);
+ }
+});
