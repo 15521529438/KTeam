@@ -179,6 +179,8 @@ test('大型窗口显式留出完整读取时间，计数一致但截断、降�
  }
  assert.equal((await read({})).nodes.length,491);
  assert.equal(reads,9);
+ assert.equal((await read({snapshot_id:'stable',elements_complete:false})).snapshot,undefined);
+ assert.equal((await read({snapshot_id:'stable',elements_complete:true})).snapshot,'stable');
 });
 
 test('被动悬停提示只平移索引，保留新令牌，遮挡、越权和其他窗口仍不能操作',async()=>{

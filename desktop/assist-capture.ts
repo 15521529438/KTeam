@@ -224,7 +224,9 @@ export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(ar
   }
  }
  return {title:String(value.window_title??''),nodes:value.elements as unknown[],observations:Array.isArray(value.observations)?value.observations:[],
-  snapshot:snapshotId(value.snapshot_id)};
+  // A driver reporting incomplete snapshots cannot furnish the optional
+  // one-call receipt. Use the normal independent post-dispatch read.
+  snapshot:value.elements_complete===false?undefined:snapshotId(value.snapshot_id)};
 }
 
 function snapshotId(value:unknown){

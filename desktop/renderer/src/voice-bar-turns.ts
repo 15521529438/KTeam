@@ -33,6 +33,8 @@ function comparable(text:string){
 const single=/^(?:请|麻烦)?(?:帮我)?(?:点击|单击|点按|选[择中]|切(?:换)?[到回至]|回到|恢复|打开|展开|折叠|收起|显示|隐藏)[\p{L}\p{N}]{0,20}(?:按钮|标签页|选项卡|选项|菜单|窗口|视图|工具栏|边栏|导航栏|面板|页面|目录)$/u;
 const command=/^(?:点击|单击|点按|点|选择|选中|切(?:换)?[到回至]|回到|打开|展开|折叠|收起|显示|隐藏)[\p{L}\p{N}]{2,20}$/u;
 const postfix=/^(?:请|麻烦)?(?:帮我)?把([\p{L}\p{N}]{0,18}(?:菜单|窗口|工具栏|边栏|导航栏|面板|目录)|它)(?:重新)?(展开|收起|折叠|显示|隐藏|打开)(?:来)?$/u;
+const disclosure=/^(?:请|麻烦)?(?:帮我)?(?:展开|折叠|收起|显示|隐藏|打开[\p{L}\p{N}]{0,18}(?:栏|面板|菜单|目录)$)/u;
+const navigationHint=(hint?:SpeechBoundary)=>hint==='navigation'||hint==='disclosure'||hint==='sequence';
 // ASR can move a comma inside the count suffix while appending the
 // final verb. Ignore that punctuation only for detecting text growth.
 const progressText=(text:string)=>text.replace(/(个(?:动作|操作))[，,](?=按顺序)/u,'$1');
@@ -97,7 +99,10 @@ function boundary(text:string,stable:boolean,grew:boolean,paused:boolean):Speech
  // Keep the original wait unless speech progressed to a closed command.
  const tail=postfix.exec(stem);
  const named=/^(?:请|麻烦)?(?:帮我)?(?:展开|折叠|收起|显示|隐藏)[a-z]{3,24}$/iu.test(stem);
- if(navigation&&!/(?:再|最后|然后|接着)/u.test(stem)&&(single.test(stem)||named||tail&&tail[1]!=='它'))return grew?'navigation':'sentence';
+ if(navigation&&!/(?:再|最后|然后|接着)/u.test(stem)&&(single.test(stem)||named||tail&&tail[1]!=='它')){
+  if(!grew)return 'sentence';
+  return tail||disclosure.test(stem)?'disclosure':'navigation';
+ }
  if(!paused&&/[。.!！?？]$/u.test(text)&&/[\p{L}\p{N}]/u.test(stem))return 'sentence';
 }
 function clear(frames:Int16Array[]){
@@ -245,7 +250,12 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
     turn.grewAt=undefined;
    }
    else if(changed){
-    const old=progressText(turn.text),next=progressText(text);
+    const previous=progressText(turn.text),next=progressText(text);
+    // A recognizer may repunctuate the same words after a breath. Only
+    // an explicit continuation of that exact clause counts as growth.
+    const clause=comparable(previous);
+    const old=turn.resumedAt!==undefined&&clause!==previous&&next.startsWith(clause)&&
+     /^[，,、。]?(?:然后|接着|再|最后)/u.test(next.slice(clause.length))?clause:previous;
     if(sentThrough>lastVoice&&!next.startsWith(old))turn.tailRevised=true;
     if(sentThrough<=(turn.resumedAt??0)||old.length<2||!next.startsWith(old))turn.grewAt=undefined;
     else if(/[\p{L}\p{N}]/u.test(next.slice(old.length)))turn.grewAt=sentThrough;
@@ -336,7 +346,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
     // packet. A delayed reply, a revision or a resumed voice keeps listening.
     const hint=turn.boundary,queued=turn.frames.length;
     if(control&&current===turn&&!turn.ended&&!turn.tailRevised&&
-       (hint==='navigation'||hint==='sequence')&&turn.boundaryFrame===sentThrough&&
+       navigationHint(hint)&&turn.boundaryFrame===sentThrough&&
        queued>0&&queued<5&&detector.silentMs>queued*20){
      const kind=detector.endpoint(true,hint);
      if(kind)endSpeech(turn,kind);
@@ -374,7 +384,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   // A delayed partial may describe an earlier clause. Keep listening
   // when acknowledgements stop or the unsent queue covers a full packet.
   let hint=current?.ended?undefined:current?.boundary;
-  if((hint==='navigation'||hint==='sequence')&&current?.sending)hint=undefined;
+  if(navigationHint(hint)&&current?.sending)hint=undefined;
   if(hint&&hint!=='open'&&current&&(current.frames.length>=5||
      current.count-(current.boundaryFrame??0)>=(hint==='sentence'?15:8)))hint=undefined;
   const priorQuiet=detector.silentMs;
