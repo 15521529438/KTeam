@@ -30,8 +30,24 @@ async function fixture(t:import('node:test').TestContext){
  const context={workspace,defaultWorkspaceRoot:space,permissions,signal:AbortSignal.timeout(30000),assertCurrent:async()=>{},
   onTool:(event:any)=>events.push(event),onPrompt:async(name:string)=>{prompts.push(name);return false;}};
  const configure=(overrides={})=>writeFileSync(join(config,'integrations.json'),JSON.stringify({cua:{enabled:true,command:'cua-driver',args:['mcp']},...overrides}));
- return {core,context,events,prompts,configure,workspace,root};
+ return {core,context,events,prompts,configure,workspace,root,config};
 }
+
+test('a bound model config directory stays visible while the process environment changes',async()=>{
+ const core=await sharedRuntime(),dir=join(tmpdir(),'kteam-bound-model-config'),stolen=join(tmpdir(),'kteam-stolen-model-config');
+ const previous=process.env.KTEAM_MODEL_CONFIG_DIR;
+ process.env.KTEAM_MODEL_CONFIG_DIR=stolen;
+ try{
+  await core.bindModelConfigDir(dir,async()=>{
+   process.env.KTEAM_MODEL_CONFIG_DIR=stolen;
+   await new Promise(resolve=>setTimeout(resolve,0));
+   assert.equal(core.getConfigDir(),dir);
+  });
+  assert.equal(core.getConfigDir(),stolen);
+ }finally{
+  if(previous===undefined)delete process.env.KTEAM_MODEL_CONFIG_DIR;else process.env.KTEAM_MODEL_CONFIG_DIR=previous;
+ }
+});
 
 test('bounded process and multi-name lookups run through fixed binaries without directory grants',
  {skip:!['linux','darwin'].includes(process.platform)},async t=>{
@@ -91,7 +107,9 @@ const probes=[
 
 test('Space app discovery gives inventory guidance without running the shell, even after a routine grant',
  {skip:process.platform!=='darwin'},async t=>{
- const {core,context,events,prompts,configure,workspace,root}=await fixture(t);
+ const {core,context,events,prompts,configure,workspace,root,config}=await fixture(t);
+ // Parallel suites rewrite KTEAM_MODEL_CONFIG_DIR. Session writes must stay on this test's directory.
+ await core.bindModelConfigDir(config,async()=>{
  configure();
  const actor={botId:context.permissions.botId,cwd:workspace,bindingRevision:1};
  context.permissions.store.remember(actor,'bash');
@@ -100,7 +118,7 @@ test('Space app discovery gives inventory guidance without running the shell, ev
  context.permissions.store.rememberDirectory(actor,access,'routine');
  const h=await createHarness({...context,scope:{root:join(root,'host'),botId:'member',roomId:'room',fingerprint:'fixture',bindingRevision:1,profileRevision:1,managedWorkspace:true}});
  const owner=await h.prepare!({getModelName:()=> 'fixture'},'fixture','fixture',[]);
- t.after(async()=>{await owner.close();});
+ t.after(()=>core.bindModelConfigDir(config,()=>owner.close()));
  const pm=h.registryOptions.permissionManager;
  assert.ok(owner.registry.getToolDefinitions().some((tool:any)=>tool.name==='kteam_computer_use'));
  for(const action of ['list_apps','list_windows'])assert.equal(await pm.check('kteam_computer_use',{action}),'allow');
@@ -132,6 +150,7 @@ test('Space app discovery gives inventory guidance without running the shell, ev
  assert.equal(applicationDiscovery(staged,workspace),false);
  assert.equal(await pm.check('bash',{command:staged,workdir:workspace}),'prompt');
  assert.match(terminalConfirmation(core,'ps aux')!.reason,/系统进程/);
+ });
 });
 
 test('Space routing respects unavailable tools, scope, explicit denial and required approvals',

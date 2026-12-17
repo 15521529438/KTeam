@@ -217,9 +217,41 @@ function stagesOf(command:string,allowProgramLines=false):Stage[]|undefined{
  return used.size===bindings.size?stages:undefined;
 }
 
+function shellSegments(command:string){
+ let tokens:Token[];
+ try{tokens=scanShell(command);}catch{return;}
+ const parts:string[]=[];
+ let from=0;
+ for(let i=0;i<tokens.length;i++){
+  const token=tokens[i]!;
+  if(token.kind!=='op'||(token.value!==';'&&token.value!=='&&'))continue;
+  const prev=tokens[i-1];
+  if(prev?.kind!=='word')return;
+  parts.push(command.slice(from,prev.start+prev.raw.length).trim());
+  const next=tokens[i+1];
+  from=next?.kind==='word'?next.start:command.length;
+ }
+ const tail=command.slice(from).trim();
+ if(tail)parts.push(tail);
+ return parts;
+}
+
+/** Root-owned system utilities only. Xcode's developer directory may be reached
+ * through the versioned app the unversioned name points at. */
+function systemDeclarationBinary(plist:boolean){
+ const link=plist?'/usr/bin/plutil':'/Applications/Xcode.app/Contents/Developer/usr/bin/sdef';
+ try{
+  const real=realpathSync(link);
+  if(plist?real!=='/usr/bin/plutil':!/^\/Applications\/Xcode(?:_\d+(?:\.\d+){0,3})?\.app\/Contents\/Developer\/usr\/bin\/sdef$/.test(real))return;
+  const tool=lstatSync(real);
+  if(!tool.isFile()||tool.isSymbolicLink()||tool.uid!==0||tool.nlink!==1||realpathSync(real)!==real)return;
+  return real;
+ }catch{return;}
+}
+
 // Read only the public application declaration with a system utility. Filters receive
 // the returned bytes over stdin. No command text, filename or redirection reaches a shell.
-export function applicationDeclaration(command:string,cwd:string){
+function parseApplicationDeclaration(command:string,cwd:string){
  if(process.platform!=='darwin'||!/^\s*(?:\/usr\/bin\/)?(?:sdef|plutil)\s/.test(command))return;
  try{
   const tokens=scanShell(command.trim());
@@ -243,9 +275,8 @@ export function applicationDeclaration(command:string,cwd:string){
      realpathSync(path)!==path||first.redirect===' 2>&1')return;
   const stat=lstatSync(path,{bigint:true}),parent=statSync(cwd,{bigint:true});
   if(plist?!stat.isFile()||stat.nlink!==1n||stat.size>1048576n:!stat.isDirectory())return;
-  const binary=plist?'/usr/bin/plutil':'/Applications/Xcode.app/Contents/Developer/usr/bin/sdef';
-  const tool=lstatSync(binary);
-  if(!tool.isFile()||tool.uid!==0||realpathSync(binary)!==binary)return;
+  const binary=systemDeclarationBinary(plist);
+  if(!binary)return;
   const filters:{program:string;args:string[];reset:boolean}[]=[];
   if(first.next&&!(scratch?[';','&&'].includes(first.next):first.next==='|'))return;
   for(let i=1;i<stages.length;i++){
@@ -278,6 +309,22 @@ export function applicationDeclaration(command:string,cwd:string){
    version:[stat.dev,stat.ino,stat.ctimeNs].join(':'),segments:stages.map(step=>step.words.map(w=>w.raw).join(' ')),
    reads:[{path},...(filters.length?writes:[])],writes};
  }catch{return;}
+}
+
+export function applicationDeclaration(command:string,cwd:string){
+ if(process.platform!=='darwin')return;
+ const direct=parseApplicationDeclaration(command,cwd);
+ if(direct)return direct;
+ // Inventory probes may mix process listings with a public declaration read.
+ // Execute only the verified declaration. Process listings and stderr merges stay out.
+ if(!applicationDiscovery(command,cwd))return;
+ const parts=shellSegments(command);
+ if(!parts||parts.length<2)return;
+ for(const part of parts){
+  if(part===command.trim())continue;
+  const plan=parseApplicationDeclaration(part,cwd);
+  if(plan)return plan;
+ }
 }
 
 export function previewDeclaration(plan:NonNullable<ReturnType<typeof applicationDeclaration>>,content:string){
