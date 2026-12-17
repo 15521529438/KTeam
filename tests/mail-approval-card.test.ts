@@ -131,6 +131,32 @@ test('desktop approval cards list both send paths, keep technical details, and e
  });
 });
 
+test('desktop terminal cards show the redacted trigger once before details alongside affected files and mixed-operation warnings',async()=>{
+ await withClickDom(async()=>{
+  const loaded=await load("export {ToolApprovalCard} from './desktop/renderer/src/harness-status';");
+  try{
+   const terminalTrigger='sdef "/Applications/Notes.app" > lookup.sdef 2>/dev/null';
+   const render=(extra:Record<string,unknown>)=>renderToStaticMarkup(createElement(loaded.mod.ToolApprovalCard,{
+    approval:{toolName:'bash',highRisk:true,terminalTrigger,input:{command:secret},expiresAt:Date.now()+60000,
+     display:JSON.stringify({command:terminalTrigger+'; head lookup.sdef'}),
+     operationFacts:[{kind:'path',target:'/dev/null'},{kind:'overwrite',target:'/workspace/lookup.sdef'}],...extra},
+    onDecide:assert.fail,
+   }));
+   const html=render({});
+   const front=html.slice(0,html.indexOf('<details'));
+   assert.equal(html.match(/触发确认的命令段/g)?.length,1);
+   assert.match(front,/触发确认的命令段.*sdef .*Notes\.app.*&gt; lookup\.sdef.*写入或覆盖.*\/workspace\/lookup\.sdef/);
+   assert.doesNotMatch(front,/head lookup|<code>\/dev\/null<\/code>/);
+   assert.match(html,/技术详情.*完整工具参数.*head lookup\.sdef.*复制完整命令/);
+   assert.doesNotMatch(html,/授权目录|长期允许|RAW_SECRET/);
+   const mixed=render({inspectionRequired:true,terminalTrigger:'rm old.txt',display:JSON.stringify({command:'ls; rm old.txt'}),
+    operationFacts:[{kind:'delete',target:'/workspace/old.txt'}]});
+   assert.match(mixed.slice(0,mixed.indexOf('<details')),/role="alert".*触发确认的命令段.*rm old\.txt.*删除或清空/);
+   assert.doesNotMatch(render({terminalTrigger:undefined}),/触发确认的命令段|RAW_SECRET/);
+  }finally{rmSync(loaded.directory,{recursive:true,force:true});}
+ });
+});
+
 test('mobile approval cards list both send paths and expand a long body the same way',async()=>{
  await withClickDom(async dom=>{
   const loaded=await load(

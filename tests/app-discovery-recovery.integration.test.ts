@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
+import {spacePythonFiles} from '../src/service/space-python-files.js';
 import {createHarness} from '../src/runtime/harness.js';
 import {modelIdentity,runtimeArtifactRevision,sharedRuntime} from '../src/runtime/native.js';
 import {CollaborationService,LOCAL_HUMAN} from '../src/service/collaboration.js';
@@ -67,6 +68,9 @@ test('upgrading a parked Space app discovery returns it for replanning without e
   };
 
   const original=await park('a',discovery);
+  const script="python3 - <<'PY'\nprint(open('keep.txt').read())\nPY";
+  const reader=spacePythonFiles(script,cwd)?await park('e',script):undefined;
+  const changed=reader?await park('f',script):undefined;
   const controls=[await park('b','npm run inspect'),await park('c',discovery+'; rm -f keep.txt'),await park('d',discovery,true)];
   approvals.close();
   approvals=new ToolApprovals(store);
@@ -98,9 +102,25 @@ test('upgrading a parked Space app discovery returns it for replanning without e
   assert.equal(await approvals.prepareDurable(scope,'bash',input,{...facts,runtimeRevision:await runtimeArtifactRevision()},
    decision,'command',async()=>assert.fail('recovery must not create another approval'),guard),false);
   assert.equal(store.operation(approvalId).revision,reviewed.revision);
-  assert.equal(store.operationsWithPrefix('tool-approval:').length,4);
+  assert.equal(store.operationsWithPrefix('tool-approval:').length,reader?6:4);
+  if(reader&&changed){
+   for(const entry of [reader,changed]){
+    const row=store.operation(entry.approvalId);
+    assert.equal(row.decision,'policy_allow');
+    assert.match(row.spaceReceipt,/^[a-f0-9]{64}$/);
+    const handoff=store.operation(entry.job.currentHandoffId);
+    store.saveOperation({...handoff,status:'returned'},handoff.revision);
+    entry.job.state='running';store.save(entry.job);
+    if(entry===changed)writeFileSync(marker,'updated file');
+    assert.equal(await harness.registryOptions.permissionManager.check('bash',entry.input),'allow');
+    const resumed=approvals.prepareDurable(entry.scope,'bash',entry.input,{...entry.facts,runtimeRevision:await runtimeArtifactRevision(),
+     spaceReceipt:harness.spaceReceipt(script,cwd)},'allow','command',async()=>assert.fail('unexpected prompt'),guard);
+    if(entry===changed)await assert.rejects(resumed,/tool_file_changed/);
+    else assert.equal(await resumed,true);
+   }
+  }
   assert.deepEqual(approvals.permissions.list(),[]);
-  assert.equal(readFileSync(marker,'utf8'),'untouched');
+  assert.equal(readFileSync(marker,'utf8'),reader?'updated file':'untouched');
  }finally{
   approvals.close();chats?.close();store.close();
   if(previous===undefined)delete process.env.KTEAM_MODEL_CONFIG_DIR;else process.env.KTEAM_MODEL_CONFIG_DIR=previous;

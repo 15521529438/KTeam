@@ -64,6 +64,7 @@ export function ToolApprovalCard({approval,bot,onDecide}:{approval:any;bot?:Bot;
   {!fileApproval&&<MailApprovalFront toolName={String(approval.toolName??'')} display={approval.display}/>}
   {mixedInspection?<p className="approval-warning" role="alert">{mixedInspectionWarning}</p>:
    !fileApproval&&approval.reason&&<p className="approval-reason">{approval.reason}</p>}
+  {approval.toolName==='bash'&&approval.terminalTrigger&&<p className="approval-trigger"><span>触发确认的命令段</span><code>{approval.terminalTrigger}</code></p>}
   {!fileApproval&&relevant.length>0&&<ul className="approval-targets" aria-label="修改目标">{relevant.map((fact:any)=><li key={fact.kind+':'+fact.target}><span>{fact.kind==='delete'?'删除或清空':fact.kind==='overwrite'?(createFile?'新建':'写入或覆盖'):'目标待核对'}</span><code>{fact.target}</code></li>)}</ul>}
   {imessage&&<section className="imessage-approval-front" aria-label="iMessage 发送确认">
     <p>收件人</p>
@@ -74,7 +75,6 @@ export function ToolApprovalCard({approval,bot,onDecide}:{approval:any;bot?:Bot;
   <details className="operation-details approval-details">
    <summary>技术详情</summary>
    <div className="approval-details-body">
-    {approval.terminalTrigger&&<p className="approval-trigger"><span>触发确认的命令段</span><code>{approval.terminalTrigger}</code></p>}
     <pre tabIndex={0} aria-label="完整工具参数">{approval.display}</pre>
     <button type="button" className="text-button" onClick={()=>void navigator.clipboard.writeText(approval.display).catch(e=>setError(explain(e)))}>{approval.toolName==='kteam_computer_use'?'复制操作参数':'复制完整命令'}</button>
     {windowApproval&&<button type="button" className="text-button" disabled={!!busy} onClick={()=>void decide('allow_once')}>仅允许这一步</button>}

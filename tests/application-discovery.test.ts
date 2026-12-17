@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import {mkdirSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {test} from 'node:test';
 import {createHarness} from '../src/runtime/harness.js';
 import {sharedRuntime} from '../src/runtime/native.js';
 import {defaultToolScope} from '../src/runtime/tool-scope.js';
-import {applicationDiscovery,diagnosticShell,prepareDiagnosticShell} from '../src/service/terminal-diagnostics.js';
+import {applicationDeclaration,applicationDiscovery,diagnosticShell,prepareDiagnosticShell} from '../src/service/terminal-diagnostics.js';
 import {terminalConfirmation} from '../src/service/terminal-permissions.js';
 import {toolDirectoryAccesses} from '../src/service/tool-access.js';
 import {TeamStore} from '../src/service/team-store.js';
@@ -40,7 +40,9 @@ test('bounded process and multi-name lookups run through fixed binaries without 
  const registry=new core.ToolRegistry(h.registryOptions,h.tools);
  t.after(()=>registry.dispose());
  const query='ps -p '+process.pid+' -o pid=,comm=';
- for(const command of [query,'command -v ls cat','type -a ls cat','pgrep -x node']){
+ const summary='ps -o pid,state,%cpu,etime -p '+process.pid;
+ const appStatus='lsappinfo info -only pid,name,isHidden -app "Notes Helper" 2>&1 | head';
+ for(const command of [query,summary,'command -v ls cat','type -a ls cat','pgrep -x node',...(process.platform==='darwin'?[summary+'; '+appStatus]:[])]){
   const plan=diagnosticShell(command);
   assert.ok(plan,command);
   const compiled=prepareDiagnosticShell(plan,workspace,workspace,()=>true);
@@ -48,11 +50,13 @@ test('bounded process and multi-name lookups run through fixed binaries without 
   assert.match(compiled.command,/^\/(?:bin\/ps|usr\/bin\/(?:pgrep|env)) /);
   assert.equal(await pm.check('bash',{command,workdir:workspace}),'allow',command);
   const result=await registry.executeTool('bash',{command,workdir:workspace});
-  if(command===query)assert.ok(result.includes(String(process.pid)),result);
+  if(command.startsWith('ps '))assert.ok(result.includes(String(process.pid)),result);
   if(command.includes('ls cat')){assert.match(result,/\/ls\b/);assert.match(result,/\/cat\b/);}
  }
  assert.deepEqual(prompts,[]);
  for(const command of ['ps aux','ps -p 3 -o args','ps -p 3 -o command','ps -p 3 -o pid=,args','ps -p 0 -o pid','ps -p 3 -o pid -E',
+  'ps -o pid,command -p 123','ps -o ppid,args -p 31','lsappinfo info -only environment -app Notes',
+  'lsappinfo info -only pid -app "$(id)"','lsappinfo info -only pid -app Notes -all','lsappinfo launch Notes',
   'pgrep -f node','pgrep -x ".*"','pgrep -x --help','pgrep -x "$USER"','pgrep -x "$(id)"','ps -p 3 -o comm > file',
   'command -v ls ./program','type -a a b c d e f g h i','command -v a "$(touch bad)"',query+'; rm -rf .']){
   assert.equal(diagnosticShell(command),undefined,command);
@@ -73,6 +77,7 @@ test('bounded process and multi-name lookups run through fixed binaries without 
 });
 
 const bundle='/Applications/Notes Helper.app';
+const staged='sdef "'+bundle+'" > lookup.sdef 2>/dev/null; grep -n -A30 \'command name="save"\' lookup.sdef | head -60; echo ----; grep -n -A25 \'command name="view source"\' lookup.sdef | head -40';
 const probes=[
  'ps aux | grep -i Notes | head -10',
  'echo "$PATH"; command -v notes notes-helper noteshelper 2>/dev/null; ps aux | grep -i -E "notes" | grep -v grep | head -20',
@@ -99,8 +104,8 @@ test('Space app discovery gives inventory guidance without running the shell, ev
  const pm=h.registryOptions.permissionManager;
  assert.ok(owner.registry.getToolDefinitions().some((tool:any)=>tool.name==='kteam_computer_use'));
  for(const action of ['list_apps','list_windows'])assert.equal(await pm.check('kteam_computer_use',{action}),'allow');
- for(const command of [...probes,probes[0]!]){
-  assert.equal(applicationDiscovery(command),true,command);
+ for(const command of [...probes,staged,probes[0]!]){
+  assert.equal(applicationDiscovery(command,workspace),true,command);
   assert.deepEqual(toolDirectoryAccesses(core,'bash',{command},workspace),[]);
   const input={command,workdir:workspace};
   assert.equal(await pm.check('bash',input),'deny',command);
@@ -109,7 +114,7 @@ test('Space app discovery gives inventory guidance without running the shell, ev
  }
  const glob=await owner.registry.executeTool('glob',{pattern:'*Notes*',path:'/Applications',type:'directory'});
  assert.match(glob,/sandbox denied path.*list_apps/);
- assert.equal(events.filter(e=>e.type==='tool_policy_deferred').length,probes.length);
+ assert.equal(events.filter(e=>e.type==='tool_policy_deferred').length,probes.length+1);
  assert.deepEqual(prompts,[]);
  for(const command of ['ps aux','lsof -p 4321','command ps aux','LANG=C ps aux','env ps aux','if true; then ps aux; fi',
   'which node; ps aux; grep ok local.txt','plutil -p "'+bundle+'/Contents/Info.plist" | grep -i version',
@@ -118,6 +123,14 @@ test('Space app discovery gives inventory guidance without running the shell, ev
   assert.equal(applicationDiscovery(command),false,command);
   assert.notEqual(await pm.check('bash',{command,workdir:workspace}),'allow',command);
  }
+ for(const command of [staged.replace('> lookup','> ../lookup'),staged.replace('> lookup','>> lookup'),
+  staged.replace('lookup.sdef |','unrelated.sdef |'),staged+'; rm old.txt']){
+  assert.equal(applicationDiscovery(command,workspace),false);
+  assert.notEqual(await pm.check('bash',{command,workdir:workspace}),'allow');
+ }
+ writeFileSync(join(workspace,'lookup.sdef'),'existing');
+ assert.equal(applicationDiscovery(staged,workspace),false);
+ assert.equal(await pm.check('bash',{command:staged,workdir:workspace}),'prompt');
  assert.match(terminalConfirmation(core,'ps aux')!.reason,/系统进程/);
 });
 
@@ -141,4 +154,37 @@ test('Space routing respects unavailable tools, scope, explicit denial and requi
  const restricted=new (pm.constructor as any)({mode:'default',cwd:workspace,denyRules:['bash:ps *']});
  assert.equal(await restricted.check('bash',query),'deny');
  assert.equal(restricted.denialMessage('bash',query),undefined);
+});
+
+test('Space reads system application declarations and saves a fresh dictionary without executing the shell',
+ {skip:process.platform!=='darwin'||!existsSync('/System/Applications/Notes.app')||
+  !existsSync('/Applications/Xcode.app/Contents/Developer/usr/bin/sdef')},async t=>{
+ const {context,workspace,core,prompts}=await fixture(t);
+ const h=await createHarness(context),pm=h.registryOptions.permissionManager;
+ const registry=new core.ToolRegistry(h.registryOptions,h.tools);
+ t.after(()=>registry.dispose());
+ const app='/System/Applications/Notes.app',save=staged.replace(bundle,app);
+ const commands=[
+  'plutil -p "'+app+'/Contents/Info.plist" | grep -i -E "bundleidentifier" | head -10',
+  probes[6]!.replace(bundle,app),save,
+ ];
+ for(const command of commands){
+  const input={command,workdir:workspace};
+  assert.ok(applicationDeclaration(command,workspace));
+  assert.equal(await pm.check('bash',input),'allow');
+  assert.ok(h.spaceReceipt(command,workspace));
+  const result=await registry.executeTool('bash',input);
+  if(command.startsWith('plutil'))assert.match(result,/CFBundleIdentifier/);
+  else if(command!==save)assert.match(result,/\w+/);
+  else assert.match(result,/----/);
+ }
+ const output=join(workspace,'lookup.sdef');
+ assert.match(readFileSync(output,'utf8'),/<dictionary/);
+ for(const command of [save,save.replace('> lookup','>> lookup'),save.replaceAll('lookup.sdef','../other.sdef'),
+  save.replaceAll('lookup.sdef','untrusted.js'),save.replaceAll('lookup.sdef','fresh.sdef')+'; rm -f old',
+  commands[0]!.replace('grep -i','grep --file=other'),commands[1]!.replace(app,'/tmp/Other.app')]){
+  assert.equal(applicationDeclaration(command,workspace),undefined);
+  assert.notEqual(await pm.check('bash',{command,workdir:workspace}),'allow');
+ }
+ assert.deepEqual(prompts,[]);
 });
