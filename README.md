@@ -10,11 +10,11 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Current version 0.14.0** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.14.0](#whats-new-in-0140) or [Earlier versions (brief)](#earlier-versions-brief).
+**Current version 0.14.1** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.14.1](#whats-new-in-0141) or [Earlier versions (brief)](#earlier-versions-brief).
 
 ---
 
-## What's new in 0.14.0
+## What's new in 0.14.1
 
 ### Control one Mac window by voice
 
@@ -35,13 +35,15 @@ Members can use the available computer tools to locate apps and windows. Support
 
 On Mac, members can extract pages or table data from verified Space files. On Mac and Linux, eligible batches of file renames and recoverable cleanup can run without another prompt. Existing destinations are never overwritten. When a terminal command needs approval, the card identifies the part that triggered the request.
 
+On Mac, a public app-declaration read follows the installed app, including when the Applications entry points at a versioned bundle. If that lookup also lists processes, only the verified declaration is read. Session saves stay in the directory bound to that call.
+
 ### Review follow-ups, routine replies and HTML versions
 
 - Open window collaboration from a built-in member’s direct chat and edit the suggested draft. With **Allow additions to personal follow-ups** enabled, choose **Append to existing follow-up**. Check the goal in that chat and review the text before saving. Only you can see the record.
 - When a routine updates shared notes, it posts its reply first and cites that reply as the source. If someone edited the notes in the meantime, KTeam keeps their changes and avoids posting the reply again.
 - In an HTML **Preview**, choose **Compare side by side** when the conversation has loaded multiple versions of the same page. Choose **Show only this version** to return to a single page.
 
-[Full 0.14.0 release notes](release-notes/0.14.0.md)
+[Full 0.14.1 release notes](release-notes/0.14.1.md)
 
 ## Working in chats and teams
 
