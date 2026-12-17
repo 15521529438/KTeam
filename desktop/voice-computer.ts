@@ -12,7 +12,8 @@ import {canVerifyLocally,describeAction,quickNavigationTarget,verifyAction,verif
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
  Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
-type Warm={reading:boolean;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout};
+type Warm={reading:boolean;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
+ probing?:boolean;invalid?:boolean;probe?:Promise<{error:unknown}|undefined>};
 export type StepEvent='plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan';
 export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
 type Turn={generation:number;held?:Promise<void>;controller:AbortController;progress:Progress;decide?:(allow:boolean)=>void};
@@ -61,7 +62,7 @@ export class VoiceComputer{
  prefetch(stage?:(png:Buffer)=>void,quiet=false,videoSample=false){
   if(!this.ready||!this.selected||this.turn||!this.capture.checkControl)return;
   if(videoSample&&!this.videoSink)return;
-  if(this.refresh)return;
+  if(this.refresh||this.warm?.probing)return;
   if(this.warm?.reading){
    // A large window can still be enumerating when the first pause arrives.
    // Give that one read time to finish. Never refresh the screenshot timestamp.
@@ -101,6 +102,34 @@ export class VoiceComputer{
   }).catch(()=>{});
   this.expireWarm(warm);
  }
+ // The full tree may have taken longer than a redraw. Check for a
+ // superseded screenshot while final speech recognition is still running.
+ // Nothing here can authorize a plan or deliver a frame to a model.
+ prepareTurn(active:()=>boolean){
+  const {warm,selected}=this;
+  if(!selected||warm?.probe||this.refresh||!this.capture.checkControl||!active())return;
+  if(!warm){this.prefetch();return;}
+  const live=()=>this.ready&&!this.turn&&!this.refresh&&this.selected===selected&&
+   this.warm===warm&&!warm.controller.signal.aborted&&active();
+  warm.probe=warm.read.then(async observation=>{
+   if(!live()||!observation?.native||!observation.revision||observation.surface.identity!==selected.identity)return;
+   const age=performance.now()-(observation.capturedAt??-Infinity);
+   if(age>=0&&age<1350){
+    warm.probing=true;
+    try{
+     if(await this.capture.checkControl!(selected.windowId,warm.controller.signal,observation.revision)!==false)return;
+    }finally{warm.probing=false;}
+   }
+   // A claim may have started during the check. That claim must also
+   // discard a superseded frame, without launching a competing read.
+   warm.invalid=true;
+   if(!live())return;
+   // Only a known miss supersedes the quiet read. Keep the replacement
+   // single use, under the same timeout and final validation as any read.
+   this.lastWarm=-Infinity;
+   this.prefetch();
+  }).then(()=>undefined,error=>({error}));
+ }
  private expireWarm(warm:Warm){
   clearTimeout(warm.expires);
   warm.expires=setTimeout(()=>{
@@ -112,7 +141,7 @@ export class VoiceComputer{
  }
  private releaseWarm(warm:Warm){
   clearTimeout(warm.expires);
-  if(warm.reading)warm.controller.abort();
+  if(warm.reading||warm.probing)warm.controller.abort();
   void warm.read.then(result=>result?.frame.png.fill(0));
  }
  discardWarm(){
@@ -128,11 +157,13 @@ export class VoiceComputer{
    const cancel=()=>warm.controller.abort();
    signal.addEventListener('abort',cancel,{once:true});
    const observation=await warm.read;
+   const failed=warm.probe&&await warm.probe;
    signal.removeEventListener('abort',cancel);
    if(observation){
     try{
      signal.throwIfAborted();
-     const current=await this.capture.checkControl!(windowId,signal,observation.revision);
+     if(failed)throw failed.error;
+     const current=!warm.invalid&&await this.capture.checkControl!(windowId,signal,observation.revision);
      const bound=!observation.native||observation.revision!==undefined;
      const age=performance.now()-(observation.capturedAt??-Infinity);
      // A slow tree can finish long after the screenshot. A shot actually

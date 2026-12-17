@@ -88,6 +88,18 @@ test('格式纠正隔离不可信文本，保留只读约束，切换口述后�
  await assert.rejects(pending,/assist_stale/);
 });
 
+test('只读转述问题遇到格式错误只重取回答，不能将问题中的动作认作指令',async()=>{
+ for(const result of [answer('看起来会显示目录。'),JSON.stringify(click)]){
+  const {turn}=start('同事说点击目录按钮会怎样？');
+  assert.equal(turn.readOnly,true);
+  let count=0;
+  const task=turn.generate(async hint=>{count++;return hint?result:'可能会打开目录，具体情况不确定。';});
+  if(result===JSON.stringify(click))await assert.rejects(task,/assist_control_protocol/);
+  else assert.deepEqual(await task,JSON.parse(result));
+  assert.equal(count,2);
+ }
+});
+
 test('重号、越权、断线、未知结果、拒批和预算耗尽都不再请求或重放',async()=>{
  for(const issue of [
   '{"action":"click","action":"click","id":9}',JSON.stringify({...click,id:77}),JSON.stringify({...click,approved:true}),

@@ -19,17 +19,27 @@ test('随点击回传的 AX 必须是同窗新快照、未经筛选的完整树�
  const verify=(observation:unknown,patch={})=>verifiedClickObservation(
   {ok:true,executed:1,observation,...patch},ref,before,click,'old',text);
  assert.ok(await verify(full));
+ const wrapper={ok:true,tool:'get_window_state',state:full};
+ assert.ok(await verify(wrapper,{total:1,failed_step:null}));
+ for(const change of [{ok:false},{tool:'click'},{state:null},{elements:[]},{error:'partial'}]){
+  assert.equal(await verify({...wrapper,...change}),false);
+ }
+ for(const change of [{total:2},{failed_step:0}])assert.equal(await verify(wrapper,change),false);
  for(const patch of [{ok:false},{executed:0},{executed:2}])assert.equal(await verify(full,patch),false);
  for(const change of [
   {pid:4},{window_id:8},{window_title:'另一窗'},{window_bounds:{...ref,width:650}},
-  {truncated:true},{snapshot_id:'old'},{snapshot_id:undefined},{total_element_count:3},
+  {elements_complete:false},{tree_format:'summary'},{returned_element_count:1},{truncated:true},{snapshot_id:'old'},{snapshot_id:undefined},{total_element_count:3},
   {since:'latest'},{query:'隐藏'},{diff:[]},{truncation_reason:'over_budget'},{degraded:true},
   {observations_truncated:true},{observations:[{role:'AXTextField',is_password:true}]},
   {observations:[{role:'AXSheet'}]},{observations:[{value:'验证码'}]},
   {elements:[root,show]},{elements:[root,{...hide,element_index:2}]},
   {elements:[root,{...hide,element_token:undefined}]},{elements:[root,{...hide,visible:false}]},
   {elements:[root,hide,{...hide,element_index:2}],total_element_count:3},
- ])assert.equal(await verify({...full,...change}),false,JSON.stringify(change));
+ ]){
+  const state={...full,...change};
+  assert.equal(await verify(state),false,JSON.stringify(change));
+  assert.equal(await verify({...wrapper,state}),false,JSON.stringify(change));
+ }
  assert.equal(await verify(undefined),false);
 });
 

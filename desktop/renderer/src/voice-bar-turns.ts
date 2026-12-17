@@ -305,6 +305,12 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   }
   else failed(error);
  }
+ function endSpeech(turn:Turn,kind:SpeechEndpoint){
+  const quiet=detector.silentMs;
+  turn.ended=true;
+  detector=control?detector.next():new PauseDetector(650);
+  onSpeechEnd?.(quiet,kind);
+ }
  async function drain(turn:Turn){
   const id=turn.id;
   if(turn.sending||!id)return;
@@ -325,6 +331,16 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
     if(final)turn.id=undefined;
     transcript(turn,result,final,sentThrough);
     if(final)return;
+    // The endpoint may have passed while this packet was in flight. Only
+    // unsent PCM from the same uninterrupted silence can be the final
+    // packet. A delayed reply, a revision or a resumed voice keeps listening.
+    const hint=turn.boundary,queued=turn.frames.length;
+    if(control&&current===turn&&!turn.ended&&!turn.tailRevised&&
+       (hint==='navigation'||hint==='sequence')&&turn.boundaryFrame===sentThrough&&
+       queued>0&&queued<5&&detector.silentMs>queued*20){
+     const kind=detector.endpoint(true,hint);
+     if(kind)endSpeech(turn,kind);
+    }
    }
   }catch(error){audioError(turn,error);}
   finally{turn.sending=false;}
@@ -388,13 +404,12 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
    if(priorQuiet>=160){turn.resumedAt=turn.count;turn.grewAt=undefined;}
    turn.boundary=undefined;turn.quietStableFrom=undefined;turn.tailRevised=undefined;
   }
-  if(ended){turn.ended=true;detector=control?detector.next():new PauseDetector(650);}
   try{
    if(!started)onSpeechStart?.();
    // PCM advances in exact 20 ms increments. Only a new stretch of
    // silence can cross the prefetch threshold again.
    if(control&&silentMs===80)onSpeechQuiet?.();
-   if(ended)onSpeechEnd?.(silentMs,kind);
+   if(ended)endSpeech(turn,kind);
   }catch(error){failed(error);return;}
   if(current!==turn)return;
   if(streaming)void drain(turn);

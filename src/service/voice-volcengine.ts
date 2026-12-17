@@ -56,7 +56,7 @@ export function openVolcengine(settings:{baseUrl:string;model:string},headers:Re
     if(flags&2){
      if(!ended)throw Error();
      finish(text?.trim()?undefined:new KTeamError('voice_no_speech',502),text);
-    }else if(text?.trim())partial=text;
+    }else if(text!==undefined)partial=text;
    }catch{finish(new KTeamError('voice_transcription_failed',502));}
   });
   socket.on('unexpected-response',(_req:ClientRequest,response:IncomingMessage)=>{response.resume();finish(new KTeamError(response.statusCode===401||response.statusCode===403?'voice_auth_failed':response.statusCode===429?'voice_quota_exceeded':'voice_transcription_failed',502));});

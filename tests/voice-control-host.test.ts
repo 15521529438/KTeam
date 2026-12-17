@@ -308,8 +308,18 @@ test('明确发送请求在主机本地结束，只引导人工核对，不调�
  assert.equal(session.claim(next,1).local,false);
 });
 
+test('末尾漏识别目标时仅请求补充，不猜唯一控件或向模型传图',()=>{
+ for(const speech of ['请展开。','请打开','请帮我显示','切换到','请点击']){
+  const host=new VoiceControlSession(),input=step(speak(host,speech));
+  const offer=host.claimNavigation({...input,controls:[{id:3,role:'AXButton',label:'展开目录',actions:['click']}]},0);
+  const plan=offer?.finish();
+  assert.ok(plan?.action==='answer'&&plan.text.includes('目标'));
+  assert.throws(()=>host.claim(input,0),/assist_stale/);
+ }
+});
+
 test('明确指定唯一文本字段与原文时只产生一笔待核对填写，复核不得换目标、换内容或复用',()=>{
- for(const q of ['请在备注文本框里填写周三复核。','请把备注输入框里的内容改为周三复核。','把备注改成周三复核']){
+ for(const q of ['请在备注文本框里填写周三复核。','请再备注文本框里填写周三复核。','请把备注输入框里的内容改为周三复核。','把备注改成周三复核']){
   const host=new VoiceControlSession();
   const input=step(speak(host,q));
   const first=host.claimNavigation(input,0)!;
@@ -325,7 +335,7 @@ test('明确指定唯一文本字段与原文时只产生一笔待核对填写�
 });
 
 test('转述、否定、多步、重名、同音异字、无字段资格和取消不得从本机直接得出写入计划',()=>{
- for(const q of ['他们说把备注改为周三','不要把备注改成周三','请在备注中输入周三，然后打开明细','请在备注里填写周三并且打印','请在背注里写入周四','把备注改成周六吗','请把备注改为','请把备注改为密码']){
+ for(const q of ['请再备注里填写周三','请再背注输入框里填写周三','他们说把备注改为周三','不要把备注改成周三','请在备注中输入周三，然后打开明细','请在备注里填写周三并且打印','请在背注里写入周四','把备注改成周六吗','请把备注改为','请把备注改为密码']){
   const host=new VoiceControlSession();
   const offer=host.claimNavigation(step(speak(host,q)),0);
   assert.notEqual(offer?.finish().action,'setText');

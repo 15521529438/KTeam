@@ -38,6 +38,7 @@ type Hold={release:()=>void;started:boolean};
 type Session=Target&{
  quickNavigation?:boolean;video?:{cadence:AdaptiveVideoCadence;last?:string;busy:boolean;awake:number;timer?:NodeJS.Timeout};
  localNavigation?:boolean;media?:VoiceMedia;timing?:VoiceTiming;endTurn?:(failed:boolean,interrupted:boolean)=>void;
+ speech?:{ended:boolean};
  assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;idle:number;hard:number;
  sequence:number;failedControl?:number;turn?:{question:string;answer?:AssistText;hold?:Hold};previous?:Context;interrupting:boolean;
  computer?:VoiceComputer;instruction?:{question:string;controlId:string;clip:string;sequence:number};
@@ -396,6 +397,7 @@ export class VoiceBar{
   if(s.failedControl===sequence&&s.sequence===sequence&&!s.turn)return ok;
   if(s.interrupting||sequence!==(s.turn?s.sequence:s.sequence+1))throw fail('assist_stale');
   if(s.instruction?.sequence===sequence)s.instruction=undefined;
+  s.speech=undefined;
   s.endTurn?.(true,true);s.computer?.interrupt();s.turn=undefined;s.sequence=sequence;s.interrupting=true;
   try{
    await this.remote(s,'interrupt',{kind:s.computer?'controlStep':'voiceDraft',sequence});
@@ -426,6 +428,7 @@ export class VoiceBar{
   this.check(s);
   switch(input.action){
    case 'speechCancel':
+    s.speech=undefined;
     if(s.video)s.video.awake=0;
     s.computer?.discardWarm();return ok;
    case 'speechStart':
@@ -433,6 +436,7 @@ export class VoiceBar{
    case 'speechQuiet':
     if(!s.computer)throw fail('assist_invalid');
     if(input.action==='speechStart'){
+     s.speech={ended:false};
      if(s.video){s.video.awake=this.now()+30000;s.video.cadence.reset();}
      s.computer.clearGuide();
      s.timing?.start(s.media);
@@ -440,6 +444,12 @@ export class VoiceBar{
     }else if(input.action==='speechEnd'){
      if(s.video)s.video.awake=0;
      s.timing?.end(input.quiet,input.kind);
+     const speech=s.speech;
+     if(speech&&!speech.ended){
+      speech.ended=true;
+      if(!s.turn&&!s.interrupting)s.computer.prepareTurn(()=>this.current===s&&s.speech===speech&&
+       !this.expired(s)&&!s.turn&&!s.interrupting);
+     }
     }
     else if(!s.turn&&!s.interrupting)s.computer.prefetch(s.localNavigation?undefined:png=>s.media?.stageScreen(png),true);
     return ok;

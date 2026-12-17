@@ -17,7 +17,7 @@ import {integrationRevision,readIntegrations} from './integration-settings.js';
 import {transcribeAudio} from './voice.js';
 import {voicePacket} from '../protocol/assist-voice.js';
 import {voiceControl,controlStepLimit,dangerousVoiceControl} from '../protocol/voice-control.js';
-import {controlFailureCode,VoiceControlSession,voiceControlSystem,silentControlTranscript} from './voice-control.js';
+import {controlFailureCode,VoiceControlSession,voiceControlSystem,voiceReadSystem,silentControlTranscript} from './voice-control.js';
 import {AssistVoiceAudio,voiceRoute} from './assist-voice.js';
 
 const id=z.string().min(1).max(256),target={roomId:id,botId:id};
@@ -423,7 +423,7 @@ export class ScreenAssistHost{
    const extra=input.action==='followup'?'\n本轮只根据可见的上轮文字和当前草稿回答新问题。未提供新画面，不推测当前窗口内容，保留用户未要求修改的内容。':
     input.action==='live'&&input.previous?'\n上轮文字只供理解追问，以当前画面和新问题为准。':'';
    const budget=step?.budget??{id:'assist:'+randomUUID(),calls:0};
-   const instructions=step?voiceControlSystem:input.action==='voiceDraft'?voiceSystem:system+extra;
+   const instructions=step?(step.readOnly?voiceReadSystem:voiceControlSystem):input.action==='voiceDraft'?voiceSystem:system+extra;
    const generate=async(hint?:string)=>{
     signal.throwIfAborted();
     const priorCalls=budget.calls;

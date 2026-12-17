@@ -965,6 +965,90 @@ test('短指令首次停顿刷新已完成的预读，连续静音不重复抓�
  assert.ok(images.every(png=>png.every(v=>v===0)));
 });
 
+test('停声时只提前替换已失效的本机画面，最终仍核对时效、版本和权限',async t=>{
+ let now=100;
+ t.mock.method(performance,'now',()=>now);
+ const tick=()=>new Promise<void>(resolve=>setImmediate(resolve));
+ for(const mode of ['stable','changed','expired','late','denied','cancel','race'] as const){
+  const id=randomUUID(),frames:Buffer[]=[],checks:string[]=[],plans:string[]=[];
+  let release!:()=>void,checking!:AbortSignal;
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+   async checkControl(_id,signal,revision){
+    checks.push(revision!);
+    if(mode==='denied')throw Error('assist_permission');
+    if((mode==='cancel'||mode==='race')&&checks.length===1){
+     checking=signal;
+     await new Promise<void>(resolve=>{release=resolve;});
+     return false;
+    }
+    return !(mode==='changed'&&checks.length===1||mode==='late'&&checks.length===2);
+   },
+   async observe(){
+    const revision=String(frames.length),png=Buffer.from(revision);
+    frames.push(png);
+    return {app:'试验',native:true,revision,capturedAt:now,surface:view([button]).surface,frame:{png,width:12,height:12}};
+   },
+   async perform(){assert.fail('不得派发');},close(){}
+  });
+  try{
+   await computer.preview();
+   computer.prefetch();
+   await tick();
+   now+=mode==='expired'?1350:200;
+   computer.prepareTurn(()=>true);
+   computer.prepareTurn(()=>true);
+   await tick();
+   assert.equal(frames.length,mode==='changed'||mode==='expired'?3:2);
+   if(mode==='cancel'){
+    computer.interrupt();
+    assert.equal(checking.aborted,true);
+    release();
+    await tick();
+    assert.equal(frames.length,2);
+   }else{
+    const result=computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},
+     request:async payload=>{
+      plans.push(Buffer.from(String(payload.png),'base64').toString());
+      return {action:'answer',text:'已查看'};
+     }});
+    if(mode==='race')release();
+    if(mode==='denied'){
+     await assert.rejects(result,/assist_permission/);
+     assert.deepEqual(plans,[]);
+    }else{
+     await result;
+     assert.deepEqual(plans,[mode==='stable'?'1':'2']);
+     assert.deepEqual(checks,mode==='expired'?['2']:mode==='changed'?['1','2']:mode==='race'?['1']:['1','1']);
+    }
+   }
+   assert.ok(frames.every(png=>png.every(byte=>byte===0)));
+  }finally{computer.close();}
+ }
+});
+
+test('语音条只在当前自然停声时复核一次预读，取消或重复通知不再触发',async t=>{
+ const f=fixture();
+ t.after(()=>f.bar.close());
+ const probe=t.mock.method(VoiceComputer.prototype,'prepareTurn');
+ const {id}=await f.start((await f.inspect()).stamp);
+ const end=()=>f.send({action:'speechEnd',id,quiet:320});
+ await end();
+ await f.send({action:'speechStart',id});
+ await f.send({action:'speechCancel',id});
+ await end();
+ assert.equal(probe.mock.callCount(),0);
+ await f.send({action:'speechStart',id});
+ await end();
+ await end();
+ assert.equal(probe.mock.callCount(),1);
+ const active=probe.mock.calls[0]!.arguments[0];
+ assert.equal(active(),true);
+ await f.send({action:'speechCancel',id});
+ assert.equal(active(),false);
+ assert.equal(f.ops.length,0);
+});
+
 test('明确口述填入空字段仍需本次确认，拒绝不写、批准一次后只读核对，回执不含截图',async()=>{
  for(const allow of [false,true]){
   const id=randomUUID(),calls:string[]=[];

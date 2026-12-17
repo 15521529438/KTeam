@@ -82,14 +82,14 @@ test('streaming uses one authenticated socket per utterance, enforces order and 
  const {VoiceStream}=await import('../src/service/voice-stream.js');
  const {WebSocketServer}=createRequire(import.meta.url)('ws');
  const f=await fixture(),wss=new WebSocketServer({server:f.server}),stream=new VoiceStream();
- let connections=0;
+ let connections=0,partial:string|undefined='测试';
 
  wss.on('connection',(socket:any,req:any)=>{
   connections++;
   assert.equal(req.headers['x-api-key'],'TEST_SPEECH');
   socket.on('message',(data:Buffer)=>{
    if((data[1]!>>4)!==2)return;
-   const final=!!(data[1]!&2),payload=gzipSync(Buffer.from(JSON.stringify({result:{text:final?'测试完成':'测试'}})));
+   const final=!!(data[1]!&2),payload=gzipSync(Buffer.from(JSON.stringify({result:{text:final?'测试完成':partial}})));
    const prefix=Buffer.alloc(12);prefix.set([0x11,final?0x93:0x91,0x11,0]);prefix.writeInt32BE(final?-1:1,4);prefix.writeUInt32BE(payload.length,8);
    socket.send(Buffer.concat([prefix,payload]));
   });
@@ -111,6 +111,19 @@ test('streaming uses one authenticated socket per utterance, enforces order and 
    await new Promise(r=>setTimeout(r,10));
    const result=await stream.handle({...chunk,sequence:i});
    if('text' in result&&result.text==='测试'){
+    // An omitted snapshot retains the last text. An explicit withdrawal
+    // must clear it before the last audio packet.
+    const readNext=async()=>{
+     await new Promise(r=>setTimeout(r,10));
+     const response=await stream.handle({...chunk,sequence:++i});
+     return 'text' in response?response.text:undefined;
+    };
+    partial=undefined;
+    for(let n=0;n<3;n++)assert.equal(await readNext(),'测试');
+    partial='';
+    let cleared=false;
+    for(let n=0;n<30;n++)if(await readNext()===''){cleared=true;break;}
+    assert.equal(cleared,true);
     const finish={...chunk,sequence:i+1,action:'finish'};
     assert.deepEqual(await stream.handle(finish),{ok:true,text:'测试完成'});
     await assert.rejects(stream.handle(finish),/voice_stream_closed/);found=true;break;

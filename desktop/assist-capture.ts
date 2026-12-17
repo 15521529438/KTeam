@@ -235,8 +235,17 @@ function snapshotId(value:unknown){
 // Never use a diff, filtered or partial tree, or the preceding snapshot.
 export async function verifiedClickObservation(response:Item,ref:Pick<WindowRef,'pid'|'window'|'app'|'x'|'y'|'width'|'height'>,
  before:VoiceSurface,action:VoiceAction,previous:string,treeText:AssistTreeText){
- const raw=response.observation??response.observe??response.window_state??response;
- if(!record(raw)||response.ok!==true||response.executed!==1||raw.screenshot_file_path||raw.error||raw.isError||
+ const packet=response.observation??response.observe??response.window_state??response;
+ if(!record(packet)||response.ok!==true||response.executed!==1||response.failed_step!=null||
+    response.total!==undefined&&response.total!==1||packet.screenshot_file_path||packet.error||packet.isError)return false;
+ // The driver may wrap a post-action read in its own tool result. Only
+ // accept an unambiguous, successful read from the requested tool.
+ const nested=Object.hasOwn(packet,'state')||Object.hasOwn(packet,'tool');
+ if(nested&&(packet.ok!==true||packet.tool!=='get_window_state'||packet.elements!==undefined))return false;
+ const raw=nested?packet.state:packet;
+ if(!record(raw)||raw.screenshot_file_path||raw.error||raw.isError||raw.ok===false||
+    raw.elements_complete===false||raw.tree_format!==undefined&&raw.tree_format!=='elements'||
+    raw.returned_element_count!==undefined&&raw.returned_element_count!==raw.total_element_count||
     raw.window_bounds!==undefined&&!sameFrame(raw.window_bounds,ref)||
     raw.since!=null||raw.query!=null||raw.diff!=null||raw.since_status!=null||raw.truncation_reason||raw.ax_host_window_id!=null||
     !Array.isArray(raw.elements)||raw.elements.length>2000||

@@ -75,6 +75,14 @@ export class PauseDetector {
   this.voiced=speech?this.voiced+1:Math.max(0,this.voiced-1);
   if(this.voiced>=5)this.started=true;
   this.quiet=speech?0:this.quiet+20;
+  const kind=this.endpoint(allowClausePause,boundary);
+  if(!kind)return false;
+  this.endpointKind=kind;
+  return true;
+ }
+ // An ASR reply can change the boundary between two microphone frames.
+ // Recheck the accumulated PCM silence without advancing the detector.
+ endpoint(allowClausePause:boolean,boundary?:SpeechBoundary):SpeechEndpoint|undefined{
   // Keep the long pause for uncertain boundaries and unfinished clauses.
   // A stable sentence hint may shorten a pause, never replace PCM silence.
   let endpoint=this.pauseMs;
@@ -86,8 +94,6 @@ export class PauseDetector {
    else if(boundary==='halt')endpoint=320;
    else endpoint=Math.max(endpoint,boundary==='sentence'?800:1300);
   }
-  if(!this.started||this.quiet<endpoint)return false;
-  this.endpointKind=kind;
-  return true;
+  if(this.started&&this.quiet>=endpoint)return kind;
  }
 }

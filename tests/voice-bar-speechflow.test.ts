@@ -268,6 +268,61 @@ test('流式转写逐步补全并在尾部稳定才缩短导航和完整多步�
  }
 });
 
+test('回包跨过静音阈值，积压的原始尾帧直接作为唯一终包，不等下一帧也不预先派发',async()=>{
+ for(const [phrase,queued,kind] of [
+  ['请隐藏工具栏',1,'navigation'],['请先隐藏工具栏，然后显示工具栏',2,'sequence']
+ ] as const){
+  let text=phrase.slice(0,3),wait=false,release!:(x:{text:string})=>void,finish!:(x:{text:string})=>void;
+  const ack=new Promise<{text:string}>(resolve=>{release=resolve;});
+  const final=new Promise<{text:string}>(resolve=>{finish=resolve;});
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio')return wait?ack:Promise.resolve({text});
+   if(a.packet.action==='finish')return final;
+  });
+  await s.feed(35,970);text=phrase;await s.feed(10,920);
+  for(let i=0;i<10;i++)await s.feed(1,0);
+  wait=true;await s.feed(1,0);
+  const sent=s.packets().length;
+  await s.feed(queued,30);
+  assert.deepEqual(s.ends,[]);assert.equal(s.packets().length,sent);
+  release({text});await flush();
+  assert.deepEqual(s.ends,[220+queued*20]);assert.deepEqual(s.kinds,[kind]);
+  const packets=s.packets();
+  assert.equal(packets.length,sent+1);
+  assert.deepEqual(packets.map(p=>p.sequence),packets.map((_,i)=>i));
+  assert.equal(packets.at(-1)?.action,'finish');
+  assert.ok(packets.slice(0,-1).every(p=>p.action==='audio'));
+  const frames=(count:number,level:number)=>Buffer.from(new Int16Array(320*count).fill(level).buffer);
+  assert.deepEqual(Buffer.concat(packets.map(p=>Buffer.from(p.pcm,'base64'))),
+   Buffer.concat([frames(35,970),frames(10,920),frames(11,0),frames(queued,30)]));
+  assert.deepEqual(s.model(),[]);
+  finish({text:'先别动'});await flush();
+  assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'先别动'}]);
+  assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});
+
+test('末包候选收到空转写、改口、续音、迟到结果或取消时不抢先断句',async()=>{
+ for(const mode of ['empty','withdraw','question','negate','resume','late','cancel']){
+  let text='请显示',wait=false,release!:(x:{text:string})=>void;
+  const ack=new Promise<{text:string}>(resolve=>{release=resolve;});
+  const s=session(a=>a.action==='audio'&&a.packet.action==='audio'?
+   wait?ack:Promise.resolve({text}):undefined);
+  await s.feed(35,970);text='请显示工具栏';await s.feed(10,920);
+  for(let i=0;i<10;i++)await s.feed(1,0);
+  wait=true;await s.feed(1,0);
+  await s.feed(mode==='late'?5:1,mode==='resume'?900:0);
+  if(mode==='cancel')s.controller.abort();
+  wait=false;
+  release({text:mode==='empty'?'':mode==='withdraw'?'请显示':mode==='question'?text+'？':mode==='negate'?text+'，不要':text});
+  await flush();await s.feed(3,0);
+  assert.deepEqual(s.ends,[],mode);
+  assert.ok(!s.packets().some(p=>p.action==='finish'),mode);
+  assert.deepEqual(s.model(),[],mode);assert.deepEqual(s.errors,[],mode);s.controller.abort();
+ }
+});
+
 test('导航补词后句号不重置稳定时长，末帧尾音、迟到和问号均撤销快速断句',async()=>{
  for(const mode of ['complete','tail','late','question']){
   let partial='请显示',wait=false,release!:(value:{text:string})=>void;

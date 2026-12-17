@@ -7,7 +7,11 @@ export type SpokenEntry={field:string;plan:{action:'setText';id:number;text:stri
 // model inventing a field ID or rewriting the value. No fuzzy matches for
 // writes. The selected window still needs a fresh check and a user decision.
 export function spokenEntry(speech:string,controls:VoiceControl[]):SpokenEntry|'ambiguous'|undefined{
- if(speech.length>200||!visualOperationRequested(speech)||dangerousVoiceControl.test(speech)||
+ if(speech.length>200)return;
+ // The preposition can be transcribed as its homophone. Only resolve it
+ // before an explicit field type and location, never inside the name or value.
+ speech=speech.replace(/^(请|麻烦)再(?=[\p{L}\p{N} _-]{1,61}(?:文本框|输入框|编辑框|字段)(?:里|中)(?:填写|填入|输入|写入|键入))/u,'$1在');
+ if(!visualOperationRequested(speech)||dangerousVoiceControl.test(speech)||
     /[\p{C}？?，,、；;！!]|然后|接着|再把|再点|顺便|同时|并且|或者|可能|据说|说要|先把/u.test(speech))return;
  const phrase=speech.trim().replace(/[。.]$/u,'').replace(/^(?:请|麻烦)?(?:你)?(?:帮我)?/u,'');
  const match=/^在(.{1,64}?)(?:里|中)(?:填写|填入|输入|写入|键入)(.{1,96})$/u.exec(phrase)??

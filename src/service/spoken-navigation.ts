@@ -170,6 +170,10 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
   text=correction[1]!;
  }
  if(narrationOnly(text))return;
+ // A clipped utterance may contain only the verb. It does not identify
+ // a target, even when there is only one likely match in this window.
+ if(/^(?:请|麻烦)?(?:你)?(?:帮我)?(?:先)?(?:展开|显示|打开|隐藏|切换到|切换至|选择|点击|点按|单击)$/u.test(text))
+  return blocked('只听到了操作，没听清目标。请再说一次操作和控件名称。');
  // Composite requests involving content, input or scrolling need the full scene.
  if(/填写|输入|写入|勾选|滚动|查找|搜索|阅读|并告诉/u.test(text))return;
  // A pause can separate a disclosure verb and a complete Latin name.
