@@ -163,9 +163,14 @@ test('the real harness scopes minimal model probes to a configured endpoint and 
  const swapped=destination+'.swapped',privateFile=join(root,'private');
  const savedConfig=process.env.KTEAM_MODEL_CONFIG_DIR;
  mkdirSync(workspace);writeFileSync(privateFile,'private-fixture');process.env.KTEAM_MODEL_CONFIG_DIR=root;
- let posts=0,received:unknown,swapOutput=false;
+ let posts=0,healthChecks=0,received:unknown,swapOutput=false;
  const server=createServer(async(request,response)=>{
   response.setHeader('Content-Type','application/json');
+  if(request.url==='/health'&&request.method==='GET'){
+   healthChecks++;
+   assert.equal(request.headers.authorization,undefined);
+   response.end(JSON.stringify({status:'ready'}));return;
+  }
   if(request.url==='/v1/models'&&request.method==='GET'){response.end(JSON.stringify({data:[{id:'fixture'}]}));return;}
   if(request.url==='/v1/chat/completions'&&request.method==='POST'){
    posts++;
@@ -188,6 +193,22 @@ test('the real harness scopes minimal model probes to a configured endpoint and 
   const body=JSON.stringify({model:'fixture',messages:[{role:'user',content:'hi'}],max_tokens:8});
   const command=`echo reachability; curl -s -o /dev/null -w "models HTTP %{http_code}\\n" --max-time 8 ${url}/models; curl -s --max-time 8 ${url}/models 2>&1 | head -c 1200; echo; curl -s --max-time 20 -o ${destination} -w "chat HTTP %{http_code}\\n" ${url}/chat/completions -H 'Content-Type: application/json' -d '${body}'; head -c 400 ${destination}`;
   const policy=(value:string)=>harness.registryOptions.permissionManager.check('bash',{command:value,workdir:workspace});
+  const health='curl -s -m 8 '+new URL(url).origin+'/health; echo; echo "code=$?"';
+  for(const invalid of [health.replace('/health','/health/secret'),health.replace('/health','/health?private=1'),
+   health.replace('127.0.0.1','127.0.0.2'),health.replace('-s','-L'),health.replace('-s','-H Authorization:secret'),
+   health.replace('$?','$HOME'),health.replace('$?','$(id)'),health+'; touch private']){
+   assert.notEqual(await policy(invalid),'allow',invalid);
+  }
+  for(let i=1;i<=2;i++){
+   assert.equal(await policy(health),'allow');
+   assert.match(await registry.executeTool('bash',{command:health,workdir:workspace}),/ready.*code=0/s);
+   assert.equal(healthChecks,i);
+  }
+  delete config.providers.probe;
+  writeFileSync(join(root,'config.json'),JSON.stringify(config));
+  assert.notEqual(await policy(health),'allow');
+  config.providers.probe={protocol:'openai_legacy',baseUrl:url,apiKey:''};
+  writeFileSync(join(root,'config.json'),JSON.stringify(config));
   assert.equal(await policy(command),'allow');
   assert.equal(readOnlyTerminalCommands(core,command),undefined);
   for(const unsafe of [command.replaceAll('127.0.0.1','127.0.0.2'),command.replace('"hi"','"upload this"'),command.replace('-d ','--upload-file '),command.replace('-H ','-L -H ')])

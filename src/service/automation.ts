@@ -16,7 +16,7 @@ import {checkpointCodexWorkspace,prepareCodexWorkspace} from './codex-workspace.
 import {exportEvidence} from '../runtime/evidence-redaction.js';
 import {snapshotDatabase} from '../runtime/database-snapshot.js';
 import {toolScopePolicy} from '../runtime/tool-scope.js';
-import {executionState} from './execution-state.js';
+import {executionState,executionStateTool} from './execution-state.js';
 import {newWorkDeadline,executionWindowMs} from './work-deadlines.js';
 import {researchClosureReplies,researchClosureSource,researchSummarySource,reviewExhaustedResearch,reviewPartialResearch} from './research-summary.js';
 import {MailIntent} from '../runtime/mail-intent.js';
@@ -112,6 +112,8 @@ export class TeamAutomation {
  private accepting=true;
  private recovering:Promise<void>|undefined;
  private starting=false;private polling=false;private dispatching:Promise<void>|undefined;
+ private mobilePort?:()=>number|undefined;
+ setMobileListener(port:()=>number|undefined){this.mobilePort=port;}
  readonly obsidianReads = new ObsidianMemberReads();
  constructor(private upstream:Upstreams,private store:TeamStore,private hostFence:number,private turn:typeof nativeTurn=nativeTurn,private coordinator?:TeamCoordinator,private localAgents?:LocalAgents,private conversations?:ConversationService,private approvals?:ToolApprovals,private decisions?:{choose:typeof systemOneChoice;judge:typeof kimJudgment},private teamRoles?:TeamRoles,routineClock=Date.now){backfillGeneratedFiles(store);store.recover();this.routines=new Routines(upstream,store,routineClock,id=>this.invalidateRoutine(id),(roomId,jobId)=>this.stopWork(roomId,jobId));this.assistant=new TeamAssistant(upstream,store,turn,localAgents,decisions?.choose);if(coordinator){this.inputs=new WorkInputs(upstream,store,coordinator);this.automatic=new AutomaticInputs(upstream,store,coordinator,this.inputs,input=>this.chooseMessageHandling(input),()=>{if(this.accepting&&!this.starting)void this.tick();},(roomId,jobId)=>this.interruptStaged(roomId,jobId));this.privateChats=new PrivateConversations(upstream,store,coordinator,()=>{void this.tick();},async job=>{await this.routines.guard(job);await this.handoffs?.guard(job);});this.handoffs=new WorkHandoffs(upstream,store,coordinator,this.privateChats,job=>this.routines.guard(job),id=>this.invalidateHandoffChildren(id),routineClock);approvals?.setDurableGuard(approval=>this.handoffs!.guardApproval(approval));approvals?.setPolicyScope(async approval=>{
    const job=this.store.job(approval.jobId),bot=((await this.upstream.listBots()).agents as any[]).find(bot=>bot.id===approval.botId&&!bot.archivedAt);
@@ -656,7 +658,7 @@ export class TeamAutomation {
     const ordinaryDirect = team.kind==='direct' && !job.trigger && !continuation && !dispatch && origin.sender?.kind==='user';
     const attachmentFirst = ordinaryDirect && !!attachmentMessageView(origin) &&
      !!attachmentInputs?.materials.some(file=>file.access==='read_material') && !attachmentInputs.limited;
-    const harness=useHarness?await createHarness({attachmentFirst,concisePrompt:ordinaryDirect&&!attachmentMessageView(origin),unattended:routineWork(job),automationRun:job.originId,deviceDiagnostics:allowPrivateDeviceDiagnostics(team,job,origin),enterpriseAccountReads:allowEnterpriseAccountReads(team,job,origin),approvedProbeUrls:requestedProbeUrls(origin),registerMailReceiptReader:reader=>mailIntent.registerReceiptReader(reader),sendMailIntent:(name,args,execute)=>mailIntent.send(name,args,async payload=>{
+    const harness=useHarness?await createHarness({mobilePort:this.mobilePort,attachmentFirst,concisePrompt:ordinaryDirect&&!attachmentMessageView(origin),unattended:routineWork(job),automationRun:job.originId,deviceDiagnostics:allowPrivateDeviceDiagnostics(team,job,origin),enterpriseAccountReads:allowEnterpriseAccountReads(team,job,origin),approvedProbeUrls:requestedProbeUrls(origin),registerMailReceiptReader:reader=>mailIntent.registerReceiptReader(reader),sendMailIntent:(name,args,execute)=>mailIntent.send(name,args,async payload=>{
      if(name==='send_connected_mail'){
       try{await this.approvals?.assertMailExecution(job.id,payload);}
       catch(error){throw new MailNotSubmitted(error instanceof KTeamError?error.code:'tool_approval_changed');}
@@ -697,7 +699,18 @@ export class TeamAutomation {
     const dailyTools=team.kind==='assistant'&&origin.sender?.kind==='user'&&!job.trigger?this.dailyWork?.tools(job.roomId,String(origin.messageId),assertBotCurrent)??[]:[];
     const evidenceTools=harness?[{permission:'prompt',definition:{name:'export_redacted_evidence',description:'将文本或 JSON 配置导出为脱敏证据副本，按凭据字段和已知密钥格式清除，不覆盖原文件和已有证据；使用专用测试配置，分享前核对业务敏感内容。',inputSchema:{type:'object',additionalProperties:false,required:['source','destination'],properties:{source:{type:'string'},destination:{type:'string'}}}},execute:async(input:unknown)=>{const core=await sharedRuntime();return JSON.stringify(await exportEvidence(input,profile(bot).workspace||process.env.HOME||process.cwd(),assertBotCurrent,toolScopePolicy(core,toolScope,this.store.root).assertFile,core.redactSecrets));}}]:[];
     const backupTools=harness?[{permission:'prompt',definition:{name:'backup_database',description:'为运行中的 SQLite 数据库创建一致性私有快照，校验完整性和每张表行数；不覆盖旧快照，不切换写入位置。不能用 WAL 为零作为热复制安全依据。',inputSchema:{type:'object',additionalProperties:false,required:['source','destination'],properties:{source:{type:'string'},destination:{type:'string'}}}},execute:async(input:unknown)=>JSON.stringify(await snapshotDatabase(input,profile(bot).workspace||process.env.HOME||process.cwd(),assertBotCurrent,toolScopePolicy(await sharedRuntime(),toolScope,this.store.root).assertFile))}]:[];
-    const stateTools=collaborationTurn(job.trigger)?[{permission:'safe',definition:{name:'get_execution_state',description:'读取本会话当前成员目录、本成员的例行任务状态、有效授权、待批操作及审批位置、失败原因和最新任务证据；无法读取时状态未知，不使用历史结论猜测。',inputSchema:{type:'object',additionalProperties:false,properties:{}}},execute:async()=>{await assertBotCurrent();const value=await executionState(this.upstream,this.store,botId,job.peer?.sourceRoomId??job.roomId,routineWork(job)?job.originId:undefined);await assertBotCurrent();return JSON.stringify(value);}}]:[];
+    const assistantModelQuery=harness&&this.coordinator&&team.kind==='assistant'&&origin.sender?.kind==='user'&&
+     origin.sender.userId==='user.local'&&!job.trigger&&!sourceConversation&&!continuation?.readonly&&!job.groupResponse
+     ?{modelId:binding.modelId,assertCurrent:async()=>{
+       await this.assistant.verifyDailyScope();
+       const assistant=this.assistant.identity();
+       if(!assistant||assistant.botId!==botId||assistant.roomId!==job.roomId)throw new KTeamError('assistant_scope_required',403);
+       this.assertBinding(botId,binding);
+      }}:undefined;
+    const stateTools=collaborationTurn(job.trigger)?[executionStateTool(
+     ()=>executionState(this.upstream,this.store,botId,job.peer?.sourceRoomId??job.roomId,routineWork(job)?job.originId:undefined),
+     assertBotCurrent,assistantModelQuery,
+    )]:[];
     const silenceRequested=origin.sender?.kind==='user'&&userRequestedSilence(String(origin.text));
     const privateTools=!job.groupResponse&&collaborationTurn(job.trigger)?(this.privateChats?.tools(contactScope)??[])
      .filter(tool=>!silenceRequested||tool.definition.name!=='ask_user'):[];

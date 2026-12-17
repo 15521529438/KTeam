@@ -63,6 +63,6 @@ export function configuredModelProbe(args:readonly string[]):ModelProbe|undefine
   }
  }
  if(!url||!timeout)return;
- if(body?(!json||url.pathname!=='/v1/chat/completions'):(json||url.pathname!=='/v1/models'))return;
+ if(body?(!json||url.pathname!=='/v1/chat/completions'):(json||!['/v1/models','/health'].includes(url.pathname)))return;
  return {url:url.href,baseUrl:url.origin+'/v1',destination,format,timeout,body};
 }

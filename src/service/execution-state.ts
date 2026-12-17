@@ -1,9 +1,53 @@
+import {join} from 'node:path';
 import type {Upstreams} from '../adapters/upstream.js';
-import {KTeamError} from '../errors.js';
+import {KTeamError,fields,record} from '../errors.js';
+import {sharedRuntime} from '../runtime/native.js';
 import type {TeamStore} from './team-store.js';
 import {BotCapabilities} from './bot-capabilities.js';
 import {ToolPermissions} from './tool-permissions.js';
 import {profile} from './bot-profile.js';
+
+/** Keep settings out of the automatic execution snapshot and never resolve protected credentials. */
+async function assistantModelSettings(modelId:string){
+ try{
+  const core=await sharedRuntime();
+  const {value}=new core.ProtectedJsonFile(join(core.getConfigDir(),'config.json')).readPublic();
+  const config=value?core.normalizeConfig(value):{defaultModelId:'',models:{},providers:{}};
+  const display=(name:unknown)=>{
+   if(typeof name!=='string'||name.length>256||/[\x00-\x1f\x7f]|:\/\/|\b(?:\d{1,3}\.){3}\d{1,3}\b/.test(name))return null;
+   const safe=core.redactSecrets(name);
+   return safe.redacted||safe.warnings.length?null:name;
+  };
+  const models=Object.entries(config.models).map(([id,entry]:[string,any])=>{
+   const protocol=config.providers[entry.provider]?.protocol;
+   return {id:display(id),label:display(entry.label??entry.model),model:display(entry.model),
+    protocol:['openai_legacy','openai_responses','anthropic'].includes(protocol)?protocol:null};
+  });
+  return {readOnly:true,settingsPath:'设置 → 模型设置 → 添加服务商 / 模型',
+   defaultModelId:display(config.defaultModelId),assistantModelId:display(modelId),models};
+ }catch{throw new KTeamError('model_settings_unavailable',503);}
+}
+
+export function executionStateTool(read:()=>ReturnType<typeof executionState>,guard:()=>Promise<void>,
+ assistant?:{modelId:string;assertCurrent:()=>Promise<void>}){
+ const description='读取本会话当前成员目录、本成员的例行任务状态、有效授权、待批操作及审批位置、失败原因和最新任务证据；无法读取时状态未知，不使用历史结论猜测。';
+ return {permission:'safe',definition:{name:'get_execution_state',
+  description:description+(assistant?' 查询 KTeam 模型设置、默认模型和小K绑定时用 includeModels=true，无需探测端口或读取配置文件。':''),
+  inputSchema:{type:'object',additionalProperties:false,properties:assistant?{includeModels:{type:'boolean'}}:{}},
+ },execute:async(value:unknown={})=>{
+  const input=record(value);
+  fields(input,assistant?['includeModels']:[]);
+  if(input.includeModels!==undefined&&typeof input.includeModels!=='boolean')throw new KTeamError('invalid_include_models');
+  const request=input.includeModels===true?assistant:undefined;
+  await guard();
+  await request?.assertCurrent();
+  const state=await read();
+  const modelSettings=request?await assistantModelSettings(request.modelId):undefined;
+  await guard();
+  await request?.assertCurrent();
+  return JSON.stringify({...state,modelSettings});
+ }};
+}
 
 /** One scheduler receipt and its linked recoveries, even outside the recent Room page. */
 function occurrenceJobs(store:TeamStore,botId:string,roomId:string,originId:string){
