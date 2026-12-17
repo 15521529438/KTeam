@@ -539,7 +539,7 @@ async function waitForRepaint(before:VoiceSurface,first:VoiceSurface,action:Voic
  let prior=first;
  for(let i=0;i<8&&performance.now()<deadline;i++){
   check(signal);
-  await delay(175,undefined,{signal}).catch(()=>check(signal));
+  try{await delay(175,undefined,{signal});}catch(error){check(signal);throw error;}
   check(signal);
   if(performance.now()>=deadline)break;
   let next:VoiceSurface|undefined;

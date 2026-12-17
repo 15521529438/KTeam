@@ -186,7 +186,7 @@ test('可逆栏重绘后只在连续两次完整回到批准图时派发，读�
  const renamed=await scene(399,137,[sidebar],480,'新标题');
  let clock=0;
  t.mock.method(performance,'now',()=>clock);
- for(const mode of ['recover','new','denied','oscillate','resize','move','rename','timeout','cancel','unknown'] as const){
+ for(const mode of ['recover','new','denied','oscillate','resize','move','rename','timeout','cancel','duringPause','unknown'] as const){
   const controller=new AbortController(),buffers:Buffer[]=[],sent:number[]=[];
   const rows=[other,third,before,before];clock=0;
   const task=performWithRecheck(before,click,controller.signal,async inspect=>{
@@ -202,14 +202,16 @@ test('可逆栏重绘后只在连续两次完整回到批准图时派发，读�
      if(mode==='unknown')throw Error('assist_effect_unknown');
     });
     if(mode==='cancel')controller.abort();
+    if(mode==='duringPause'&&i===1)setTimeout(()=>controller.abort(),10);
     return {png,width:320,height:200};
    }catch(error){png.fill(0);throw error;}
   },mode==='denied'||mode==='recover'?other.image:undefined);
   if(mode==='recover')await task;
   else if(mode==='new')await assert.rejects(task,e=>e instanceof VoiceSelectionChanged&&e.surface===other);
   else await assert.rejects(task,e=>e instanceof Error&&!(e instanceof VoiceSelectionChanged)&&
-   e.message===(mode==='unknown'?'assist_effect_unknown':mode==='cancel'?'assist_cancelled':'assist_changed'));
+   e.message===(mode==='unknown'?'assist_effect_unknown':mode==='cancel'||mode==='duringPause'?'assist_cancelled':'assist_changed'));
   assert.deepEqual(sent,mode==='recover'||mode==='unknown'?[3]:[]);
+  if(mode==='duringPause')assert.equal(buffers.length,2);
   assert.ok(buffers.length<=4&&buffers.every(x=>x.every(b=>b===0)));
  }
 });
