@@ -106,6 +106,13 @@ function dateArguments(args:Token[]){
  if(format.length<=1&&(!format.length||format[0]!.startsWith('+')))return values;
 }
 function echoArgument(word:Token){
+ // The lexer records $? separately. Emit only that expansion, never other shell syntax.
+ if(word.kind==='word'&&word.statusRef){
+  const status=/^"([A-Za-z0-9 _:=.-]{0,48})\$\?"$/.exec(word.raw);
+  if(status)return quote(status[1]!)+'"$?"';
+  if(word.raw==='$?')return '"$?"';
+  return;
+ }
  if(literal(word)&&!word.unquotedGlob)return quote(word.value);
  if(word.kind!=='word'||word.refs.length||word.statusRef||word.unquotedGlob||!word.subs.length||
     !word.raw.startsWith('"')||!word.raw.endsWith('"'))return;
@@ -885,6 +892,45 @@ export function spaceFileInspection(command:string):Diagnostics|undefined{
  if(found)return {stages,download:false,device:false,enterprise:false,spaceInspection:true};
 }
 
+/** Recognition for a non-executing retry only. A desktop settings request cannot go through the mobile listener. */
+export function assistantServiceDiscovery(command:string,mobilePort?:number){
+ if(!/\b(?:curl|lsof)\b/.test(command))return false;
+ const stages=stagesOf(command);
+ if(!stages?.length||stages.length>6||stages.some(s=>s.words.some(w=>!literal(w)||w.unquotedGlob)))return false;
+ const [first,...rest]=stages,[name,...args]=first!.words.map(w=>w.value);
+ if(name==='lsof'){
+  // Do not disclose a machine-wide inventory of listening services. A specific port or PID is a different request.
+  const tail=rest[0]?.words.map(w=>w.value).join(' ');
+  return first!.next==='|'&&rest.length===1&&!!tail&&/^head (?:-n |-)\d{1,3}$/.test(tail)&&
+   args.includes('-iTCP')&&args.includes('-sTCP:LISTEN')&&args.every(a=>['-iTCP','-sTCP:LISTEN','-P','-n','-nP','-Pn'].includes(a));
+ }
+ if(name!=='curl'||!mobilePort)return false;
+ let output='',found=false;
+ for(let i=0;i<args.length;i++){
+  const arg=args[i]!;
+  if(['-q','-s','-sS','--silent'].includes(arg))continue;
+  if(arg==='-m'||arg==='--max-time'){if(!/^[1-9]\d?$/.test(args[++i]??''))return false;continue;}
+  if(arg==='-w'||arg==='--write-out'){const format=args[++i];if(!format||!safeOutputFormat.test(format))return false;continue;}
+  if(arg==='-o'||arg==='--output'){
+   if(output)return false;
+   output=args[++i]??'';
+   if(!/^\/tmp\/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(output)&&output!=='/dev/null')return false;
+   continue;
+  }
+  const target=/^http:\/\/(?:127\.0\.0\.1|localhost):(\d{1,5})(?:\/|\/v1\/model-settings)?$/.exec(arg);
+  if(found||!target||Number(target[1])!==mobilePort)return false;
+  found=true;
+ }
+ return found&&rest.every((stage,index)=>{
+  const [tool,...values]=stage.words.map(w=>w.value);
+  const piped=stages[index]?.next==='|';
+  if(tool==='echo')return !piped&&!values.length;
+  if(tool==='wc')return !piped&&!!output&&values.length===2&&values[0]==='-c'&&values[1]===output;
+  return tool==='head'&&values[0]==='-c'&&/^\d{1,5}$/.test(values[1]??'')&&
+   (piped?values.length===2:!!output&&values.length===3&&values[2]===output);
+ });
+}
+
 function otherDiagnostic(stages:Stage[]):Diagnostics|undefined{
  let download=false,diagnostic=false,device=false,enterprise=false,processInfo=false,modelRequested=false,modelProbeBase:string|undefined;
  for(let i=0;i<stages.length;i++){
@@ -1031,13 +1077,16 @@ export function prepareDiagnosticShell(plan:Diagnostics,cwd:string,workspace:str
    const path=raw==='~'?home:raw.startsWith('~/')?join(home,raw.slice(2)):resolve(base,raw);
    return path==='/tmp'||path.startsWith('/tmp/')?join(tmpRoots[0]??'/tmp',relative('/tmp',path)):path;
   };
-  const safePath=(path:string,name:string,kind:'file'|'directory'|'any')=>{
+  const safePath=(path:string,name:string,kind:'file'|'directory'|'any',literalListing=false)=>{
    const actual=canonicalFile(path);
    if(!actual)return false;
    const runtimePath=insideDirectory(runtime,path)&&visibleRuntimePath.test(relative(runtime,path));
    const localLink=name==='ls'&&path===localBin&&actual===join(localPackage,'scripts','run.js');
    if(!localLink&&actual!==path)return false;
-   const applicationList=process.platform==='darwin'&&name==='ls'&&['/Applications','/System/Applications'].includes(path);
+   // Only a literal, non-recursive ls can inspect a bundle. Never use this exception to expand a glob.
+   const applicationList=process.platform==='darwin'&&name==='ls'&&(
+    ['/Applications','/System/Applications'].includes(path)||
+    literalListing&&/^(?:\/System)?\/Applications\/[\p{L}\p{N}_][\p{L}\p{N}_. ()+-]*\.app(?:\/Contents)?$/u.test(path));
    if(!runtimePath&&!localLink&&!(path===npmNative&&['version','ls','file','stat','shasum'].includes(name))){
     if(!(applicationList?permittedInventoryPath(path):permitted(path))||privatePath&&insideDirectory(privatePath,path))return false;
     const content=['cat','grep','head','tail'].includes(name);
@@ -1051,7 +1100,7 @@ export function prepareDiagnosticShell(plan:Diagnostics,cwd:string,workspace:str
     if(info.isFile()&&['cat','grep','head','tail'].includes(name)&&info.nlink!==1)return false;
     return applicationList||kind==='directory'?info.isDirectory():kind==='file'?info.isFile():info.isFile()||info.isDirectory();
    }catch(error){
-    return (error as NodeJS.ErrnoException).code==='ENOENT'&&kind!=='directory'&&(name==='ls'||outputs.has(path));
+    return !applicationList&&(error as NodeJS.ErrnoException).code==='ENOENT'&&kind!=='directory'&&(name==='ls'||outputs.has(path));
    }
   };
   let base=cwd;
@@ -1212,7 +1261,8 @@ export function prepareDiagnosticShell(plan:Diagnostics,cwd:string,workspace:str
     });
     const kind=name==='ls'||name==='stat'?'any':'file';
     if(plan.spaceInspection&&files.some(path=>!insideDirectory(workspace,path)||!safePath(path,'cat','file')))return;
-    if(files.some(path=>!safePath(path,name,kind)))return;
+    const literalListing=name==='ls'&&references.every(word=>!word.unquotedGlob);
+    if(files.some(path=>!safePath(path,name,kind,literalListing)))return;
     for(const path of files)if(!touched.has(path))touched.set(path,'read');
     const executable=commands[name]!;
     effective.push(executable+words.slice(1).map(word=>' '+word.raw).join(''));
