@@ -185,7 +185,7 @@ function scopedClient(){
    if(definitions.has(name))assert.equal(definition,definitions.get(name));
    definitions.set(name,definition);
    calls.push({name,args:args??{}});
-   const data=name==='check_permissions'?permissions:{enabled:false};
+   const data=name==='check_permissions'?permissions:name==='get_window_state'?{pid:5,window_id:7}:{enabled:false};
    return {content:[],structuredContent:data};
   },
   async close(){closed++;},
@@ -216,10 +216,35 @@ test('短动画只作用于本连接的可见光标，派发同步沿用同一�
  assert.equal(ids.size,2);
 });
 
+test('并行观察在同一连接内隔离令牌，只允许刚派发的一次点击读取同窗，关闭时回收两个会话',async()=>{
+ const s=scopedClient();
+ await guardTools(s.client,live());
+ const read=s.client.receiptTree!;
+ const click=()=>s.client.callTool({name:'run_steps',arguments:{pid:5,window_id:7,steps:[{tool:'click'}]}});
+ await assert.rejects(read(5,7,live()),/assist_changed/);
+ await click();
+ await assert.rejects(read(5,8,live()),/assist_changed/);
+ await assert.rejects(read(5,7,live()),/assist_changed/);
+ const dispatched=click();
+ assert.equal((await read(5,7,live()))?.window_id,7);
+ await dispatched;
+ await assert.rejects(read(5,7,live()),/assist_changed/);
+ await s.close();
+ const writes=s.calls.filter(c=>c.name==='run_steps');
+ const reads=s.calls.filter(c=>c.name==='get_window_state');
+ assert.equal(writes.length,2);
+ assert.equal(reads.length,1);
+ assert.equal(reads[0]!.args.include_screenshot,false);
+ assert.notEqual(reads[0]!.args.session,writes[1]!.args.session);
+ assert.deepEqual(s.calls.filter(c=>c.name==='end_session').map(c=>c.args.session),
+  [reads[0]!.args.session,writes[1]!.args.session]);
+});
+
 test('动作能力不支持独立会话时保留默认光标，授权失败时只清理自己的会话',async()=>{
  const old=scopedClient();
  delete old.tools.find(t=>t.name==='run_steps')!.inputSchema.properties.session;
  await guardTools(old.client,live());
+ assert.equal(old.client.receiptTree,undefined);
  await old.close();
  assert.deepEqual(old.calls.map(c=>c.name),['check_permissions','get_recording_state']);
  assert.ok(old.calls.every(c=>!('session' in c.args)));

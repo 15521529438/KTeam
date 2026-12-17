@@ -89,6 +89,7 @@ type ToolClient=Pick<Client,'listTools'|'callTool'>&{
  catalog?:Catalog;
  startSession?:(signal:AbortSignal)=>Promise<void>;
  prepareMotion?:(signal:AbortSignal)=>Promise<void>;
+ receiptTree?:(pid:number,windowId:number,signal:AbortSignal)=>Promise<Item|undefined>;
 };
 
 const sessionTools=['start_session','end_session','set_agent_cursor_motion','get_window_state','check_permissions','get_recording_state','run_steps'];
@@ -96,7 +97,8 @@ const sessionTools=['start_session','end_session','set_agent_cursor_motion','get
 // A short visible glide only belongs to our private transport. The wrapper
 // adds the label synchronously, including to the final run_steps call.
 export function bindAssistTools(client:Pick<Client,'listTools'|'callTool'|'close'>,assertCurrent:ToolClient['assertCurrent']){
- let session:string|undefined,closed=false;
+ let session:string|undefined,reader:string|undefined,closed=false;
+ let click:{pid:unknown;window:unknown}|undefined;
  const tools:ToolClient={
   assertCurrent,
   listTools:client.listTools.bind(client),
@@ -107,6 +109,11 @@ export function bindAssistTools(client:Pick<Client,'listTools'|'callTool'|'close
    // reusing the SDK validator without retrying a header mismatch.
    const toolDefinition=tools.catalog?.find(t=>t.name===params.name);
    if(!toolDefinition)return fail('assist_changed');
+   if(params.name==='run_steps'){
+    const args=params.arguments;
+    click=args&&Array.isArray(args.steps)&&args.steps.length===1&&record(args.steps[0])&&args.steps[0].tool==='click'?
+     {pid:args.pid,window:args.window_id}:undefined;
+   }else if(params.name==='get_window_state')click=undefined;
    return client.callTool(session?{...params,arguments:{...params.arguments,session}}:params,{...options,toolDefinition});
   },
   async startSession(signal){
@@ -124,6 +131,29 @@ export function bindAssistTools(client:Pick<Client,'listTools'|'callTool'|'close
    session='kt-'+randomUUID().slice(0,18);
    const opened=await tools.callTool({name:'start_session',arguments:{}},{signal,timeout:3000});
    if(opened.isError)fail();
+   // Snapshots invalidate tokens within a session. Never let the read-only
+   // path borrow the action label or accept a tool name from its caller.
+   tools.receiptTree=async(pid,windowId,active)=>{
+    check(active);
+    const target=click;
+    click=undefined;
+    if(closed||!session||!target||target.pid!==pid||target.window!==windowId||
+       !Number.isSafeInteger(pid)||pid<=0||!Number.isSafeInteger(windowId)||windowId<=0)return fail('assist_changed');
+    const toolDefinition=tools.catalog?.find(t=>t.name==='get_window_state');
+    if(!toolDefinition)return fail('assist_changed');
+    reader??='kr-'+randomUUID().slice(0,18);
+    const result=await client.callTool({name:'get_window_state',arguments:{
+     session:reader,pid,window_id:windowId,tree_format:'elements',max_elements:2000,
+     include_screenshot:false,timeout_ms:treeBudget
+    }},{signal:active,timeout:treeBudget+2500,toolDefinition});
+    check(active);
+    if(result.isError)return;
+    const data=result.structuredContent;
+    if(!record(data)||data.pid!==pid||data.window_id!==windowId||data.screenshot_file_path||data.since!=null||data.query!=null||data.diff!=null||
+       data.since_status!=null||data.truncation_reason||data.ax_host_window_id!=null||
+       data.returned_element_count!==undefined&&data.returned_element_count!==data.total_element_count)return fail();
+    return data;
+   };
    // A refused cosmetic setting keeps the private session's default.
    tools.prepareMotion=async active=>{
     tools.prepareMotion=undefined;
@@ -137,7 +167,10 @@ export function bindAssistTools(client:Pick<Client,'listTools'|'callTool'|'close
   closed=true;
   try{
    const toolDefinition=tools.catalog?.find(t=>t.name==='end_session');
-   if(session&&(await client.callTool({name:'end_session',arguments:{session}},{timeout:1500,toolDefinition})).isError)fail();
+   const stop=async(label:string)=>{
+    if((await client.callTool({name:'end_session',arguments:{session:label}},{timeout:1500,toolDefinition})).isError)fail();
+   };
+   try{if(reader)await stop(reader);}finally{if(session)await stop(session);}
   }finally{await client.close();}
  }};
 }

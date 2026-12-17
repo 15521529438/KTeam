@@ -12,7 +12,7 @@ import {canVerifyLocally,describeAction,quickNavigationTarget,verifyAction,verif
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
  Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
-type Warm={reading:boolean;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
+type Warm={reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
  probing?:boolean;invalid?:boolean;probe?:Promise<{error:unknown}|undefined>};
 export type StepEvent='plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan';
 export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
@@ -77,6 +77,18 @@ export class VoiceComputer{
   // the same age and window-revision checks when a frame is claimed.
   if(performance.now()-this.lastWarm<(videoSample?150:quiet?420:950))return;
   this.lastWarm=performance.now();
+  // On a short phrase an already checked, native sample can still have
+  // enough lifetime for the entire navigation pause. Verify its revision
+  // now instead of unconditionally queuing another capture and OCR pass.
+  // The planning read checks it again, including its original timestamp.
+  const previous=this.warm;
+  if(quiet&&!videoSample&&!stage&&previous?.capturedAt!==undefined&&!previous.probe){
+   const age=this.lastWarm-previous.capturedAt;
+   if(age>=0&&age<800){
+    this.prepareTurn(()=>this.warm===previous);
+    return;
+   }
+  }
   const prior=videoSample?this.warm:undefined;
   if(!prior)this.discardWarm();
   const windowId=this.selected.windowId,controller=new AbortController();
@@ -86,6 +98,7 @@ export class VoiceComputer{
   else this.warm=warm;
   void read.then(observation=>{
    warm.reading=false;
+   if(observation?.native&&observation.revision!==undefined)warm.capturedAt=observation.capturedAt;
    if(prior){
     // Never evict a checked frame for an incomplete video sample or
     // overwrite an observation already claimed by a planning turn.

@@ -961,7 +961,7 @@ test('短指令首次停顿刷新已完成的预读，连续静音不重复抓�
    assert.equal(Buffer.from(String(input.png),'base64').toString(),'4');
    return {action:'answer',text:'已查看'};
   }});
- assert.deepEqual(validated,['3']);
+ assert.deepEqual(validated,['2','3']);
  assert.ok(images.every(png=>png.every(v=>v===0)));
 });
 
@@ -1102,4 +1102,39 @@ test('静音末段只预查一次当前窗口，未完成转写不能操作，�
  await assert.rejects(f.send({action:'audio',id,packet:{...packet,sequence:2}}),/voice_stream_closed/);
  assert.equal(probe.mock.callCount(),1);
  assert.deepEqual(f.ops,[]);
+});
+
+test('短句停顿可验证新鲜原生图，规划前仍核对原版本和真实年龄，过期重新抓取',async t=>{
+ let now=100;
+ t.mock.method(performance,'now',()=>now);
+ for(const mode of ['fresh','expired','drift']){
+  const id=randomUUID(),frames:Buffer[]=[],checked:string[]=[];
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+   async checkControl(_id,_signal,revision){
+    checked.push(revision!);
+    return mode!=='drift'||checked.length===1;
+   },
+   async observe(){
+    const revision=String(frames.length),png=Buffer.from(revision);frames.push(png);
+    return {app:'试验',surface:view([button]).surface,native:true,revision,capturedAt:now,frame:{png,width:16,height:16}};
+   },
+   async perform(){assert.fail('不得派发');},close(){}
+  });
+  try{
+   await computer.preview();computer.prefetch();
+   await new Promise<void>(resolve=>setImmediate(resolve));
+   now+=700;computer.prefetch(undefined,true);
+   await new Promise<void>(resolve=>setImmediate(resolve));
+   assert.equal(frames.length,2);assert.deepEqual(checked,['1']);
+   now+=mode==='expired'?650:380;
+   await computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},
+    request:async payload=>{
+     assert.equal(Buffer.from(String(payload.png),'base64').toString(),mode==='fresh'?'1':'2');
+     return {action:'answer',text:'已查看'};
+    }});
+   assert.deepEqual(checked,['1','1']);
+   assert.ok(frames.every(png=>png.every(v=>v===0)));
+  }finally{computer.close();}
+ }
 });

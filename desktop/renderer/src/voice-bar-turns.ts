@@ -260,9 +260,10 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
    // the dispatched packet, never at the time a delayed reply arrives.
    const lastVoice=turn.count-detector.silentMs/20;
    const recent=!!text&&turn.count-sentThrough<5;
-   // A sentence stop appended to an already growing label is neither a
-   // new word nor a correction. A question mark still resets stability.
-   const changed=comparable(text)!==comparable(turn.text);
+   // A sentence stop or exclamation appended to a growing label is
+   // neither a word nor a correction. Keep the exact text for the host.
+   const spoken=(s:string)=>s.replace(/(\p{L})[。.!！]$/u,'$1');
+   const changed=spoken(text)!==spoken(turn.text);
    if(!recent){
     if(sentThrough>lastVoice&&turn.text)turn.tailRevised=true;
     turn.grewAt=undefined;

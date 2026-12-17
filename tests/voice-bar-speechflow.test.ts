@@ -594,3 +594,23 @@ test('动词之后的弱尾音仍留给识别器，跨语言目标补齐前不�
   s.controller.abort();assert.deepEqual(s.errors,[]);
  }
 });
+
+test('目标后的感叹号不重置稳定窗口，疑问与修订仍取消提前断句',async()=>{
+ for(const suffix of ['！','!','？','吗','先别动']){
+  let text='请隐藏';
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio'||a.packet.action==='finish')return Promise.resolve({text});
+  });
+  await s.feed(42,900);
+  text='请隐藏菜单';await s.feed(10,900);
+  for(let i=0;i<14;i++)await s.feed(1,0);
+  text+=suffix;
+  for(let i=0;i<5;i++)await s.feed(1,0);
+  if(['！','!'].includes(suffix)){
+   assert.deepEqual(s.ends,[380]);
+   assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:text}]);
+  }else{assert.deepEqual(s.ends,[]);assert.deepEqual(s.model(),[]);}
+  s.controller.abort();assert.deepEqual(s.errors,[]);
+ }
+});

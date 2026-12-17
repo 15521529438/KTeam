@@ -368,6 +368,15 @@ class ControlStream{
   this.pending=revision;
   this.animated=animated;
  }
+ async changedSince(revision:string,signal:AbortSignal,pending:()=>boolean){
+  const deadline=performance.now()+500;
+  try{
+   while(this.stream&&pending()&&performance.now()<deadline){
+    if(await this.stream.waitForChange(revision,signal))return true;
+   }
+  }catch(error){this.fallback(error,signal);}
+  return false;
+ }
  async afterDispatch(signal:AbortSignal,receiptOnly=false,settleDisclosure=false){
   const revision=this.pending;
   // A state-only receipt cannot settle the next frame. Keep the revision
@@ -432,10 +441,17 @@ class ControlStream{
 
 async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:AbortSignal,
  before:VoiceSurface,action:VoiceAction,treeText:AssistTreeText,ready:Promise<Awaited<ReturnType<typeof guardTools>>>,
- repaint=Promise.resolve()){
- const [tree]=await together(ready.then(call=>
-  readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText)),repaint);
- await stream.check(signal,tree.title);
+ repaint:Promise<unknown>=Promise.resolve(),isolated?:()=>Promise<Item|undefined>|undefined,
+ remember?:(revision?:string)=>void){
+ const [tree]=await together(ready.then(async call=>{
+  const pending=isolated?.();
+  if(!pending)return readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
+  const value=await pending;
+  if(value)return readAssistTree(ref,async()=>value,treeText);
+ }),repaint);
+ if(!tree)return false;
+ const current=await stream.check(signal,tree.title);
+ remember?.(current.revision);
  check(signal);
  const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
  if(surface.identity!==before.identity)fail('assist_changed');
@@ -515,10 +531,13 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      if(call.fastClick&&stream&&step.tool==='click'&&canVerifyLocally(surface,action)){
       Object.assign(step.args,{post_action_wait:'none'});
      }
-     await review.watch?.check();
      const snapshot=sameFrame(last.bounds,ref)?last.snapshot:undefined;
      const observe=review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
       {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget}:undefined;
+     const isolated=!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
+      client.receiptTree:undefined;
+     const baseline=isolated&&stream?(await stream.check(signal,title)).revision:undefined;
+     await review.watch?.check();
      const started=performance.now();
      let submitted=false;
      const dispatch=dispatchVoiceStep(signal,review.beforeDispatch,()=>{
@@ -528,23 +547,36 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       return result;
      });
      if(submitted)stream?.dispatched(revision,surface.controls.some(c=>c.id===action.id&&c.role==='AXButton'));
-     // Keep the original driver's queue until both the click and its
-     // read-only probes settle. A new snapshot invalidates a live click
-     // token, so even an early repaint may never start the tree read.
+     // Only a different, read-only session may sample a changed window
+     // before acknowledgement. The click and the proof share one queue.
      if(submitted&&!observe&&review.receipt&&stream&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)){
-      const fresh=guardTools(client,signal,dispatch);
-      const sentAt=dispatch.then(()=>performance.now());
-      const repaint=stream.afterDispatch(signal,true);
-      const binding=together(sentAt,repaint).then(()=>together(stream.check(signal,title),driver(signal)));
-      const ready=together(binding,fresh).then(([[,current],tools])=>{
+      let pending=true,early=false;
+      const ack=dispatch.then(()=>performance.now()).finally(()=>{pending=false;});
+      const gate=(async()=>{
+       if(!isolated||baseline===undefined)await stream.afterDispatch(signal,true);
+       else if(await stream.changedSince(baseline,signal,()=>pending)&&pending){early=true;return;}
+       await ack;
+      })();
+      const bind=async()=>{
+       const [window,current]=await together(stream.check(signal,title),driver(signal));
        if(current.command!==command||current.version!==version)fail('assist_changed');
-       return tools;
-      });
+       return window.revision;
+      };
+      const ready=together(gate.then(bind),guardTools(client,signal,gate)).then(([,tools])=>tools);
       images.takeBaseline();
-      if(await independentReceipt(ref,stream,signal,surface,action,treeText,ready)){
+      let observed:string|undefined;
+      const proof=independentReceipt(ref,stream,signal,surface,action,treeText,ready,Promise.resolve(),
+       ()=>early&&isolated?Promise.resolve(review.watch?.check()).then(()=>isolated(ref.pid,ref.window,signal)):undefined,
+       value=>{observed=value;});
+      const [sentAt,verified]=await together(ack,proof);
+      if(verified){
+       if(early){
+        const [current]=await together(bind(),guardTools(client,signal));
+        if(observed===undefined||current!==observed)return;
+       }
        await review.watch?.check();
        check(signal);
-       review.receipt(performance.now()-await sentAt);
+       review.receipt(performance.now()-sentAt);
       }
       return;
      }
