@@ -145,12 +145,30 @@ export class VoiceMedia{
   if(!channel||!this.ready||this.pending.has(lane)||!raw.length||raw.length>caps[lane]||channel.bufferedAmount>maximum){
    this.stats.fallbacks++;return;
   }
-  const hash=digest(raw);
+  // SCTP queues Buffer slices by reference. On timeout the caller wipes its
+  // input immediately, but unsent fragments must stay intact until the
+  // matching receipt drains or this connection closes. One copy per lane.
+  const queued=Buffer.from(raw);
+  const hash=digest(queued);
   const ref=await new Promise<string|undefined>(resolve=>{
-   const done=(r?:string)=>{clearTimeout(timer);this.pending.delete(lane);resolve(r);};
-   const timer=setTimeout(this.close,lane==='audio'?200:450).unref();
+   // An ACK can stall behind desktop load. Fall back inline for this
+   // packet and fence the lane until that exact ACK drains. Reusing its
+   // slot early could attribute a late ticket to identical PCM.
+   let retire:NodeJS.Timeout|undefined;
+   const done=(r?:string)=>{
+    clearTimeout(timer);clearTimeout(retire);
+    this.pending.delete(lane);queued.fill(0);
+    resolve(r);
+   };
+   // Let full speech packets drain a short scheduling stall. Small tail
+   // packets stay on the shorter deadline so the final transcript can finish.
+   const timeout=lane==='screen'?450:queued.length>1280?240:120;
+   const timer=setTimeout(()=>{
+    resolve(undefined);
+    retire=setTimeout(this.close,1500).unref();
+   },timeout).unref();
    this.pending.set(lane,{hash,done});
-   try{channel.send(raw);}catch{this.close();}
+   try{channel.send(queued);}catch{this.close();}
   });
   if(ref){
    if(lane==='audio'){this.stats.audioPackets++;this.stats.audioBytes+=raw.length;}

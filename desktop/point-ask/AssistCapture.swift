@@ -163,6 +163,7 @@ enum AssistCapture {
     }
 
     static func run(_ arguments:[String]) -> [String:Any] {
+        if arguments == ["takeover"] { AssistInputGuard.run() }
         if arguments == ["ocr-stream"] { serveOCR() }
         if arguments == ["controlList"] { return controlList() }
         if arguments.first == "controlCheck" {
@@ -178,5 +179,73 @@ enum AssistCapture {
             return ["windows":windows(target:id,pid:pid,bind:arguments[0] == "bind")]
         }
         return ["failed":true]
+    }
+}
+
+// Hardware activity only. No event tap, keystroke, text or cursor history.
+// A voice turn owns this process and ends the watch by closing its pipe.
+private final class AssistInputGuard {
+    private static let source = CGEventSourceStateID.hidSystemState
+    private static func counter(_ type:CGEventType) -> UInt32 {
+        CGEventSource.counterForEventType(source,eventType:type)
+    }
+    private static func otherActivity() -> UInt32 {
+        [.keyDown,.scrollWheel,.rightMouseDown,.otherMouseDown,.leftMouseDragged,
+         .rightMouseDragged,.otherMouseDragged].reduce(0) { $0 &+ counter($1) }
+    }
+    private let owner = getppid()
+    private let baseline = otherActivity()
+    private var clicks = counter(.leftMouseDown)
+    private var panel:CGRect?
+
+    // Check window ownership at the time of the click. The approval panel
+    // can resize after a step arrives, so use its current floating frame.
+    private func onPanel() -> Bool {
+        guard let point = CGEvent(source:nil)?.location,
+              let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],
+                  kCGNullWindowID) as? [[String:Any]] else { return false }
+        for row in rows {
+            guard let layer = row[kCGWindowLayer as String] as? Int, layer >= 0,
+                  let alpha = row[kCGWindowAlpha as String] as? Double, alpha > 0,
+                  let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation:bounds), rect.contains(point) else { continue }
+            guard row[kCGWindowOwnerPID as String] as? pid_t == owner else { return false }
+            return layer > 0 && (panel == nil || rect.intersects(panel!))
+        }
+        return false
+    }
+    private func poll() {
+        let now = Self.counter(.leftMouseDown)
+        guard !IsSecureEventInputEnabled(), baseline == Self.otherActivity(),
+              now == clicks || (now &- clicks == 1 && onPanel()) else {
+            print("takeover")
+            fflush(stdout)
+            exit(0)
+        }
+        clicks = now
+    }
+    static func run() -> Never {
+        let watch = AssistInputGuard()
+        let queue = DispatchQueue(label:"com.kteam.voice-input-guard")
+        let timer = DispatchSource.makeTimerSource(queue:queue)
+        timer.schedule(deadline:.now() + .milliseconds(12),repeating:.milliseconds(12),leeway:.milliseconds(1))
+        timer.setEventHandler { watch.poll() }
+        print("ready")
+        fflush(stdout)
+        timer.resume()
+        while let line = readLine() {
+            queue.sync {
+                let fields = line.split(separator:" ").compactMap { Double($0) }
+                if fields.count == 4, fields.allSatisfy({ $0.isFinite }), fields[2] > 0, fields[3] > 0 {
+                    watch.panel = CGRect(x:fields[0],y:fields[1],width:fields[2],height:fields[3])
+                } else if line == "check" { watch.panel = nil }
+                else { exit(1) }
+                watch.poll()
+                print("ok")
+                fflush(stdout)
+            }
+        }
+        timer.cancel()
+        exit(0)
     }
 }

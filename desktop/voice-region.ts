@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {canVerifyLocally,describeAction,localGuideTarget,remoteCounterChanged,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyLocally,describeAction,localGuideTarget,quickNavigationTarget,remoteCounterChanged,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 // Geometry and digests are never serialized to the planner.
 type Frame={width:number;height:number;png:Buffer};
@@ -7,7 +7,7 @@ type Region={digest:string;geometry:string;crop:{left:number;top:number;width:nu
 const fingerprints=new WeakMap<VoiceSurface,Map<number,Region>>();
 
 export async function recordControlRegions(surface:VoiceSurface,frame:Frame,
- window:{width:number;height:number},signal:AbortSignal){
+ window:{width:number;height:number},signal:AbortSignal,prior?:VoiceSurface){
  const {width,height,png}=frame;
  if(signal.aborted||!(width>0&&height>0&&window.width>0&&window.height>0))return;
  const regions=surface.controls.flatMap(({id,role,label})=>{
@@ -23,23 +23,39 @@ export async function recordControlRegions(surface:VoiceSurface,frame:Frame,
   const right=Math.min(width,Math.ceil((box.x+box.w+padX)*width));
   const bottom=Math.min(height,Math.ceil((box.y+box.h+padY)*height));
   if(box.w*width<4||box.h*height<4||left>=right||top>=bottom)return [];
-  return [{id,box,left,top,right,bottom}];
+  const geometry=JSON.stringify([width,height,box,left,top,right,bottom]);
+  return [{id,geometry,left,top,right,bottom}];
  });
  if(!regions.length)return;
+ // The new tree still supplies visibility and unique tokens. Reuse only
+ // hashes of the very same pixels at the very same verified locations.
+ const saved=prior&&prior.revision===surface.revision?fingerprints.get(prior):undefined;
+ if(saved&&saved.size===regions.length&&regions.every(r=>saved.get(r.id)?.geometry===r.geometry)){
+  fingerprints.set(surface,saved);
+  return;
+ }
  const {default:sharp}=await import('sharp');
  const raw=await sharp(png,{limitInputPixels:width*height,failOn:'error'}).raw().toBuffer({resolveWithObject:true});
  const {data,info}=raw;
  try{
   if(signal.aborted||info.width!==width||info.height!==height||info.channels!==3)return;
   const parts=new Map<number,Region>();
-  for(const {id,box,left,top,right,bottom} of regions){
-   const geometry=JSON.stringify([width,height,box,left,top,right,bottom]);
+  for(const {id,geometry,left,top,right,bottom} of regions){
    const digest=createHash('sha256').update(geometry);
    for(let y=top;y<bottom;y++)digest.update(data.subarray((y*width+left)*3,(y*width+right)*3));
    parts.set(id,{digest:digest.digest('hex'),geometry,crop:{left,top,width:right-left,height:bottom-top}});
   }
   fingerprints.set(surface,parts);
  }finally{data.fill(0);}
+}
+
+// Eligibility for extra read-only observations. Matching geometry alone
+// never authorizes input, even for a previously approved disclosure.
+export function canWaitForRepaint(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
+ if(action.action!=='click'||before.identity!==current.identity||before.axRevision!==current.axRevision)return false;
+ const region=fingerprints.get(before)?.get(action.id);
+ return !!region&&region.geometry===fingerprints.get(current)?.get(action.id)?.geometry&&
+  quickNavigationTarget(before,action)&&quickNavigationTarget(current,action);
 }
 
 export function sameControlRegion(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){

@@ -3,7 +3,9 @@ import ApplicationServices
 import Carbon.HIToolbox
 import CoreMedia
 import CryptoKit
+import ImageIO
 import ScreenCaptureKit
+import VideoToolbox
 
 // One helper per authorized window. It has no window-switch command and
 // starts streaming only when the first frame is requested.
@@ -37,11 +39,14 @@ enum AssistStream {
     private static func serve(pid:pid_t,id:CGWindowID) async throws {
         var owner:NSDictionary?
         var source:WindowFeed?
+        var pinned:PinnedButton?
         while let command = readLine(strippingNewline:false) {
             let requested = mach_absolute_time()
             let wait = waitRevision(command)
-            guard command == "check\n" || command == "frame\n" ||
-                  (wait != nil && source != nil) else { throw Failure.invalid }
+            let video = command == "video\n", prewarm = command == "prewarm\n"
+            let pin = command.hasPrefix("pin "), prove = command == "prove\n"
+            guard command == "check\n" || command == "frame\n" || ((video || prewarm) && owner != nil) ||
+                  ((wait != nil || pin || prove) && owner != nil && source != nil) else { throw Failure.invalid }
             // Missing permission before binding means this transport is
             // unavailable. Losing it after binding invalidates the session.
             if owner == nil && !CGPreflightScreenCaptureAccess() { throw Failure.invalid }
@@ -49,24 +54,49 @@ enum AssistStream {
                   var row = AssistCapture.streamTarget(pid:pid,id:id) else { throw Failure.changed }
             if owner == nil { owner = row as NSDictionary }
             guard let original = owner, original.isEqual(to:row) else { throw Failure.changed }
-            var bytes = Data()
-            defer { bytes.resetBytes(in:bytes.indices) }
-            if command == "frame\n" {
+            var bytes = Data(), videoBytes = Data()
+            defer {
+                bytes.resetBytes(in:bytes.indices)
+                videoBytes.resetBytes(in:videoBytes.indices)
+            }
+            if pin {
+                pinned = nil
+                if let target = PinnedButton.Target.parse(command) {
+                    pinned = PinnedButton.match(target,pid:pid,row:row)
+                }
+                row["pinned"] = pinned != nil
+            } else if prove {
+                let prior = pinned
+                pinned = nil
+                row["proven"] = prior.map { PinnedButton.match($0.target,pid:pid,row:row,prior:$0) != nil } ?? false
+            } else if command == "frame\n" || video || prewarm {
+                pinned = nil
                 do {
                     if source == nil { source = try await WindowFeed.open(pid:pid,id:id,row:row) }
                     guard let feed = source else { throw Failure.invalid }
-                    let capture = try await feed.read(since:requested)
-                    bytes = capture.bytes
-                    if let revision = capture.revision { row["revision"] = String(revision) }
+                    if prewarm {
+                        row["videoHardware"] = feed.prepareVideo()
+                    } else {
+                        let capture = try await feed.read(since:requested)
+                        bytes = capture.bytes
+                        if let revision = capture.revision { row["revision"] = String(revision) }
+                        row["pixelWidth"] = feed.config.width
+                        row["pixelHeight"] = feed.config.height
+                        row["bytes"] = bytes.count
+                        if video {
+                            if let reason = feed.encode(bytes,into:&videoBytes) {
+                                row["videoUnavailable"] = reason
+                            } else {
+                                row["videoBytes"] = videoBytes.count
+                                row["videoHardware"] = true
+                            }
+                        }
+                    }
                 } catch {
                     guard source?.active != false, let after = AssistCapture.streamTarget(pid:pid,id:id),
                           original.isEqual(to:after) else { throw Failure.changed }
                     throw error
                 }
-                guard let feed = source else { throw Failure.invalid }
-                row["pixelWidth"] = feed.config.width
-                row["pixelHeight"] = feed.config.height
-                row["bytes"] = bytes.count
             } else if let wait, let feed = source {
                 try feed.frames.waitForChange(since:wait)
             }
@@ -78,11 +108,11 @@ enum AssistStream {
                           original.isEqual(to:after) else { throw Failure.changed }
                 }
                 guard feed.active else { throw Failure.changed }
-                if command != "frame\n" { row["revision"] = String(feed.frames.revision) }
+                if command != "frame\n" && !video { row["revision"] = String(feed.frames.revision) }
             }
             // A display hint only. Keep foreground outside the immutable
             // binding so background control remains scoped to the same window.
-            if command == "check\n" {
+            if command == "check\n" || pin || prove {
                 row["frontmost"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
             }
             var header = try JSONSerialization.data(withJSONObject:row,options:.withoutEscapingSlashes)
@@ -90,6 +120,7 @@ enum AssistStream {
             header.append(10)
             try FileHandle.standardOutput.write(contentsOf:header)
             if !bytes.isEmpty { try FileHandle.standardOutput.write(contentsOf:bytes) }
+            if !videoBytes.isEmpty { try FileHandle.standardOutput.write(contentsOf:videoBytes) }
         }
         if let feed = source { await feed.stop() }
     }
@@ -99,6 +130,212 @@ enum AssistStream {
               let value = UInt64(command.dropFirst(5).dropLast()),
               command == "wait \(value)\n" else { return nil }
         return value
+    }
+}
+
+
+// The pipe owns a single short-lived AX reference. A match can only prove
+// the inverse label on this element; it confers no authority to act on it.
+private struct PinnedButton {
+    struct Target:Decodable {
+        let x,y,w,h:Double
+        let label,inverse:String
+        var frame:CGRect { CGRect(x:x,y:y,width:w,height:h) }
+
+        static func parse(_ command:String) -> Target? {
+            guard command.hasPrefix("pin "), command.hasSuffix("\n"), command.utf8.count <= 1029 else { return nil }
+            let encoded = String(command.dropFirst(4).dropLast())
+            guard let data = Data(base64Encoded:encoded), data.base64EncodedString() == encoded,
+                  let object = try? JSONSerialization.jsonObject(with:data) as? [String:Any], object.count == 6,
+                  let t = try? JSONDecoder().decode(Target.self,from:data),
+                  [t.x,t.y,t.w,t.h].allSatisfy({ $0.isFinite }),
+                  (4...1024).contains(t.w), (4...1024).contains(t.h),
+                  let reverse = ["显示":"隐藏","隐藏":"显示","展开":"收起","收起":"展开"][String(t.label.prefix(2))],
+                  t.inverse == reverse + String(t.label.dropFirst(2)) else { return nil }
+            let suffix = t.label.dropFirst(2)
+            let panel = String(suffix.first == " " ? suffix.dropFirst() : suffix)
+            return ["侧边栏","边栏","工具栏","标签栏","书签栏","状态栏","路径栏","导航栏","搜索栏","地址栏",
+                    "收藏栏","预览栏","目录栏","侧边面板","预览面板","检查器","缩略图"].contains(panel) ? t : nil
+        }
+    }
+
+    struct Page {
+        let element:AXUIElement
+        let digest:SHA256.Digest
+    }
+    let target:Target
+    let page:Page?
+    let button,window:AXUIElement
+    let frame:CGRect
+    let actions:[String]
+    let expires:TimeInterval
+
+    // A batch avoids one IPC round-trip per attribute. Unsupported optional
+    // attributes are absent. A timeout or any other AX failure rejects all.
+    private static func fields(_ element:AXUIElement,_ keys:[String],_ deadline:TimeInterval) -> [String:Any]? {
+        let time = deadline - ProcessInfo.processInfo.systemUptime
+        guard time > 0, AXUIElementSetMessagingTimeout(element,Float(min(0.015,time))) == .success else { return nil }
+        var array:CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element,keys as CFArray,[],&array) == .success,
+              let values = array as? [AnyObject], values.count == keys.count else { return nil }
+        var result = [String:Any]()
+        for (key,value) in zip(keys,values) {
+            if value is NSNull { continue }
+            if CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError {
+                var error = AXError.failure
+                guard AXValueGetValue(value as! AXValue,.axError,&error),
+                      error == .attributeUnsupported || error == .noValue else { return nil }
+            } else { result[key] = value }
+        }
+        return result
+    }
+
+    private static func bounds(_ row:[String:Any]) -> CGRect? {
+        var point = CGPoint.zero, size = CGSize.zero
+        guard let p = row[kAXPositionAttribute], let s = row[kAXSizeAttribute],
+              CFGetTypeID(p as CFTypeRef) == AXValueGetTypeID(), CFGetTypeID(s as CFTypeRef) == AXValueGetTypeID(),
+              AXValueGetValue(p as! AXValue,.cgPoint,&point), AXValueGetValue(s as! AXValue,.cgSize,&size) else { return nil }
+        return CGRect(origin:point,size:size)
+    }
+
+    private static func name(_ fields:[String:Any]) -> String? {
+        for key in [kAXTitleAttribute,"AXLabel",kAXDescriptionAttribute] {
+            if let text = fields[key] as? String, !text.isEmpty { return text }
+        }
+        return nil
+    }
+
+    // Compare the complete locator, including query and fragment. Neither
+    // the document nor its digest is ever sent over the helper pipe.
+    private static func pageDigest(_ node:AXUIElement,_ window:AXUIElement,_ deadline:TimeInterval) -> SHA256.Digest? {
+        var owner:pid_t = 0, pid:pid_t = 0
+        guard AXUIElementGetPid(window,&pid) == .success, AXUIElementGetPid(node,&owner) == .success, owner == pid,
+              let info = fields(node,[kAXWindowAttribute,kAXURLAttribute,kAXDocumentAttribute],deadline),
+              let parent = info[kAXWindowAttribute], CFEqual(parent as CFTypeRef,window) else { return nil }
+        var values = [String:String]()
+        for key in [kAXURLAttribute,kAXDocumentAttribute] {
+            guard let raw = info[key] else { continue }
+            guard let text = (raw as? String) ?? (raw as? URL)?.absoluteString,
+                  !text.isEmpty, text.utf8.count <= 8192,
+                  let url = URL(string:text), let scheme = url.scheme?.lowercased(),
+                  (["http","https"].contains(scheme) && url.host?.isEmpty == false) ||
+                    (key == kAXDocumentAttribute && url.isFileURL && !url.path.isEmpty) else { return nil }
+            values[key] = text
+        }
+        guard !values.isEmpty, let data = try? JSONSerialization.data(withJSONObject:values,options:.sortedKeys) else { return nil }
+        return SHA256.hash(data:data)
+    }
+
+    // Walk only the authorized window, never an app-wide AX tree. Count
+    // duplicates conservatively, even if hidden. A partial walk cannot win.
+    private static func unique(_ window:AXUIElement,_ hit:AXUIElement,_ target:Target,
+                               _ label:String,_ deadline:TimeInterval,_ page:inout Page?) -> Bool {
+        var todo = [(window,false)], left = 512, matched = false, pages = 0
+        var document:Page?
+
+        let show = target.label.filter { !$0.isWhitespace }, hide = target.inverse.filter { !$0.isWhitespace }
+        while let (node,inPage) = todo.popLast() {
+            left -= 1
+            guard left >= 0, let state = fields(node,[kAXRoleAttribute,kAXSubroleAttribute,kAXChildrenAttribute],deadline),
+                  let role = state[kAXRoleAttribute] as? String,
+                  !["AXSheet","AXDialog","AXPopover","AXDrawer","AXSystemDialog","AXMenu"].contains(role),
+                  !["AXSecureTextField","AXDialog","AXSystemDialog"].contains(state[kAXSubroleAttribute] as? String ?? "")
+            else { return false }
+            if role == "AXWebArea" {
+                pages += 1
+                if pages == 1, let digest = pageDigest(node,window,deadline) {
+                    document = Page(element:node,digest:digest)
+                }
+            }
+            if role == kAXButtonRole {
+                guard let attr = fields(node,[kAXTitleAttribute,"AXLabel",kAXDescriptionAttribute],deadline) else { return false }
+                let title = name(attr), normalized = title?.filter { !$0.isWhitespace }
+                if normalized == show || normalized == hide {
+                    guard !matched, title == label, CFEqual(node,hit) else { return false }
+                    if inPage {
+                        guard let document, pages == 1 else { return false }
+                        page = document
+                    }
+                    matched = true
+                }
+            }
+            if let raw = state[kAXChildrenAttribute] {
+                guard let children = raw as? [AXUIElement], children.count + todo.count <= left else { return false }
+                let page = inPage || role == "AXWebArea"
+                for child in children { todo.append((child,page)) }
+            }
+        }
+        if let page {
+            guard pages == 1, pageDigest(page.element,window,deadline) == page.digest else { return false }
+        }
+        return matched
+    }
+
+    static func match(_ target:Target,pid:pid_t,row:[String:Any],prior:PinnedButton? = nil) -> PinnedButton? {
+        let now = ProcessInfo.processInfo.systemUptime, deadline = now + 0.065
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(), prior.map({now < $0.expires}) ?? true,
+              let x = row["x"] as? CGFloat, let y = row["y"] as? CGFloat,
+              let w = row["width"] as? CGFloat, let h = row["height"] as? CGFloat,
+              let title = row["title"] as? String else { return nil }
+        let area = CGRect(x:x,y:y,width:w,height:h)
+        guard area.insetBy(dx:-0.000001,dy:-0.000001).contains(target.frame) else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        var leaf:AXUIElement?, owner:pid_t = 0
+        guard AXUIElementSetMessagingTimeout(app,0.015) == .success,
+              AXUIElementCopyElementAtPosition(app,Float(target.frame.midX),Float(target.frame.midY),&leaf) == .success,
+              var button = leaf else { return nil }
+        for _ in 0..<4 {
+            guard let node = fields(button,[kAXRoleAttribute,kAXParentAttribute],deadline),
+                  let role = node[kAXRoleAttribute] as? String else { return nil }
+            if role == kAXButtonRole { break }
+            guard [kAXImageRole,kAXStaticTextRole,kAXGroupRole].contains(role),
+                  let parent = node[kAXParentAttribute], CFGetTypeID(parent as CFTypeRef) == AXUIElementGetTypeID() else { return nil }
+            button = parent as! AXUIElement
+        }
+        let label = prior == nil ? target.label : target.inverse
+        let position = [kAXPositionAttribute,kAXSizeAttribute]
+        guard AXUIElementGetPid(button,&owner) == .success, owner == pid,
+              let attrs = fields(button,position + [kAXRoleAttribute,kAXTitleAttribute,"AXLabel",kAXDescriptionAttribute,
+                  kAXWindowAttribute,kAXEnabledAttribute,"AXHidden","AXVisible"],deadline),
+              attrs[kAXRoleAttribute] as? String == kAXButtonRole, name(attrs) == label,
+              attrs[kAXEnabledAttribute] as? Bool == true, attrs["AXHidden"] as? Bool != true, attrs["AXVisible"] as? Bool != false,
+              let frame = bounds(attrs), area.contains(frame),
+              abs(frame.minX-target.x) <= 0.000001, abs(frame.minY-target.y) <= 0.000001,
+              abs(frame.width-target.w) <= 0.000001, abs(frame.height-target.h) <= 0.000001,
+              let raw = attrs[kAXWindowAttribute], CFGetTypeID(raw as CFTypeRef) == AXUIElementGetTypeID() else { return nil }
+        let window = raw as! AXUIElement
+        var names:CFArray?
+        guard AXUIElementCopyActionNames(button,&names) == .success, let actions = names as? [String], actions.contains(kAXPressAction),
+              AXUIElementGetPid(window,&owner) == .success, owner == pid else { return nil }
+        if let prior {
+            guard CFEqual(prior.button,button), CFEqual(prior.window,window),
+                  prior.frame == frame, prior.actions == actions else { return nil }
+        }
+        guard let windows = fields(app,[kAXWindowsAttribute],deadline)?[kAXWindowsAttribute] as? [AXUIElement],
+              !windows.isEmpty, windows.count <= 16 else { return nil }
+        var bound = false
+        for candidate in windows {
+            guard let info = fields(candidate,position + [kAXRoleAttribute,kAXSubroleAttribute,kAXTitleAttribute,
+                                                          kAXModalAttribute,kAXMinimizedAttribute],deadline),
+                  info[kAXModalAttribute] as? Bool == false, let rect = bounds(info) else { return nil }
+            if rect == area {
+                guard !bound, CFEqual(candidate,window), info[kAXTitleAttribute] as? String == title,
+                      info[kAXRoleAttribute] as? String == kAXWindowRole, info[kAXSubroleAttribute] as? String == kAXStandardWindowSubrole,
+                      info[kAXMinimizedAttribute] as? Bool == false else { return nil }
+                bound = true
+            }
+        }
+        var page:Page?
+        guard bound, unique(window,button,target,label,deadline,&page), AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        if let prior {
+            switch (prior.page,page) {
+            case (nil,nil): break
+            case let (old?,new?) where CFEqual(old.element,new.element) && old.digest == new.digest: break
+            default: return nil
+            }
+        }
+        return PinnedButton(target:target,page:page,button:button,window:window,frame:frame,actions:actions,expires:now+5)
     }
 }
 
@@ -225,6 +462,28 @@ private final class WindowFeed {
     private let filter:SCContentFilter
     private let stream:SCStream
     private var watch:DispatchSourceTimer?
+    private var encoder:WindowH264?
+    private var videoFailure:String?
+
+    func prepareVideo() -> Bool {
+        if encoder == nil && videoFailure == nil {
+            encoder = WindowH264(width:config.width,height:config.height)
+            if encoder == nil { videoFailure = "hardware" }
+        }
+        return encoder != nil
+    }
+
+    func encode(_ pixels:Data,into packet:inout Data) -> String? {
+        guard prepareVideo(), let encoder else { return videoFailure ?? "hardware" }
+        do {
+            packet = try encoder.encode(pixels)
+            return nil
+        } catch {
+            self.encoder = nil
+            videoFailure = "encoding"
+            return videoFailure
+        }
+    }
 
     static func open(pid:pid_t,id:CGWindowID,row:[String:Any]) async throws -> WindowFeed {
         let content = try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
@@ -398,5 +657,250 @@ enum WindowPixels {
             }
         }
         return packed
+    }
+}
+
+// The wire format is exactly one Annex B access unit with standalone
+// parameter sets and IDR slices. A discarded view can never be referenced
+// by a later approved view, even across pauses or changes of model.
+private let videoLimit = 4 * 1024 * 1024
+private let startCode = Data([0,0,0,1])
+
+private func hardware(_ session:VTSession, _ key:CFString) -> Bool {
+    var property:Unmanaged<CFTypeRef>?
+    guard VTSessionCopyProperty(session,key:key,allocator:nil,valueOut:&property) == noErr else { return false }
+    return (property?.takeRetainedValue() as? Bool) == true
+}
+
+private final class VideoResult<T>:@unchecked Sendable {
+    var value:T?
+}
+
+final class WindowH264 {
+    private let session:VTCompressionSession
+    private let sourceWidth:Int, sourceHeight:Int
+    let width:Int, height:Int
+
+    init?(width:Int,height:Int) {
+        guard (1...1152).contains(width),(1...1152).contains(height) else { return nil }
+        sourceWidth = width
+        sourceHeight = height
+        self.width = width + width%2
+        self.height = height + height%2
+        let spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:true] as CFDictionary
+        let attributes = [kCVPixelBufferPixelFormatTypeKey:kCVPixelFormatType_32BGRA,
+                          kCVPixelBufferIOSurfacePropertiesKey:[:] as [String:Any]] as CFDictionary
+        var created:VTCompressionSession?
+        guard VTCompressionSessionCreate(allocator:nil,width:Int32(self.width),height:Int32(self.height),
+            codecType:kCMVideoCodecType_H264,encoderSpecification:spec,imageBufferAttributes:attributes,
+            compressedDataAllocator:nil,outputCallback:nil,refcon:nil,compressionSessionOut:&created) == noErr,
+            let created else { return nil }
+        self.session = created
+        let properties = [kVTCompressionPropertyKey_RealTime:true,
+                          kVTCompressionPropertyKey_AllowFrameReordering:false,
+                          kVTCompressionPropertyKey_MaxKeyFrameInterval:1,
+                          kVTCompressionPropertyKey_ProfileLevel:kVTProfileLevel_H264_Baseline_AutoLevel] as CFDictionary
+        guard VTSessionSetProperties(created,propertyDictionary:properties) == noErr,
+              VTCompressionSessionPrepareToEncodeFrames(created) == noErr,
+              hardware(created,kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder) else { return nil }
+    }
+
+    deinit { VTCompressionSessionInvalidate(session) }
+
+    func encode(_ pixels:Data) throws -> Data {
+        // Use only the packed opaque bytes already delivered to local OCR.
+        // Pad an odd right or bottom edge in the video copy, never the PNG.
+        var input:CVPixelBuffer?
+        guard pixels.count == sourceWidth*sourceHeight*4,
+              let pool = VTCompressionSessionGetPixelBufferPool(session),
+              CVPixelBufferPoolCreatePixelBuffer(nil,pool,&input) == kCVReturnSuccess,
+              let input, CVPixelBufferGetWidth(input) == width, CVPixelBufferGetHeight(input) == height,
+              CVPixelBufferGetPixelFormatType(input) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(input,[]) == kCVReturnSuccess else { throw AssistStream.Failure.invalid }
+        let stride = CVPixelBufferGetBytesPerRow(input)
+        guard let base = CVPixelBufferGetBaseAddress(input), stride >= width*4 else {
+            CVPixelBufferUnlockBaseAddress(input,[])
+            throw AssistStream.Failure.invalid
+        }
+        pixels.withUnsafeBytes { source in
+            for y in 0..<sourceHeight {
+                let row = base.advanced(by:y*stride)
+                memcpy(row,source.baseAddress!.advanced(by:y*sourceWidth*4),sourceWidth*4)
+                memset(row.advanced(by:sourceWidth*4),255,stride-sourceWidth*4)
+            }
+            if height > sourceHeight { memset(base.advanced(by:sourceHeight*stride),255,stride) }
+        }
+        CVPixelBufferUnlockBaseAddress(input,[])
+        defer {
+            if CVPixelBufferLockBaseAddress(input,[]) == kCVReturnSuccess {
+                if let bytes = CVPixelBufferGetBaseAddress(input) { memset(bytes,0,height*stride) }
+                CVPixelBufferUnlockBaseAddress(input,[])
+            }
+        }
+        let output = VideoResult<CMSampleBuffer>()
+        let stamp = CMClockGetTime(CMClockGetHostTimeClock())
+        let status = VTCompressionSessionEncodeFrame(session,imageBuffer:input,presentationTimeStamp:stamp,
+            duration:.invalid,frameProperties:[kVTEncodeFrameOptionKey_ForceKeyFrame:true] as CFDictionary,
+            infoFlagsOut:nil) { code,flags,sample in
+                if code == noErr && !flags.contains(.frameDropped) { output.value = sample }
+            }
+        guard status == noErr,VTCompressionSessionCompleteFrames(session,untilPresentationTimeStamp:.invalid) == noErr,
+              let sample = output.value,sample.isValid,sample.numSamples == 1,
+              let description = sample.formatDescription,let block = sample.dataBuffer else {
+            VTCompressionSessionInvalidate(session)
+            throw AssistStream.Failure.invalid
+        }
+        var packet = Data()
+        for index in 0..<2 {
+            var pointer:UnsafePointer<UInt8>?
+            var size = 0, count = 0, header:Int32 = 0
+            guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description,parameterSetIndex:index,
+              parameterSetPointerOut:&pointer,parameterSetSizeOut:&size,parameterSetCountOut:&count,
+              nalUnitHeaderLengthOut:&header) == noErr, let pointer,count == 2,header == 4,
+              (2...4096).contains(size),pointer[0]&31 == (index == 0 ? 7 : 8) else { throw AssistStream.Failure.invalid }
+            packet.append(startCode)
+            packet.append(pointer,count:size)
+        }
+        let length = CMBlockBufferGetDataLength(block)
+        guard length > 4,length <= videoLimit-packet.count else { throw AssistStream.Failure.invalid }
+        var avcc = Data(count:length)
+        defer { avcc.resetBytes(in:avcc.indices) }
+        guard avcc.withUnsafeMutableBytes({ bytes in
+            CMBlockBufferCopyDataBytes(block,atOffset:0,dataLength:length,destination:bytes.baseAddress!)
+        }) == noErr else { throw AssistStream.Failure.invalid }
+        var offset = 0, slices = 0
+        while offset < length {
+            guard length-offset >= 5 else { throw AssistStream.Failure.invalid }
+            let size = avcc[offset..<offset+4].reduce(0) { $0*256 + Int($1) }
+            offset += 4
+            guard size >= 1,size <= length-offset else { throw AssistStream.Failure.invalid }
+            switch avcc[offset]&31 {
+            case 5:
+                slices += 1
+                guard slices <= 62 else { throw AssistStream.Failure.invalid }
+                packet.append(startCode)
+                packet.append(avcc[offset..<offset+size])
+            case 6,9: break // Exclude SEI and access unit delimiters.
+            default: throw AssistStream.Failure.invalid
+            }
+            offset += size
+        }
+        guard slices > 0 else { throw AssistStream.Failure.invalid }
+        return packet
+    }
+}
+
+final class WindowVideoDecoder {
+    private var session:VTDecompressionSession?
+    private var format:CMVideoFormatDescription?
+
+    deinit { if let session { VTDecompressionSessionInvalidate(session) } }
+
+    // Reuse a hardware session only with the exact same parameter sets.
+    private func decoder(_ description:CMVideoFormatDescription) throws -> VTDecompressionSession {
+        if let session,let format,CMFormatDescriptionEqual(format,otherFormatDescription:description) { return session }
+        if let session { VTDecompressionSessionInvalidate(session) }
+        session = nil
+        let spec = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder:true] as CFDictionary
+        let output = [kCVPixelBufferPixelFormatTypeKey:kCVPixelFormatType_32BGRA] as CFDictionary
+        var created:VTDecompressionSession?
+        guard VTDecompressionSessionCreate(allocator:nil,formatDescription:description,decoderSpecification:spec,
+            imageBufferAttributes:output,outputCallback:nil,decompressionSessionOut:&created) == noErr,let created,
+            hardware(created,kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder) else {
+            throw AssistStream.Failure.invalid
+        }
+        format = description
+        session = created
+        return created
+    }
+
+    func decode(_ packet:Data) throws -> Data {
+        guard (18...videoLimit).contains(packet.count),packet.starts(with:startCode) else { throw AssistStream.Failure.invalid }
+        var ranges:[Range<Int>] = [], offset = 0
+        while offset < packet.count {
+            guard ranges.count < 64 else { throw AssistStream.Failure.invalid }
+            let start = offset+4
+            guard start+2 <= packet.count else { throw AssistStream.Failure.invalid }
+            let end = packet.range(of:startCode,in:start..<packet.count)?.lowerBound ?? packet.count
+            let type:UInt8 = ranges.isEmpty ? 7 : ranges.count == 1 ? 8 : 5
+            guard packet[start]&0x80 == 0,packet[start]&0x60 != 0,packet[start]&31 == type,end-start >= 2,
+                  (type == 5 || end-start <= 4096) else { throw AssistStream.Failure.invalid }
+            ranges.append(start..<end)
+            offset = end
+        }
+        guard ranges.count >= 3 else { throw AssistStream.Failure.invalid }
+        var description:CMVideoFormatDescription?
+        let status = packet.withUnsafeBytes { raw -> OSStatus in
+            let first = raw.bindMemory(to:UInt8.self).baseAddress!
+            let sets = ranges.prefix(2).map{ first.advanced(by:$0.lowerBound) }
+            return CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator:nil,parameterSetCount:2,
+                parameterSetPointers:sets,parameterSetSizes:ranges.prefix(2).map(\.count),nalUnitHeaderLength:4,
+                formatDescriptionOut:&description)
+        }
+        guard status == noErr,let description else { throw AssistStream.Failure.invalid }
+        let size = CMVideoFormatDescriptionGetDimensions(description)
+        guard (2...1152).contains(size.width),(2...1152).contains(size.height),
+              size.width%2 == 0,size.height%2 == 0 else { throw AssistStream.Failure.invalid }
+        var coded = Data()
+        defer { coded.resetBytes(in:coded.indices) }
+        for range in ranges.dropFirst(2) {
+            var n = UInt32(range.count).bigEndian
+            withUnsafeBytes(of:&n) { coded.append(contentsOf:$0) }
+            coded.append(packet[range])
+        }
+        var memory:CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(allocator:nil,memoryBlock:nil,blockLength:coded.count,
+            blockAllocator:nil,customBlockSource:nil,offsetToData:0,dataLength:coded.count,flags:0,
+            blockBufferOut:&memory) == noErr,let memory,
+            coded.withUnsafeBytes({ raw in CMBlockBufferReplaceDataBytes(with:raw.baseAddress!,
+             blockBuffer:memory,offsetIntoDestination:0,dataLength:raw.count) }) == noErr else { throw AssistStream.Failure.invalid }
+        var sample:CMSampleBuffer?
+        let timing = CMSampleTimingInfo(duration:.invalid,presentationTimeStamp:CMClockGetTime(CMClockGetHostTimeClock()),
+                                        decodeTimeStamp:.invalid)
+        guard CMSampleBufferCreateReady(allocator:nil,dataBuffer:memory,formatDescription:description,sampleCount:1,
+            sampleTimingEntryCount:1,sampleTimingArray:[timing],sampleSizeEntryCount:1,sampleSizeArray:[coded.count],
+            sampleBufferOut:&sample) == noErr,let sample else { throw AssistStream.Failure.invalid }
+        let active = try decoder(description)
+        let output = VideoResult<CVPixelBuffer>()
+        let decoded = VTDecompressionSessionDecodeFrame(active,sampleBuffer:sample,flags:[],infoFlagsOut:nil) {
+            code,flags,buffer,_,_ in
+            if code == noErr && !flags.contains(.frameDropped) { output.value = buffer }
+        }
+        guard decoded == noErr,let buffer = output.value,
+              CVPixelBufferGetWidth(buffer) == Int(size.width),CVPixelBufferGetHeight(buffer) == Int(size.height) else {
+            throw AssistStream.Failure.invalid
+        }
+        var image:CGImage?
+        guard VTCreateCGImageFromCVPixelBuffer(buffer,options:nil,imageOut:&image) == noErr,let image,
+              let jpeg = CFDataCreateMutable(nil,0),
+              let dest = CGImageDestinationCreateWithData(jpeg,"public.jpeg" as CFString,1,nil) else {
+            throw AssistStream.Failure.invalid
+        }
+        CGImageDestinationAddImage(dest,image,[kCGImageDestinationLossyCompressionQuality:0.84] as CFDictionary)
+        guard CGImageDestinationFinalize(dest),CFDataGetLength(jpeg) <= videoLimit else { throw AssistStream.Failure.invalid }
+        return jpeg as Data
+    }
+
+    static func run() -> Never {
+        let decoder = WindowVideoDecoder()
+        do {
+            while true {
+                let header = FileHandle.standardInput.readData(ofLength:4)
+                if header.isEmpty { exit(0) }
+                guard header.count == 4 else { exit(1) }
+                let n = header.reduce(0) { $0*256 + Int($1) }
+                guard (18...videoLimit).contains(n) else { exit(1) }
+                try autoreleasepool {
+                    var packet = FileHandle.standardInput.readData(ofLength:n)
+                    defer { packet.resetBytes(in:packet.indices) }
+                    guard packet.count == n else { throw AssistStream.Failure.invalid }
+                    var jpeg = try decoder.decode(packet)
+                    defer { jpeg.resetBytes(in:jpeg.indices) }
+                    var length = UInt32(jpeg.count).bigEndian
+                    try withUnsafeBytes(of:&length) { try FileHandle.standardOutput.write(contentsOf:Data($0)) }
+                    try FileHandle.standardOutput.write(contentsOf:jpeg)
+                }
+            }
+        } catch { exit(1) }
     }
 }

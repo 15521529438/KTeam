@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import {controlStepLimit,type VoiceControl} from '../src/protocol/voice-control.js';
-import {parseControlPlan,VoiceControlSession} from '../src/service/voice-control.js';
+import {parseControlPlan,silentControlTranscript,VoiceControlSession} from '../src/service/voice-control.js';
 
 const controls:VoiceControl[]=[
  {id:3,role:'AXButton',label:'明细',actions:['click']},
@@ -44,6 +44,32 @@ test('控件写入确认只以标志告诉模型，避免把提示当作输入�
  assert.deepEqual(items,[{...controls[1],requiresConfirmation:true},other]);
  assert.doesNotMatch(prompt,/需确认填写/);
  assert.equal(field.value,'需确认填写');
+});
+
+test('闲聊、转述、未说完和否定句即使模型提出合法控件也不能执行',()=>{
+ for(const text of ['今天天气很好','你看这件事有点奇怪','我正在想要不要点明细','我听同事说请打开明细',
+  '大家都觉得点击这个按钮很麻烦','“点击明细”','这个界面需要点击明细','点击明细就会显示订单',
+  '打开列表的时候有点慢','请把清单滚动到底部，然后','按时间排序，不对，别操作',
+  '上一句是请向下滚动','嗯','明细','好，继续','We can scroll down later','Please do not scroll down']){
+  for(const plan of [click,{action:'setText',id:7,text:'草稿'},{action:'scroll',id:9,direction:'down'}]){
+   const session=new VoiceControlSession(),turn=session.claim(step(speak(session,text)),0);
+   assert.equal(turn.local,false,text);
+   assert.equal(JSON.parse(turn.prompt).readOnly,true,text);
+   assert.throws(()=>turn.finish(JSON.stringify(plan)),/assist_control_protocol/,text);
+  }
+ }
+});
+
+test('开放目标和直接操作仍可在当前窗口规划，不从上轮历史继承意图',()=>{
+ for(const text of ['帮我找到上周的明细','请按日期排序','麻烦把去年的订单筛出来','请在清单里查找最近一次记录',
+  '继续向下滚动','查找已取消的订单','显示第三个图表','Please scroll down']){
+  const session=new VoiceControlSession(),turn=session.claim(step(speak(session,text)),0);
+  assert.equal(turn.local,false,text);
+  assert.equal(JSON.parse(turn.prompt).readOnly,false,text);
+  assert.deepEqual(turn.finish(JSON.stringify(click)),click,text);
+  const chat=session.claim({...step(speak(session,'原来是这样',2),2),previous:{question:text}},1);
+  assert.throws(()=>chat.finish(JSON.stringify(click)),/assist_control_protocol/);
+ }
 });
 
 test('控制凭据仅由未被取消的最终转写产生，禁止用旧片段复活已经替换的任务',()=>{
@@ -231,6 +257,42 @@ test('改口须等最终转写才撤销旧操作，重复或手动取消的候�
  }
 });
 
+test('暂挂后整句短语气词与静音同样处理，不能生成新回执或重复执行旧动作',()=>{
+ for(const text of ['嗯。','嗯，嗯','呃…','哦','啊，唔。']){
+  assert.equal(silentControlTranscript(text,false),false);
+  assert.equal(silentControlTranscript(text,true),true);
+  const session=new VoiceControlSession(),first=speak(session);
+  const old=session.claim(step(first),0);
+  const clip={action:'transcribe' as const,id:randomUUID(),audioBase64:''};
+  const probe=session.audio(clip,1,2,true);
+  assert.equal(probe.finish({text}),undefined);
+  assert.throws(()=>probe.finish({text:'点击明细'}),/assist_cancelled/);
+  assert.deepEqual(old.finish(JSON.stringify(click)),click);
+  assert.throws(()=>old.finish(JSON.stringify(click)),/assist_stale/);
+  assert.deepEqual(session.claim({...step(first),step:2,results:['已核对']},1).finish(JSON.stringify(answer)),answer);
+ }
+ for(const text of ['嗯？','好','同意','可以','继续','嗯，停一下','啊不是','呃，别动','哦，点击明细','不要']){
+  assert.equal(silentControlTranscript(text,true),false,text);
+ }
+});
+
+test('流式叫停和维持现状在主机结束，旧动作作废且不需要图片',()=>{
+ for(const text of ['嗯，停一下。','等一下','先别动','不对','改一下，保持现状，不要操作。']){
+  const session=new VoiceControlSession(),first=speak(session),id=randomUUID();
+  const old=session.claim(step(first),0);
+  session.audio({action:'start'},1,2,true).finish({id});
+  session.audio({action:'audio',id,sequence:0,pcm:''},1).finish({text:'嗯'});
+  const final=session.audio({action:'finish',id,sequence:1,pcm:''},1);
+  assert.equal(final.tentative,true);
+  const replacement=final.finish({text});
+  assert.ok(replacement);
+  assert.throws(()=>old.finish(JSON.stringify(click)),/assist_stale/);
+  const turn=session.claimNavigation(step(replacement,2),1);
+  assert.ok(turn?.local,text);
+  assert.deepEqual(turn.finish(),{action:'answer',text:'已停止本轮，不会继续操作。'});
+ }
+});
+
 test('明确发送请求在主机本地结束，只引导人工核对，不调用模型、不产生可执行步骤',async()=>{
  const session=new VoiceControlSession();
  const input=step(speak(session,'请帮我发消息给同事'));
@@ -244,4 +306,54 @@ test('明确发送请求在主机本地结束，只引导人工核对，不调�
  const next=step(speak(session,'怎么发消息？',2),2);
  assert.equal(session.claimNavigation(next,1),undefined);
  assert.equal(session.claim(next,1).local,false);
+});
+
+test('末尾漏识别目标时仅请求补充，不猜唯一控件或向模型传图',()=>{
+ for(const speech of ['请展开。','请打开','请帮我显示','切换到','请点击']){
+  const host=new VoiceControlSession(),input=step(speak(host,speech));
+  const offer=host.claimNavigation({...input,controls:[{id:3,role:'AXButton',label:'展开目录',actions:['click']}]},0);
+  const plan=offer?.finish();
+  assert.ok(plan?.action==='answer'&&plan.text.includes('目标'));
+  assert.throws(()=>host.claim(input,0),/assist_stale/);
+ }
+});
+
+test('明确指定唯一文本字段与原文时只产生一笔待核对填写，复核不得换目标、换内容或复用',()=>{
+ for(const q of ['请在备注文本框里填写周三复核。','请再备注文本框里填写周三复核。','请把备注输入框里的内容改为周三复核。','把备注改成周三复核']){
+  const host=new VoiceControlSession();
+  const input=step(speak(host,q));
+  const first=host.claimNavigation(input,0)!;
+  assert.equal(first.finalAction,true);
+  assert.deepEqual(first.finish(),{action:'setText',id:7,text:'周三复核'});
+  assert.throws(()=>host.claimNavigation(input,1),/assist_stale/);
+  const receipt={...input,step:2,controls:[],results:['将「备注」填写为「周三复核」，已核对窗口变化']};
+  assert.throws(()=>host.claimNavigation({...receipt,results:['将「其他」填写为「周三复核」，已核对窗口变化']},1),/assist_stale/);
+  assert.throws(()=>host.claimNavigation({...receipt,results:['将「备注」填写为「周四复核」，已核对窗口变化']},1),/assist_stale/);
+  assert.deepEqual(host.claimNavigation(receipt,1)?.finish(),{action:'answer',text:'已核对「备注」中的文字。未提交。'});
+  assert.throws(()=>host.claimNavigation(receipt,1),/assist_stale/);
+ }
+});
+
+test('转述、否定、多步、重名、同音异字、无字段资格和取消不得从本机直接得出写入计划',()=>{
+ for(const q of ['请再备注里填写周三','请再背注输入框里填写周三','他们说把备注改为周三','不要把备注改成周三','请在备注中输入周三，然后打开明细','请在备注里填写周三并且打印','请在背注里写入周四','把备注改成周六吗','请把备注改为','请把备注改为密码']){
+  const host=new VoiceControlSession();
+  const offer=host.claimNavigation(step(speak(host,q)),0);
+  assert.notEqual(offer?.finish().action,'setText');
+ }
+ for(const label of ['备注','备注输入框']){
+  const host=new VoiceControlSession();
+  const input={...step(speak(host,'请在备注输入框里填写周三')),controls:[...controls,{...controls[1]!,label,id:16}]};
+  assert.equal(host.claimNavigation(input,0)?.finish().action,'answer');
+  assert.throws(()=>host.claim(input,0),/assist_stale/);
+ }
+ for(const list of [[],[{...controls[1]!,actions:[]}]]) {
+  const host=new VoiceControlSession();
+  const input={...step(speak(host,'请在备注里填写周三')),controls:list};
+  assert.equal(host.claimNavigation(input,0),undefined);
+ }
+ const host=new VoiceControlSession();
+ const input=step(speak(host,'请在备注里填写周三'));
+ const claim=host.claimNavigation(input,0)!;
+ host.interrupt(1);
+ assert.throws(()=>claim.finish(),/assist_stale/);
 });

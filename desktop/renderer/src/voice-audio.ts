@@ -23,7 +23,8 @@ export async function prepareVoiceAudio(blob:Blob,provider:string){
  return {audioBase64,mimeType:audio.type};
 }
 
-export type SpeechBoundary='open'|'sentence'|'navigation'|'sequence';
+export type SpeechBoundary='open'|'sentence'|'navigation'|'disclosure'|'sequence'|'halt';
+export type SpeechEndpoint=Exclude<SpeechBoundary,'halt'|'disclosure'>|'default';
 
 // A single knock or an initial pause must not complete an utterance.
 export class PauseDetector {
@@ -31,7 +32,9 @@ export class PauseDetector {
  private weak=0;
  private quiet=0;
  private interruption?:SpokenInterruption;
+ private following?:SpokenInterruption;
  started=false;
+ endpointKind:SpeechEndpoint='default';
  get silentMs(){return this.started?this.quiet:0;}
  private foreground=0;
  private samples=0;
@@ -52,10 +55,26 @@ export class PauseDetector {
    this.floor=gate.floor;
    return false;
   }
-  if(!this.started)this.interruption=undefined;
+  if(!this.started&&this.interruption){
+   // Noise learned while waiting for an answer can exceed a quieter
+   // second speaker. Start a fresh articulation check without carrying
+   // a partial interruption into the next turn.
+   if(allowClausePause&&this.reference>0&&this.floor>80)
+    this.following=new SpokenInterruption(Math.min(350,this.floor));
+   this.interruption=undefined;
+  }
   let energy=0;
   for(const sample of frame)energy+=sample*sample;
   const rms=Math.sqrt(energy/frame.length);
+  if(this.following){
+   if(this.started||this.floor<=80)this.following=undefined;
+   else if(this.following.push(frame)){
+    // Lower the excessive noise estimate only after a voiced syllable.
+    // The normal five-frame onset gate and final ASR are still required.
+    this.floor=Math.min(this.floor,rms/4);
+    this.following=undefined;
+   }
+  }
   // Release below the onset threshold so background sound after a
   // correction cannot keep a suspended operation waiting for silence.
   const release=this.interruption?Math.min(640,this.reference*.18):0;
@@ -73,14 +92,28 @@ export class PauseDetector {
   this.voiced=speech?this.voiced+1:Math.max(0,this.voiced-1);
   if(this.voiced>=5)this.started=true;
   this.quiet=speech?0:this.quiet+20;
+  const kind=this.endpoint(allowClausePause,boundary);
+  if(!kind)return false;
+  this.endpointKind=kind;
+  return true;
+ }
+ // An ASR reply can change the boundary between two microphone frames.
+ // Recheck the accumulated PCM silence without advancing the detector.
+ endpoint(allowClausePause:boolean,boundary?:SpeechBoundary):SpeechEndpoint|undefined{
   // Keep the long pause for uncertain boundaries and unfinished clauses.
   // A stable sentence hint may shorten a pause, never replace PCM silence.
   let endpoint=this.pauseMs;
-  if(allowClausePause&&(this.samples>=25||boundary==='open')){
-   if(boundary==='navigation')endpoint=400;
-   else if(boundary==='sequence')endpoint=660;
+  let kind:SpeechEndpoint='default';
+  if(allowClausePause&&(this.samples>=25||boundary==='open'||boundary==='halt')){
+   kind=boundary==='halt'?'sentence':boundary==='disclosure'?'navigation':boundary??'default';
+   if(boundary==='navigation')endpoint=240;
+   // A complete toggle can also be the first half of a reversible pair.
+   // Leave a short gap for its continuation, including on a delayed ACK.
+   else if(boundary==='disclosure')endpoint=380;
+   else if(boundary==='sequence')endpoint=260;
+   else if(boundary==='halt')endpoint=320;
    else endpoint=Math.max(endpoint,boundary==='sentence'?800:1300);
   }
-  return this.started&&this.quiet>=endpoint;
+  if(this.started&&this.quiet>=endpoint)return kind;
  }
 }

@@ -82,14 +82,14 @@ test('streaming uses one authenticated socket per utterance, enforces order and 
  const {VoiceStream}=await import('../src/service/voice-stream.js');
  const {WebSocketServer}=createRequire(import.meta.url)('ws');
  const f=await fixture(),wss=new WebSocketServer({server:f.server}),stream=new VoiceStream();
- let connections=0;
+ let connections=0,partial:string|undefined='测试';
 
  wss.on('connection',(socket:any,req:any)=>{
   connections++;
   assert.equal(req.headers['x-api-key'],'TEST_SPEECH');
   socket.on('message',(data:Buffer)=>{
    if((data[1]!>>4)!==2)return;
-   const final=!!(data[1]!&2),payload=gzipSync(Buffer.from(JSON.stringify({result:{text:final?'测试完成':'测试'}})));
+   const final=!!(data[1]!&2),payload=gzipSync(Buffer.from(JSON.stringify({result:{text:final?'测试完成':partial}})));
    const prefix=Buffer.alloc(12);prefix.set([0x11,final?0x93:0x91,0x11,0]);prefix.writeInt32BE(final?-1:1,4);prefix.writeUInt32BE(payload.length,8);
    socket.send(Buffer.concat([prefix,payload]));
   });
@@ -111,6 +111,19 @@ test('streaming uses one authenticated socket per utterance, enforces order and 
    await new Promise(r=>setTimeout(r,10));
    const result=await stream.handle({...chunk,sequence:i});
    if('text' in result&&result.text==='测试'){
+    // An omitted snapshot retains the last text. An explicit withdrawal
+    // must clear it before the last audio packet.
+    const readNext=async()=>{
+     await new Promise(r=>setTimeout(r,10));
+     const response=await stream.handle({...chunk,sequence:++i});
+     return 'text' in response?response.text:undefined;
+    };
+    partial=undefined;
+    for(let n=0;n<3;n++)assert.equal(await readNext(),'测试');
+    partial='';
+    let cleared=false;
+    for(let n=0;n<30;n++)if(await readNext()===''){cleared=true;break;}
+    assert.equal(cleared,true);
     const finish={...chunk,sequence:i+1,action:'finish'};
     assert.deepEqual(await stream.handle(finish),{ok:true,text:'测试完成'});
     await assert.rejects(stream.handle(finish),/voice_stream_closed/);found=true;break;
@@ -198,4 +211,242 @@ test('call context bounds recent visible dialogue to the selected room and Bot w
  assert.match(context,/测试同事.*产品设计.*说话简明/);
  assert.match(context,/前文0.*请继续 \[redacted\].*代号蓝鲸/);
  assert.doesNotMatch(context,/hidden|secret-value/);
+});
+
+test('静音尾部可预取识别结果，但只能用最终收音确认，续说撤销短句并完整识别一次',async()=>{
+ const {AssistVoiceAudio}=await import('../src/service/assist-voice.js');
+ const {WebSocketServer}=createRequire(import.meta.url)('ws');
+ const f=await fixture(),server=new WebSocketServer({server:f.server});
+ const controller=new AbortController();
+ const connections:{pcm:Buffer[];final:boolean}[]=[];
+ const wait=async(predicate:()=>boolean)=>{
+  for(let i=0;i<150&&!predicate();i++)await new Promise(r=>setTimeout(r,10));
+  assert.ok(predicate());
+ };
+ server.on('connection',(socket:any,req:any)=>{
+  assert.equal(req.headers['x-api-key'],'TEST_SPEECH');
+  const stream={pcm:[] as Buffer[],final:false};
+  connections.push(stream);
+  socket.on('message',(data:Buffer)=>{
+   if(data[1]!>>4!==2)return;
+   assert.equal(stream.final,false);
+   stream.pcm.push(gunzipSync(data.subarray(8)));
+   const final=stream.final=!!(data[1]!&2);
+   if(final&&stream.pcm[0]?.[0]===21){socket.send(Buffer.from([0x11,0xf0,0,0,0,0,0,0]));return;}
+   const text=final?(Buffer.concat(stream.pcm).includes(19)?'请隐藏侧栏，然后显示侧栏。':'请隐藏侧栏。'):'请隐藏';
+   const body=gzipSync(Buffer.from(JSON.stringify({result:{text}})));
+   const prefix=Buffer.alloc(12);prefix.set([0x11,final?0x93:0x91,0x11,0]);prefix.writeInt32BE(final?-1:1,4);prefix.writeUInt32BE(body.length,8);
+   socket.send(Buffer.concat([prefix,body]));
+  });
+ });
+ try{
+  const profile={name:'语音',baseUrl:f.baseUrl.replace('http:','ws:'),provider:'volcengine',apiKey:'TEST_SPEECH',model:'bigmodel',resourceId:'volc.bigasr.sauc.duration'};
+  const voice={...integrationDefaults().voice,asrEnabled:true,defaultProfileId:'live',profiles:{live:profile}};
+  const state=await f.settings.save({section:'voice',expectedRevision:(await f.settings.view()).revision,value:voice});
+  const audio=new AssistVoiceAudio(state.revision,true,controller.signal);
+  for(const mode of ['continue','complete','long','loud','cancel','ordinary','error','changed']){
+   const n=connections.length;
+   const enabled=mode!=='ordinary';
+   const start=await audio.handle({action:'start'},enabled);
+   assert.ok('id'in start&&start.id);
+   const id=start.id;
+   const chunks:Buffer[]=[];
+   let sequence=0;
+   const send=async(level:number,quiet=true,finish=false)=>{
+    const data=Buffer.alloc(6400,level);
+    chunks.push(data);
+    return audio.handle({action:finish?'finish':'audio',id,sequence:sequence++,pcm:data.toString('base64'),
+     ...(quiet?{quietTail:true as const}:{})},enabled);
+   };
+   await send(mode==='error'?21:12,false);
+   await send(0);
+   await wait(()=>!!connections[n]?.pcm[1]&&(!enabled||connections[n]!.final));
+   assert.equal(connections[n]!.final,enabled);
+   if(mode==='error'){
+    await wait(()=>server.clients.size===0);
+    await assert.rejects(send(19,false),/voice_transcription_failed/);
+    assert.equal(connections.length,n+1);
+    continue;
+   }
+   if(mode==='long')for(let i=0;i<6;i++)await send(0);
+   if(enabled)await wait(()=>server.clients.size===0);
+   const silent=await send(0);
+   if(enabled)assert.deepEqual(silent,{ok:true,text:'请隐藏侧栏。'});
+   else assert.ok('text'in silent&&(silent.text===''||silent.text==='请隐藏'));
+   if(mode==='cancel'){
+    await audio.handle({action:'cancel',id});
+    await assert.rejects(send(0,true,true),/voice_stream_closed/);
+   }else if(mode==='changed'){
+    await f.settings.save({section:'realtime',expectedRevision:state.revision,value:{apiKey:'CHANGED'}});
+    await assert.rejects(send(19,false),/integration_changed/);
+   }else{
+    const extended=mode==='continue'||mode==='loud';
+    if(extended)await send(19,mode==='loud');
+    const result=await send(0,true,true);
+    assert.deepEqual(result,{ok:true,text:extended?'请隐藏侧栏，然后显示侧栏。':'请隐藏侧栏。'});
+    assert.ok(connections.at(-1)!.final);
+    if(extended||!enabled)assert.deepEqual(Buffer.concat(connections.at(-1)!.pcm),Buffer.concat(chunks));
+    assert.equal(connections.length,n+(extended?2:1));
+    await assert.rejects(send(0,true,true),/voice_stream_closed/);
+   }
+  }
+ }finally{
+  controller.abort();for(const socket of server.clients)socket.terminate();server.close();await f.close();
+ }
+});
+
+test('导航尾词丢失只在同一控制录音中重识别一次，不使用预览补词或更换操作',async()=>{
+ const {AssistVoiceAudio}=await import('../src/service/assist-voice.js');
+ const {WebSocketServer}=createRequire(import.meta.url)('ws');
+ const f=await fixture(),server=new WebSocketServer({server:f.server});
+ const controller=new AbortController();
+ let streams:Buffer[][]=[],mode='';
+ const wait=async(predicate:()=>boolean)=>{
+  for(let i=0;i<150&&!predicate();i++)await new Promise(r=>setTimeout(r,10));
+  assert.ok(predicate());
+ };
+ server.on('connection',(socket:any)=>{
+  const samples:Buffer[]=[];
+  const attempt=streams.push(samples);
+  socket.on('message',(data:Buffer)=>{
+   if(data[1]!>>4!==2)return;
+   samples.push(gunzipSync(data.subarray(8)));
+   const final=!!(data[1]!&2);
+   if(attempt===2&&mode==='cancel')return;
+   const partial=mode==='bare'?'请展开':mode==='unsafe'?'请展开密码':'请展开 Re';
+   const complete=mode==='complete'?'请展开 Review。':'请展开。';
+   const retry=mode==='changed'?'请隐藏 Review。':mode==='again'?'请展开。':mode==='danger'?'请展开密码。':mode==='conflict'?'请展开侧边栏。':'请展开 Review。';
+   const text=!final?partial:attempt===1?complete:retry;
+   const body=gzipSync(Buffer.from(JSON.stringify({result:{text}})));
+   const prefix=Buffer.alloc(12);prefix.set([0x11,final?0x93:0x91,0x11,0]);prefix.writeInt32BE(final?-1:1,4);prefix.writeUInt32BE(body.length,8);
+   socket.send(Buffer.concat([prefix,body]));
+  });
+ });
+ try{
+  const profile={name:'语音',baseUrl:f.baseUrl.replace('http:','ws:'),provider:'volcengine',apiKey:'TEST_SPEECH',model:'bigmodel',resourceId:'volc.bigasr.sauc.duration'};
+  const voice={...integrationDefaults().voice,asrEnabled:true,defaultProfileId:'live',profiles:{live:profile}};
+  const state=await f.settings.save({section:'voice',expectedRevision:(await f.settings.view()).revision,value:voice});
+  const audio=new AssistVoiceAudio(state.revision,true,controller.signal);
+  for(mode of ['lost','sealed','changed','danger','conflict','again','cancel','complete','bare','unsafe','ordinary']){
+   streams=[];
+   const enabled=mode!=='ordinary';
+   const start=await audio.handle({action:'start'},enabled);
+   assert.ok('id'in start&&start.id);
+   const id=start.id;
+   const chunks:Buffer[]=[];
+   const send=(n:number,finish=false,quiet=false)=>{
+    const data=Buffer.alloc(n,quiet?0:12),sequence=chunks.length;
+    chunks.push(data);
+    return audio.handle({action:finish?'finish':'audio',id,sequence,pcm:data.toString('base64'),
+     ...(quiet?{quietTail:true as const}:{})},enabled);
+   };
+   let hint='';
+   await send(6400);
+   for(let i=0;i<60&&!hint;i++){
+    await new Promise(r=>setTimeout(r,5));
+    const response=await send(640);
+    if('text'in response)hint=response.text??'';
+   }
+   assert.ok(hint);
+   if(mode==='sealed')await send(3200,false,true);
+   const result=send(1280,true,true);
+   if(mode==='cancel'){
+    const cancelled=assert.rejects(result,/voice_stream_closed/);
+    await wait(()=>streams.length===2);
+    await audio.handle({action:'cancel',id});
+    await cancelled;
+   }else{
+    const recovered=['lost','sealed','complete'].includes(mode);
+    assert.deepEqual(await result,{ok:true,text:recovered?'请展开 Review。':'请展开。'},mode);
+    const count=['complete','bare','unsafe','ordinary'].includes(mode)?1:2;
+    assert.equal(streams.length,count,mode);
+    assert.deepEqual(Buffer.concat(streams.at(-1)!),Buffer.concat(chunks));
+    await assert.rejects(send(640,true,true),/voice_stream_closed/);
+   }
+   await wait(()=>!server.clients.size);
+  }
+ }finally{
+  controller.abort();for(const socket of server.clients)socket.terminate();server.close();await f.close();
+ }
+});
+
+test('控制短句只重识别异常断线或有明确预览的空白结果，拒绝冲突、认证失败和二次断线',async()=>{
+ const {AssistVoiceAudio}=await import('../src/service/assist-voice.js');
+ const {WebSocketServer}=createRequire(import.meta.url)('ws');
+ const f=await fixture(),controller=new AbortController();
+ const phrase='同事说请显示侧边栏。';
+ let mode='',attempts=0,received:Buffer[][]=[];
+ const server=new WebSocketServer({server:f.server,verifyClient:(_info:any,respond:any)=>{
+  attempts++;
+  if(mode==='auth'||mode==='quota')respond(false,mode==='auth'?401:429);
+  else respond(true);
+ }});
+ const wait=async(predicate:()=>boolean)=>{
+  for(let i=0;i<180&&!predicate();i++)await new Promise(r=>setTimeout(r,10));
+  assert.ok(predicate(),mode);
+ };
+ server.on('connection',(socket:any,req:any)=>{
+  assert.equal(req.headers['x-api-key'],'TEST_SPEECH');
+  const parts:Buffer[]=[];
+  const attempt=received.push(parts);
+  socket.on('message',(data:Buffer)=>{
+   if(data[1]!>>4!==2)return;
+   parts.push(gunzipSync(data.subarray(8)));
+   const final=!!(data[1]!&2);
+   if(!final&&attempt===1&&['mid','cancel','changed'].includes(mode)){socket.terminate();return;}
+   if(final&&attempt===1){
+    if(mode==='malformed'){socket.send(Buffer.from([0x11]));return;}
+    if(mode==='provider'){socket.send(Buffer.from([0x11,0xf0,0,0,0,0,0,0]));return;}
+    if(mode==='refused'){socket.close(1008);return;}
+    if(['drop','ordinary','twice','long'].includes(mode)){socket.terminate();return;}
+   }
+   if(final&&attempt===2&&mode==='twice'){socket.terminate();return;}
+   let text:string|undefined=phrase;
+   if(!final&&(mode==='empty'||mode==='withdraw'&&parts.length>1))text='';
+   if(!final&&mode==='short')text='啊';
+   if(!final&&mode==='unsafe')text='请发送短信';
+   if(final&&attempt===1)text=mode==='missing'?undefined:mode==='punctuation'?'。':'';
+   if(final&&attempt===2&&mode==='conflict')text='请显示侧边栏。';
+   if(final&&attempt===2&&mode==='different')text=phrase.slice(0,-1);
+   const body=gzipSync(Buffer.from(JSON.stringify({result:{text}})));
+   const prefix=Buffer.alloc(12);prefix.set([0x11,final?0x93:0x91,0x11,0]);prefix.writeInt32BE(final?-1:1,4);prefix.writeUInt32BE(body.length,8);
+   socket.send(Buffer.concat([prefix,body]));
+  });
+ });
+ try{
+  const profile={name:'语音',baseUrl:f.baseUrl.replace('http:','ws:'),provider:'volcengine',apiKey:'TEST_SPEECH',model:'bigmodel',resourceId:'volc.bigasr.sauc.duration'};
+  const voice={...integrationDefaults().voice,asrEnabled:true,defaultProfileId:'live',profiles:{live:profile}};
+  const state=await f.settings.save({section:'voice',expectedRevision:(await f.settings.view()).revision,value:voice});
+  const audio=new AssistVoiceAudio(state.revision,true,controller.signal);
+  for(mode of ['mid','drop','twice','ordinary','long','auth','quota','malformed','provider','refused','blank','punctuation','short','unsafe','empty','withdraw','missing','conflict','different','cancel','changed']){
+   attempts=0;received=[];
+   const enabled=mode!=='ordinary';
+   const start=await audio.handle({action:'start'},enabled);
+   assert.ok('id'in start&&start.id);
+   const id=start.id,clip=[Buffer.alloc(6400,12),Buffer.alloc(640,15),Buffer.alloc(640,0)];
+   if(mode==='long')clip.unshift(...Array.from({length:40},()=>Buffer.alloc(6400,12)));
+   const run=async()=>{
+    for(const [sequence,data] of clip.entries()){
+     const final=sequence===clip.length-1;
+     const reply=await audio.handle({action:final?'finish':'audio',id,sequence,pcm:data.toString('base64')},enabled);
+     if(final)return reply;
+     if(!sequence&&['mid','cancel','changed'].includes(mode)){
+      await wait(()=>received.length===1&&server.clients.size===0);
+      if(mode==='cancel')await audio.handle({action:'cancel',id});
+      if(mode==='changed')await f.settings.save({section:'realtime',expectedRevision:state.revision,value:{apiKey:'CHANGED'}});
+     }
+    }
+   };
+   const errors:Record<string,RegExp>={auth:/voice_auth_failed/,quota:/voice_quota_exceeded/,cancel:/voice_stream_closed/,changed:/integration_changed/};
+   const success=['mid','drop','blank','punctuation'].includes(mode);
+   if(success)assert.deepEqual(await run(),{ok:true,text:phrase},mode);
+   else await assert.rejects(run(),errors[mode]??(['empty','withdraw','missing','short','unsafe','conflict','different'].includes(mode)?/voice_no_speech/:/voice_transcription_failed/),mode);
+   await wait(()=>!server.clients.size);
+   const count=success||['twice','conflict','different'].includes(mode)?2:1;
+   assert.equal(attempts,count,mode);
+   if(count===2)assert.deepEqual(Buffer.concat(received[1]!),Buffer.concat(clip),mode);
+  }
+ }finally{
+  controller.abort();for(const socket of server.clients)socket.terminate();server.close();await f.close();
+ }
 });

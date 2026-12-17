@@ -11,7 +11,8 @@ type Props={
  settings:(page:AssistSettingsPage)=>void;screen:()=>void;
 };
 type Control={windows:{id:string;label:string}[];windowId:string;preview?:{png:string;width:number;height:number}};
-type Destination={stamp:string;provider:string;asr:string;model:string;streaming:boolean;control?:Control};
+type VoiceChoices={quickNavigation?:true;brief?:true;remember?:boolean;realtime?:true};
+type Destination={realtime?:string;brief?:boolean;remember?:boolean;stamp:string;provider:string;asr:string;model:string;streaming:boolean;control?:Control};
 export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
 type Recording={
  controller:AbortController;stamp:string;id?:string;interrupt?:()=>void;
@@ -25,6 +26,7 @@ const caption=(label:string)=>({'aria-label':label,title:label});
 type Notice={message:string;page?:AssistSettingsPage};
 function problem(error:unknown,control=false):Notice{
  const code=String(error);
+ if(/assist_taken_over/.test(code))return {message:'你已接管窗口，后续操作已停止。'};
  if(/assist_recheck_failed/.test(code))return {message:'未能复核窗口，这一步未执行，已停止。'};
  if(/assist_effect_unknown/.test(code))return {message:'没能确认这一步是否生效，已停止，请先核对窗口。'};
  if(/assist_control_blocked/.test(code))return {message:'这一步无法安全操作，请在窗口中手动完成。'};
@@ -32,6 +34,7 @@ function problem(error:unknown,control=false):Notice{
  if(/assist_disabled|assist_opt_in/.test(code))return {message:'请检查电脑操作、窗口协作和连续协作设置，以及成员权限。',page:'computer'};
  if(/assist_no_vision/.test(code))return {message:'请为这个成员选择支持图片的模型。',page:'models'};
  if(/assist_control_unavailable/.test(code))return {message:'看屏操作暂不可用，请检查电脑操作设置。',page:'computer'};
+ if(/assist_capture_sensitive/.test(code))return {message:'窗口中检测到敏感内容，已停止看屏。请切到不含敏感信息的页面后重试。'};
  if(/assist_no_window|assist_capture/.test(code))return {message:'没有可用的窗口，请切到要操作的窗口再试。'};
  if(/voice_asr_unconfigured|voice_call_key_required/.test(code))return {message:'请先配置语音识别。',page:'voice'};
  if(/NotAllowedError|NotReadableError|NotFoundError|voice_recorder/.test(code))return {message:'无法使用麦克风，请检查输入设备和系统麦克风权限。'};
@@ -52,9 +55,11 @@ function Wave({samples}:{samples?:number[]}){
  </div>;
 }
 
-function Confirm({to,select,start}:{to:Destination;select:(id:string)=>void;start:()=>void}){
+function Confirm({to,select,start}:{to:Destination;select:(id:string)=>void;start:(options:VoiceChoices)=>void}){
  const c=to.control,selected=c?.windows.find(w=>w.id===c.windowId);
  const [preview,setPreview]=useState<'loading'|'ready'|'failed'>('loading');
+ const [quick,setQuick]=useState(false),[remember,setRemember]=useState(!!to.remember);
+ const [brief,setBrief]=useState(!!to.brief),[realtime,setRealtime]=useState(false);
  const allowed=!c||!!(selected&&c.preview?.png&&preview==='ready');
  return <div className="strip-detail strip-confirm">
   {c&&<>
@@ -71,9 +76,21 @@ function Confirm({to,select,start}:{to:Destination;select:(id:string)=>void;star
   </>}
   <div><strong>语音识别</strong><span>{to.asr}</span></div>
   <div><strong>{c?'看屏模型':'起草'}</strong><span>{to.model} · {to.provider}</span></div>
+  {c&&<>
+   <label className="strip-option"><input type="checkbox" checked={quick} onChange={e=>setQuick(e.currentTarget.checked)}/>本次允许直接切换侧栏等可逆导航</label>
+   {to.realtime&&<label className="strip-option"><input type="checkbox" checked={realtime} onChange={e=>setRealtime(e.currentTarget.checked)}/>实时看屏 · {to.realtime}</label>}
+   {realtime&&<p>语音和选窗画面会在说话时持续发往 {to.provider}，不可用时按需使用原模型。</p>}
+   <details className="strip-prefs">
+    <summary>回答和窗口偏好</summary>
+    <label className="strip-option"><input type="checkbox" checked={brief} onChange={e=>setBrief(e.currentTarget.checked)}/>优先简短回答</label>
+    <label className="strip-option"><input type="checkbox" checked={remember} onChange={e=>setRemember(e.currentTarget.checked)}/>在本机记住常用应用和回答偏好</label>
+    <p>仅调整该成员的窗口排序和回答风格，不记住操作授权。取消勾选并开始后清除。</p>
+   </details>
+  </>}
   <div><p>{c?'讲话时在本机预读所选窗口，按需向模型发送截图和控件。每轮最多 6 步，可随时打断。勾选、部分点击或覆盖文字须单次确认。发送、删除请手动操作。':
     (to.streaming?'说话时就会提交转写片段起草，改口可能再次调用模型。':'停顿后提交本段录音，识别完再起草。')+'起草可参考上一轮文字，不读屏、不操作电脑。'}</p>
-   <button className="strip-mic" {...caption(c?'确认并开始看屏操作':'确认并开始聆听')} disabled={!allowed} onClick={()=>{if(allowed)start();}}><Check size={18}/></button></div>
+   <button className="strip-mic" {...caption(c?'确认并开始看屏操作':'确认并开始聆听')} disabled={!allowed} onClick={()=>{if(allowed)start(c?{...(quick?{quickNavigation:true}:{}),...(brief?{brief:true}:{}),
+     ...(realtime?{realtime:true}:{}),...(remember||to.remember?{remember}:{})}:{});}}><Check size={18}/></button></div>
  </div>;
 }
 
@@ -148,7 +165,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
    setDestination(result);setStage('confirm');
   }catch(e){if(ticket.current===epoch)stop(problem(e,operate));}
  }
- async function start(){
+ async function start(options:VoiceChoices){
   if(stage!=='confirm'||!destination||current.current)return;
   const job:Recording={controller:new AbortController(),stamp:destination.stamp};
   current.current=job;
@@ -156,7 +173,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
   setStage('opening');setNotice(undefined);
   const fail=(error:unknown)=>{if(!signal.aborted)stop(problem(error,!!control));};
   try{
-   const {id}=await panel.voiceBar({action:'begin',confirmed:true,stamp:destination.stamp,...(control?{control:true}:{})});
+   const {id}=await panel.voiceBar({action:'begin',confirmed:true,stamp:destination.stamp,...(control?{control:true,...options}:{})});
    if(signal.aborted){await panel.voiceBar({action:'stop',id});return;}
    job.id=id;
    if(control)setDestination({...destination,control:{...control,preview:undefined}});
@@ -176,17 +193,18 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
     if(performance.now()-lastBeat>=3000){fail(Error('assist_expired'));return;}
     if(waiting)return;
     waiting=true;const at=version;
-    void panel.voiceBar({action:'heartbeat',id}).then(({progress:next}:{progress?:Progress})=>{
+    void panel.voiceBar({action:'heartbeat',id}).then(({progress:next,liveState}:{progress?:Progress;liveState?:string})=>{
      waiting=false;lastBeat=performance.now();
+     if(liveState==='fallback')setNotice({message:'实时模型已断开，后续请求将按需使用原看屏模型。'});
      if(at===version)show(next);
     },fail);
    },750);
    signal.addEventListener('abort',()=>clearInterval(heartbeat),{once:true});
-   const mark=(action:string,quiet?:number)=>{
-    if(control&&!signal.aborted&&panel.onVoiceProgress)void panel.voiceBar({action,id,...(quiet===undefined?{}:{quiet})}).catch(()=>{});
+   const mark=(action:string,quiet?:number,kind?:string)=>{
+    if(control&&!signal.aborted&&panel.onVoiceProgress)void panel.voiceBar({action,id,...(quiet===undefined?{}:{quiet,kind})}).catch(()=>{});
    };
    const turns=voiceBarTurns({signal,onSpeechStart:()=>mark('speechStart'),onSpeechQuiet:()=>mark('speechQuiet'),
-    onSpeechEnd:ms=>mark('speechEnd',ms),streaming:destination.streaming,control:!!control,fail,
+    onSpeechEnd:(ms,kind)=>mark('speechEnd',ms,kind),streaming:destination.streaming,control:!!control,fail,
     request:input=>panel.voiceBar({...input,id}),
     update:next=>{
      if(signal.aborted)return;
@@ -257,7 +275,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
    {answer&&stage!=='confirm'&&<button {...caption((expanded?'收起':'展开')+responseName)} aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?<ChevronUp size={16}/>:<ChevronDown size={16}/>}</button>}
    <button {...caption('关闭语音条')} onClick={dismiss}><X size={17}/></button>
   </div>
-  {stage==='confirm'&&destination?<Confirm to={destination} select={id=>void inspect(true,id)} start={()=>void start()}/>:<>
+  {stage==='confirm'&&destination?<Confirm to={destination} select={id=>void inspect(true,id)} start={options=>void start(options)}/>:<>
    {state?.phase==='unanswered'&&<div className="strip-detail strip-error" role="alert">
     {state.verifiedSteps&&`已核对 ${state.verifiedSteps} 步操作。`}
     {state.issue==='protocol'?'模型回复格式异常':'模型请求失败'}

@@ -10,11 +10,11 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Current version 0.14.0** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.14.0](#whats-new-in-0140) or [Earlier versions (brief)](#earlier-versions-brief).
+**Current version 0.14.1** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.14.1](#whats-new-in-0141) or [Earlier versions (brief)](#earlier-versions-brief).
 
 ---
 
-## What's new in 0.14.0
+## What's new in 0.14.1
 
 ### Control one Mac window by voice
 
@@ -25,9 +25,13 @@ Tap and release either <kbd>⌥ Option</kbd> key on its own to open the voice ba
 3. **Check the preview before speaking.** Click the pointer icon (**看屏并操作**), select a window, check the speech service and vision model, and click the checkmark to begin. Ask what status the window shows. Then try a command using the actual button labels, such as “显示边栏，然后隐藏边栏” (show the sidebar, then hide it). A turn can take up to six steps. Review each prompt before clicking **Allow once**.
 4. **Interrupt or stop.** Speak up to change the instruction or click the hand icon to interrupt. Click the square to stop listening. An action already issued cannot be undone by stopping. Check the original window if the outcome is unclear. You handle actions such as sending or deleting yourself. An arrow pointing to Send is a visual cue only.
 
+KTeam checks the target control in the same window between steps. For example, when you ask it to show the sidebar and then hide it, KTeam verifies that the sidebar opened before proceeding. When dictating text, check the full text on the approval card before allowing the edit.
+
 **Shortcuts.** Under **Settings → General → Voice collaboration shortcut** or in the **KTeam** menu, choose <kbd>Ctrl</kbd> + <kbd>Space</kbd> alone or select **轻按 ⌥ Option 或 ⌃ 空格** to use either shortcut independently. If Ctrl + Space switches input sources, keep Option or change the binding in **System Settings → Keyboard → Keyboard Shortcuts → Input Sources**. You can disable the global shortcut and still use the icon or menu.
 
 **Privacy.** Microphone mode drafts text without reading the screen. Window control reads the selected window locally while you speak. The configured speech service processes audio, and the selected model may receive screenshots and control descriptions as needed. To share less, click the monitor icon (**选择窗口协作**), pick a window and choose **View once**. Crop or mask the local preview, or choose **Send recognized text only** before confirming the question.
+
+During window control, if the speech connection drops or the final transcript is empty or loses a navigation target, KTeam may submit the same short recording to the same speech service once more. Retrying transcription does not repeat an action.
 
 ### Find an app in KTeam Space
 
@@ -35,13 +39,15 @@ Members can use the available computer tools to locate apps and windows. Support
 
 On Mac, members can extract pages or table data from verified Space files. On Mac and Linux, eligible batches of file renames and recoverable cleanup can run without another prompt. Existing destinations are never overwritten. When a terminal command needs approval, the card identifies the part that triggered the request.
 
+On Mac, a public app-declaration read follows the installed app, including when the Applications entry points at a versioned bundle. If that lookup also lists processes, only the verified declaration is read. Session saves stay in the directory bound to that call.
+
 ### Review follow-ups, routine replies and HTML versions
 
 - Open window collaboration from a built-in member’s direct chat and edit the suggested draft. With **Allow additions to personal follow-ups** enabled, choose **Append to existing follow-up**. Check the goal in that chat and review the text before saving. Only you can see the record.
 - When a routine updates shared notes, it posts its reply first and cites that reply as the source. If someone edited the notes in the meantime, KTeam keeps their changes and avoids posting the reply again.
 - In an HTML **Preview**, choose **Compare side by side** when the conversation has loaded multiple versions of the same page. Choose **Show only this version** to return to a single page.
 
-[Full 0.14.0 release notes](release-notes/0.14.0.md)
+[Full 0.14.1 release notes](release-notes/0.14.1.md)
 
 ## Working in chats and teams
 

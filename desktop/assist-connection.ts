@@ -89,14 +89,97 @@ type ToolClient=Pick<Client,'listTools'|'callTool'>&{
  catalog?:Catalog;
  startSession?:(signal:AbortSignal)=>Promise<void>;
  prepareMotion?:(signal:AbortSignal)=>Promise<void>;
+ receiptReader?:(pid:number,windowId:number,signal:AbortSignal,depth?:number)=>Promise<Item|undefined>;
+ receiptTree?:(pid:number,windowId:number,signal:AbortSignal)=>Promise<Item|undefined>;
 };
 
 const sessionTools=['start_session','end_session','set_agent_cursor_motion','get_window_state','check_permissions','get_recording_state','run_steps'];
 
+type Transport=Pick<Client,'listTools'|'callTool'|'close'>;
+type OpenReader=(signal:AbortSignal)=>Promise<Transport>;
+
+function receiptData(data:unknown,pid:number,windowId:number){
+ if(!record(data)||data.pid!==pid||data.window_id!==windowId||data.screenshot_file_path||data.since!=null||data.query!=null||data.diff!=null||
+    data.since_status!=null||data.truncation_reason||data.ax_host_window_id!=null||
+    data.returned_element_count!==undefined&&data.returned_element_count!==data.total_element_count)return fail();
+ return data;
+}
+
+// This process has its own stdio queue. It inherits only the expected schema,
+// never a grant or an action token. No cursor, start_session or recursive warmup.
+function readOnlyClient(raw:Transport,catalog:Catalog,assertCurrent:ToolClient['assertCurrent']){
+ const session='kr-'+randomUUID().slice(0,18);
+ const reader:ToolClient={
+  assertCurrent,catalog:structuredClone(catalog),
+  listTools:raw.listTools.bind(raw),
+  callTool:({name,arguments:args},options)=>{
+   if(!['check_permissions','get_recording_state','get_window_state'].includes(name))return fail('assist_changed');
+   const toolDefinition=reader.catalog?.find(t=>t.name===name);
+   if(!toolDefinition)return fail('assist_changed');
+   return raw.callTool({name,arguments:{...args,session}},{...options,toolDefinition});
+  }
+ };
+ return reader;
+}
+
 // A short visible glide only belongs to our private transport. The wrapper
 // adds the label synchronously, including to the final run_steps call.
-export function bindAssistTools(client:Pick<Client,'listTools'|'callTool'|'close'>,assertCurrent:ToolClient['assertCurrent']){
- let session:string|undefined,closed=false;
+export function bindAssistTools(client:Transport,assertCurrent:ToolClient['assertCurrent'],openReader?:OpenReader){
+ let session:string|undefined,reader:string|undefined,closed=false;
+ let click:{pid:unknown;window:unknown}|undefined;
+ const lifetime=new AbortController();
+ let warming:Promise<Transport|undefined>|undefined;
+ const consume=(pid:number,windowId:number)=>{
+  const target=click;
+  click=undefined;
+  if(closed||!session||!target||target.pid!==pid||target.window!==windowId||
+     !Number.isSafeInteger(pid)||pid<=0||!Number.isSafeInteger(windowId)||windowId<=0)fail('assist_changed');
+ };
+ const warm=(args:Item)=>{
+  const catalog=tools.catalog;
+  const {pid,window_id:windowId}=args;
+  if(!openReader||!session||!tools.receiptTree||!catalog||warming||args.tree_format!=='elements'||args.include_screenshot!==false||
+     args.max_elements!==2000||args.query!=null||args.since!=null||args.max_depth!=null||
+     typeof pid!=='number'||!Number.isSafeInteger(pid)||pid<=0||typeof windowId!=='number'||!Number.isSafeInteger(windowId)||windowId<=0)return;
+  warming=openReader(lifetime.signal).then(raw=>{
+   if(closed)return raw;
+   const isolated=readOnlyClient(raw,catalog,assertCurrent);
+   tools.receiptReader=async(p,w,signal,depth)=>{
+    consume(p,w);
+    const active=AbortSignal.any([signal,lifetime.signal]);
+    check(active);
+    if(p!==pid||w!==windowId)fail('assist_changed');
+    const call=await guardTools(isolated,active);
+    const limit=isolated.catalog?.find(t=>t.name==='get_window_state')?.inputSchema.properties?.max_depth;
+    const bounded=depth!==undefined&&Number.isSafeInteger(depth)&&depth>=2&&depth<=8&&
+     record(limit)&&(limit.type==='number'||limit.type==='integer');
+    const result=await call('get_window_state',{pid,window_id:windowId,tree_format:'elements',max_elements:2000,
+     include_screenshot:false,timeout_ms:treeBudget,...(bounded?{max_depth:depth}:{})});
+    check(active);
+    await isolated.assertCurrent(active);
+    check(active);
+    if(bounded&&result.data.pid===pid&&result.data.window_id===windowId&&result.data.truncated===true&&
+       result.data.truncation_reason==='max_depth')return;
+    const data=receiptData(result.data,pid,windowId);
+    if(data.truncated!==false||data.degraded_reason||data.degraded===true||data.observations_truncated===true||
+       !Array.isArray(data.elements)||data.elements.length!==data.total_element_count||
+       data.elements.length>2000||data.tree_diff!=null||data.error||data.isError)return fail();
+    // Even a complete response to a bounded query is a projection. It
+    // cannot establish absence or supply input tokens to another action.
+    if((bounded||data.elements_complete!==true)&&(
+       !data.elements.length||data.tree_format!=='elements'||typeof data.snapshot_id!=='string'||!data.snapshot_id||
+       data.element_count!==data.elements.length||data.returned_element_count!==data.elements.length||
+       data.elements.some((row,i)=>!record(row)||row.element_index!==i)))return;
+    return bounded?{...data,elements_complete:false}:data;
+   };
+   return raw;
+  },error=>{
+   // A missing auxiliary process leaves the original guarded path intact.
+   if(!closed&&error instanceof Error&&['assist_changed','assist_cancelled'].includes(error.message))
+    tools.receiptReader=async(p,w)=>{consume(p,w);throw error;};
+   return undefined;
+  });
+ };
  const tools:ToolClient={
   assertCurrent,
   listTools:client.listTools.bind(client),
@@ -107,6 +190,14 @@ export function bindAssistTools(client:Pick<Client,'listTools'|'callTool'|'close
    // reusing the SDK validator without retrying a header mismatch.
    const toolDefinition=tools.catalog?.find(t=>t.name===params.name);
    if(!toolDefinition)return fail('assist_changed');
+   if(params.name==='run_steps'){
+    const args=params.arguments;
+    click=args&&Array.isArray(args.steps)&&args.steps.length===1&&record(args.steps[0])&&args.steps[0].tool==='click'?
+     {pid:args.pid,window:args.window_id}:undefined;
+   }else if(params.name==='get_window_state'){
+    click=undefined;
+    if(params.arguments)warm(params.arguments);
+   }
    return client.callTool(session?{...params,arguments:{...params.arguments,session}}:params,{...options,toolDefinition});
   },
   async startSession(signal){
@@ -124,10 +215,36 @@ export function bindAssistTools(client:Pick<Client,'listTools'|'callTool'|'close
    session='kt-'+randomUUID().slice(0,18);
    const opened=await tools.callTool({name:'start_session',arguments:{}},{signal,timeout:3000});
    if(opened.isError)fail();
+   // Snapshots invalidate tokens within a session. Never let the read-only
+   // path borrow the action label or accept a tool name from its caller.
+   tools.receiptTree=async(pid,windowId,active)=>{
+    check(active);
+    consume(pid,windowId);
+    const toolDefinition=tools.catalog?.find(t=>t.name==='get_window_state');
+    if(!toolDefinition)return fail('assist_changed');
+    reader??='kr-'+randomUUID().slice(0,18);
+    const result=await client.callTool({name:'get_window_state',arguments:{
+     session:reader,pid,window_id:windowId,tree_format:'elements',max_elements:2000,
+     include_screenshot:false,timeout_ms:treeBudget
+    }},{signal:active,timeout:treeBudget+2500,toolDefinition});
+    check(active);
+    if(result.isError)return;
+    return receiptData(result.structuredContent,pid,windowId);
+   };
    // A refused cosmetic setting keeps the private session's default.
    tools.prepareMotion=async active=>{
     tools.prepareMotion=undefined;
-    const args={timing:'fixed',glide_duration_ms:30,dwell_after_click_ms:0};
+    // The window guide has already animated the destination. Don't
+    // replay a second animation on dispatch. A zero glide selects the
+    // driver's long default, so use its smallest nonzero interval.
+    const effects=motion?.effects;
+    const flags=record(effects)&&record(effects.properties)?effects.properties:undefined;
+    const supported=['squish','ripple'].every(key=>{
+     const option=flags?.[key];
+     return record(option)&&Array.isArray(option.enum)&&option.enum.includes('off');
+    });
+    const args={timing:'fixed',glide_duration_ms:1,dwell_after_click_ms:0,
+     ...(supported?{effects:{squish:'off',ripple:'off'}}:{})};
     await tools.callTool({name:'set_agent_cursor_motion',arguments:args},{signal:active,timeout:3000});
    };
   },
@@ -135,14 +252,24 @@ export function bindAssistTools(client:Pick<Client,'listTools'|'callTool'|'close
  return {client:tools,async close(){
   if(closed)return;
   closed=true;
+  lifetime.abort();
   try{
    const toolDefinition=tools.catalog?.find(t=>t.name==='end_session');
-   if(session&&(await client.callTool({name:'end_session',arguments:{session}},{timeout:1500,toolDefinition})).isError)fail();
-  }finally{await client.close();}
+   const stop=async(label:string)=>{
+    if((await client.callTool({name:'end_session',arguments:{session:label}},{timeout:1500,toolDefinition})).isError)fail();
+   };
+   try{if(reader)await stop(reader);}finally{if(session)await stop(session);}
+  }finally{try{await client.close();}finally{await (await warming)?.close();}}
  }};
 }
 
-export async function connectDriver(command:string,signal:AbortSignal,version:string){
+export async function connectDriver(command:string,signal:AbortSignal,version:string,allowReader=true){
+ const main=await connectTransport(command,signal,version);
+ return bindAssistTools(main,active=>assertVersion(command,version,active),
+  allowReader?active=>connectTransport(command,active,version):undefined);
+}
+
+async function connectTransport(command:string,signal:AbortSignal,version:string){
  const [{Client},{StdioClientTransport}]=await Promise.all([import('@modelcontextprotocol/client'),import('@modelcontextprotocol/client/stdio')]);
  await verifySignature(command,signal);
  await assertVersion(command,version,signal);
@@ -152,7 +279,7 @@ export async function connectDriver(command:string,signal:AbortSignal,version:st
  try{
   await client.connect(transport,{signal,timeout:5000});
   await assertVersion(command,version,signal);
-  return bindAssistTools(client,active=>assertVersion(command,version,active));
+  return client;
  }catch(error){
   await client.close().catch(()=>{});
   check(signal);
@@ -163,7 +290,7 @@ export async function connectDriver(command:string,signal:AbortSignal,version:st
 
 // Never cache grants. Ask the process doing the work, with prompting and
 // direct capture explicitly disabled. Re-read its tools on every sample.
-async function capabilities(client:ToolClient,signal:AbortSignal){
+async function capabilities(client:ToolClient,signal:AbortSignal,afterDispatch?:Promise<unknown>){
  check(signal);
  const {tools}=await client.listTools(undefined,{signal,timeout:3000,cacheMode:'refresh'});
  const used=tools.filter(t=>t.name==='click'||sessionTools.includes(t.name))
@@ -183,6 +310,9 @@ async function capabilities(client:ToolClient,signal:AbortSignal){
   await client.startSession?.(signal);
  }
  check(signal);
+ // Only the catalog refresh may overlap an already submitted click. The
+ // permission, binary and recording probes still run after its success.
+ if(afterDispatch){await afterDispatch;check(signal);}
  const probe=permission.probe_direct_capture;
  if(probe!==undefined&&(!record(probe)||probe.type!=='boolean'))return fail('assist_permission');
  const options=probe===undefined?{prompt:false}:{prompt:false,probe_direct_capture:false};
@@ -193,7 +323,7 @@ async function capabilities(client:ToolClient,signal:AbortSignal){
  return fastClick;
 }
 
-export async function guardTools(client:ToolClient,signal:AbortSignal){
+export async function guardTools(client:ToolClient,signal:AbortSignal,afterDispatch?:Promise<unknown>){
  type Read='get_window_state'|'get_recording_state';
  const read=async(name:Read,args:Item)=>{
   check(signal);
@@ -203,7 +333,11 @@ export async function guardTools(client:ToolClient,signal:AbortSignal){
   if(response.isError||!record(data)||data.screenshot_file_path)return fail();
   return {data,content:response.content};
  };
- const fastClick=await capabilities(client,signal);
+ const fastClick=await capabilities(client,signal,afterDispatch);
+ const observe=client.catalog?.find(tool=>tool.name==='run_steps')?.inputSchema.properties?.observe;
+ const tree=client.catalog?.find(tool=>tool.name==='get_window_state')?.inputSchema.properties;
+ const fullObservation=fastClick&&record(observe)&&observe.type==='object'&&!!tree&&
+  ['tree_format','max_elements','include_screenshot','timeout_ms','since'].every(k=>Object.hasOwn(tree,k));
  if((await read('get_recording_state',{})).data.enabled!==false)return fail();
  check(signal);
  await client.prepareMotion?.(signal);
@@ -213,5 +347,5 @@ export async function guardTools(client:ToolClient,signal:AbortSignal){
   if(name==='get_recording_state')await capabilities(client,signal);
   return read(name,args);
  };
- return Object.assign(call,{fastClick});
+ return Object.assign(call,{fastClick,fullObservation});
 }

@@ -2,6 +2,34 @@ import CoreMedia
 import AppKit
 import ScreenCaptureKit
 
+if CommandLine.arguments.dropFirst() == ["--assist-video-jpeg"] {
+    WindowVideoDecoder.run()
+}
+if CommandLine.arguments.dropFirst() == ["--video-encode"] {
+    // Entirely synthetic image. No screen, application or permission access.
+    let width = 641, height = 359
+    guard let encoder = WindowH264(width:width,height:height) else { exit(77) }
+    precondition(encoder.width == 642 && encoder.height == 360)
+    var pixels = Data(repeating:255,count:width*height*4)
+    defer { pixels.resetBytes(in:pixels.indices) }
+    for y in 0..<height {
+        for x in 0..<width {
+            let i = 4*(y*width+x)
+            pixels[i] = x < width/2 ? 0 : 255
+            pixels[i+1] = 0
+            pixels[i+2] = x < width/2 ? 255 : 0
+        }
+    }
+    for _ in 0..<2 {
+        var data = try encoder.encode(pixels)
+        defer { data.resetBytes(in:data.indices) }
+        var length = UInt32(data.count).bigEndian
+        try withUnsafeBytes(of:&length) { try FileHandle.standardOutput.write(contentsOf:Data($0)) }
+        try FileHandle.standardOutput.write(contentsOf:data)
+    }
+    exit(0)
+}
+
 if CommandLine.arguments.dropFirst().first == "--assist-stream" {
     AssistStream.run(Array(CommandLine.arguments.dropFirst(2)))
 }

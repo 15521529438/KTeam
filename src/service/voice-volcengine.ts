@@ -23,6 +23,7 @@ export function transcribeVolcengineSocket(audio:Buffer,settings:any,headers:Rec
 
 export function openVolcengine(settings:{baseUrl:string;model:string},headers:Record<string,string>){
  let partial='',failure:KTeamError|undefined,ended=false;
+ let opened=false,disconnected=false,blankPreview:string|undefined;
  const pending:Buffer[]=[];
  const socket=new WebSocket(settings.baseUrl,{headers:{...headers,'X-Api-Connect-Id':randomUUID()},handshakeTimeout:15000,maxPayload:1024*1024,followRedirects:false});
  let close:()=>void;
@@ -37,6 +38,8 @@ export function openVolcengine(settings:{baseUrl:string;model:string},headers:Re
   close=()=>finish(new KTeamError('voice_stream_closed',409));
   const timer=setTimeout(()=>finish(new KTeamError('voice_request_timeout',504)),75000);
   socket.on('open',()=>{
+   if(settled)return;
+   opened=true;
    socket.send(frame(1,0,Buffer.from(JSON.stringify({user:{uid:'kteam-desktop'},audio:{format:'pcm',codec:'raw',rate:16000,bits:16,channel:1},request:{model_name:settings.model,enable_itn:true,enable_punc:true,result_type:'full'}})),true));
    for(const packet of pending)socket.send(packet);
    pending.length=0;
@@ -55,17 +58,33 @@ export function openVolcengine(settings:{baseUrl:string;model:string},headers:Re
     if(text!==undefined&&(typeof text!=='string'||text.length>32000))throw Error();
     if(flags&2){
      if(!ended)throw Error();
+     // The quiet-tail candidate is still only an ASR preview. Its final
+     // receipt stays gated by the actual finish packet in VoiceStream.
+     // Only an explicit empty transcript may be checked against the last
+     // server preview. An omitted result or a withdrawal is not evidence.
+     if(typeof text==='string'&&/^[\p{P}\s]*$/u.test(text)&&partial&&partial.length<=320)blankPreview=partial;
+     partial=text??'';
      finish(text?.trim()?undefined:new KTeamError('voice_no_speech',502),text);
-    }else if(text?.trim())partial=text;
+    }else if(text!==undefined)partial=text;
    }catch{finish(new KTeamError('voice_transcription_failed',502));}
   });
   socket.on('unexpected-response',(_req:ClientRequest,response:IncomingMessage)=>{response.resume();finish(new KTeamError(response.statusCode===401||response.statusCode===403?'voice_auth_failed':response.statusCode===429?'voice_quota_exceeded':'voice_transcription_failed',502));});
-  socket.on('error',()=>finish(new KTeamError('voice_transcription_failed',502)));
-  socket.on('close',()=>finish(new KTeamError('voice_transcription_failed',502)));
+  // Classify only an established transport dropping without a close
+  // frame. Never let a subsequent close overwrite a server/protocol error.
+  const lost=(abnormal:boolean)=>{
+   if(settled)return;
+   disconnected=opened&&abnormal;
+   finish(new KTeamError('voice_transcription_failed',502));
+  };
+  socket.on('error',(error:NodeJS.ErrnoException)=>lost(['ECONNRESET','EPIPE','ENETRESET','ETIMEDOUT'].includes(error.code??'')));
+  socket.on('close',(code:number)=>lost(code===1006));
  });
  // A disconnect may precede the next microphone packet.
  void result.catch(()=>{});
- return {result,close:close!,write(bytes:Buffer,final:boolean){
+ return {result,close:close!,get disconnected(){return disconnected;},get blankPreview(){return blankPreview;},get partial(){
+  if(failure&&failure.code!=='voice_no_speech')throw failure;
+  return partial;
+ },write(bytes:Buffer,final:boolean){
   if(failure)throw failure;
   if(ended)throw new KTeamError('voice_stream_closed',409);
   ended=final;

@@ -1,10 +1,10 @@
 import {createHash} from 'node:crypto';
-import {clickLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
+import {clickLabel,entryLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
 
 export type VoiceAction=Exclude<ControlPlan,{action:'answer'}>;
 export type VoiceSurface={
  identity:string;revision:string;axRevision:string;image:string;controls:VoiceControl[];
- fields:{id:number;role:string;label:string;digest:string;blank:boolean;checked?:boolean;scroll?:{area:string;position:number}}[];
+ fields:{id:number;role:string;label:string;digest:string;blank:boolean;anchor?:string;checked?:boolean;scroll?:{area:string;position:number}}[];
 };
 type Rect={x:number;y:number;width:number;height:number};
 type Data=Record<string,unknown>;
@@ -104,7 +104,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  const stable:unknown[]=[];
  const links=new Map<number,{row:number;node:Data}>();
  const variants:{parent:number;child:number;name:string;link:Box;width:number}[]=[];
- const clicks=new Map<string,number>();
+ const targets=new Map<string,number>();
  const nodes:Data[]=[];
  // readAssistTree validated the leading tooltip and checked all of its text.
  // Shift only the indexes used for comparison. Driver tokens stay untouched.
@@ -180,14 +180,14 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
      danger.test([label,node.title,node.description,node.placeholder,node.help].map(normal).join(' ')))continue;
   // Keep checking uniqueness after the planner's 100-control limit.
   let duplicate=false;
-  if(action==='click'){
-   const key=label.toLowerCase().replace(/\s+/gu,'');
-   const prior=clicks.get(key);
+  if(action==='click'||action==='setText'&&label){
+   const key=action+':'+label.toLowerCase().replace(/\s+/gu,'');
+   const prior=targets.get(key);
    if(prior!==undefined){
     guide.actions.delete(prior);
     tokens.delete(prior);
     duplicate=true;
-   }else if(controls.length<100)clicks.set(key,controls.length+1);
+   }else if(controls.length<100)targets.set(key,controls.length+1);
   }
   if(controls.length>=100)continue;
   const id=controls.length+1;
@@ -207,8 +207,11 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
    guide.actions.set(id,location);
    if(action==='click')anchor(guide,label,location);
   }
-  fields.push({id,role,label,digest:hash(value),blank,checked,scroll:wheel?.scroll});
+  const anchorKey=action==='setText'?hash(JSON.stringify([role,subrole,node.identifier,box.x,box.y])):undefined;
+  fields.push({id,role,label,digest:hash(value),blank,checked,scroll:wheel?.scroll,anchor:anchorKey});
  }
+ // Duplicates found past the inventory limit also invalidate the receipt.
+ for(const field of fields)if(field.anchor&&!tokens.has(field.id))delete field.anchor;
  const identity=hash(JSON.stringify([app,title]));
  const image=hash(png);
  const axRevision=hash(JSON.stringify([identity,stable,controls,fields]));
@@ -249,7 +252,7 @@ export function describeAction(surface:VoiceSurface,plan:VoiceAction){
  if(plan.action==='scroll')return {label:'向'+(plan.direction==='down'?'下':'上')+'滚动'+label,confirm:false};
  if(plan.action==='setText'){
   if(!plan.text.trim()||/[\p{C}]/u.test(plan.text)||field.digest===hash(plan.text))return fail();
-  return {label:'将'+label+'填写为「'+plan.text+'」',confirm:!field.blank||!field.label};
+  return {label:entryLabel(control.label,plan.text),confirm:true};
  }
  const toggle=['AXDisclosureTriangle','AXTab'].includes(control.role);
  return {label:clickLabel(control.label),confirm:!toggle&&(control.role!=='AXButton'||!safeNavigation.test(control.label))};
@@ -265,7 +268,7 @@ export function verifyAction(before:VoiceSurface,plan:VoiceAction,after:VoiceSur
  if(before.identity!==after.identity||before.revision===after.revision)return false;
  const {field}=find(before,plan);
  const matches=after.fields.filter(f=>f.role===field.role&&f.label===field.label);
- if(plan.action==='setText')return matches.length===1&&matches[0]?.digest===hash(plan.text);
+ if(plan.action==='setText')return !!field.anchor&&matches.length===1&&matches[0]?.anchor===field.anchor&&matches[0].digest===hash(plan.text);
  if(field.checked!==undefined)return matches.length===1&&matches[0]?.checked===!field.checked;
  if(before.image===after.image)return false;
  // Only a target-specific state change or navigation through a different
@@ -282,12 +285,50 @@ export function verifyAction(before:VoiceSurface,plan:VoiceAction,after:VoiceSur
 }
 
 // These predicates require a positive OS state change, not just a redraw or
-// the disappearance of a button. They only produce a terminal receipt.
+// the disappearance of a button. They cannot authorize a following step.
 const reversedButton=/^(收起|展开|显示|隐藏)(.+)$/u;
 export function canVerifyLocally(before:VoiceSurface,plan:VoiceAction){
  if(plan.action!=='click')return false;
  const {field}=find(before,plan);
  return (field.role==='AXRadioButton'&&field.checked===false)||(field.role==='AXButton'&&reversedButton.test(field.label));
+}
+
+// Session opt-in only covers reversible changes to the window's chrome.
+// A radio item can have arbitrary business meaning, even if unselected.
+const oppositeVerb:Record<string,string>={显示:'隐藏',隐藏:'显示',展开:'收起',收起:'展开'};
+export function navigationInverse(label:string){
+ const match=/^(显示|隐藏|展开|收起)( ?(?:(?:侧边|边|工具|标签|书签|状态|路径|导航|搜索|地址|收藏|预览|目录)栏|侧边面板|预览面板|检查器|缩略图))$/u.exec(label);
+ if(match)return oppositeVerb[match[1]!]!+match[2]!;
+}
+function navigationButton(surface:VoiceSurface,plan:VoiceAction){
+ if(plan.action!=='click')return;
+ const box=localGuideTarget(surface,plan);
+ if(!box)return;
+ const {field}=find(surface,plan);
+ if(field.role!=='AXButton'||danger.test(field.label))return;
+ const inverse=navigationInverse(field.label);
+ if(!inverse||surface.controls.some(c=>c.label.replace(/\s+/gu,'')===inverse.replace(' ','')))return;
+ return {label:field.label,inverse,box};
+}
+export function quickNavigationTarget(surface:VoiceSurface,plan:VoiceAction){
+ return !!navigationButton(surface,plan);
+}
+
+// Only the same unique, unobscured button that provided the driver token
+// is eligible. The OS reader receives coordinates, never an input token.
+export function navigationReceiptTarget(surface:VoiceSurface,plan:VoiceAction,ref:Rect){
+ const button=navigationButton(surface,plan);
+ if(!button)return;
+ const {box,label,inverse}=button;
+ const x=ref.x+box.x*ref.width,y=ref.y+box.y*ref.height,w=box.w*ref.width,h=box.h*ref.height;
+ if(![x,y,w,h].every(Number.isFinite)||w<4||h<4||w>1024||h>1024)return;
+ return {x,y,w,h,label,inverse};
+}
+export function matchesReceiptTarget(bound:NonNullable<ReturnType<typeof navigationReceiptTarget>>,
+ surface:VoiceSurface,plan:VoiceAction,ref:Rect){
+ const current=navigationReceiptTarget(surface,plan,ref);
+ return !!current&&bound.label===current.label&&bound.inverse===current.inverse&&
+  bound.x===current.x&&bound.y===current.y&&bound.w===current.w&&bound.h===current.h;
 }
 export function verifyLocalChange(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
  return verifiedLocalTarget(before,plan,after)!==undefined;

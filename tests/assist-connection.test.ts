@@ -74,8 +74,33 @@ function session(){
    return {structuredContent:{ok:true},content:[]};
   },
  };
- return {guard:(signal=live())=>guardTools(client,signal),log,controls,permissions,tools,prompt,wait};
+ return {guard:(signal=live(),dispatch?:Promise<unknown>)=>guardTools(client,signal,dispatch),log,controls,permissions,tools,prompt,wait};
 }
+
+test('点击回包前只刷新工具，拒绝、取消或撤权均不能提前读取或重发',async()=>{
+ for(const mode of ['success','failed','cancelled','revoked']){
+  const s=session(),controller=new AbortController();
+  await s.guard();
+  s.log.length=0;
+  let finish!:()=>void;
+  const dispatch=new Promise<void>((resolve,reject)=>{
+   finish=()=>mode==='failed'?reject(Error('assist_effect_unknown')):resolve();
+  });
+  const read=s.guard(controller.signal,dispatch).then(call=>call('get_window_state',{}));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(s.log,['list']);
+  if(mode==='cancelled')controller.abort();
+  if(mode==='revoked')s.permissions.accessibility=false;
+  finish();
+  if(mode==='success'){
+   await read;
+   assert.deepEqual(s.log,['list','check_permissions','get_recording_state','get_window_state']);
+  }else{
+   await assert.rejects(read,mode==='failed'?/assist_effect_unknown/:mode==='revoked'?/assist_permission/:/assist_cancelled/);
+   assert.deepEqual(s.log,mode==='revoked'?['list','check_permissions']:['list']);
+  }
+ }
+});
 
 test('授权始终取自当前驱动进程，权限撤销、来源变化、回报异常均阻止读取',async()=>{
  for(const revoke of [
@@ -141,7 +166,8 @@ test('派发前再次核对授权、签名包和能力，读取期间发生变�
  }
 });
 
-function scopedClient(){
+type OpenReader=NonNullable<Parameters<typeof bindAssistTools>[2]>;
+function scopedClient(open?:OpenReader,assertCurrent:Client['assertCurrent']=async()=>{}){
  const {tools,permissions}=session();
  for(const name of ['start_session','end_session','set_agent_cursor_motion']){
   tools.push({name,inputSchema:{type:'object',properties:{}}});
@@ -160,11 +186,11 @@ function scopedClient(){
    if(definitions.has(name))assert.equal(definition,definitions.get(name));
    definitions.set(name,definition);
    calls.push({name,args:args??{}});
-   const data=name==='check_permissions'?permissions:{enabled:false};
+   const data=name==='check_permissions'?permissions:name==='get_window_state'?{pid:5,window_id:7}:{enabled:false};
    return {content:[],structuredContent:data};
   },
   async close(){closed++;},
- },async()=>{});
+ },assertCurrent,open);
  return {...connection,calls,tools,permissions,get closed(){return closed;}};
 }
 
@@ -185,16 +211,56 @@ test('短动画只作用于本连接的可见光标，派发同步沿用同一�
   assert.deepEqual(s.calls.map(c=>c.name),['start_session','check_permissions','get_recording_state','set_agent_cursor_motion',
    'get_window_state','check_permissions','get_recording_state','run_steps','end_session']);
   assert.ok(s.calls.every(c=>c.args.session===session));
-  assert.deepEqual(s.calls[3]!.args,{session,timing:'fixed',glide_duration_ms:30,dwell_after_click_ms:0});
+  assert.deepEqual(s.calls[3]!.args,{session,timing:'fixed',glide_duration_ms:1,dwell_after_click_ms:0});
   assert.equal(s.closed,1);
  }
  assert.equal(ids.size,2);
+});
+
+test('按驱动声明关闭重复点击动画，不影响其他会话或要求旧驱动支持新增字段',async()=>{
+ for(const supported of [false,true]){
+  const c=scopedClient();
+  const properties=c.tools.find(t=>t.name==='set_agent_cursor_motion')!.inputSchema.properties;
+  Object.assign(properties,{effects:{type:'object',properties:{
+   ripple:{enum:['on','off']},squish:{enum:supported?['on','off']:['on']}
+  }}});
+  await guardTools(c.client,live());await guardTools(c.client,live());
+  const motions=c.calls.filter(k=>k.name==='set_agent_cursor_motion');
+  assert.equal(motions.length,1);
+  assert.deepEqual(motions[0]!.args.effects,supported?{squish:'off',ripple:'off'}:undefined);
+  await c.close();
+ }
+});
+
+test('并行观察在同一连接内隔离令牌，只允许刚派发的一次点击读取同窗，关闭时回收两个会话',async()=>{
+ const s=scopedClient();
+ await guardTools(s.client,live());
+ const read=s.client.receiptTree!;
+ const click=()=>s.client.callTool({name:'run_steps',arguments:{pid:5,window_id:7,steps:[{tool:'click'}]}});
+ await assert.rejects(read(5,7,live()),/assist_changed/);
+ await click();
+ await assert.rejects(read(5,8,live()),/assist_changed/);
+ await assert.rejects(read(5,7,live()),/assist_changed/);
+ const dispatched=click();
+ assert.equal((await read(5,7,live()))?.window_id,7);
+ await dispatched;
+ await assert.rejects(read(5,7,live()),/assist_changed/);
+ await s.close();
+ const writes=s.calls.filter(c=>c.name==='run_steps');
+ const reads=s.calls.filter(c=>c.name==='get_window_state');
+ assert.equal(writes.length,2);
+ assert.equal(reads.length,1);
+ assert.equal(reads[0]!.args.include_screenshot,false);
+ assert.notEqual(reads[0]!.args.session,writes[1]!.args.session);
+ assert.deepEqual(s.calls.filter(c=>c.name==='end_session').map(c=>c.args.session),
+  [reads[0]!.args.session,writes[1]!.args.session]);
 });
 
 test('动作能力不支持独立会话时保留默认光标，授权失败时只清理自己的会话',async()=>{
  const old=scopedClient();
  delete old.tools.find(t=>t.name==='run_steps')!.inputSchema.properties.session;
  await guardTools(old.client,live());
+ assert.equal(old.client.receiptTree,undefined);
  await old.close();
  assert.deepEqual(old.calls.map(c=>c.name),['check_permissions','get_recording_state']);
  assert.ok(old.calls.every(c=>!('session' in c.args)));
@@ -204,6 +270,148 @@ test('动作能力不支持独立会话时保留默认光标，授权失败时�
  await denied.close();
  assert.deepEqual(denied.calls.map(c=>c.name),['start_session','check_permissions','end_session']);
  assert.equal(denied.calls[0]!.args.session,denied.calls[2]!.args.session);
+});
+
+function receiptFixture(){
+ const {tools,permissions}=scopedClient();
+ const calls:string[]=[];
+ let opened=0,closed=0;
+ const state={changed:false,recording:false,depth:0};
+ const tree:Record<string,unknown>={pid:5,window_id:7,elements:[{role:'AXWindow'}],total_element_count:1,elements_complete:true,truncated:false};
+ const open:OpenReader=async()=>{
+  opened++;
+  return {
+   async listTools(){calls.push('list');return {tools};},
+   async callTool({name,arguments:args},options){
+    assert.equal(options?.toolDefinition?.name,name);
+    assert.match(String(args?.session),/^kr-/u);
+    calls.push(name);
+    if(name==='get_window_state'){
+     assert.deepEqual(args,{session:args?.session,pid:5,window_id:7,tree_format:'elements',
+      include_screenshot:false,max_elements:2000,timeout_ms:6000,...(state.depth?{max_depth:state.depth}:{})});
+    }
+    const data=name==='check_permissions'?permissions:name==='get_recording_state'?{enabled:state.recording}:tree;
+    return {content:[],structuredContent:data};
+   },
+   async close(){closed++;}
+  };
+ };
+ return {calls,permissions,tools,tree,state,open,get opened(){return opened;},get closed(){return closed;}};
+}
+const treeArgs={pid:5,window_id:7,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:6000};
+const oneClick=(s:ReturnType<typeof scopedClient>,window_id=7)=>s.client.callTool({name:'run_steps',arguments:{
+ pid:5,window_id,steps:[{tool:'click'}]}});
+
+test('限定深度的只读快照一律标记为投影，旧驱动或越界深度保持完整回读',async()=>{
+ for(const [supported,depth,expected] of [[true,2,2],[true,1,0],[true,9,0],[true,2.5,0],[false,3,0]] as const){
+  const r=receiptFixture(),s=scopedClient(r.open);
+  if(supported)for(const tools of [r.tools,s.tools])
+   tools.find(t=>t.name==='get_window_state')!.inputSchema.properties.max_depth={type:'integer'};
+  r.state.depth=expected;
+  Object.assign(r.tree,{tree_format:'elements',snapshot_id:'fresh',element_count:1,returned_element_count:1,
+   elements:[{role:'AXWindow',element_index:0}]});
+  const call=await guardTools(s.client,live());
+  await call('get_window_state',treeArgs);
+  await oneClick(s);
+  const read=s.client.receiptReader!;
+  assert.equal((await read(5,7,live(),depth))?.elements_complete,!expected);
+  await assert.rejects(read(5,7,live(),depth),/assist_changed/);
+  if(expected){
+   Object.assign(r.tree,{truncated:true,truncation_reason:'max_depth'});
+   await oneClick(s);
+   assert.equal(await read(5,7,live(),depth),undefined);
+   await oneClick(s);
+   r.tree.pid=9;
+   await assert.rejects(read(5,7,live(),depth),/assist_capture/);
+  }
+  await s.close();
+ }
+});
+
+test('独立回读的控件投影必须逐行对应快照，缺行、重排或计数不符则回退',async()=>{
+ const r=receiptFixture(),s=scopedClient(r.open);
+ const call=await guardTools(s.client,live());
+ await call('get_window_state',treeArgs);
+ const data={tree_format:'elements',snapshot_id:'fresh',elements_complete:false,element_count:1,returned_element_count:1,
+  elements:[{role:'AXWindow',element_index:0}]};
+ for(const diff of [{},{snapshot_id:''},{elements:[{role:'AXWindow',element_index:1}]},{element_count:2},{tree_format:'both'}]){
+  Object.assign(r.tree,data,diff);
+  await oneClick(s);
+  assert.equal(!!(await s.client.receiptReader!(5,7,live())),Object.keys(diff).length===0);
+ }
+ await s.close();
+});
+
+test('专属复核进程只预热一次，不能驱动光标或借用主连接令牌，点击仅供一个读取方消费',async()=>{
+ const r=receiptFixture(),s=scopedClient(r.open);
+ const call=await guardTools(s.client,live());
+ await call('get_window_state',{...treeArgs,include_screenshot:true});
+ assert.equal(r.opened,0);
+ await call('get_window_state',treeArgs);
+ await call('get_window_state',treeArgs);
+ assert.equal(r.opened,1);
+ assert.deepEqual(r.calls,[]);
+ const read=s.client.receiptReader!;
+ await assert.rejects(read(5,7,live()),/assist_changed/);
+ await oneClick(s,8);
+ await assert.rejects(read(5,8,live()),/assist_changed/);
+ await oneClick(s);
+ await assert.rejects(read(5,7,AbortSignal.abort()),/assist_cancelled/);
+ await assert.rejects(s.client.receiptTree!(5,7,live()),/assist_changed/);
+ await oneClick(s);
+ assert.equal((await read(5,7,live()))?.window_id,7);
+ await assert.rejects(s.client.receiptTree!(5,7,live()),/assist_changed/);
+ assert.deepEqual(r.calls,['list','check_permissions','get_recording_state','get_window_state']);
+ await oneClick(s);
+ await s.client.receiptTree!(5,7,live());
+ await assert.rejects(read(5,7,live()),/assist_changed/);
+ await s.close();await s.close();
+ assert.equal(r.closed,1);
+});
+
+test('只读进程独立复查身份、权限、录制与完整结果，拒绝后的下一次必须重新派发',async()=>{
+ for(const mode of ['permission','recording','driver','catalog','truncated','partial','wrong-window','filtered']){
+  const r=receiptFixture();
+  const s=scopedClient(r.open,async()=>{if(r.state.changed)throw Error('assist_changed');});
+  const call=await guardTools(s.client,live());
+  await call('get_window_state',treeArgs);
+  await oneClick(s);
+  if(mode==='permission')r.permissions.accessibility=false;
+  if(mode==='recording')r.state.recording=true;
+  if(mode==='driver')r.state.changed=true;
+  if(mode==='catalog')r.tools.pop();
+  if(mode==='truncated')r.tree.truncated=true;
+  if(mode==='partial')r.tree.total_element_count=2;
+  if(mode==='wrong-window')r.tree.window_id=8;
+  if(mode==='filtered')r.tree.query='显示';
+  await assert.rejects(s.client.receiptReader!(5,7,live()),/assist_(permission|changed|capture)/);
+  await assert.rejects(s.client.receiptReader!(5,7,live()),/assist_changed/);
+  if(['permission','recording','driver','catalog'].includes(mode))assert.ok(!r.calls.includes('get_window_state'));
+  await s.close();
+  assert.equal(r.closed,1);
+ }
+});
+
+test('只读预热失败保留原始守卫读取，关闭后迟到的独立连接只回收不读取',async()=>{
+ const s=scopedClient(async()=>{throw Error('transport unavailable');});
+ const call=await guardTools(s.client,live());
+ await call('get_window_state',treeArgs);
+ assert.equal(s.client.receiptReader,undefined);
+ await oneClick(s);
+ assert.equal((await s.client.receiptTree!(5,7,live()))?.window_id,7);
+ await s.close();
+ const r=receiptFixture();
+ let release!:()=>void;
+ const gate=new Promise<void>(resolve=>{release=resolve;});
+ const late=scopedClient(async active=>{await gate;assert.equal(active.aborted,true);return r.open(active);});
+ const read=await guardTools(late.client,live());
+ await read('get_window_state',treeArgs);
+ const closing=late.close();
+ release();
+ await closing;
+ assert.equal(late.client.receiptReader,undefined);
+ assert.equal(r.closed,1);
+ assert.deepEqual(r.calls,[]);
 });
 
 test('真实协议连接每次重新发现能力，只使用对应工具定义，SDK 仍拒绝错误响应',async()=>{

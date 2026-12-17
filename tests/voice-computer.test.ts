@@ -27,8 +27,14 @@ test('操作只绑定当前窗口内唯一可见控件，驱动令牌、原有�
  assert.equal(describeAction(view([{...button,label:'自定义操作'}]).surface,click).confirm,true);
  const edit={action:'setText',id:2,text:'新文'} as const;
  assert.equal(describeAction(surface,edit).confirm,true);
+ assert.equal(describeAction(view([button,{...field,role:'AXTextField',value:''}]).surface,edit).confirm,true);
  assert.equal(verifyAction(surface,edit,view([button,{...field,value:'第三方变更'}],'two').surface),false);
  assert.equal(verifyAction(surface,edit,view([button,{...field,value:'新文'}],'two').surface),true);
+ for(const change of [{identifier:'another'},{frame:{...frame,y:220}}]){
+  assert.equal(verifyAction(surface,edit,view([button,{...field,value:'新文',...change}],'two').surface),false);
+ }
+ const overflow=[button,{...field,value:'新文'},...Array.from({length:98},(_,i)=>({...button,label:'项目'+i})),{...field,role:'AXTextArea'}];
+ assert.equal(verifyAction(surface,edit,view(overflow,'two').surface),false);
  const other={...button,label:'报名参加',element_token:'snapshot:3'};
  for(const change of [{visible:false},{hidden:true},{actions:[]},{help:'发送'}]){
   assert.notEqual(view([button,other]).surface.revision,view([{...button,...change},other]).surface.revision);
@@ -924,5 +930,211 @@ test('重绘期间只读等待两张一致的新图，原授权不能沿用，�
   else await assert.rejects(operation,e=>e instanceof Error&&e.message==='assist_changed'&&!(e instanceof VoiceSelectionChanged));
   assert.equal(rows.length,0);
   assert.ok(buffers.every(b=>b.every(v=>v===0)));
+ }
+});
+
+test('短指令首次停顿刷新已完成的预读，连续静音不重复抓图，仍要核对版本',async t=>{
+ let now=1;
+ t.mock.method(performance,'now',()=>now);
+ const id=randomUUID(),images:Buffer[]=[],validated:string[]=[];
+ const computer=new VoiceComputer({
+  async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+  async checkControl(_id,_signal,revision){validated.push(revision!);return false;},
+  async observe(){
+   const revision=String(images.length+1),png=Buffer.from(revision);images.push(png);
+   return {app:'试验',surface:view([button]).surface,frame:{png,width:12,height:12},capturedAt:now,native:true,revision};
+  },
+  async perform(){assert.fail('不允许派发');},close(){}
+ });
+ t.after(()=>computer.close());
+ await computer.preview();
+ computer.prefetch();
+ await new Promise<void>(resolve=>setImmediate(resolve));
+ now+=600;
+ computer.prefetch(undefined,true);
+ await new Promise<void>(resolve=>setImmediate(resolve));
+ now+=60;
+ computer.prefetch(undefined,true);
+ assert.equal(images.length,3);
+ await computer.run({sequence:1,controlId:randomUUID(),guard:()=>{},revalidate:async()=>{},
+  request:async input=>{
+   assert.equal(Buffer.from(String(input.png),'base64').toString(),'4');
+   return {action:'answer',text:'已查看'};
+  }});
+ assert.deepEqual(validated,['2','3']);
+ assert.ok(images.every(png=>png.every(v=>v===0)));
+});
+
+test('停声时只提前替换已失效的本机画面，最终仍核对时效、版本和权限',async t=>{
+ let now=100;
+ t.mock.method(performance,'now',()=>now);
+ const tick=()=>new Promise<void>(resolve=>setImmediate(resolve));
+ for(const mode of ['stable','changed','expired','late','denied','cancel','race'] as const){
+  const id=randomUUID(),frames:Buffer[]=[],checks:string[]=[],plans:string[]=[];
+  let release!:()=>void,checking!:AbortSignal;
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+   async checkControl(_id,signal,revision){
+    checks.push(revision!);
+    if(mode==='denied')throw Error('assist_permission');
+    if((mode==='cancel'||mode==='race')&&checks.length===1){
+     checking=signal;
+     await new Promise<void>(resolve=>{release=resolve;});
+     return false;
+    }
+    return !(mode==='changed'&&checks.length===1||mode==='late'&&checks.length===2);
+   },
+   async observe(){
+    const revision=String(frames.length),png=Buffer.from(revision);
+    frames.push(png);
+    return {app:'试验',native:true,revision,capturedAt:now,surface:view([button]).surface,frame:{png,width:12,height:12}};
+   },
+   async perform(){assert.fail('不得派发');},close(){}
+  });
+  try{
+   await computer.preview();
+   computer.prefetch();
+   await tick();
+   now+=mode==='expired'?1350:200;
+   computer.prepareTurn(()=>true);
+   computer.prepareTurn(()=>true);
+   await tick();
+   assert.equal(frames.length,mode==='changed'||mode==='expired'?3:2);
+   if(mode==='cancel'){
+    computer.interrupt();
+    assert.equal(checking.aborted,true);
+    release();
+    await tick();
+    assert.equal(frames.length,2);
+   }else{
+    const result=computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},
+     request:async payload=>{
+      plans.push(Buffer.from(String(payload.png),'base64').toString());
+      return {action:'answer',text:'已查看'};
+     }});
+    if(mode==='race')release();
+    if(mode==='denied'){
+     await assert.rejects(result,/assist_permission/);
+     assert.deepEqual(plans,[]);
+    }else{
+     await result;
+     assert.deepEqual(plans,[mode==='stable'?'1':'2']);
+     assert.deepEqual(checks,mode==='expired'?['2']:mode==='changed'?['1','2']:mode==='race'?['1']:['1','1']);
+    }
+   }
+   assert.ok(frames.every(png=>png.every(byte=>byte===0)));
+  }finally{computer.close();}
+ }
+});
+
+test('语音条只在当前自然停声时复核一次预读，取消或重复通知不再触发',async t=>{
+ const f=fixture();
+ t.after(()=>f.bar.close());
+ const probe=t.mock.method(VoiceComputer.prototype,'prepareTurn');
+ const {id}=await f.start((await f.inspect()).stamp);
+ const end=()=>f.send({action:'speechEnd',id,quiet:320});
+ await end();
+ await f.send({action:'speechStart',id});
+ await f.send({action:'speechCancel',id});
+ await end();
+ assert.equal(probe.mock.callCount(),0);
+ await f.send({action:'speechStart',id});
+ await end();
+ await end();
+ assert.equal(probe.mock.callCount(),1);
+ const active=probe.mock.calls[0]!.arguments[0];
+ assert.equal(active(),true);
+ await f.send({action:'speechCancel',id});
+ assert.equal(active(),false);
+ assert.equal(f.ops.length,0);
+});
+
+test('明确口述填入空字段仍需本次确认，拒绝不写、批准一次后只读核对，回执不含截图',async()=>{
+ for(const allow of [false,true]){
+  const id=randomUUID(),calls:string[]=[];
+  const field={...button,role:'AXTextField',label:'备注'};
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+   async observe(){
+    const state=calls.length?'周三复核':'';
+    return {app:'试验',surface:view([{...field,value:state}]).surface,frame:{png:Buffer.from('frame'),width:12,height:12}};
+   },
+   async perform(_id,_before,plan,_signal,beforeDispatch){
+    beforeDispatch?.();assert.equal(plan.action,'setText');calls.push('write');
+   },close(){}
+  });
+  try{
+   await computer.preview();
+   const pending=computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},
+    localNavigation:true,quickNavigation:true,request:async(payload,local)=>{
+     assert.equal(payload.png,undefined);
+     if(payload.step===1){local!(true);return {action:'setText',id:1,text:'周三复核'};}
+     assert.deepEqual(payload.results,['将「备注」填写为「周三复核」，已核对窗口变化']);
+     return {action:'answer',text:'已核对。'};
+    }});
+   await new Promise<void>(resolve=>setImmediate(resolve));
+   const approval=computer.progress?.approval;
+   assert.equal(approval?.label,'将「备注」填写为「周三复核」');
+   assert.deepEqual(calls,[]);
+   computer.decide(1,approval!.id,allow);
+   await pending;
+   assert.deepEqual(calls,allow?['write']:[]);
+   assert.throws(()=>computer.decide(1,approval!.id,true),/assist_stale/);
+  }finally{computer.close();}
+ }
+});
+
+test('静音末段只预查一次当前窗口，未完成转写不能操作，取消使检查失效',async t=>{
+ const f=fixture(true,true);
+ t.after(()=>f.bar.close());
+ const probe=t.mock.method(VoiceComputer.prototype,'prepareTurn');
+ const {id}=await f.start((await f.inspect()).stamp);
+ await f.send({action:'speechStart',id});
+ const clip=await f.send({action:'audio',id,packet:{action:'start'}});
+ const packet={action:'audio',id:clip.id,pcm:Buffer.alloc(640).toString('base64'),quietTail:true};
+ for(const sequence of [0,1])await f.send({action:'audio',id,packet:{...packet,sequence}});
+ assert.equal(probe.mock.callCount(),1);
+ const active=probe.mock.calls[0]!.arguments[0];
+ assert.equal(active(),true);
+ await assert.rejects(f.draft(id),/assist_stale/);
+ await f.send({action:'audio',id,packet:{action:'cancel',id:clip.id}});
+ assert.equal(active(),false);
+ await assert.rejects(f.send({action:'audio',id,packet:{...packet,sequence:2}}),/voice_stream_closed/);
+ assert.equal(probe.mock.callCount(),1);
+ assert.deepEqual(f.ops,[]);
+});
+
+test('短句停顿可验证新鲜原生图，规划前仍核对原版本和真实年龄，过期重新抓取',async t=>{
+ let now=100;
+ t.mock.method(performance,'now',()=>now);
+ for(const mode of ['fresh','expired','drift']){
+  const id=randomUUID(),frames:Buffer[]=[],checked:string[]=[];
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+   async checkControl(_id,_signal,revision){
+    checked.push(revision!);
+    return mode!=='drift'||checked.length===1;
+   },
+   async observe(){
+    const revision=String(frames.length),png=Buffer.from(revision);frames.push(png);
+    return {app:'试验',surface:view([button]).surface,native:true,revision,capturedAt:now,frame:{png,width:16,height:16}};
+   },
+   async perform(){assert.fail('不得派发');},close(){}
+  });
+  try{
+   await computer.preview();computer.prefetch();
+   await new Promise<void>(resolve=>setImmediate(resolve));
+   now+=700;computer.prefetch(undefined,true);
+   await new Promise<void>(resolve=>setImmediate(resolve));
+   assert.equal(frames.length,2);assert.deepEqual(checked,['1']);
+   now+=mode==='expired'?650:380;
+   await computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},
+    request:async payload=>{
+     assert.equal(Buffer.from(String(payload.png),'base64').toString(),mode==='fresh'?'1':'2');
+     return {action:'answer',text:'已查看'};
+    }});
+   assert.deepEqual(checked,['1','1']);
+   assert.ok(frames.every(png=>png.every(v=>v===0)));
+  }finally{computer.close();}
  }
 });

@@ -563,3 +563,25 @@ test('长句里弱音不提高下一段的门限，持续弱背景也不能阻�
   assert.equal(f.last()?.phase,'ready');f.control.abort();
  }
 });
+
+test('上一轮等待时的持续噪声不压住答复后的第二句，恒定声音和敲击不会开始下一次录音',async()=>{
+ for(const streaming of [false,true]){
+  const first=deferred();
+  const f=fixture(streaming,input=>input.action==='draft'&&input.sequence===1?first.promise:undefined,true);
+  f.speak(28,2000);f.pause();await flush();
+  const hum=(count:number)=>{
+   for(let i=0;i<count;i++)f.receive(Int16Array.from({length:320},(_,j)=>490*Math.sin(2*Math.PI*200*j/16000)));
+  };
+  hum(95);await flush();
+  assert.equal(f.last()?.phase,'acting');
+  first.resolve(answer('第一次'));await flush();
+  assert.equal(f.last()?.phase,'ready');
+  const calls=f.calls.length;
+  hum(40);f.frames(1,1800);hum(20);await flush();
+  assert.equal(f.calls.length,calls);
+  f.speak(17,1190);f.pause();await flush();
+  assert.deepEqual(f.model().map(call=>call.action),['draft','accept','draft','accept']);
+  assert.equal(f.audio().filter(p=>p.action==='finish'||p.action==='transcribe').length,2);
+  assert.deepEqual(f.errors,[]);f.control.abort();
+ }
+});

@@ -3,7 +3,7 @@ import type {VoiceMedia} from '../src/service/voice-media.js';
 import type {VoicePerformance} from './voice-performance.js';
 
 type Stats=VoiceMedia['stats'];
-type Mark={start:number;stop?:number;base:Stats};
+type Mark={start:number;hintAt?:number;stop?:number;quiet?:number;kind?:number;base:Stats};
 const empty=()=>({audioBytes:0,screenBytes:0,audioPackets:0,screenFrames:0,fallbacks:0});
 
 export class VoiceTiming{
@@ -12,11 +12,18 @@ export class VoiceTiming{
  constructor(private now:()=>number,private monitor?:VoicePerformance){monitor?.start();}
  close(){this.monitor?.stop();}
  start(media?:VoiceMedia){this.utterance={start:this.now(),base:{...(media?.stats??empty())}};}
- end(quiet:number){
-  if(this.utterance)this.utterance.stop=Math.max(this.utterance.start,this.now()-quiet);
+ hint(){
+  const m=this.utterance;
+  if(m&&m.stop===undefined)m.hintAt??=this.now();
+ }
+ end(quiet:number,kind?:string){
+  if(!this.utterance)return;
+  this.utterance.stop=Math.max(this.utterance.start,this.now()-quiet);
+  this.utterance.quiet=quiet;
+  if(kind)this.utterance.kind=['default','navigation','sequence','sentence','open'].indexOf(kind);
  }
  turn(sequence:number,media?:VoiceMedia){
-  const {start,stop,base}=this.utterance??{start:this.now(),base:this.previous};
+  const {start,stop,base,quiet,kind,hintAt}=this.utterance??{start:this.now(),base:this.previous};
   // A correction can finish ASR while the old action is suspended. Freeze
   // the current utterance's audio counters before accepting another onset.
   const audio=media?.stats??empty();
@@ -24,6 +31,12 @@ export class VoiceTiming{
   this.utterance=undefined;
   const since=()=>Math.max(0,this.now()-(stop??start));
   const values:Record<string,number>={sequence,spokenMs:(stop??start)-start};
+  if(stop!==undefined)values.stopToTurnMs=since();
+  if(quiet!==undefined){
+   values.quietMs=quiet;
+   if(hintAt!==undefined&&stop!==undefined&&hintAt>=stop)values.tailHintLeadMs=Math.max(0,quiet-(hintAt-stop));
+  }
+  if(kind!==undefined)values.boundaryKind=kind;
   const n={verified:0,observations:0,observeMs:0,approvalMs:0,prefetched:0,
    calls:0,inputTokens:0,outputTokens:0,modelMs:0,corrected:0,usageReported:1};
   const metric=(event:StepEvent,ms=0)=>{
