@@ -101,6 +101,7 @@ export interface PlatformRuntimeHealth {
 export interface CreatePlatformRuntimeContextOptions {
   kteamMcpAllowed?: (name: string) => boolean;
   kteamDisableLsp?: boolean;
+  kteamCuaSession?: string;
   cwd: string;
   builtinCommands: string[];
   reminderMode?: 'daemon' | 'local';
@@ -237,6 +238,7 @@ export async function createPlatformRuntimeContext(
       },
       observer: (context, connection) => activityHooks?.observer(context, connection) ?? Promise.resolve(undefined) },
     options.assertCurrent,
+    options.kteamCuaSession,
   ).then((tools) => {
     publishMcpTools(tools);
     healthStore.set(options.cwd, health.snapshot());
@@ -383,6 +385,7 @@ async function connectWorkspaceMcpServers(
   onToolsChanged?: (tools: Tool[]) => void,
   activity?: Parameters<PlatformRuntimeContext['setMcpActivityHooks']>[0],
   assertCurrent?: () => Promise<void>,
+  cuaSession?: string,
 ): Promise<Tool[]> {
   const tools: Tool[] = [];
   const globalCatalogTimeoutMs = resolveMcpCatalogTimeoutMs();
@@ -412,7 +415,8 @@ async function connectWorkspaceMcpServers(
 
       const frozenSnapshot = freezeServerSnapshot(server);
       const { CuaConnectionManager } = await import('../mcp/cua-connection-manager.js');
-      const { createMacosCuaConnection, macosCuaCatalog } = await import('../computer-use/macos-cua-connection.js');
+      const { createMacosCuaConnection, macosCuaCatalog, selectMacosCuaAbiProfile, MACOS_TOKEN_CUA_ABI_PROFILE, MACOS_041_CUA_ABI_PROFILE } = await import('../computer-use/macos-cua-connection.js');
+      const { taskWindowConnection } = await import('../computer-use/macos-task-session.js');
       const cuaManager = new CuaConnectionManager(async () => {
         await assertCurrent?.();
         const conn = await createMcpClientConnection(server.name, frozenSnapshot);
@@ -420,7 +424,11 @@ async function connectWorkspaceMcpServers(
         const callToolTimeoutMs = frozenSnapshot.timeout?.call ?? globalCallToolTimeoutMs;
         try {
           const schemas = (await conn.client.listTools(undefined, { timeout: frozenSnapshot.timeout?.catalog ?? globalCatalogTimeoutMs })).tools;
-          return createMacosCuaConnection(macosCuaCatalog(schemas), {
+          const catalog = macosCuaCatalog(schemas);
+          const profile = selectMacosCuaAbiProfile(catalog);
+          const resumable = (profile === MACOS_TOKEN_CUA_ABI_PROFILE || profile === MACOS_041_CUA_ABI_PROFILE)
+            && catalog.some(op => op.name === 'get_session') && catalog.some(op => op.name === 'check_permissions');
+          return createMacosCuaConnection(catalog, taskWindowConnection({
             callToolResult: async (name, input, options) => {
               const result = await callMcpToolWithSignal(conn.client,
                 { name, arguments: input },
@@ -430,7 +438,7 @@ async function connectWorkspaceMcpServers(
               return normalizeMcpRuntimeToolResult(result);
             },
             dispose: () => conn.dispose(),
-          });
+          }, frozenSnapshot, resumable ? cuaSession : undefined, callToolTimeoutMs, assertCurrent));
         } catch (error) {
           await conn.close();
           throw error;
