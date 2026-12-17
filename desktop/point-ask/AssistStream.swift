@@ -3,7 +3,9 @@ import ApplicationServices
 import Carbon.HIToolbox
 import CoreMedia
 import CryptoKit
+import ImageIO
 import ScreenCaptureKit
+import VideoToolbox
 
 // One helper per authorized window. It has no window-switch command and
 // starts streaming only when the first frame is requested.
@@ -40,7 +42,8 @@ enum AssistStream {
         while let command = readLine(strippingNewline:false) {
             let requested = mach_absolute_time()
             let wait = waitRevision(command)
-            guard command == "check\n" || command == "frame\n" ||
+            let video = command == "video\n", prewarm = command == "prewarm\n"
+            guard command == "check\n" || command == "frame\n" || ((video || prewarm) && owner != nil) ||
                   (wait != nil && source != nil) else { throw Failure.invalid }
             // Missing permission before binding means this transport is
             // unavailable. Losing it after binding invalidates the session.
@@ -49,24 +52,38 @@ enum AssistStream {
                   var row = AssistCapture.streamTarget(pid:pid,id:id) else { throw Failure.changed }
             if owner == nil { owner = row as NSDictionary }
             guard let original = owner, original.isEqual(to:row) else { throw Failure.changed }
-            var bytes = Data()
-            defer { bytes.resetBytes(in:bytes.indices) }
-            if command == "frame\n" {
+            var bytes = Data(), videoBytes = Data()
+            defer {
+                bytes.resetBytes(in:bytes.indices)
+                videoBytes.resetBytes(in:videoBytes.indices)
+            }
+            if command == "frame\n" || video || prewarm {
                 do {
                     if source == nil { source = try await WindowFeed.open(pid:pid,id:id,row:row) }
                     guard let feed = source else { throw Failure.invalid }
-                    let capture = try await feed.read(since:requested)
-                    bytes = capture.bytes
-                    if let revision = capture.revision { row["revision"] = String(revision) }
+                    if prewarm {
+                        row["videoHardware"] = feed.prepareVideo()
+                    } else {
+                        let capture = try await feed.read(since:requested)
+                        bytes = capture.bytes
+                        if let revision = capture.revision { row["revision"] = String(revision) }
+                        row["pixelWidth"] = feed.config.width
+                        row["pixelHeight"] = feed.config.height
+                        row["bytes"] = bytes.count
+                        if video {
+                            if let reason = feed.encode(bytes,into:&videoBytes) {
+                                row["videoUnavailable"] = reason
+                            } else {
+                                row["videoBytes"] = videoBytes.count
+                                row["videoHardware"] = true
+                            }
+                        }
+                    }
                 } catch {
                     guard source?.active != false, let after = AssistCapture.streamTarget(pid:pid,id:id),
                           original.isEqual(to:after) else { throw Failure.changed }
                     throw error
                 }
-                guard let feed = source else { throw Failure.invalid }
-                row["pixelWidth"] = feed.config.width
-                row["pixelHeight"] = feed.config.height
-                row["bytes"] = bytes.count
             } else if let wait, let feed = source {
                 try feed.frames.waitForChange(since:wait)
             }
@@ -78,7 +95,7 @@ enum AssistStream {
                           original.isEqual(to:after) else { throw Failure.changed }
                 }
                 guard feed.active else { throw Failure.changed }
-                if command != "frame\n" { row["revision"] = String(feed.frames.revision) }
+                if command != "frame\n" && !video { row["revision"] = String(feed.frames.revision) }
             }
             // A display hint only. Keep foreground outside the immutable
             // binding so background control remains scoped to the same window.
@@ -90,6 +107,7 @@ enum AssistStream {
             header.append(10)
             try FileHandle.standardOutput.write(contentsOf:header)
             if !bytes.isEmpty { try FileHandle.standardOutput.write(contentsOf:bytes) }
+            if !videoBytes.isEmpty { try FileHandle.standardOutput.write(contentsOf:videoBytes) }
         }
         if let feed = source { await feed.stop() }
     }
@@ -225,6 +243,28 @@ private final class WindowFeed {
     private let filter:SCContentFilter
     private let stream:SCStream
     private var watch:DispatchSourceTimer?
+    private var encoder:WindowH264?
+    private var videoFailure:String?
+
+    func prepareVideo() -> Bool {
+        if encoder == nil && videoFailure == nil {
+            encoder = WindowH264(width:config.width,height:config.height)
+            if encoder == nil { videoFailure = "hardware" }
+        }
+        return encoder != nil
+    }
+
+    func encode(_ pixels:Data,into packet:inout Data) -> String? {
+        guard prepareVideo(), let encoder else { return videoFailure ?? "hardware" }
+        do {
+            packet = try encoder.encode(pixels)
+            return nil
+        } catch {
+            self.encoder = nil
+            videoFailure = "encoding"
+            return videoFailure
+        }
+    }
 
     static func open(pid:pid_t,id:CGWindowID,row:[String:Any]) async throws -> WindowFeed {
         let content = try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
@@ -398,5 +438,250 @@ enum WindowPixels {
             }
         }
         return packed
+    }
+}
+
+// The wire format is exactly one Annex B access unit with standalone
+// parameter sets and IDR slices. A discarded view can never be referenced
+// by a later approved view, even across pauses or changes of model.
+private let videoLimit = 4 * 1024 * 1024
+private let startCode = Data([0,0,0,1])
+
+private func hardware(_ session:VTSession, _ key:CFString) -> Bool {
+    var property:Unmanaged<CFTypeRef>?
+    guard VTSessionCopyProperty(session,key:key,allocator:nil,valueOut:&property) == noErr else { return false }
+    return (property?.takeRetainedValue() as? Bool) == true
+}
+
+private final class VideoResult<T>:@unchecked Sendable {
+    var value:T?
+}
+
+final class WindowH264 {
+    private let session:VTCompressionSession
+    private let sourceWidth:Int, sourceHeight:Int
+    let width:Int, height:Int
+
+    init?(width:Int,height:Int) {
+        guard (1...1152).contains(width),(1...1152).contains(height) else { return nil }
+        sourceWidth = width
+        sourceHeight = height
+        self.width = width + width%2
+        self.height = height + height%2
+        let spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:true] as CFDictionary
+        let attributes = [kCVPixelBufferPixelFormatTypeKey:kCVPixelFormatType_32BGRA,
+                          kCVPixelBufferIOSurfacePropertiesKey:[:] as [String:Any]] as CFDictionary
+        var created:VTCompressionSession?
+        guard VTCompressionSessionCreate(allocator:nil,width:Int32(self.width),height:Int32(self.height),
+            codecType:kCMVideoCodecType_H264,encoderSpecification:spec,imageBufferAttributes:attributes,
+            compressedDataAllocator:nil,outputCallback:nil,refcon:nil,compressionSessionOut:&created) == noErr,
+            let created else { return nil }
+        self.session = created
+        let properties = [kVTCompressionPropertyKey_RealTime:true,
+                          kVTCompressionPropertyKey_AllowFrameReordering:false,
+                          kVTCompressionPropertyKey_MaxKeyFrameInterval:1,
+                          kVTCompressionPropertyKey_ProfileLevel:kVTProfileLevel_H264_Baseline_AutoLevel] as CFDictionary
+        guard VTSessionSetProperties(created,propertyDictionary:properties) == noErr,
+              VTCompressionSessionPrepareToEncodeFrames(created) == noErr,
+              hardware(created,kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder) else { return nil }
+    }
+
+    deinit { VTCompressionSessionInvalidate(session) }
+
+    func encode(_ pixels:Data) throws -> Data {
+        // Use only the packed opaque bytes already delivered to local OCR.
+        // Pad an odd right or bottom edge in the video copy, never the PNG.
+        var input:CVPixelBuffer?
+        guard pixels.count == sourceWidth*sourceHeight*4,
+              let pool = VTCompressionSessionGetPixelBufferPool(session),
+              CVPixelBufferPoolCreatePixelBuffer(nil,pool,&input) == kCVReturnSuccess,
+              let input, CVPixelBufferGetWidth(input) == width, CVPixelBufferGetHeight(input) == height,
+              CVPixelBufferGetPixelFormatType(input) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(input,[]) == kCVReturnSuccess else { throw AssistStream.Failure.invalid }
+        let stride = CVPixelBufferGetBytesPerRow(input)
+        guard let base = CVPixelBufferGetBaseAddress(input), stride >= width*4 else {
+            CVPixelBufferUnlockBaseAddress(input,[])
+            throw AssistStream.Failure.invalid
+        }
+        pixels.withUnsafeBytes { source in
+            for y in 0..<sourceHeight {
+                let row = base.advanced(by:y*stride)
+                memcpy(row,source.baseAddress!.advanced(by:y*sourceWidth*4),sourceWidth*4)
+                memset(row.advanced(by:sourceWidth*4),255,stride-sourceWidth*4)
+            }
+            if height > sourceHeight { memset(base.advanced(by:sourceHeight*stride),255,stride) }
+        }
+        CVPixelBufferUnlockBaseAddress(input,[])
+        defer {
+            if CVPixelBufferLockBaseAddress(input,[]) == kCVReturnSuccess {
+                if let bytes = CVPixelBufferGetBaseAddress(input) { memset(bytes,0,height*stride) }
+                CVPixelBufferUnlockBaseAddress(input,[])
+            }
+        }
+        let output = VideoResult<CMSampleBuffer>()
+        let stamp = CMClockGetTime(CMClockGetHostTimeClock())
+        let status = VTCompressionSessionEncodeFrame(session,imageBuffer:input,presentationTimeStamp:stamp,
+            duration:.invalid,frameProperties:[kVTEncodeFrameOptionKey_ForceKeyFrame:true] as CFDictionary,
+            infoFlagsOut:nil) { code,flags,sample in
+                if code == noErr && !flags.contains(.frameDropped) { output.value = sample }
+            }
+        guard status == noErr,VTCompressionSessionCompleteFrames(session,untilPresentationTimeStamp:.invalid) == noErr,
+              let sample = output.value,sample.isValid,sample.numSamples == 1,
+              let description = sample.formatDescription,let block = sample.dataBuffer else {
+            VTCompressionSessionInvalidate(session)
+            throw AssistStream.Failure.invalid
+        }
+        var packet = Data()
+        for index in 0..<2 {
+            var pointer:UnsafePointer<UInt8>?
+            var size = 0, count = 0, header:Int32 = 0
+            guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description,parameterSetIndex:index,
+              parameterSetPointerOut:&pointer,parameterSetSizeOut:&size,parameterSetCountOut:&count,
+              nalUnitHeaderLengthOut:&header) == noErr, let pointer,count == 2,header == 4,
+              (2...4096).contains(size),pointer[0]&31 == (index == 0 ? 7 : 8) else { throw AssistStream.Failure.invalid }
+            packet.append(startCode)
+            packet.append(pointer,count:size)
+        }
+        let length = CMBlockBufferGetDataLength(block)
+        guard length > 4,length <= videoLimit-packet.count else { throw AssistStream.Failure.invalid }
+        var avcc = Data(count:length)
+        defer { avcc.resetBytes(in:avcc.indices) }
+        guard avcc.withUnsafeMutableBytes({ bytes in
+            CMBlockBufferCopyDataBytes(block,atOffset:0,dataLength:length,destination:bytes.baseAddress!)
+        }) == noErr else { throw AssistStream.Failure.invalid }
+        var offset = 0, slices = 0
+        while offset < length {
+            guard length-offset >= 5 else { throw AssistStream.Failure.invalid }
+            let size = avcc[offset..<offset+4].reduce(0) { $0*256 + Int($1) }
+            offset += 4
+            guard size >= 1,size <= length-offset else { throw AssistStream.Failure.invalid }
+            switch avcc[offset]&31 {
+            case 5:
+                slices += 1
+                guard slices <= 62 else { throw AssistStream.Failure.invalid }
+                packet.append(startCode)
+                packet.append(avcc[offset..<offset+size])
+            case 6,9: break // Exclude SEI and access unit delimiters.
+            default: throw AssistStream.Failure.invalid
+            }
+            offset += size
+        }
+        guard slices > 0 else { throw AssistStream.Failure.invalid }
+        return packet
+    }
+}
+
+final class WindowVideoDecoder {
+    private var session:VTDecompressionSession?
+    private var format:CMVideoFormatDescription?
+
+    deinit { if let session { VTDecompressionSessionInvalidate(session) } }
+
+    // Reuse a hardware session only with the exact same parameter sets.
+    private func decoder(_ description:CMVideoFormatDescription) throws -> VTDecompressionSession {
+        if let session,let format,CMFormatDescriptionEqual(format,otherFormatDescription:description) { return session }
+        if let session { VTDecompressionSessionInvalidate(session) }
+        session = nil
+        let spec = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder:true] as CFDictionary
+        let output = [kCVPixelBufferPixelFormatTypeKey:kCVPixelFormatType_32BGRA] as CFDictionary
+        var created:VTDecompressionSession?
+        guard VTDecompressionSessionCreate(allocator:nil,formatDescription:description,decoderSpecification:spec,
+            imageBufferAttributes:output,outputCallback:nil,decompressionSessionOut:&created) == noErr,let created,
+            hardware(created,kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder) else {
+            throw AssistStream.Failure.invalid
+        }
+        format = description
+        session = created
+        return created
+    }
+
+    func decode(_ packet:Data) throws -> Data {
+        guard (18...videoLimit).contains(packet.count),packet.starts(with:startCode) else { throw AssistStream.Failure.invalid }
+        var ranges:[Range<Int>] = [], offset = 0
+        while offset < packet.count {
+            guard ranges.count < 64 else { throw AssistStream.Failure.invalid }
+            let start = offset+4
+            guard start+2 <= packet.count else { throw AssistStream.Failure.invalid }
+            let end = packet.range(of:startCode,in:start..<packet.count)?.lowerBound ?? packet.count
+            let type:UInt8 = ranges.isEmpty ? 7 : ranges.count == 1 ? 8 : 5
+            guard packet[start]&0x80 == 0,packet[start]&0x60 != 0,packet[start]&31 == type,end-start >= 2,
+                  (type == 5 || end-start <= 4096) else { throw AssistStream.Failure.invalid }
+            ranges.append(start..<end)
+            offset = end
+        }
+        guard ranges.count >= 3 else { throw AssistStream.Failure.invalid }
+        var description:CMVideoFormatDescription?
+        let status = packet.withUnsafeBytes { raw -> OSStatus in
+            let first = raw.bindMemory(to:UInt8.self).baseAddress!
+            let sets = ranges.prefix(2).map{ first.advanced(by:$0.lowerBound) }
+            return CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator:nil,parameterSetCount:2,
+                parameterSetPointers:sets,parameterSetSizes:ranges.prefix(2).map(\.count),nalUnitHeaderLength:4,
+                formatDescriptionOut:&description)
+        }
+        guard status == noErr,let description else { throw AssistStream.Failure.invalid }
+        let size = CMVideoFormatDescriptionGetDimensions(description)
+        guard (2...1152).contains(size.width),(2...1152).contains(size.height),
+              size.width%2 == 0,size.height%2 == 0 else { throw AssistStream.Failure.invalid }
+        var coded = Data()
+        defer { coded.resetBytes(in:coded.indices) }
+        for range in ranges.dropFirst(2) {
+            var n = UInt32(range.count).bigEndian
+            withUnsafeBytes(of:&n) { coded.append(contentsOf:$0) }
+            coded.append(packet[range])
+        }
+        var memory:CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(allocator:nil,memoryBlock:nil,blockLength:coded.count,
+            blockAllocator:nil,customBlockSource:nil,offsetToData:0,dataLength:coded.count,flags:0,
+            blockBufferOut:&memory) == noErr,let memory,
+            coded.withUnsafeBytes({ raw in CMBlockBufferReplaceDataBytes(with:raw.baseAddress!,
+             blockBuffer:memory,offsetIntoDestination:0,dataLength:raw.count) }) == noErr else { throw AssistStream.Failure.invalid }
+        var sample:CMSampleBuffer?
+        let timing = CMSampleTimingInfo(duration:.invalid,presentationTimeStamp:CMClockGetTime(CMClockGetHostTimeClock()),
+                                        decodeTimeStamp:.invalid)
+        guard CMSampleBufferCreateReady(allocator:nil,dataBuffer:memory,formatDescription:description,sampleCount:1,
+            sampleTimingEntryCount:1,sampleTimingArray:[timing],sampleSizeEntryCount:1,sampleSizeArray:[coded.count],
+            sampleBufferOut:&sample) == noErr,let sample else { throw AssistStream.Failure.invalid }
+        let active = try decoder(description)
+        let output = VideoResult<CVPixelBuffer>()
+        let decoded = VTDecompressionSessionDecodeFrame(active,sampleBuffer:sample,flags:[],infoFlagsOut:nil) {
+            code,flags,buffer,_,_ in
+            if code == noErr && !flags.contains(.frameDropped) { output.value = buffer }
+        }
+        guard decoded == noErr,let buffer = output.value,
+              CVPixelBufferGetWidth(buffer) == Int(size.width),CVPixelBufferGetHeight(buffer) == Int(size.height) else {
+            throw AssistStream.Failure.invalid
+        }
+        var image:CGImage?
+        guard VTCreateCGImageFromCVPixelBuffer(buffer,options:nil,imageOut:&image) == noErr,let image,
+              let jpeg = CFDataCreateMutable(nil,0),
+              let dest = CGImageDestinationCreateWithData(jpeg,"public.jpeg" as CFString,1,nil) else {
+            throw AssistStream.Failure.invalid
+        }
+        CGImageDestinationAddImage(dest,image,[kCGImageDestinationLossyCompressionQuality:0.84] as CFDictionary)
+        guard CGImageDestinationFinalize(dest),CFDataGetLength(jpeg) <= videoLimit else { throw AssistStream.Failure.invalid }
+        return jpeg as Data
+    }
+
+    static func run() -> Never {
+        let decoder = WindowVideoDecoder()
+        do {
+            while true {
+                let header = FileHandle.standardInput.readData(ofLength:4)
+                if header.isEmpty { exit(0) }
+                guard header.count == 4 else { exit(1) }
+                let n = header.reduce(0) { $0*256 + Int($1) }
+                guard (18...videoLimit).contains(n) else { exit(1) }
+                try autoreleasepool {
+                    var packet = FileHandle.standardInput.readData(ofLength:n)
+                    defer { packet.resetBytes(in:packet.indices) }
+                    guard packet.count == n else { throw AssistStream.Failure.invalid }
+                    var jpeg = try decoder.decode(packet)
+                    defer { jpeg.resetBytes(in:jpeg.indices) }
+                    var length = UInt32(jpeg.count).bigEndian
+                    try withUnsafeBytes(of:&length) { try FileHandle.standardOutput.write(contentsOf:Data($0)) }
+                    try FileHandle.standardOutput.write(contentsOf:jpeg)
+                }
+            }
+        } catch { exit(1) }
     }
 }

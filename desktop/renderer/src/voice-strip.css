@@ -74,3 +74,7 @@
 .strip-progress>div {flex:none}
 .strip-progress button:first-child {background:var(--hover-surface)}
 .voice-strip button:disabled {cursor:default;opacity:.5}
+.strip-option {display:flex;align-items:center;gap:7px;min-height:23px;cursor:pointer}
+.strip-option input[type=checkbox] {width:14px;height:14px;margin:0;accent-color:var(--strip-accent,currentColor)}
+.strip-prefs summary {color:var(--strip-muted);cursor:pointer}
+.strip-prefs p {margin:3px 0}

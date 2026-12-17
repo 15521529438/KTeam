@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import {controlStepLimit,type VoiceControl} from '../src/protocol/voice-control.js';
-import {parseControlPlan,VoiceControlSession} from '../src/service/voice-control.js';
+import {parseControlPlan,silentControlTranscript,VoiceControlSession} from '../src/service/voice-control.js';
 
 const controls:VoiceControl[]=[
  {id:3,role:'AXButton',label:'明细',actions:['click']},
@@ -44,6 +44,32 @@ test('控件写入确认只以标志告诉模型，避免把提示当作输入�
  assert.deepEqual(items,[{...controls[1],requiresConfirmation:true},other]);
  assert.doesNotMatch(prompt,/需确认填写/);
  assert.equal(field.value,'需确认填写');
+});
+
+test('闲聊、转述、未说完和否定句即使模型提出合法控件也不能执行',()=>{
+ for(const text of ['今天天气很好','你看这件事有点奇怪','我正在想要不要点明细','我听同事说请打开明细',
+  '大家都觉得点击这个按钮很麻烦','“点击明细”','这个界面需要点击明细','点击明细就会显示订单',
+  '打开列表的时候有点慢','请把清单滚动到底部，然后','按时间排序，不对，别操作',
+  '上一句是请向下滚动','嗯','明细','好，继续','We can scroll down later','Please do not scroll down']){
+  for(const plan of [click,{action:'setText',id:7,text:'草稿'},{action:'scroll',id:9,direction:'down'}]){
+   const session=new VoiceControlSession(),turn=session.claim(step(speak(session,text)),0);
+   assert.equal(turn.local,false,text);
+   assert.equal(JSON.parse(turn.prompt).readOnly,true,text);
+   assert.throws(()=>turn.finish(JSON.stringify(plan)),/assist_control_protocol/,text);
+  }
+ }
+});
+
+test('开放目标和直接操作仍可在当前窗口规划，不从上轮历史继承意图',()=>{
+ for(const text of ['帮我找到上周的明细','请按日期排序','麻烦把去年的订单筛出来','请在清单里查找最近一次记录',
+  '继续向下滚动','查找已取消的订单','显示第三个图表','Please scroll down']){
+  const session=new VoiceControlSession(),turn=session.claim(step(speak(session,text)),0);
+  assert.equal(turn.local,false,text);
+  assert.equal(JSON.parse(turn.prompt).readOnly,false,text);
+  assert.deepEqual(turn.finish(JSON.stringify(click)),click,text);
+  const chat=session.claim({...step(speak(session,'原来是这样',2),2),previous:{question:text}},1);
+  assert.throws(()=>chat.finish(JSON.stringify(click)),/assist_control_protocol/);
+ }
 });
 
 test('控制凭据仅由未被取消的最终转写产生，禁止用旧片段复活已经替换的任务',()=>{
@@ -228,6 +254,42 @@ test('改口须等最终转写才撤销旧操作，重复或手动取消的候�
   assert.throws(()=>next.finish({text:'迟到'}),/assist_cancelled/);
   assert.throws(()=>old.finish(JSON.stringify(click)),/assist_stale/);
   assert.throws(()=>session.claim(step(first),1),/assist_stale/);
+ }
+});
+
+test('暂挂后整句短语气词与静音同样处理，不能生成新回执或重复执行旧动作',()=>{
+ for(const text of ['嗯。','嗯，嗯','呃…','哦','啊，唔。']){
+  assert.equal(silentControlTranscript(text,false),false);
+  assert.equal(silentControlTranscript(text,true),true);
+  const session=new VoiceControlSession(),first=speak(session);
+  const old=session.claim(step(first),0);
+  const clip={action:'transcribe' as const,id:randomUUID(),audioBase64:''};
+  const probe=session.audio(clip,1,2,true);
+  assert.equal(probe.finish({text}),undefined);
+  assert.throws(()=>probe.finish({text:'点击明细'}),/assist_cancelled/);
+  assert.deepEqual(old.finish(JSON.stringify(click)),click);
+  assert.throws(()=>old.finish(JSON.stringify(click)),/assist_stale/);
+  assert.deepEqual(session.claim({...step(first),step:2,results:['已核对']},1).finish(JSON.stringify(answer)),answer);
+ }
+ for(const text of ['嗯？','好','同意','可以','继续','嗯，停一下','啊不是','呃，别动','哦，点击明细','不要']){
+  assert.equal(silentControlTranscript(text,true),false,text);
+ }
+});
+
+test('流式叫停和维持现状在主机结束，旧动作作废且不需要图片',()=>{
+ for(const text of ['嗯，停一下。','等一下','先别动','不对','改一下，保持现状，不要操作。']){
+  const session=new VoiceControlSession(),first=speak(session),id=randomUUID();
+  const old=session.claim(step(first),0);
+  session.audio({action:'start'},1,2,true).finish({id});
+  session.audio({action:'audio',id,sequence:0,pcm:''},1).finish({text:'嗯'});
+  const final=session.audio({action:'finish',id,sequence:1,pcm:''},1);
+  assert.equal(final.tentative,true);
+  const replacement=final.finish({text});
+  assert.ok(replacement);
+  assert.throws(()=>old.finish(JSON.stringify(click)),/assist_stale/);
+  const turn=session.claimNavigation(step(replacement,2),1);
+  assert.ok(turn?.local,text);
+  assert.deepEqual(turn.finish(),{action:'answer',text:'已停止本轮，不会继续操作。'});
  }
 });
 

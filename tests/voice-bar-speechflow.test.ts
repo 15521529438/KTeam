@@ -8,11 +8,11 @@ type Input=Parameters<Request>[0];
 function session(handle:(input:Input)=>ReturnType<Request>|undefined,streaming=true){
  const controller=new AbortController(),actions:Input[]=[],errors:unknown[]=[],edges:string[]=[],states:VoiceBarState[]=[];
  let stream=0;
- const quiet:number[]=[],ends:number[]=[];
+ const quiet:number[]=[],ends:number[]=[],kinds:(string|undefined)[]=[];
  const turns=voiceBarTurns({signal:controller.signal,control:true,streaming,
   update:state=>states.push(state),fail:e=>errors.push(e),
   onSpeechStart:()=>edges.push('start'),onSpeechQuiet:()=>quiet.push(edges.length),
-  onSpeechEnd:ms=>{ends.push(ms);edges.push('end');},
+  onSpeechEnd:(ms,kind)=>{ends.push(ms);kinds.push(kind);edges.push('end');},
   async request(input){
    actions.push(input);
    const response=handle(input);
@@ -29,7 +29,7 @@ function session(handle:(input:Input)=>ReturnType<Request>|undefined,streaming=t
   }
   await flush();
  }
- return {...turns,feed,edges,quiet,ends,actions,states,controller,errors,
+ return {...turns,feed,edges,quiet,ends,kinds,actions,states,controller,errors,
   model:()=>actions.filter(a=>a.action!=='audio').map(x=>x.action),
   packets:()=>actions.flatMap(a=>a.action==='audio'&&'pcm' in a.packet?[a.packet]:[])};
 }
@@ -70,6 +70,7 @@ test('仅在转写稳定且连续静音时提前收尾，操作一定等待最�
  await s.feed(1,0);
  assert.deepEqual(s.edges,['start','end']);
  assert.equal(s.packets().at(-1)?.action,'finish');assert.deepEqual(s.ends,[800]);
+ assert.deepEqual(s.kinds,['sentence']);
  assert.deepEqual(s.model(),[]);
  finish({text:'改为翻到上一页。'});await flush();
  assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'改为翻到上一页。'}]);
@@ -136,16 +137,17 @@ test('手动中断和关闭不伪造自然断句，迟到的回包不会刷新�
  }
 });
 
-test('真实静音达到 120 毫秒只预取一次，续说再静音可重新预取，空闲和普通语音不触发',async()=>{
+test('真实静音达到 80 毫秒只预取一次，续说再静音可重新预取，空闲和普通语音不触发',async()=>{
  for(const streaming of [true,false]){
   const s=session(()=>undefined,streaming);
   await s.feed(85,0);assert.deepEqual(s.quiet,[]);
-  await s.feed(40,1050);await s.feed(5,0);assert.deepEqual(s.quiet,[]);
+  await s.feed(40,1050);await s.feed(3,0);assert.deepEqual(s.quiet,[]);
   await s.feed(1,0);assert.deepEqual(s.quiet,[1]);
   await s.feed(38,0);assert.deepEqual(s.quiet,[1]);assert.deepEqual(s.ends,[]);
   await s.feed(30,1050);await s.feed(13,0);assert.deepEqual(s.quiet,[1,1]);
   await s.feed(120,0);assert.deepEqual(s.quiet,[1,1]);assert.deepEqual(s.ends,[1300]);
   await s.feed(10,900);await s.feed(40,0);assert.deepEqual(s.ends,[1300,660]);
+  assert.deepEqual(s.kinds,['default','default']);
   assert.deepEqual(s.quiet,[1,1,3]);assert.deepEqual(s.errors,[]);s.controller.abort();
  }
  const controller=new AbortController(),ends:number[]=[];
@@ -196,12 +198,15 @@ test('句中停顿后续说即作废前半句提示，滞后的短句不能抢�
 
 test('迟到和变动的部分转写须在静音中重新稳定，关闭或打断不补发结果',async()=>{
  for(const reset of ['change','empty','late']){
-  let i=0,release!:(result:{text:string})=>void;
+  let sent=0,changed=false,release!:(result:{text:string})=>void;
   const pending=new Promise<{text:string}>(resolve=>{release=resolve;});
   const partial={text:'切换到时间线视图'};
   const s=session(a=>{
    if(a.action!=='audio'||a.packet.action!=='audio')return;
-   if(++i===15){
+   // Change the snapshot 500 ms after speech, independent of packet size.
+   sent+=Buffer.byteLength(a.packet.pcm,'base64')/640;
+   if(!changed&&sent>=75){
+    changed=true;
     if(reset==='late')return pending;
     return Promise.resolve({text:reset==='change'?'切换到时间线':' '});
    }
@@ -220,18 +225,25 @@ test('迟到和变动的部分转写须在静音中重新稳定，关闭或打�
 
 test('流式转写逐步补全并在尾部稳定才缩短导航和完整多步口令，派发仍需终稿',async()=>{
  for(const [text,ms] of [
-  ['请把导航栏重新显示',400],['把它打开',1300],['把设置窗口打开之后',1300],
-  ['先隐藏工具栏，然后显示它',660],['先展开目录，再把它收起',660],
-  ['先折叠选项面板，然后把它展开，两个动作按顺序执行',660],
-  ['点击视图，再点击平铺这两个操作按顺序执行',660],
+  ['请展开 Map',320],['请点击展开 Map 按钮',320],['请隐藏边栏',320],
+  ['请先隐藏边栏，然后显示边栏。',340],['展开导航栏，再把导航栏收起',340],
+  ['请先展开工具栏然后再收起工具栏',340],['先显示面板再隐藏面板',340],
+  ['请先展开工具栏然后收起菜单',1300],['请先展开工具栏然后收起工具栏再',1300],
+  ['先隐藏边栏，然后显示工具栏',1300],['先打开窗口，然后隐藏窗口',1300],
+  ['请展开 M ap',1300],['请展开 Map 之后。',1300],['请点击图例按钮再。',1300],
+  ['请点击图例按钮不对。',1300],
+  ['请把导航栏重新显示',320],['把它打开',1300],['把设置窗口打开之后',1300],
+  ['先隐藏工具栏，然后显示它',340],['先展开目录，再把它收起',340],
+  ['先折叠选项面板，然后把它展开，两个动作按顺序执行',340],
+  ['点击视图，再点击平铺这两个操作按顺序执行',340],
   ['先收起目录，然后展开预览',1300],['先显示菜单，然后显示它',1300],
   ['先打开菜单，再把它收起三个动作按顺序执行',1300],
   ['点击视图，再点击平铺十二个操作按顺序执行',1300],
   ['点击视图，再点击执行按钮，两个动作按顺序执行',1300],
   ['把支付窗口打开',1300],['先显示菜单，再把它隐藏，两个操作按顺序执行吗',1300],
-  ['请选中皮肤选项',400],['打开工具面板。',400],
-  ['请先点击视图，然后点平铺，最后点击预览',660],
-  ['依次点击文案、字号、边框这三个选项',660],
+  ['请选中皮肤选项',320],['打开工具面板。',320],
+  ['请先点击视图，然后点平铺，最后点击预览',340],
+  ['依次点击文案、字号、边框这三个选项',340],
   ['点击视图，最后切换到',1300],['先展开目录，再点击文件',1300],
   ['依次点击文案、边框这三个选项',1300],['点击提交按钮',1300],
   ['点击蓝色按钮，然后不要打开预览，最后点击概述',1300]
@@ -248,9 +260,74 @@ test('流式转写逐步补全并在尾部稳定才缩短导航和完整多步�
   assert.deepEqual(s.ends,[],text);assert.deepEqual(s.model(),[]);
   await s.feed(1,0);
   assert.deepEqual(s.ends,[ms],text);assert.deepEqual(s.model(),[]);
+  if(ms<500)assert.deepEqual(s.kinds,[ms===320?'navigation':'sequence']);
   complete({text:'等一下，不要操作。'});await flush();
   assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'等一下，不要操作。'}]);
   assert.equal(s.packets().filter(p=>p.action==='finish').length,1);
+  assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});
+
+test('停声后收到新的完整词才缩短复核，空包、撤回换词和未说完保留等待',async()=>{
+ for(const mode of ['growth','revised','empty','unfinished','resume']){
+  const head='先展开工具栏，然后收起',closed=head+'工具栏';
+  let text=head,final!:(reply:{text:string})=>void;
+  const result=new Promise<{text:string}>(resolve=>{final=resolve;});
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio')return Promise.resolve({text});
+   if(a.packet.action==='finish')return result;
+  });
+  await s.feed(45,970);
+  for(let i=1;i<=17;i++){
+   if(i===6&&mode==='revised')text=closed+'再';
+   if(i===6&&mode==='empty')text='';
+   if(i===11)text=mode==='unfinished'?closed+'然后':closed;
+   await s.feed(1,i===16&&mode==='resume'?980:0);
+   if(i<17)assert.deepEqual(s.ends,[],mode);
+  }
+  assert.deepEqual(s.model(),[]);
+  if(mode==='growth'){
+   assert.deepEqual(s.ends,[340]);assert.deepEqual(s.kinds,['sequence']);
+   const packets=s.packets();
+   assert.equal(packets.at(-1)?.action,'finish');
+   assert.ok(packets.some(p=>Buffer.byteLength(p.pcm,'base64')===1280));
+   assert.equal(packets.reduce((n,p)=>n+Buffer.byteLength(p.pcm,'base64'),0),(45+17)*640);
+   final({text:'先别动'});await flush();
+   assert.deepEqual(s.actions.filter(x=>x.action==='draft'),[{action:'draft',sequence:1,question:'先别动'}]);
+  }else{
+   assert.deepEqual(s.ends,[],mode);
+   if(mode==='unfinished'){
+    await s.feed(48,0);assert.deepEqual(s.ends,[1300]);assert.deepEqual(s.kinds,['open']);
+   }
+  }
+  assert.deepEqual(s.errors,[]);s.controller.abort();final({text:''});await flush();
+ }
+});
+
+test('正在暂挂时短叫停可以快速断句，仍须以终稿决定撤销或恢复',async()=>{
+ for(const text of ['停一下。','']){
+  let complete!:(result:{text:string})=>void;
+  const final=new Promise<{text:string}>(resolve=>{complete=resolve;});
+  const s=session(a=>{
+   if(a.action==='draft'&&a.sequence===1)return new Promise(()=>{});
+   if(a.action!=='audio')return;
+   const p=a.packet;
+   if(p.action==='audio'&&p.id==='stream-2')return Promise.resolve({text:'停。'});
+   if(p.action==='finish')return p.id==='stream-1'?Promise.resolve({text:'点击明细'}):final;
+  });
+  await s.feed(35,950);await s.feed(65,0);
+  for(let j=0;j<10;j++)s.receive(Int16Array.from({length:320},(_,i)=>{
+   const t=(320*j+i)/16000,phase=2*Math.PI*(165*t+280*t*t);
+   return 1200*(Math.sin(phase)+.3*Math.sin(2*phase));
+  }));
+  await flush();await s.feed(15,0);
+  assert.deepEqual(s.ends,[1300]);assert.deepEqual(s.model(),['draft','hold']);
+  await s.feed(1,0);
+  assert.deepEqual(s.ends,[1300,320]);assert.deepEqual(s.model(),['draft','hold']);
+  complete({text});await flush();
+  assert.deepEqual(s.model(),text?['draft','hold','interrupt','draft','accept']:['draft','hold']);
+  assert.equal(s.states.at(-1)?.text,text||'点击明细');
   assert.deepEqual(s.errors,[]);s.controller.abort();
  }
 });
@@ -278,10 +355,10 @@ test('增长后出现续音、快照迟到或换词时撤销短停顿，旧指�
 
 test('换气后只有新包实际补全口令才可提前收尾，计数短语断句不影响新动词',async()=>{
  for(const [before,after,ms] of [
-  ['请把工具栏','请把工具栏隐藏',400],
+  ['请把工具栏','请把工具栏隐藏',320],
   ['请把工具栏隐藏','请把工具栏隐藏',1300],
   ['请把工具栏隐藏','请把工具栏隐藏。',1300],
-  ['先显示面板，再隐藏它，两个操作，按顺序','先显示面板，再隐藏它，两个操作按顺序执行',660],
+  ['先显示面板，再隐藏它，两个操作，按顺序','先显示面板，再隐藏它，两个操作按顺序执行',340],
   ['先显示面板，再隐藏它，两个操作，按顺序','先显示面板，再隐藏它，三个操作按顺序执行',1300],
  ] as const){
   let partial:string=before;

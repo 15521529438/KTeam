@@ -7,7 +7,7 @@ type Region={digest:string;geometry:string;crop:{left:number;top:number;width:nu
 const fingerprints=new WeakMap<VoiceSurface,Map<number,Region>>();
 
 export async function recordControlRegions(surface:VoiceSurface,frame:Frame,
- window:{width:number;height:number},signal:AbortSignal){
+ window:{width:number;height:number},signal:AbortSignal,prior?:VoiceSurface){
  const {width,height,png}=frame;
  if(signal.aborted||!(width>0&&height>0&&window.width>0&&window.height>0))return;
  const regions=surface.controls.flatMap(({id,role,label})=>{
@@ -23,17 +23,24 @@ export async function recordControlRegions(surface:VoiceSurface,frame:Frame,
   const right=Math.min(width,Math.ceil((box.x+box.w+padX)*width));
   const bottom=Math.min(height,Math.ceil((box.y+box.h+padY)*height));
   if(box.w*width<4||box.h*height<4||left>=right||top>=bottom)return [];
-  return [{id,box,left,top,right,bottom}];
+  const geometry=JSON.stringify([width,height,box,left,top,right,bottom]);
+  return [{id,geometry,left,top,right,bottom}];
  });
  if(!regions.length)return;
+ // The new tree still supplies visibility and unique tokens. Reuse only
+ // hashes of the very same pixels at the very same verified locations.
+ const saved=prior&&prior.revision===surface.revision?fingerprints.get(prior):undefined;
+ if(saved&&saved.size===regions.length&&regions.every(r=>saved.get(r.id)?.geometry===r.geometry)){
+  fingerprints.set(surface,saved);
+  return;
+ }
  const {default:sharp}=await import('sharp');
  const raw=await sharp(png,{limitInputPixels:width*height,failOn:'error'}).raw().toBuffer({resolveWithObject:true});
  const {data,info}=raw;
  try{
   if(signal.aborted||info.width!==width||info.height!==height||info.channels!==3)return;
   const parts=new Map<number,Region>();
-  for(const {id,box,left,top,right,bottom} of regions){
-   const geometry=JSON.stringify([width,height,box,left,top,right,bottom]);
+  for(const {id,geometry,left,top,right,bottom} of regions){
    const digest=createHash('sha256').update(geometry);
    for(let y=top;y<bottom;y++)digest.update(data.subarray((y*width+left)*3,(y*width+right)*3));
    parts.set(id,{digest:digest.digest('hex'),geometry,crop:{left,top,width:right-left,height:bottom-top}});

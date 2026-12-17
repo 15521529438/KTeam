@@ -21,6 +21,7 @@ export function installPointAssistPanel(options:Dependencies){
  let panel:Panel|undefined;
  const microphone=new MainMicrophone();
  const newVoice=(window:BrowserWindow)=>new VoiceBar(options.call,undefined,undefined,{
+  panelBounds:()=>window.isDestroyed()?undefined:window.getBounds(),
   notify:(id,progress)=>{
    if(panel?.window===window&&!window.isDestroyed()&&!window.webContents.isDestroyed())
     window.webContents.send('kteam:voice-progress',{id,progress});

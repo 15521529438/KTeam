@@ -1,3 +1,6 @@
+import {LiveVoiceSession,liveRoute} from './voice-live.js';
+import {appDigest,recallWindow,rememberWindow} from './voice-preferences.js';
+import {decodeVoiceVideo} from './voice-video.js';
 import {mediaSignal,VoiceMedia} from './voice-media.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {z} from 'zod';
@@ -14,7 +17,7 @@ import {integrationRevision,readIntegrations} from './integration-settings.js';
 import {transcribeAudio} from './voice.js';
 import {voicePacket} from '../protocol/assist-voice.js';
 import {voiceControl,controlStepLimit,dangerousVoiceControl} from '../protocol/voice-control.js';
-import {controlFailureCode,VoiceControlSession,voiceControlSystem} from './voice-control.js';
+import {controlFailureCode,VoiceControlSession,voiceControlSystem,silentControlTranscript} from './voice-control.js';
 import {AssistVoiceAudio,voiceRoute} from './assist-voice.js';
 
 const id=z.string().min(1).max(256),target={roomId:id,botId:id};
@@ -32,7 +35,9 @@ const turnKind=z.enum(['ask','live','followup','voiceDraft','controlStep']);
 const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.literal('inspect'),...target}),
  z.strictObject({action:z.literal('inspectVoice'),...target,control:z.literal(true).optional()}),
- z.strictObject({action:z.literal('beginVoice'),...target,...authorize,stamp:id,confirmed:z.literal(true),control:z.literal(true).optional()}),
+ z.strictObject({action:z.literal('beginVoice'),...target,...authorize,stamp:id,confirmed:z.literal(true),control:z.literal(true).optional(),
+  realtime:z.literal(true).optional(),brief:z.literal(true).optional(),remember:appDigest.nullable().optional()}),
+ z.strictObject({action:z.literal('voiceVideo'),...authorize,frame:z.string().max(112)}),
  z.strictObject({action:z.literal('controlStep'),...authorize,sequence:seq,step:seq.max(controlStepLimit),controlId:z.string().uuid(),
   app:z.string().trim().min(1).max(128),png:z.string().min(1).max(5592408).optional(),navigationOnly:z.literal(true).optional(),
   controls:z.array(voiceControl).max(100).refine(items=>new Set(items.map(c=>c.id)).size===items.length&&
@@ -72,6 +77,7 @@ const local=(url?:string)=>{
 };
 type Target={roomId:string;botId:string};
 type Lease=Target&{assistId:string;key:string;stamp:string;continuous:boolean;liveStarted:boolean;controller:AbortController;
+ realtime?:LiveVoiceSession;liveClip?:string;videoBusy?:boolean;brief?:boolean;
  voice?:AssistVoiceAudio;media?:VoiceMedia;control?:VoiceControlSession;turn?:{kind:z.infer<typeof turnKind>;controller:AbortController};
  hard:number;idle:number;beat:number;sequence:number;busy:boolean;sent:boolean;binding:number;roomRevision:number};
 export function parseAssistAnswer(text:string,hasImage:boolean){
@@ -150,18 +156,19 @@ export class ScreenAssistHost{
    throw new KTeamError('assist_disabled',403);
   const voice=config.voice,asr=voice.defaultProfileId?voice.profiles[voice.defaultProfileId]:voice;
   const vision=model.adapter.getCapabilities?.().supportsImageInput===true;
-  const stamp=createHash('sha256').update(JSON.stringify([roomId,botId,roomRevision,settings.revision,binding.revision,model.fingerprint,revision,vision,prefs.revision,mode])).digest('hex');
   const localModel=local(model.origin);
   if(!localModel&&!model.origin.startsWith('https://'))throw new KTeamError('assist_unsupported',403);
   if(mode==='control'&&!vision)throw new KTeamError('assist_no_vision',409);
   const audioRoute=mode==='screen'?undefined:voiceRoute(voice);
+  const realtime=mode==='control'&&audioRoute?.streaming?liveRoute(await model.core.loadConfig(),binding.modelId,model.origin):undefined;
+  const stamp=createHash('sha256').update(JSON.stringify([roomId,botId,roomRevision,settings.revision,binding.revision,model.fingerprint,revision,vision,prefs.revision,mode,realtime])).digest('hex');
   const liveReasons:AssistLiveReason[]=[];
   if(!prefs.continuous)liveReasons.push('continuous_disabled');
   if(!voice.asrEnabled||!asr?.model||!asr.baseUrl)liveReasons.push('asr_missing');
   else if(!local(asr.baseUrl))liveReasons.push('asr_remote');
   if(!vision)liveReasons.push('vision_missing');
   if(!localModel)liveReasons.push('model_remote');
-  return {stamp,settings,binding,revision,model,vision,audioRoute,live:liveReasons.length===0,
+  return {stamp,settings,binding,revision,model,vision,audioRoute,realtime,live:liveReasons.length===0,
    display:{notes:prefs.notes,provider:model.origin,model:model.model,local:localModel,vision,liveReasons}};
  }
  private async revalidate(l:Lease){
@@ -186,7 +193,10 @@ export class ScreenAssistHost{
   }
   if(input.action==='inspectVoice'){
    const s=await this.scope(input,input.control?'control':'voice');
-   return {ok:true,stamp:s.stamp,provider:s.model.origin,model:s.model.model,...s.audioRoute};
+   const live=s.realtime;
+   const preference=input.control?recallWindow(this.store,input):undefined;
+   return {ok:true,stamp:s.stamp,provider:s.model.origin,model:s.model.model,...s.audioRoute,
+    ...(live?{realtime:live.model}:{}),...(preference?{preference}:{})};
   }
   if(input.action==='inspect'){
    const s=await this.scope(input);
@@ -195,16 +205,31 @@ export class ScreenAssistHost{
   }
   if(input.action==='begin'||input.action==='beginVoice'){
    const s=await this.scope(input,input.action==='begin'?'screen':input.control?'control':'voice');
+   const options=input.action==='beginVoice'?input:undefined;
+   if(options&&!options.control&&(options.realtime||options.brief||options.remember!==undefined))throw invalid();
+   const live=options?.realtime?s.realtime:undefined;
+   if(options?.realtime&&!live)throw changed();
    const continuous=input.action==='begin'&&input.continuous;
    if(input.stamp!==s.stamp||continuous&&!s.live)throw changed();
    if(this.current&&this.active(this.current.assistId,this.current.roomId))throw new KTeamError('assist_busy',409);
    const now=this.now(),controller=new AbortController();
    const voice=s.audioRoute&&new AssistVoiceAudio(s.revision,s.audioRoute.streaming,controller.signal);
    const control=input.action==='beginVoice'&&input.control?new VoiceControlSession():undefined;
-   this.current={...input,continuous,voice,control,liveStarted:false,controller,hard:now+600000,idle:now+60000,beat:now+3000,
+   // This explicit choice only applies to this one selected window. It
+   // never changes a bot's model or the default microphone destination.
+   let realtime:LiveVoiceSession|undefined;
+   try{
+    if(live){
+     this.store.reserveCall({id:'assist:'+randomUUID(),calls:0},s.settings,false);
+     realtime=new LiveVoiceSession(live,controller.signal,voiceControlSystem);
+    }
+    if(options?.remember!==undefined)rememberWindow(this.store,input,options.remember?
+     {hint:options.remember,brief:!!options.brief}:null);
+   }catch(error){controller.abort();throw error;}
+   this.current={...input,continuous,voice,control,realtime,brief:options?.brief,liveStarted:false,controller,hard:now+600000,idle:now+60000,beat:now+3000,
     sequence:0,busy:false,sent:false,binding:s.binding.revision,roomRevision:s.settings.revision};
    this.timer=setInterval(()=>this.active(input.assistId,input.roomId),250).unref();
-   return {ok:true,...(control?{media:'rtc-v1',localNavigation:true}:{})};
+   return {ok:true,...(control?{media:'rtc-v1',localNavigation:true}:{}),...(realtime?{realtime:true}:{})};
   }
   const l=this.current;
   if(!l||l.assistId!==input.assistId||l.key!==input.key){
@@ -217,7 +242,7 @@ export class ScreenAssistHost{
    l.beat=this.now()+3000;
    await this.revalidate(l);
    this.verify(l);
-   return {ok:true};
+   return {ok:true,...(l.realtime?{liveState:l.realtime.ready?'ready':l.realtime.failed?'fallback':'opening'}:{})};
   }
   if(input.action==='voiceMedia'){
    if(!l.control||!l.voice||l.media)throw invalid();
@@ -231,6 +256,25 @@ export class ScreenAssistHost{
    if(!l.media||!/^rtc:[a-f0-9-]{36}:[a-f0-9]{64}$/.test(value))throw invalid();
    return l.media.take(kind,value);
   };
+  if(input.action==='voiceVideo'){
+   if(!l.control||!l.realtime||!input.frame.startsWith('rtc:'))throw invalid();
+   const data=materialize('screen',input.frame);
+   const clip=l.liveClip;
+   if(!data||!clip||!l.realtime.ready||l.videoBusy||l.busy)return {ok:true,skipped:true};
+   l.videoBusy=true;
+   const h264=Buffer.from(data,'base64');
+   let jpeg:Buffer|undefined;
+   try{
+    const at=this.now();
+    jpeg=await decodeVoiceVideo(h264,l.controller.signal);
+    await this.revalidate(l);
+    this.verify(l);
+    const sent=!l.busy&&clip===l.liveClip&&this.now()-at<900&&l.realtime.picture(jpeg);
+    return {ok:true,skipped:!sent};
+   }finally{
+    h264.fill(0);jpeg?.fill(0);l.videoBusy=false;
+   }
+  }
   if(input.action==='voiceAudio'){
    if(!l.voice)throw invalid();
    const packet=input.packet;
@@ -256,22 +300,37 @@ export class ScreenAssistHost{
    try{
     // Authorize each new utterance. VoiceStream checks the pinned revision on every packet.
     if(start)await this.revalidate(l);
+    const clip=l.liveClip;
+    if((packet.action==='cancel'||packet.action==='finish')&&packet.id===clip){
+     l.liveClip=undefined;
+     if(packet.action==='cancel')l.realtime?.endSpeech(false);
+    }
     const result=await l.voice.handle(input.packet);
     if(input.packet.action==='start'&&'id' in result)opened=result.id;
     this.verify(l);
+    if(l.realtime&&'pcm' in input.packet&&input.packet.id===clip&&
+       (input.packet.action==='finish'||clip===l.liveClip)){
+     const samples=Buffer.from(input.packet.pcm,'base64');
+     try{l.realtime.audio(samples);}finally{samples.fill(0);}
+    }
     if(input.packet.action==='finish'||input.packet.action==='transcribe')await this.revalidate(l);
     if(input.packet.action!=='cancel')l.idle=this.now()+60000;
     // A punctuation-only ASR final is silence. Return the same empty text
     // to the desktop so it can unhold the predecessor without redispatch.
     if(l.control&&(input.packet.action==='finish'||input.packet.action==='transcribe')&&
-       'text' in result&&typeof result.text==='string'&&/^[\p{P}\s]+$/u.test(result.text)){
+       'text' in result&&typeof result.text==='string'&&silentControlTranscript(result.text,!!recording?.tentative)){
+     l.realtime?.endSpeech(false);
      recording?.finish({text:''});
      return {ok:true,text:''};
     }
     const controlId=recording?.finish(result);
+    if(l.realtime&&opened)l.liveClip=opened;
+    if(input.packet.action==='finish')l.realtime?.endSpeech(!!controlId);
     if(controlId&&recording?.tentative)revoke();
     return controlId?{...result,controlId}:result;
    }catch(error){
+    if('id'in packet&&packet.id===l.liveClip)l.liveClip=undefined;
+    l.realtime?.endSpeech(false);
     recording?.abandon();
     // An interrupt during start can retire the tentative recording before
     // finish publishes its stream ID. Only the host can cancel that stream.
@@ -358,7 +417,7 @@ export class ScreenAssistHost{
     signal.throwIfAborted();
     return {ok:true,plan:step.finish(),metrics};
    }
-   const prompt=input.action==='controlStep'?step!.prompt:JSON.stringify({question:input.action==='live'?transcript:input.question,
+   const prompt=input.action==='controlStep'?(l.brief?JSON.stringify({...JSON.parse(step!.prompt),answerPreference:'简短回答，优先一句话'}):step!.prompt):JSON.stringify({question:input.action==='live'?transcript:input.question,
     context:input.action==='ask'?input.context:undefined,ocr,
     previous:input.action==='ask'?undefined:input.previous});
    const extra=input.action==='followup'?'\n本轮只根据可见的上轮文字和当前草稿回答新问题。未提供新画面，不推测当前窗口内容，保留用户未要求修改的内容。':
@@ -370,6 +429,20 @@ export class ScreenAssistHost{
     const priorCalls=budget.calls;
     const started=this.now();
     try{
+     if(step&&l.realtime?.ready&&png){
+      await this.revalidate(l);signal.throwIfAborted();
+      if(budget.calls!==priorCalls)throw new KTeamError('assist_control_provider',502);
+      this.store.reserveCall(budget,s.settings,false);
+      metrics.calls++;
+      const reply=await l.realtime.generate(prompt,png,signal,hint);
+      await this.revalidate(l);signal.throwIfAborted();
+      if(reply.usage&&Number.isSafeInteger(reply.usage.input_tokens)&&Number.isSafeInteger(reply.usage.output_tokens)){
+       metrics.inputTokens+=reply.usage.input_tokens;
+       metrics.outputTokens+=reply.usage.output_tokens;
+      }else metrics.usageReported=false;
+      if(hint)metrics.corrected=true;
+      return reply.text;
+     }
      const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,
       system:hint?instructions+'\n'+hint:instructions,prompt,images,
       tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',onRequest:async witness=>{

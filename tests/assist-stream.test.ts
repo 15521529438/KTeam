@@ -1,18 +1,21 @@
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {execFileSync,spawnSync} from 'node:child_process';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test,type TestContext} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import sharp from 'sharp';
-import {WindowOCR,WindowStream,type StreamWindow} from '../desktop/assist-stream.js';
+import {AdaptiveVideoCadence,WindowOCR,WindowStream,type StreamWindow} from '../desktop/assist-stream.js';
+import {isWindowVideo,maxVideoBytes} from '../src/protocol/window-video.js';
+import {decodeVoiceVideo} from '../src/service/voice-video.js';
 
 const posix={skip:process.platform==='win32'};
 const ref:StreamWindow={pid:123,window:45,stamp:'launch',bundle:'test.app',app:'App',
  document:'file:///plan',x:-200,y:40,width:400,height:200};
 const title='视图',signal=new AbortController().signal;
-type Mode='reply'|'split'|'partial'|'eof'|'extra'|'alpha'|'invalid'|'long'|'wait';
+type Mode='reply'|'split'|'partial'|'eof'|'extra'|'alpha'|'invalid'|'long'|'wait'|'codec';
+const packet=Buffer.from('000000016780000000016880000000016580','hex');
 
 function fixture(t:TestContext){
  const dir=mkdtempSync(join(tmpdir(),'kteam-stream-test-'));
@@ -24,13 +27,16 @@ const {appendFileSync}=require('node:fs');
 require('node:assert/strict').deepEqual(process.argv.slice(2),['--assist-stream','123','45']);
 const {mode,patch,log}=require(__filename+'.json');
 require('node:readline').createInterface({input:process.stdin}).on('line',command=>{
- const image=command==='frame';
+ const video=command==='video',image=command==='frame'||video;
+ const frame=video&&!patch.videoUnavailable?Buffer.from(patch.hex??'${packet.toString("hex")}','hex'):Buffer.alloc(0);
  const header={...${JSON.stringify(ref)},title:${JSON.stringify(title)},
   ...(image?{pixelWidth:2,pixelHeight:1,bytes:8}:{}),
-  ...(mode==='wait'&&command==='check'?{revision:'2'}:patch)};
+  ...(frame.length?{videoHardware:true,videoBytes:frame.length}:{}),
+  ...(mode==='codec'&&!video?command==='prewarm'?{videoHardware:!patch.videoUnavailable}:{}:
+      mode==='wait'&&command==='check'?{revision:'2'}:patch)};
  const line=Buffer.from(JSON.stringify(header)+'\\n');
  const pixels=image?Buffer.from([30,20,10,255,90,80,70,mode==='alpha'?254:255]):Buffer.alloc(0);
- const packet=Buffer.concat([line,pixels]);
+ const packet=Buffer.concat([line,pixels,frame]);
  const mark=()=>appendFileSync(log,process.pid+' '+command+'\\n');
  if(mode==='partial')return process.stdout.write(packet.subarray(0,-1),mark);
  mark();
@@ -39,6 +45,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line',comman
  if(mode==='invalid')return process.stdout.write('{bad}\\n');
  if(mode==='long')return process.stdout.write(' '.repeat(16385));
  if(mode==='extra')return process.stdout.write(Buffer.concat([packet,Buffer.of(1)]));
+ if(video&&frame.length){
+  process.stdout.write(packet.subarray(0,line.length+3));
+  setTimeout(()=>process.stdout.write(packet.subarray(line.length+3,-2)),5);
+  return setTimeout(()=>process.stdout.write(packet.subarray(-2)),10);
+ }
  if(mode!=='split'||!image)return process.stdout.write(packet);
  const middle=line.indexOf('视')+1;
  process.stdout.write(line.subarray(0,middle));
@@ -77,6 +88,71 @@ test('单窗流在同一进程串行检查和取帧，拼接分段 UTF-8 与 BGR
  assert.deepEqual([...await sharp(png).raw().toBuffer()],[10,20,30,70,80,90]);
  assert.deepEqual(await stream.check(signal),{title,document:ref.document,frontmost:false});
  assert.match(readFileSync(log,'utf8'),/^(\d+) check\n\1 frame\n\1 check\n$/);
+});
+
+test('仅已绑定窗口可预热和附带视频，分段接收独立关键帧，原始复核图逐字节不变',posix,async t=>{
+ const {stream,log}=fixture(t)('codec');
+ await assert.rejects(stream.prewarmVideo(signal),/assist_changed/);
+ await assert.rejects(stream.frame(title,signal,true),/assist_changed/);
+ assert.equal(existsSync(log),false);
+ await stream.check(signal);
+ const single=await stream.frame(title,signal);
+ assert.equal(single.video,undefined);
+ assert.equal(await stream.prewarmVideo(signal),true);
+ const withVideo=await stream.frame(title,signal,true);
+ assert.deepEqual(withVideo.png,single.png);
+ assert.deepEqual(withVideo.video,{codec:'h264',format:'annexb',hardware:true,keyFrame:true,width:2,height:2,data:packet});
+ assert.deepEqual(await stream.frame(title,signal),single);
+ assert.match(readFileSync(log,'utf8'),/^(\d+) check\n\1 frame\n\1 prewarm\n\1 video\n\1 frame\n$/);
+});
+
+test('无视频硬件或编码失败仍能复核图片，损坏视频、未声明视频和身份变化必须关闭管道',posix,async t=>{
+ const create=fixture(t);
+ for(const videoUnavailable of ['hardware','encoding']){
+  const {stream}=create('codec',{videoUnavailable});
+  await stream.check(signal);
+  assert.equal(await stream.prewarmVideo(signal),false);
+  const frame=await stream.frame(title,signal,true);
+  assert.equal(frame.videoUnavailable,videoUnavailable);
+  assert.equal(frame.video,undefined);
+  assert.deepEqual((await stream.frame(title,signal)).png,frame.png);
+ }
+ for(const patch of [{videoBytes:maxVideoBytes+1},{videoHardware:false},{videoUnavailable:'unknown'},
+   {videoUnavailable:'encoding',videoBytes:18},{hex:'ff'.repeat(18)},{title:'切换窗口'}]){
+  const {stream}=create('codec',patch);
+  await stream.check(signal);
+  await assert.rejects(stream.frame(title,signal,true),/assist_changed/);
+  await assert.rejects(stream.check(signal),/assist_stream_unavailable/);
+ }
+ const {stream}=create('reply',{videoHardware:true,videoBytes:18});
+ await assert.rejects(stream.frame(title,signal),/assist_changed/);
+});
+
+test('视频间隔随内容静止、反压退避，变化或新会话及时恢复',()=>{
+ const cadence=new AdaptiveVideoCadence();
+ assert.equal(cadence.nextDelay(true),125);
+ assert.deepEqual(Array.from({length:6},()=>cadence.nextDelay(false)),[250,500,1000,2000,4000,4000]);
+ assert.equal(cadence.nextDelay(true,true),4000);
+ assert.equal(cadence.nextDelay(true),125);
+ assert.equal(cadence.nextDelay(false,true),1000);
+ cadence.reset();
+ assert.equal(cadence.nextDelay(false),250);
+});
+
+test('服务只接收受限的独立 Annex B 关键帧，未安装、取消或依赖旧帧时均不解码',async()=>{
+ const idr=packet.subarray(12);
+ assert.equal(isWindowVideo(packet),true);
+ assert.equal(isWindowVideo(Buffer.concat([packet,idr])),true);
+ for(const bad of [packet.subarray(1),packet.subarray(0,-1),Buffer.alloc(maxVideoBytes+1),
+   Buffer.concat([packet.subarray(0,6),Buffer.alloc(4096,1),packet.subarray(6)]),
+   Buffer.concat([packet,...Array<Buffer>(62).fill(idr)]),
+   ...['0000016580','000000016180','000000016780','00000001e580','000000010580','0000000106']
+    .map(hex=>Buffer.concat([packet,Buffer.from(hex,'hex')]))]){
+  assert.equal(isWindowVideo(bad),false);
+  await assert.rejects(decodeVoiceVideo(bad,signal),/voice_video_unavailable/);
+ }
+ await assert.rejects(decodeVoiceVideo(packet,AbortSignal.abort()),/assist_cancelled/);
+ await assert.rejects(decodeVoiceVideo(packet,signal),/voice_video_unavailable/);
 });
 
 test('单窗流拒绝窗口身份、文档、坐标变化和异常检查头，区分目标变化与原生流不可用',posix,async t=>{
@@ -205,16 +281,78 @@ while(readSync(0,header)===8){
  await assert.rejects(ocr.recognize(frame(0),signal),/assist_ocr/);
 });
 
-test('原生常驻 OCR 对多次离屏输入保留与单次识别相同的完整文字，不打开应用或获取屏幕',
- {skip:process.platform!=='darwin',timeout:120000},async t=>{
- const dir=mkdtempSync(join(tmpdir(),'kteam-window-vision-'));
- const helper=join(dir,'KTeamPoint');
- const ocr=new WindowOCR(helper);
- t.after(()=>{ocr.close();rmSync(dir,{recursive:true,force:true});});
+function nativeHelper(t:TestContext){
+ const dir=realpathSync(mkdtempSync(join(tmpdir(),'kteam-window-vision-')));
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const contents=join(dir,'KTeam.app','Contents');
+ const helper=join(contents,'Helpers','KTeamPoint');
+ mkdirSync(join(contents,'Helpers'),{recursive:true});
  execFileSync('xcrun',['--sdk','macosx','swiftc','-swift-version','5','-target',
    (process.arch==='arm64'?'arm64':'x86_64')+'-apple-macos12.0',
    'desktop/point-ask/AssistCapture.swift','desktop/point-ask/AssistStream.swift',
    'tests/fixtures/assist-stream/main.swift','-o',helper],{timeout:90000});
+ return {helper,executable:join(contents,'MacOS','KTeam')};
+}
+
+test('离屏合成图经硬件 H.264 编码及服务端独立进程硬解 JPEG，取消和并发不会串帧',
+ {skip:process.platform!=='darwin',timeout:120000},async t=>{
+ const {helper,executable}=nativeHelper(t);
+ const encoded=spawnSync(helper,['--video-encode'],{timeout:8000});
+ if(encoded.status===77)return t.skip('此设备没有可用的硬件编码器');
+ assert.equal(encoded.status,0);
+ // Use a test-only bundle in an isolated Node process. Production code has
+ // no helper path override, and the parent process is never modified.
+ const check=String.raw`
+import {readFileSync} from 'node:fs';
+import assert from 'node:assert/strict';
+const {decodeVoiceVideo}=await import(process.argv[1]);
+process.execPath=process.argv[2];
+const data=readFileSync(0);
+const controller=new AbortController(),signal=new AbortController().signal;
+const take=()=>{
+ const n=data.readUInt32BE(offset);
+ offset+=4+n;
+ return data.subarray(offset-n,offset);
+};
+let offset=0;
+const first=take(),second=take();
+assert.equal(offset,data.length);
+const pending=assert.rejects(decodeVoiceVideo(first,controller.signal),/assist_cancelled/);
+await assert.rejects(decodeVoiceVideo(first,signal),/voice_video_unavailable/);
+controller.abort();
+await pending;
+for(const item of [second,first]){
+ const jpeg=await decodeVoiceVideo(item,signal);
+ const n=Buffer.alloc(4);
+ n.writeUInt32BE(jpeg.length);
+ process.stdout.write(n);
+ process.stdout.write(jpeg);
+}
+`;
+ const decoded=execFileSync(process.execPath,['--input-type=module','-e',check,
+  new URL('../src/service/voice-video.js',import.meta.url).href,executable],{input:encoded.stdout,timeout:12000});
+ let offset=0;
+ for(let i=0;i<2;i++){
+  const n=decoded.readUInt32BE(offset);
+  offset+=4+n;
+  const jpeg=decoded.subarray(offset-n,offset);
+  const {data,info}=await sharp(jpeg).raw().toBuffer({resolveWithObject:true});
+  assert.deepEqual([info.width,info.height,info.channels],[642,360,3]);
+  const left=3*(100*info.width+60),right=3*(100*info.width+500);
+  assert.ok(data[left]!>190&&data[left+2]!<60&&data[right]!<60&&data[right+2]!>190);
+ }
+ assert.equal(offset,decoded.length);
+ for(const invalid of [Buffer.from('ffffffff','hex'),encoded.stdout.subarray(0,10),
+    Buffer.concat([Buffer.of(0,0,0,18),Buffer.alloc(18)])]){
+  assert.equal(spawnSync(helper,['--assist-video-jpeg'],{input:invalid,timeout:3000}).status,1);
+ }
+});
+
+test('原生常驻 OCR 对多次离屏输入保留与单次识别相同的完整文字，不打开应用或获取屏幕',
+ {skip:process.platform!=='darwin',timeout:120000},async t=>{
+ const {helper}=nativeHelper(t);
+ const ocr=new WindowOCR(helper);
+ t.after(()=>ocr.close());
  for(const label of ['2048','4096']){
   const png=await sharp(Buffer.from('<svg width="800" height="150" xmlns="http://www.w3.org/2000/svg">'+
    '<rect width="800" height="150" fill="white"/><text x="40" y="95" font-size="52">KTeam '+label+'</text></svg>'))

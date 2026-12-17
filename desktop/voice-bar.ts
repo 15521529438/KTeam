@@ -1,3 +1,5 @@
+import {voiceAppHint,windowPreference} from '../src/service/voice-preferences.js';
+import {AdaptiveVideoCadence} from './assist-stream.js';
 import {VoiceMedia} from '../src/service/voice-media.js';
 import {VoiceTiming} from './voice-timing.js';
 import type {VoicePerformance} from './voice-performance.js';
@@ -14,13 +16,14 @@ const route='/v1/screen-assist';
 const id=z.string().uuid(),sequence=z.number().int().positive();
 const origin=z.string().refine(value=>URL.canParse(value)&&new URL(value).origin===value);
 const destination=z.object({ok:z.literal(true),stamp:z.string().min(1).max(256),provider:origin,
- model:z.string().min(1),asr:origin,streaming:z.boolean()});
+ model:z.string().min(1),asr:origin,streaming:z.boolean(),realtime:z.string().optional(),preference:windowPreference.optional()});
 const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.literal('inspect'),control:z.literal(true).optional(),windowId:id.optional()}),
  z.strictObject({action:z.enum(['speechStart','speechQuiet','speechCancel']),id}),
- z.strictObject({action:z.literal('speechEnd'),id,quiet:z.number().int().min(0).max(3000)}),
+ z.strictObject({action:z.literal('speechEnd'),id,quiet:z.number().int().min(0).max(3000),kind:z.enum(['navigation','sequence','sentence','open','default']).optional()}),
  z.strictObject({action:z.literal('decide'),id,sequence,approvalId:id,allow:z.boolean()}),
- z.strictObject({action:z.literal('begin'),stamp:id,confirmed:z.literal(true),control:z.literal(true).optional()}),
+ z.strictObject({action:z.literal('begin'),stamp:id,confirmed:z.literal(true),control:z.literal(true).optional(),
+  quickNavigation:z.literal(true).optional(),remember:z.boolean().optional(),brief:z.literal(true).optional(),realtime:z.literal(true).optional()}),
  z.strictObject({action:z.literal('cancelBegin'),stamp:id}),
  z.strictObject({action:z.enum(['stop','heartbeat']),id}),
  z.strictObject({action:z.literal('audio'),id,packet:voicePacket,tentative:z.literal(true).optional()}),
@@ -28,10 +31,12 @@ const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.enum(['accept','interrupt','hold']),id,sequence})
 ]);
 type Target={roomId:string;botId:string};
-type Candidate=Target&{computer?:VoiceComputer;stamp:string;hostStamp:string;streaming:boolean;expires:number};
+type Options={quickNavigation?:true;remember?:boolean;brief?:true;realtime?:true};
+type Candidate=Target&{hint?:string;realtime?:string;computer?:VoiceComputer;stamp:string;hostStamp:string;streaming:boolean;expires:number};
 type Context=AssistText&{question:string};
 type Hold={release:()=>void;started:boolean};
 type Session=Target&{
+ quickNavigation?:boolean;video?:{cadence:AdaptiveVideoCadence;last?:string;busy:boolean;awake:number;timer?:NodeJS.Timeout};
  localNavigation?:boolean;media?:VoiceMedia;timing?:VoiceTiming;endTurn?:(failed:boolean,interrupted:boolean)=>void;
  assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;idle:number;hard:number;
  sequence:number;failedControl?:number;turn?:{question:string;answer?:AssistText;hold?:Hold};previous?:Context;interrupting:boolean;
@@ -53,7 +58,7 @@ export class VoiceBar{
  private current?:Session;
  private timer?:NodeJS.Timeout;
  constructor(private call:(route:string,input:unknown)=>Promise<any>,private now=()=>performance.now(),private createComputer=()=>new VoiceComputer(),
-  private events?:{notify:(id:string,progress:Progress)=>void;performance?:VoicePerformance}){}
+  private events?:{panelBounds?:()=>{x:number;y:number;width:number;height:number}|undefined;notify:(id:string,progress:Progress)=>void;performance?:VoicePerformance}){}
  get occupied(){return !!this.current;}
  private async remote(s:Session,action:string,payload:Record<string,unknown>={}){
   const result=await this.call(route,{...payload,action,assistId:s.assistId,key:s.key});
@@ -64,7 +69,7 @@ export class VoiceBar{
   this.inspection++;this.candidate?.computer?.close();this.candidate=undefined;
   const s=this.current;
   this.current=undefined;clearInterval(this.timer);
-  if(s){s.endTurn?.(true,true);s.timing?.close();s.media?.close();s.turn=undefined;s.previous=undefined;s.computer?.close();s.instruction=undefined;s.stream=undefined;s.segments.clear();}
+  if(s){clearTimeout(s.video?.timer);s.video=undefined;s.endTurn?.(true,true);s.timing?.close();s.media?.close();s.turn=undefined;s.previous=undefined;s.computer?.close();s.instruction=undefined;s.stream=undefined;s.segments.clear();}
   return s;
  }
  private async stop(){
@@ -94,22 +99,33 @@ export class VoiceBar{
    const selection=await computer?.preview(windowId);
    if(ticket!==this.inspection)throw fail('assist_cancelled');
    const stamp=randomUUID();
-   this.candidate={roomId,botId,stamp,hostStamp:info.stamp,streaming:info.streaming,expires:this.now()+60000,computer};
-   return {...info,stamp,...(selection?{control:selection}:{})};
+   const {preference,...display}=info;
+   const selected=selection?.windows.find(w=>w.id===selection.windowId);
+   const hint=selected&&voiceAppHint(target,selected.label);
+   if(selection&&preference){
+    const rank=(label:string)=>{const i=preference.recent.indexOf(voiceAppHint(target,label));return i<0?100:i;};
+    selection.windows.sort((a,b)=>rank(a.label)-rank(b.label));
+   }
+   this.candidate={roomId,botId,stamp,hostStamp:info.stamp,streaming:info.streaming,expires:this.now()+60000,computer,hint,realtime:info.realtime};
+   return {...display,stamp,...(selection?{control:selection}:{}),...(preference?{remember:true,brief:preference.brief}:{})};
   }catch(error){computer?.close();throw error;}
  }
- private async begin({roomId,botId}:Target,stamp:string,control?:true){
+ private async begin({roomId,botId}:Target,stamp:string,control?:true,options:Options={}){
   if(this.occupied)throw fail('assist_busy');
   const c=this.candidate,now=this.now();
   if(!c||stamp!==c.stamp||!same(c,{roomId,botId})||now>=c.expires||
      !!control!==!!c.computer||(c.computer&&!c.computer.ready))throw fail('assist_changed');
+  if(!control&&(options.realtime||options.quickNavigation||options.brief||options.remember!==undefined)||
+     options.remember&&!c.hint||options.realtime&&!c.realtime)throw fail('assist_invalid');
   this.candidate=undefined;
-  const s:Session={roomId,botId,assistId:randomUUID(),key:randomUUID(),stamp,ready:false,computer:c.computer,streaming:c.streaming,segments:new Set(),
+  const s:Session={roomId,botId,assistId:randomUUID(),key:randomUUID(),stamp,ready:false,computer:c.computer,quickNavigation:options.quickNavigation,streaming:c.streaming,segments:new Set(),
    sequence:0,interrupting:false,beat:now+15000,idle:now+60000,hard:now+600000};
   this.current=s;
   this.timer=setInterval(()=>{if(this.current===s&&this.expired(s))this.close();},250).unref();
   try{
-   const started=await this.remote(s,'beginVoice',{roomId,botId,stamp:c.hostStamp,confirmed:true,...(control?{control}:{})});
+   const started=await this.remote(s,'beginVoice',{roomId,botId,stamp:c.hostStamp,confirmed:true,...(control?{control}:{}),
+    ...(options.remember===undefined?{}:{remember:options.remember?c.hint:null}),
+    ...(options.brief?{brief:true}:{}),...(options.realtime?{realtime:true}:{})});
    this.check(s);
    s.ready=true;s.beat=this.now()+3000;
    if(s.computer){
@@ -118,6 +134,7 @@ export class VoiceBar{
     s.timing=new VoiceTiming(this.now,this.events?.performance);
     if(started.media==='rtc-v1'){
      const media=s.media=new VoiceMedia();
+     if(started.realtime===true&&options.realtime)this.video(s);
      void media.offer(async offer=>{
       this.check(s);
       const result=await this.remote(s,'voiceMedia',{offer});
@@ -132,6 +149,33 @@ export class VoiceBar{
    void this.remote(s,'stop').catch(()=>{});
    throw error;
   }
+ }
+ private video(s:Session){
+  const video:NonNullable<Session['video']>={busy:false,cadence:new AdaptiveVideoCadence(),awake:0};
+  s.video=video;
+  // Keep at most one filtered frame in flight. No background uploads before
+  // speech, while a turn is on hold, or outside this window's lease.
+  const valid=()=>s.video===video&&this.current===s&&!this.expired(s)&&this.now()<video.awake&&!s.turn&&!s.interrupting;
+  let changed=false;
+  const sample=()=>{
+   if(this.current!==s||s.video!==video||this.expired(s))return;
+   if(valid()&&!video.busy&&s.media?.ready)s.computer?.prefetch(undefined,false,true);
+   video.timer=setTimeout(sample,video.cadence.nextDelay(changed,video.busy||!valid())).unref();
+   changed=false;
+  };
+  s.computer?.setVideoSink(({data,stableHash:hash})=>{
+   if(!valid()||video.busy||!s.media?.ready)return;
+   if(hash===video.last)return;
+   const bytes=Buffer.from(data);
+   video.busy=true;changed=true;
+   void s.media.send('screen',bytes).then(async frame=>{
+    if(!frame||!valid())return;
+    const result=await this.remote(s,'voiceVideo',{frame});
+    if(!result.skipped)video.last=hash;
+   }).catch(()=>{if(s.video===video){clearTimeout(video.timer);s.computer?.setVideoSink();s.video=undefined;}})
+    .finally(()=>{bytes.fill(0);video.busy=false;});
+  },()=>{if(s.video===video){clearTimeout(video.timer);s.video=undefined;}});
+  sample();
  }
  private async audio(s:Session,packet:VoicePacket,tentative=false){
   const start=packet.action==='start'||packet.action==='transcribe';
@@ -286,7 +330,11 @@ export class VoiceBar{
   s.endTurn=timing?.finish;
   let navigating=false;
   const result=s.computer?await s.computer.run({
-   localNavigation:s.localNavigation,
+   localNavigation:s.localNavigation,quickNavigation:s.quickNavigation,panelBounds:this.events?.panelBounds,
+   onTakeover:()=>{
+    if(this.current===s&&s.turn===turn)
+     void this.remote(s,'interrupt',{kind:'controlStep',sequence}).catch(()=>{});
+   },
    metric:timing?.metric,
    notify:progress=>{if(this.current===s&&s.turn===turn&&!turn.hold)this.events?.notify(s.assistId,progress);},
    sequence,question,controlId:instruction!.controlId,previous:s.previous,guard,
@@ -327,7 +375,7 @@ export class VoiceBar{
   }).catch((error:unknown)=>{
    timing?.finish(true,s.turn!==turn);
    guard();
-   if(error instanceof Error&&['assist_control_protocol','assist_control_provider'].includes(error.message)){
+   if(error instanceof Error&&['assist_control_protocol','assist_control_provider','assist_taken_over'].includes(error.message)){
     retireControl();
    }
    throw error;
@@ -362,7 +410,7 @@ export class VoiceBar{
   if(!parsed.success)throw fail('assist_invalid');
   const input=parsed.data;
   if(input.action==='inspect')return this.inspect(target,input.control,input.windowId);
-  if(input.action==='begin')return this.begin(target,input.stamp,input.control);
+  if(input.action==='begin')return this.begin(target,input.stamp,input.control,input);
   const s=this.current;
   if(input.action==='cancelBegin'){
    if(this.candidate?.stamp===input.stamp&&same(this.candidate,target)){this.candidate.computer?.close();this.candidate=undefined;}
@@ -377,21 +425,30 @@ export class VoiceBar{
   this.check(s);
   switch(input.action){
    case 'speechCancel':
+    if(s.video)s.video.awake=0;
     s.computer?.discardWarm();return ok;
    case 'speechStart':
    case 'speechEnd':
    case 'speechQuiet':
     if(!s.computer)throw fail('assist_invalid');
     if(input.action==='speechStart'){
+     if(s.video){s.video.awake=this.now()+30000;s.video.cadence.reset();}
      s.computer.clearGuide();
      s.timing?.start(s.media);
      if(!s.turn&&!s.interrupting)s.computer.prefetch(s.localNavigation?undefined:png=>s.media?.stageScreen(png));
-    }else if(input.action==='speechEnd')s.timing?.end(input.quiet);
+    }else if(input.action==='speechEnd'){
+     if(s.video)s.video.awake=0;
+     s.timing?.end(input.quiet,input.kind);
+    }
     else if(!s.turn&&!s.interrupting)s.computer.prefetch(s.localNavigation?undefined:png=>s.media?.stageScreen(png),true);
     return ok;
    case 'heartbeat':
     s.beat=this.now()+3000;
-    try{await this.remote(s,'heartbeat');this.check(s);return s.computer?.progress?{...ok,progress:s.computer.progress}:ok;}
+    try{
+     const {liveState}=await this.remote(s,'heartbeat');this.check(s);
+     if(liveState==='fallback'&&s.video){clearTimeout(s.video.timer);s.video=undefined;s.computer?.setVideoSink();}
+     return {...ok,...(liveState?{liveState}:{}),...(s.computer?.progress?{progress:s.computer.progress}:{})};
+    }
     catch(error){if(s===this.current)this.close();throw error;}
    case 'decide':
     if(!s.computer)throw fail('assist_invalid');

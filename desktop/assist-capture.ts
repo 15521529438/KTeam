@@ -1,7 +1,8 @@
 import {recordControlRegions,sameControlRegion} from './voice-region.js';
 import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
-import {WindowOCR,WindowStream} from './assist-stream.js';
+import {WindowOCR,WindowStream,type HardwareVideoFrame} from './assist-stream.js';
+import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
 import {actionStep,canVerifyLocally,verifyLocalChange,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
@@ -11,6 +12,7 @@ import {join} from 'node:path';
 import type {AssistBox} from '../src/protocol/screen-assist.js';
 
 export type AssistFrame={png:Buffer;width:number;height:number};
+export type VideoSink=(frame:HardwareVideoFrame&{stableHash:string})=>void;
 type Region={crop?:AssistBox;masks?:AssistBox[]};
 type WindowRef={
  pid:number;window:number;bundle:string;stamp:string;app:string;frontmost?:boolean;
@@ -150,9 +152,37 @@ async function verify(ref:WindowRef,bind:boolean|'control',signal:AbortSignal){
  return row;
 }
 
+// Tree notifications can precede a redraw. Always check every role and
+// token in the fresh response. Only unchanged blocks of AX text can skip
+// repeated Unicode normalization and sensitive-text matching.
+export class AssistTreeText {
+ private previous:string[]=[];
+ check(nodes:Item[]){
+  const prior=this.previous,next:string[]=[];
+  this.previous=[];
+  let inspected=0;
+  for(let start=0;start<nodes.length;start+=32){
+   const text:string[]=[];
+   for(let i=start;i<Math.min(start+32,nodes.length);i++){
+    const n=nodes[i]!;
+    for(const item of [n.label,n.value_description,n.title,n.placeholder,n.value,n.description,n.help])
+     if(typeof item==='string'&&item)text.push(item);
+   }
+   const digest=createHash('sha256').update(JSON.stringify(text)).digest('hex');
+   if(digest!==prior[next.length]){
+    if(text.some(sensitiveText))return fail();
+    inspected++;
+   }
+   next.push(digest);
+  }
+  this.previous=next;
+  return inspected;
+ }
+}
+
 // Large views may need several seconds to enumerate. The driver can report
 // a consistent count even when it stopped midway through the window.
-export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(args:Item)=>Promise<Item>){
+export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(args:Item)=>Promise<Item>,text=new AssistTreeText()){
  const value=await read({pid:ref.pid,window_id:ref.window,tree_format:'elements',max_elements:2000,
   include_screenshot:false,timeout_ms:treeBudget});
  if(value.pid!==ref.pid||value.window_id!==ref.window||value.truncated!==false||value.degraded_reason||
@@ -162,8 +192,8 @@ export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(ar
  const nodes=[...value.elements,...(Array.isArray(value.observations)?value.observations:[])];
  for(const node of nodes){
   if(!record(node)||node.is_password===true||/AX(?:SecureTextField|Sheet|Dialog|SystemDialog|Popover|Drawer)/.test(String(node.role)+' '+String(node.subrole)))return fail();
-  if([node.label,node.value_description,node.title,node.placeholder,node.value,node.description,node.help].some(sensitiveText))return fail();
  }
+ text.check(nodes);
  // macOS can prepend a single, passive help bubble to the window.
  // Validate it and the entire tree before treating it as a separate root.
  const first=value.elements[0],tip=first?.role==='AXHelpTag';
@@ -211,7 +241,8 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
 }
 
 type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>)=>Promise<void>;
-type Review={observe:(surface:VoiceSurface)=>void}|{inspect:Inspect;before:VoiceSurface;beforeDispatch?:()=>void};
+type Review={observe:(surface:VoiceSurface)=>void;video?:VideoSink;unavailable?:()=>void}|
+ {inspect:Inspect;before:VoiceSurface;beforeDispatch?:()=>void;watch?:InputWatch};
 
 // Keep a failed read serialized until both local tasks are finished. In
 // particular, the image cannot be discarded while OCR is using its bytes.
@@ -280,7 +311,7 @@ async function connectDriver(...args:Parameters<typeof connectTools>){
   if(sensitiveText(text))return fail();
   return text;
  });
- return {...driver,images,close(){ocr.close();return driver.close();}};
+ return {...driver,images,treeText:new AssistTreeText(),close(){ocr.close();return driver.close();}};
 }
 type Connection=Awaited<ReturnType<typeof connectDriver>>;
 
@@ -297,7 +328,7 @@ class ControlStream{
   this.pending=revision;
   this.animated=animated;
  }
- async afterDispatch(signal:AbortSignal){
+ async afterDispatch(signal:AbortSignal,receiptOnly=false){
   const revision=this.pending;
   this.pending=undefined;
   if(!this.stream||revision===undefined)return;
@@ -305,7 +336,7 @@ class ControlStream{
    await this.stream.waitForChange(revision,signal);
    // Disclosures can report their new label before finishing the layout.
    // Wait for a quiet interval, bounded even if unrelated content animates.
-   if(this.animated){
+   if(this.animated&&!receiptOnly){
     const end=performance.now()+240;
     do{
      const state=await this.stream.check(signal);
@@ -338,9 +369,16 @@ class ControlStream{
   const row=await verify(this.ref,'control',signal);
   return {title:undefined,document:row.document,revision:undefined};
  }
- async frame(title:string,signal:AbortSignal){
+ private preparedVideo=false;
+ async frame(title:string,signal:AbortSignal,video=false){
   if(!this.stream)return;
-  try{return await this.stream.frame(title,signal);}
+  try{
+   if(video&&!this.preparedVideo){
+    this.preparedVideo=true;
+    await this.stream.prewarmVideo(signal);
+   }
+   return await this.stream.frame(title,signal,video);
+  }
   catch(error){
    this.fallback(error,signal);
    await verify(this.ref,'control',signal);
@@ -348,12 +386,12 @@ class ControlStream{
  }
 }
 
-async function sample(ref:WindowRef,{client,images}:Connection,signal:AbortSignal,review?:Review,stream?:ControlStream){
+async function sample(ref:WindowRef,{client,images,treeText}:Connection,signal:AbortSignal,review?:Review,stream?:ControlStream){
  let png:Buffer|undefined;
  try{
   const call=await guardTools(client,signal);
   const target={pid:ref.pid,window_id:ref.window};
-  const guard=()=>readAssistTree(ref,async args=>(await call('get_window_state',args)).data);
+  const guard=()=>readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
   // A recent, fully checked observation can be the first tree. It only
   // supplies a comparison digest. The token always comes from a fresh tree
   // taken after the latest image and OCR, never from this earlier observation.
@@ -369,8 +407,9 @@ async function sample(ref:WindowRef,{client,images}:Connection,signal:AbortSigna
   const binding=review?'control':!!ref.document;
   if(!stream)await verify(ref,binding,signal);
   const capturedAt=performance.now();
-  const shot=await stream?.frame(title,signal);
-  let frame:AssistFrame|undefined=shot;
+  const sink=review&&'observe' in review?review.video:undefined;
+  const shot=await stream?.frame(title,signal,!!sink);
+  let frame:AssistFrame|undefined=shot&&{png:shot.png,width:shot.width,height:shot.height};
   const native=!!frame;
   if(!frame){
    const {data,content}=await call('get_window_state',{...target,display_only:true,include_accessibility_tree:false,screenshot_format:'png',max_dimension:dimension});
@@ -394,10 +433,16 @@ async function sample(ref:WindowRef,{client,images}:Connection,signal:AbortSigna
    });
    if(review){
     const {surface,tokens}=voiceSurface(ref.app,title,ref,last.nodes,frame.png,last.observations);
-    await recordControlRegions(surface,frame,ref,signal);
+    await recordControlRegions(surface,frame,ref,signal,prior);
     check(signal);
     images.remember(surface,capturedAt);
-    if('observe' in review)review.observe(surface);
+    if('observe' in review){
+     review.observe(surface);
+     try{
+      if(!shot?.video||revision===undefined)review.unavailable?.();
+      else if(revision===shot.revision)sink?.({...shot.video,stableHash:surface.image});
+     }catch{/* Optional transport failure keeps the verified PNG path. */}
+    }
     else await review.inspect(surface,async action=>{
      // Compare complete trees straddling the image. For actions the second
      // tree is always read after image validation, so only it can issue input.
@@ -413,6 +458,7 @@ async function sample(ref:WindowRef,{client,images}:Connection,signal:AbortSigna
      if(call.fastClick&&stream&&step.tool==='click'&&canVerifyLocally(surface,action)){
       Object.assign(step.args,{post_action_wait:'none'});
      }
+     await review.watch?.check();
      await dispatchVoiceStep(signal,review.beforeDispatch,()=>client.callTool({name:'run_steps',
       arguments:{...target,steps:[step]}},{signal,timeout:5000}));
      stream?.dispatched(revision,surface.controls.some(c=>c.id===action.id&&c.role==='AXButton'));
@@ -420,9 +466,10 @@ async function sample(ref:WindowRef,{client,images}:Connection,signal:AbortSigna
    }
    return {frame,capturedAt,native,revision:shot?.revision};
   }catch(error){frame.png.fill(0);throw error;}
+  finally{shot?.video?.data.fill(0);}
  }catch(error){
   check(signal);
-  if(error instanceof Error&&['assist_changed','assist_effect_unknown','assist_control_blocked','assist_held','assist_permission'].includes(error.message))throw error;
+  if(error instanceof Error&&['assist_changed','assist_effect_unknown','assist_control_blocked','assist_held','assist_permission','assist_taken_over'].includes(error.message))throw error;
   return fail();
  }finally{png?.fill(0);}
 }
@@ -487,6 +534,8 @@ export function createAssistCapture(){
  const controlled=(id:string)=>controlRefs.has(id)?selected(id):fail('assist_changed');
  let feed:ControlStream|undefined;
  let overlay:AssistGuide|undefined;
+ let videoSink:VideoSink|undefined;
+ let videoUnavailable:(()=>void)|undefined;
  function stopFeed(){overlay?.close();overlay=undefined;feed?.close();feed=undefined;}
  function withControl<T extends {frame:AssistFrame|undefined}>(id:string,ref:WindowRef,signal:AbortSignal,
   run:(connection:Connection,active:AbortSignal,stream?:ControlStream)=>Promise<T>){
@@ -515,6 +564,11 @@ export function createAssistCapture(){
   return withControl(id,ref,signal,(connection,active,stream)=>sample(ref,connection,active,review,stream));
  }
  return {
+  setVideoSink(sink?:VideoSink,unavailable?:()=>void){videoSink=sink;videoUnavailable=unavailable;},
+  watchInput(panel:PanelBounds|undefined,stop:()=>void){
+   if(process.platform!=='darwin'||lifetime.signal.aborted)return;
+   return watchVoiceInput(pointProgram(),panel,stop);
+  },
   async controlList(signal?:AbortSignal){
    const active=signalFor(signal),version=++generation;
    stopFeed();refs.clear();controlRefs.clear();void controlDriver.reset();
@@ -543,11 +597,11 @@ export function createAssistCapture(){
   async localReceipt(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal){
    const ref=controlled(id);
    if(!feed||!canVerifyLocally(before,action))return false;
-   const result=await withControl(id,ref,signalFor(signal),async({client,images},active,stream)=>{
+   const result=await withControl(id,ref,signalFor(signal),async({client,images,treeText},active,stream)=>{
     images.takeBaseline();
-    await stream?.afterDispatch(active);
+    await stream?.afterDispatch(active,true);
     const call=await guardTools(client,active);
-    const tree=await readAssistTree(ref,async args=>(await call('get_window_state',args)).data);
+    const tree=await readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
     if(!stream)return fail('assist_changed');
     await stream.check(active,tree.title);
     check(active);
@@ -572,14 +626,21 @@ export function createAssistCapture(){
   async observe(id:string,signal:AbortSignal):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;native?:boolean;revision?:string}>{
    const ref=controlled(id),active=signalFor(signal);
    let surface:VoiceSurface|undefined;
-   const {frame,capturedAt,native,revision}=await readControl(id,ref,active,{observe:current=>{surface=current;}});
+   const sink=videoSink;
+   const activeFeed=feed;
+   const {frame,capturedAt,native,revision}=await readControl(id,ref,active,{observe:current=>{surface=current;},
+    video:sink&&activeFeed?.ref===ref?video=>{
+     if(!active.aborted&&videoSink===sink&&refs.get(id)===ref&&feed===activeFeed)sink(video);
+    }:undefined,
+    unavailable:()=>{if(sink&&!active.aborted&&sink===videoSink&&feed===activeFeed)videoUnavailable?.();}
+   });
    if(!surface||active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
    return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt,native,revision};
   },
-  async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,beforeDispatch?:()=>void,supersededImage?:string){
+  async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,beforeDispatch?:()=>void,supersededImage?:string,watch?:InputWatch){
    const ref=controlled(id),active=signalFor(signal);
    await performWithRecheck(before,action,active,async inspect=>{
-    const {frame}=await readControl(id,ref,active,{before,beforeDispatch,inspect:async(current,send)=>{
+    const {frame}=await readControl(id,ref,active,{before,beforeDispatch,watch,inspect:async(current,send)=>{
      if(ref!==controlled(id))fail('assist_changed');
      await inspect(current,send);
     }});
@@ -624,6 +685,6 @@ export function createAssistCapture(){
    if(active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
    return frame;
   },
-  close(){lifetime.abort();generation++;stopFeed();refs.clear();controlRefs.clear();void controlDriver.reset();},
+  close(){lifetime.abort();generation++;videoSink=undefined;videoUnavailable=undefined;stopFeed();refs.clear();controlRefs.clear();void controlDriver.reset();},
  };
 }

@@ -289,6 +289,19 @@ export function canVerifyLocally(before:VoiceSurface,plan:VoiceAction){
  const {field}=find(before,plan);
  return (field.role==='AXRadioButton'&&field.checked===false)||(field.role==='AXButton'&&reversedButton.test(field.label));
 }
+
+// Session opt-in only covers reversible changes to the window's chrome.
+// A radio item can have arbitrary business meaning, even if unselected.
+export function quickNavigationTarget(surface:VoiceSurface,plan:VoiceAction){
+ if(plan.action!=='click'||!localGuideTarget(surface,plan))return false;
+ const {field}=find(surface,plan);
+ if(field.role!=='AXButton'||danger.test(field.label))return false;
+ const match=/^(显示|隐藏|展开|收起)\s*((?:侧边|边|工具|标签|书签|状态|路径|导航|搜索|地址|收藏|预览|目录)栏|侧边面板|预览面板|检查器|缩略图)$/u.exec(field.label);
+ if(!match)return false;
+ const inverse:Record<string,string>={显示:'隐藏',隐藏:'显示',展开:'收起',收起:'展开'};
+ const opposite=inverse[match[1]!]!+match[2]!;
+ return !surface.controls.some(c=>c.label.replace(/\s+/gu,'')===opposite);
+}
 export function verifyLocalChange(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
  return verifiedLocalTarget(before,plan,after)!==undefined;
 }

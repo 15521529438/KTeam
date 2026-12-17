@@ -3,7 +3,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {KTeamError} from '../errors.js';
 import {parseJson} from '../protocol/json.js';
 import type {VoicePacket} from '../protocol/assist-voice.js';
-import {narrationOnly,navigationStep,operationRequested,spokenNavigation,type Navigation} from './spoken-navigation.js';
+import {navigationStep,operationRequested,spokenNavigation,visualOperationRequested,type Navigation} from './spoken-navigation.js';
 import {verifiedControlResult,clickLabel,controlPlan,controlStepLimit,type ControlPlan,type VoiceControl} from '../protocol/voice-control.js';
 
 export const voiceControlSystem=[
@@ -56,6 +56,13 @@ type Instruction={id:string;clip:string;question:string;sequence:number;next:num
 const scene=(input:Step)=>createHash('sha256').update(JSON.stringify([input.app,input.controls,input.previous])).digest('hex');
 const stale=()=>new KTeamError('assist_stale',409);
 
+// Only an entire final aside can be silence. Never strip a prefix from an
+// instruction or turn an acknowledgement into an approval or a new step.
+export function silentControlTranscript(text:string,tentative:boolean){
+ if(/^[\p{P}\s]*$/u.test(text))return true;
+ return tentative&&text.length<=32&&/^[嗯唔啊呃额哦噢]{1,4}$/u.test(text.normalize('NFKC').replace(/[,.。、…\s]/gu,''));
+}
+
 // One final ASR receipt owns at most one plan. Advancing requires one fresh
 // observation and one new execution receipt. An unknown step is never retried.
 export class VoiceControlSession{
@@ -98,7 +105,7 @@ export class VoiceControlSession{
    if(packet.id!==capture.id)throw stale();
    this.capture=undefined;
    const question=typeof result.text==='string'?result.text.trim():'';
-   if(!question)return;
+   if(silentControlTranscript(question,capture.tentative))return;
    if(question.length>2000)throw new KTeamError('voice_transcript_too_long');
    const id=randomUUID();
    this.answered=undefined;
@@ -149,7 +156,7 @@ export class VoiceControlSession{
  private reserve(input:Step,item:Instruction){
   item.next=0;
   this.app=input.app;
-  const readOnly=input.step===controlStepLimit||(!item.navigation&&narrationOnly(item.question));
+  const readOnly=input.step===controlStepLimit||(!item.navigation&&!visualOperationRequested(item.question));
   const local:ControlPlan|undefined=item.manualSend?{action:'answer',text:manualSendHint}:item.navigation&&navigationStep(item.navigation,input.step,input.controls);
   const operation=!local&&!readOnly&&operationRequested(item.question,input.step);
   let started=false;

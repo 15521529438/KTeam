@@ -399,6 +399,11 @@ if CommandLine.arguments.dropFirst().first == "--assist-stream" {
     AssistStream.run(Array(CommandLine.arguments.dropFirst(2)))
 }
 
+if CommandLine.arguments.dropFirst().first == "--assist-video-jpeg" {
+    guard CommandLine.arguments.count == 2 else { exit(1) }
+    WindowVideoDecoder.run()
+}
+
 if CommandLine.arguments.dropFirst().first == "--assist" {
     emit(AssistCapture.run(Array(CommandLine.arguments.dropFirst(2))))
     exit(0)

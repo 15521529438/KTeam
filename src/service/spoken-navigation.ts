@@ -10,15 +10,31 @@ const change=/^(?:点击|点按|单击|点一下|点|切换至|切换到|切换�
 const expand=/^(展开|收起|折叠|显示|隐藏|打开)(.+)$/u;
 const inverse:Record<string,string>={收起:'展开',展开:'收起',显示:'隐藏',隐藏:'显示'};
 const question=/[?？]|吗|什么|怎么|呢|如何|是否|如果|假如|能否|可否|哪个|哪些|哪里|在哪|怎样|能不能|可不可以|会不会|请问|教我|解释|告诉我|举例|复述|引用|这句话|的意思/u;
-const negative=/不要|不用|不必|不准|不能|不得|不许|禁止|停止|暂停|保持(?:原样|不动)|先停|算了|(?:^|[,。!;])(?:请)?(?:先)?(?:勿|别|取消)/u;
-const stop=/^(?:请)?(?:先)?(?:停下来|停下|停住|暂停|停止|停|取消)(?:一下)?(?=$|[,。!]|不要|别)/u;
+const negative=/不要|不用|不必|不准|不能|不得|不许|不需要|不对|禁止|停止|暂停|保持(?:原样|不动|现状|现在这样)|先停|算了|(?:^|[,。!;])(?:请)?(?:先)?(?:勿|别|取消|等一下|等等|停|不是|说错|改口|不$)/u;
+const stop=/^(?:[嗯唔啊呃额哦噢]{1,4}[,。!]?)?(?:请)?(?:先)?(?:停下来|停下|停住|暂停|停止|停|取消|等一下|等等|等会儿?|别动|别操作|别再操作|算了|不用了|不对)(?:一下|操作|执行|吧)?(?=$|[,。!]|不要|别)/u;
 const end=/[。.!！]+$/u;
 // Fold only ASCII case for matching. Receipts and refreshed controls still
 // have to carry the exact label originally observed in the window.
 const clean=(s:string)=>s.normalize('NFKC').replace(/\s+/gu,'').replace(/[A-Z]/gu,c=>c.toLowerCase());
 export function narrationOnly(speech:string){
  const text=clean(speech);
- return question.test(text)||stop.test(text)||negative.test(text)||/^["'「“【<]|(?:例如|比如|原话|示例|假设|写着|提到|转述|描述|读出|念出|说的是|意思是)/u.test(text);
+ return question.test(text)||stop.test(text)||negative.test(text)||
+  /^["'「“【<]|(?:例如|比如|原话|示例|假设|写着|提到|转述|描述|读出|念出|说的是|意思是|这句|刚才|刚刚|已经|试想|就会|会不会|的话|以后|之后会|的时候|好像|是不是|对不对)/u.test(text);
+}
+
+// A visual planner may answer any question, but a missing question mark is
+// never evidence of a request. Match the user's own verb at the start, not
+// a command quoted inside a story. Keep goal requests separate from retries.
+export function visualOperationRequested(speech:string){
+ const text=clean(speech).replace(end,'');
+ if(!text||narrationOnly(text)||/(?:再|然后|接着|以及|并且|但是|改成|改为|切到|切换到|[,、;:])$/u.test(text))return false;
+ const verb=text.replace(/^(?:现在)?(?:请|麻烦|劳驾)?(?:你)?(?:帮我|替我|给我)?(?:先|依次|直接|继续|再)?/u,'');
+ if(/^(?:显示器|输入法|点击率|打开率|选择题|点心|点子|点头)|^(?:点击|选择|打开|切换|输入|查看|显示)(?:了|过|的是)/u.test(verb))return false;
+ if(imperative(verb)||/^(?:查看|查找|查一下|找到|搜索|搜一下|筛选|筛出|排序|核实|核对|定位到|跳转到|切换|放大|缩小|刷新|翻开|翻回|上翻|下翻|向下翻|向上翻|拉到|滑到|滚到|移到|导航到)/u.test(verb)||
+    /^(?:把|将|在|按).{1,100}(?:显示|隐藏|折叠|打开|选出来|找出来|筛出来|排序|放大|缩小|滑到|滚到|移到|翻到|搜索|查找|筛选)/u.test(verb))return true;
+ const english=speech.normalize('NFKC').trim();
+ return /^(?:please\s+)?(?:click|select|expand|collapse|show|hide|open|scroll|type|fill|find|search|switch to|go to)\s+\S/iu.test(english)&&
+  !/\b(?:not|never|stop|cancel|instead|don['’]t|if|would|will|did|when|why|where|how|means?|example|quote)\b|\bthen$/iu.test(english);
 }
 
 // This identifies an unfulfilled instruction, never a target or permission.
@@ -143,6 +159,8 @@ function disclosureCandidate(verb:string,heard:string,controls:VoiceControl[]):N
 export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigation|undefined{
  let text=clean(speech).replace(end,'');
  if(!text||text.length>320||question.test(text)||/["'「」“”【】<>{}]/u.test(text))return;
+ if(/^(?:(?:改一下|改口|不对)[,。!])?(?:请)?(?:先)?保持(?:原样|不动|现状|(?:现在|目前)?这样)(?:$|[,。!])/u.test(text))
+  return blocked('已停止本轮，不会继续操作。');
  if(stop.test(text)){
   // A correction needs a separate, affirmative command. Never treat the
   // body of a negation as the new target.
