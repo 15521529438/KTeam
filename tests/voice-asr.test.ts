@@ -369,3 +369,84 @@ test('导航尾词丢失只在同一控制录音中重识别一次，不使用�
   controller.abort();for(const socket of server.clients)socket.terminate();server.close();await f.close();
  }
 });
+
+test('控制短句只重识别异常断线或有明确预览的空白结果，拒绝冲突、认证失败和二次断线',async()=>{
+ const {AssistVoiceAudio}=await import('../src/service/assist-voice.js');
+ const {WebSocketServer}=createRequire(import.meta.url)('ws');
+ const f=await fixture(),controller=new AbortController();
+ const phrase='同事说请显示侧边栏。';
+ let mode='',attempts=0,received:Buffer[][]=[];
+ const server=new WebSocketServer({server:f.server,verifyClient:(_info:any,respond:any)=>{
+  attempts++;
+  if(mode==='auth'||mode==='quota')respond(false,mode==='auth'?401:429);
+  else respond(true);
+ }});
+ const wait=async(predicate:()=>boolean)=>{
+  for(let i=0;i<180&&!predicate();i++)await new Promise(r=>setTimeout(r,10));
+  assert.ok(predicate(),mode);
+ };
+ server.on('connection',(socket:any,req:any)=>{
+  assert.equal(req.headers['x-api-key'],'TEST_SPEECH');
+  const parts:Buffer[]=[];
+  const attempt=received.push(parts);
+  socket.on('message',(data:Buffer)=>{
+   if(data[1]!>>4!==2)return;
+   parts.push(gunzipSync(data.subarray(8)));
+   const final=!!(data[1]!&2);
+   if(!final&&attempt===1&&['mid','cancel','changed'].includes(mode)){socket.terminate();return;}
+   if(final&&attempt===1){
+    if(mode==='malformed'){socket.send(Buffer.from([0x11]));return;}
+    if(mode==='provider'){socket.send(Buffer.from([0x11,0xf0,0,0,0,0,0,0]));return;}
+    if(mode==='refused'){socket.close(1008);return;}
+    if(['drop','ordinary','twice','long'].includes(mode)){socket.terminate();return;}
+   }
+   if(final&&attempt===2&&mode==='twice'){socket.terminate();return;}
+   let text:string|undefined=phrase;
+   if(!final&&(mode==='empty'||mode==='withdraw'&&parts.length>1))text='';
+   if(!final&&mode==='short')text='啊';
+   if(!final&&mode==='unsafe')text='请发送短信';
+   if(final&&attempt===1)text=mode==='missing'?undefined:mode==='punctuation'?'。':'';
+   if(final&&attempt===2&&mode==='conflict')text='请显示侧边栏。';
+   if(final&&attempt===2&&mode==='different')text=phrase.slice(0,-1);
+   const body=gzipSync(Buffer.from(JSON.stringify({result:{text}})));
+   const prefix=Buffer.alloc(12);prefix.set([0x11,final?0x93:0x91,0x11,0]);prefix.writeInt32BE(final?-1:1,4);prefix.writeUInt32BE(body.length,8);
+   socket.send(Buffer.concat([prefix,body]));
+  });
+ });
+ try{
+  const profile={name:'语音',baseUrl:f.baseUrl.replace('http:','ws:'),provider:'volcengine',apiKey:'TEST_SPEECH',model:'bigmodel',resourceId:'volc.bigasr.sauc.duration'};
+  const voice={...integrationDefaults().voice,asrEnabled:true,defaultProfileId:'live',profiles:{live:profile}};
+  const state=await f.settings.save({section:'voice',expectedRevision:(await f.settings.view()).revision,value:voice});
+  const audio=new AssistVoiceAudio(state.revision,true,controller.signal);
+  for(mode of ['mid','drop','twice','ordinary','long','auth','quota','malformed','provider','refused','blank','punctuation','short','unsafe','empty','withdraw','missing','conflict','different','cancel','changed']){
+   attempts=0;received=[];
+   const enabled=mode!=='ordinary';
+   const start=await audio.handle({action:'start'},enabled);
+   assert.ok('id'in start&&start.id);
+   const id=start.id,clip=[Buffer.alloc(6400,12),Buffer.alloc(640,15),Buffer.alloc(640,0)];
+   if(mode==='long')clip.unshift(...Array.from({length:40},()=>Buffer.alloc(6400,12)));
+   const run=async()=>{
+    for(const [sequence,data] of clip.entries()){
+     const final=sequence===clip.length-1;
+     const reply=await audio.handle({action:final?'finish':'audio',id,sequence,pcm:data.toString('base64')},enabled);
+     if(final)return reply;
+     if(!sequence&&['mid','cancel','changed'].includes(mode)){
+      await wait(()=>received.length===1&&server.clients.size===0);
+      if(mode==='cancel')await audio.handle({action:'cancel',id});
+      if(mode==='changed')await f.settings.save({section:'realtime',expectedRevision:state.revision,value:{apiKey:'CHANGED'}});
+     }
+    }
+   };
+   const errors:Record<string,RegExp>={auth:/voice_auth_failed/,quota:/voice_quota_exceeded/,cancel:/voice_stream_closed/,changed:/integration_changed/};
+   const success=['mid','drop','blank','punctuation'].includes(mode);
+   if(success)assert.deepEqual(await run(),{ok:true,text:phrase},mode);
+   else await assert.rejects(run(),errors[mode]??(['empty','withdraw','missing','short','unsafe','conflict','different'].includes(mode)?/voice_no_speech/:/voice_transcription_failed/),mode);
+   await wait(()=>!server.clients.size);
+   const count=success||['twice','conflict','different'].includes(mode)?2:1;
+   assert.equal(attempts,count,mode);
+   if(count===2)assert.deepEqual(Buffer.concat(received[1]!),Buffer.concat(clip),mode);
+  }
+ }finally{
+  controller.abort();for(const socket of server.clients)socket.terminate();server.close();await f.close();
+ }
+});

@@ -32,6 +32,7 @@ export class PauseDetector {
  private weak=0;
  private quiet=0;
  private interruption?:SpokenInterruption;
+ private following?:SpokenInterruption;
  started=false;
  endpointKind:SpeechEndpoint='default';
  get silentMs(){return this.started?this.quiet:0;}
@@ -54,10 +55,26 @@ export class PauseDetector {
    this.floor=gate.floor;
    return false;
   }
-  if(!this.started)this.interruption=undefined;
+  if(!this.started&&this.interruption){
+   // Noise learned while waiting for an answer can exceed a quieter
+   // second speaker. Start a fresh articulation check without carrying
+   // a partial interruption into the next turn.
+   if(allowClausePause&&this.reference>0&&this.floor>80)
+    this.following=new SpokenInterruption(Math.min(350,this.floor));
+   this.interruption=undefined;
+  }
   let energy=0;
   for(const sample of frame)energy+=sample*sample;
   const rms=Math.sqrt(energy/frame.length);
+  if(this.following){
+   if(this.started||this.floor<=80)this.following=undefined;
+   else if(this.following.push(frame)){
+    // Lower the excessive noise estimate only after a voiced syllable.
+    // The normal five-frame onset gate and final ASR are still required.
+    this.floor=Math.min(this.floor,rms/4);
+    this.following=undefined;
+   }
+  }
   // Release below the onset threshold so background sound after a
   // correction cannot keep a suspended operation waiting for silence.
   const release=this.interruption?Math.min(640,this.reference*.18):0;

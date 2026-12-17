@@ -39,6 +39,12 @@ function navigation(text:string){
 function write(capture:Capture,pcm:Buffer,final:boolean,quiet:boolean){
  const tail=capture.tail;
  if(!tail)return capture.socket.write(pcm,final);
+ // Finish collecting the bounded, in-memory control clip after a socket
+ // reset. A cancelled clip never reaches the one-shot recognition below.
+ if(capture.socket.disconnected&&capture.bytes<=8*32000){
+  tail.audio.push(pcm);
+  return '';
+ }
  const last=tail.silence;
  tail.silence=quietBytes(pcm,last);
  if(tail.sealed!==undefined){
@@ -81,6 +87,23 @@ export class VoiceStream {
  private resetTimeout(capture:Capture,ms=10000){
   clearTimeout(this.timeout);
   this.timeout=setTimeout(()=>this.end(capture),ms);
+ }
+ private async recognizeAgain(capture:Capture,tail:Tail){
+  // Charge the same utterance at most one extra recognition. Consume its
+  // audio before awaiting a result; never replay a control or a model call.
+  const revision=await integrationRevision();
+  if(this.active!==capture||capture.tail!==tail)throw new KTeamError('voice_stream_closed',409);
+  if(revision!==capture.revision)throw new KTeamError('integration_changed',409);
+  const clip=Buffer.concat(tail.audio);
+  release(capture);
+  try{
+   capture.socket=tail.open();
+   for(let i=0;i<clip.length;i+=6400)capture.socket.write(clip.subarray(i,i+6400),i+6400>=clip.length);
+  }finally{clip.fill(0);}
+  const result=await capture.socket.result;
+  if(capture.revision!==await integrationRevision())throw new KTeamError('integration_changed',409);
+  if(this.active!==capture)throw new KTeamError('voice_stream_closed',409);
+  return result;
  }
  async handle(value:unknown,{prepareFinal=false,quiet=false}:{prepareFinal?:boolean;quiet?:boolean}={}){
   const v=record(value);
@@ -132,25 +155,30 @@ export class VoiceStream {
     }
     return {ok:true,text};
    }
-   if(!tail?.preview)release(capture);
    try{
-    let result=await capture.socket.result;
+    const originalSocket=capture.socket;
+    let result:string;
+    try{result=await originalSocket.result;}
+    catch(error){
+     if(!tail||this.active!==capture||capture.bytes>8*32000)throw error;
+     if(originalSocket.disconnected)return {ok:true,text:await this.recognizeAgain(capture,tail)};
+     if(!(error instanceof KTeamError)||error.code!=='voice_no_speech'||!originalSocket.blankPreview)throw error;
+     result='';
+    }
     if(this.active!==capture)throw new KTeamError('voice_stream_closed',409);
+    const blank=originalSocket.blankPreview;
+    if(tail&&blank&&capture.bytes<=8*32000&&!dangerousVoiceControl.test(blank)&&
+       (blank.match(/[\p{L}\p{N}]/gu)?.length??0)>=4){
+     const second=await this.recognizeAgain(capture,tail);
+     // Even punctuation must match. Never substitute the withdrawn text.
+     if(second!==blank)throw new KTeamError('voice_no_speech',502);
+     return {ok:true,text:second};
+    }
+    if(!result)throw new KTeamError('voice_no_speech',502);
     const preview=tail?.preview;
     const original=preview&&navigation(result);
     if(tail&&preview&&original&&!original.object&&original.command===preview.command){
-     // One fresh recognition of the exact clip, including its quiet tail.
-     // Repacketize for the provider's full-clip path. No extra control turn.
-     const revision=await integrationRevision();
-     if(this.active!==capture)throw new KTeamError('voice_stream_closed',409);
-     if(revision!==capture.revision)throw new KTeamError('integration_changed',409);
-     const clip=Buffer.concat(tail.audio);
-     release(capture);
-     try{
-      capture.socket=tail.open();
-      for(let i=0;i<clip.length;i+=6400)capture.socket.write(clip.subarray(i,i+6400),i+6400>=clip.length);
-     }finally{clip.fill(0);}
-     const second=await capture.socket.result;
+     const second=await this.recognizeAgain(capture,tail);
      const verified=navigation(second);
      // A conflicting target remains unresolved. Only the full final
      // transcript ever reaches the planner, with its original punctuation.

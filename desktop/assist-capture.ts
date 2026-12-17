@@ -446,14 +446,18 @@ class ControlStream{
 }
 
 async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:AbortSignal,
- before:VoiceSurface,action:VoiceAction,treeText:AssistTreeText,ready:Promise<Awaited<ReturnType<typeof guardTools>>>,
+ before:VoiceSurface,action:VoiceAction,treeText:AssistTreeText,ready:Promise<Awaited<ReturnType<typeof guardTools>>|undefined>,
  repaint:Promise<unknown>=Promise.resolve(),isolated?:()=>Promise<Item|undefined>|undefined,
  remember?:(revision?:string)=>void){
+ let projection=false;
  const [tree]=await together(ready.then(async call=>{
   const pending=isolated?.();
-  if(!pending)return readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
+  if(!pending)return call&&readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
   const value=await pending;
-  if(value)return readAssistTree(ref,async()=>value,treeText);
+  if(value){
+   projection=value.elements_complete!==true;
+   return readAssistTree(ref,async()=>value,treeText);
+  }
  }),repaint);
  if(!tree)return false;
  const current=await stream.check(signal,tree.title);
@@ -462,7 +466,14 @@ async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:Abor
  const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
  if(surface.identity!==before.identity)fail('assist_changed');
  const target=verifiedLocalTarget(before,action,surface);
- return target!==undefined&&tokens.has(target);
+ if(target===undefined||!tokens.has(target))return false;
+ if(!projection)return true;
+ // The standalone projection cannot establish absence or panel creation.
+ // Require the inverse on the same button site; a new action still needs a
+ // fresh guarded observation. Discard the isolated token with this snapshot.
+ const location=navigationReceiptTarget(before,action,ref);
+ return !!location&&matchesReceiptTarget({...location,label:location.inverse,inverse:location.label},
+  surface,{action:'click',id:target},ref);
 }
 
 async function sample(ref:WindowRef,{client,images,treeText,command,version}:Connection,signal:AbortSignal,review?:Review,stream?:ControlStream){
@@ -547,8 +558,8 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      const pinned=bound!==undefined&&revision!==undefined&&matchesReceiptTarget(bound,surface,action,ref);
      const observe=!pinned&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
       {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget}:undefined;
-     const isolated=!pinned&&!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
-      client.receiptTree:undefined;
+     const isolated=candidate&&!pinned&&!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
+      client.receiptReader:undefined;
      const baseline=isolated&&stream?(await stream.check(signal,title)).revision:undefined;
      await review.watch?.check();
      const started=performance.now();
@@ -581,8 +592,9 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       }
       return;
      }
-     // Only a different, read-only session may sample a changed window
-     // before acknowledgement. The click and the proof share one queue.
+     // Only an isolated, read-only connection can observe a confirmed
+     // window before acknowledgement. The action queue must still pass
+     // its own permission and recording checks after the click succeeds.
      if(submitted&&!observe&&review.receipt&&stream&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)){
       let pending=true,early=false;
       const ack=dispatch.then(()=>performance.now()).finally(()=>{pending=false;});
@@ -596,12 +608,17 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
        if(current.command!==command||current.version!==version)fail('assist_changed');
        return window.revision;
       };
-      const ready=together(gate.then(bind),guardTools(client,signal,Promise.race([ack,gate]))).then(([,tools])=>tools);
+      const primary=guardTools(client,signal,ack);
+      let separate=false;
+      const ready=gate.then(bind).then(()=>{
+       separate=early&&pending;
+       return separate?undefined:primary;
+      });
       images.takeBaseline();
       let observed:string|undefined,concurrent=false;
       const proof=independentReceipt(ref,stream,signal,surface,action,treeText,ready,Promise.resolve(),
        ()=>{
-        if(!early||!isolated||!pending)return;
+        if(!separate||!isolated)return;
         return Promise.resolve(review.watch?.check()).then(()=>{
          // An ACK can arrive during the permission and input checks.
          // Only reads actually started before it need the extra fence.
@@ -613,10 +630,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       // As soon as the driver acknowledges the click we can recheck its
       // privileges while the isolated reader finishes. Keep the final
       // version comparison after both reads, never before the reply.
-      const authorized=together(ack,gate).then(async([at])=>{
-       if(early)await guardTools(client,signal);
-       return at;
-      });
+      const authorized=together(ack,primary).then(([at])=>at);
       const [sentAt,verified]=await together(authorized,proof);
       if(verified){
        if(concurrent&&(observed===undefined||observed===baseline||await bind()!==observed))return;
@@ -880,7 +894,7 @@ export function createAssistCapture(){
    const ref=selected(id),active=signalFor(signal);
    await verify(ref,!!ref.document,active);
    const {command,version}=await driver(active);
-   const client=await connectDriver(command,active,version);
+   const client=await connectDriver(command,active,version,false);
    const {frame}=await sample(ref,client,active).finally(()=>client.close().catch(()=>{}));
    if(active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
    return frame;

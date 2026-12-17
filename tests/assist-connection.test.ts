@@ -166,7 +166,8 @@ test('派发前再次核对授权、签名包和能力，读取期间发生变�
  }
 });
 
-function scopedClient(){
+type OpenReader=NonNullable<Parameters<typeof bindAssistTools>[2]>;
+function scopedClient(open?:OpenReader,assertCurrent:Client['assertCurrent']=async()=>{}){
  const {tools,permissions}=session();
  for(const name of ['start_session','end_session','set_agent_cursor_motion']){
   tools.push({name,inputSchema:{type:'object',properties:{}}});
@@ -189,7 +190,7 @@ function scopedClient(){
    return {content:[],structuredContent:data};
   },
   async close(){closed++;},
- },async()=>{});
+ },assertCurrent,open);
  return {...connection,calls,tools,permissions,get closed(){return closed;}};
 }
 
@@ -269,6 +270,122 @@ test('动作能力不支持独立会话时保留默认光标，授权失败时�
  await denied.close();
  assert.deepEqual(denied.calls.map(c=>c.name),['start_session','check_permissions','end_session']);
  assert.equal(denied.calls[0]!.args.session,denied.calls[2]!.args.session);
+});
+
+function receiptFixture(){
+ const {tools,permissions}=scopedClient();
+ const calls:string[]=[];
+ let opened=0,closed=0;
+ const state={changed:false,recording:false};
+ const tree:Record<string,unknown>={pid:5,window_id:7,elements:[{role:'AXWindow'}],total_element_count:1,elements_complete:true,truncated:false};
+ const open:OpenReader=async()=>{
+  opened++;
+  return {
+   async listTools(){calls.push('list');return {tools};},
+   async callTool({name,arguments:args},options){
+    assert.equal(options?.toolDefinition?.name,name);
+    assert.match(String(args?.session),/^kr-/u);
+    calls.push(name);
+    if(name==='get_window_state'){
+     assert.deepEqual(args,{session:args?.session,pid:5,window_id:7,tree_format:'elements',
+      include_screenshot:false,max_elements:2000,timeout_ms:6000});
+    }
+    const data=name==='check_permissions'?permissions:name==='get_recording_state'?{enabled:state.recording}:tree;
+    return {content:[],structuredContent:data};
+   },
+   async close(){closed++;}
+  };
+ };
+ return {calls,permissions,tools,tree,state,open,get opened(){return opened;},get closed(){return closed;}};
+}
+const treeArgs={pid:5,window_id:7,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:6000};
+const oneClick=(s:ReturnType<typeof scopedClient>,window_id=7)=>s.client.callTool({name:'run_steps',arguments:{
+ pid:5,window_id,steps:[{tool:'click'}]}});
+
+test('独立回读的控件投影必须逐行对应快照，缺行、重排或计数不符则回退',async()=>{
+ const r=receiptFixture(),s=scopedClient(r.open);
+ const call=await guardTools(s.client,live());
+ await call('get_window_state',treeArgs);
+ const data={tree_format:'elements',snapshot_id:'fresh',elements_complete:false,element_count:1,returned_element_count:1,
+  elements:[{role:'AXWindow',element_index:0}]};
+ for(const diff of [{},{snapshot_id:''},{elements:[{role:'AXWindow',element_index:1}]},{element_count:2},{tree_format:'both'}]){
+  Object.assign(r.tree,data,diff);
+  await oneClick(s);
+  assert.equal(!!(await s.client.receiptReader!(5,7,live())),Object.keys(diff).length===0);
+ }
+ await s.close();
+});
+
+test('专属复核进程只预热一次，不能驱动光标或借用主连接令牌，点击仅供一个读取方消费',async()=>{
+ const r=receiptFixture(),s=scopedClient(r.open);
+ const call=await guardTools(s.client,live());
+ await call('get_window_state',{...treeArgs,include_screenshot:true});
+ assert.equal(r.opened,0);
+ await call('get_window_state',treeArgs);
+ await call('get_window_state',treeArgs);
+ assert.equal(r.opened,1);
+ assert.deepEqual(r.calls,[]);
+ const read=s.client.receiptReader!;
+ await assert.rejects(read(5,7,live()),/assist_changed/);
+ await oneClick(s,8);
+ await assert.rejects(read(5,8,live()),/assist_changed/);
+ await oneClick(s);
+ await assert.rejects(read(5,7,AbortSignal.abort()),/assist_cancelled/);
+ await assert.rejects(s.client.receiptTree!(5,7,live()),/assist_changed/);
+ await oneClick(s);
+ assert.equal((await read(5,7,live()))?.window_id,7);
+ await assert.rejects(s.client.receiptTree!(5,7,live()),/assist_changed/);
+ assert.deepEqual(r.calls,['list','check_permissions','get_recording_state','get_window_state']);
+ await oneClick(s);
+ await s.client.receiptTree!(5,7,live());
+ await assert.rejects(read(5,7,live()),/assist_changed/);
+ await s.close();await s.close();
+ assert.equal(r.closed,1);
+});
+
+test('只读进程独立复查身份、权限、录制与完整结果，拒绝后的下一次必须重新派发',async()=>{
+ for(const mode of ['permission','recording','driver','catalog','truncated','partial','wrong-window','filtered']){
+  const r=receiptFixture();
+  const s=scopedClient(r.open,async()=>{if(r.state.changed)throw Error('assist_changed');});
+  const call=await guardTools(s.client,live());
+  await call('get_window_state',treeArgs);
+  await oneClick(s);
+  if(mode==='permission')r.permissions.accessibility=false;
+  if(mode==='recording')r.state.recording=true;
+  if(mode==='driver')r.state.changed=true;
+  if(mode==='catalog')r.tools.pop();
+  if(mode==='truncated')r.tree.truncated=true;
+  if(mode==='partial')r.tree.total_element_count=2;
+  if(mode==='wrong-window')r.tree.window_id=8;
+  if(mode==='filtered')r.tree.query='显示';
+  await assert.rejects(s.client.receiptReader!(5,7,live()),/assist_(permission|changed|capture)/);
+  await assert.rejects(s.client.receiptReader!(5,7,live()),/assist_changed/);
+  if(['permission','recording','driver','catalog'].includes(mode))assert.ok(!r.calls.includes('get_window_state'));
+  await s.close();
+  assert.equal(r.closed,1);
+ }
+});
+
+test('只读预热失败保留原始守卫读取，关闭后迟到的独立连接只回收不读取',async()=>{
+ const s=scopedClient(async()=>{throw Error('transport unavailable');});
+ const call=await guardTools(s.client,live());
+ await call('get_window_state',treeArgs);
+ assert.equal(s.client.receiptReader,undefined);
+ await oneClick(s);
+ assert.equal((await s.client.receiptTree!(5,7,live()))?.window_id,7);
+ await s.close();
+ const r=receiptFixture();
+ let release!:()=>void;
+ const gate=new Promise<void>(resolve=>{release=resolve;});
+ const late=scopedClient(async active=>{await gate;assert.equal(active.aborted,true);return r.open(active);});
+ const read=await guardTools(late.client,live());
+ await read('get_window_state',treeArgs);
+ const closing=late.close();
+ release();
+ await closing;
+ assert.equal(late.client.receiptReader,undefined);
+ assert.equal(r.closed,1);
+ assert.deepEqual(r.calls,[]);
 });
 
 test('真实协议连接每次重新发现能力，只使用对应工具定义，SDK 仍拒绝错误响应',async()=>{
