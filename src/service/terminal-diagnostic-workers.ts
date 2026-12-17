@@ -217,7 +217,7 @@ export function spacePublicUrl(raw:string){
 
 export const publicApiReadWorker=publicHttpRequest+String.raw`
 const spaceUrl=${spacePublicUrl.toString()};
-const {url,timeout,filters,userAgent,accept,format,fail,openApiPaths,spaceRead,redirect}=JSON.parse(process.argv[1]);
+const {url,timeout,filters,userAgent,accept,format,fail,openApiPaths,spaceRead,redirect,destination}=JSON.parse(process.argv[1]);
 const fromShell=typeof fail==='boolean',started=Date.now();
 const github=new URL(url).hostname==='api.github.com',service=github?'GitHub API':'公开 API';
 const limit=2*1024*1024;
@@ -250,10 +250,10 @@ const limit=2*1024*1024;
   for await(const chunk of response){
    bytes+=chunk.length;
    if(bytes>limit)throw Error(service+' 响应超过 2 MiB');
-   parts.push(chunk);
+   if(!spaceRead||destination!=='/dev/null')parts.push(chunk);
   }
  }finally{response.destroy();}
- let output=Buffer.concat(parts,bytes);
+ let output=Buffer.concat(parts);
  if(openApiPaths){
   const paths=JSON.parse(output.toString('utf8')).paths;
   if(!paths||typeof paths!=='object'||Array.isArray(paths))throw Error('OpenAPI paths 无效');

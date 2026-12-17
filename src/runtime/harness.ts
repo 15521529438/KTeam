@@ -10,7 +10,7 @@ import {fileMutationTarget,sameFileMutation,singleRemovalInWorkspace} from '../s
 import {removeOneWorkspaceFile} from './single-file-removal.js';
 import {managedCreationCurrent,managedFileCreation,type ManagedFileCreation} from '../service/managed-file-creation.js';
 import {createManagedFile} from './managed-file-creation.js';import {localTerminalObservation,prepareLocalTerminalObservation} from '../service/local-terminal-observation.js';
-import {applicationDeclaration,previewDeclaration,applicationDiscovery,analyzeTerminalCommand,spacePublicRead,type TerminalAnalysis,enterpriseApprovalTargets,prepareDiagnosticShell,publicApiReadUrl,terminalDevicePairing,terminalEnterpriseApproval,terminalEnterpriseReadRequest} from '../service/terminal-diagnostics.js';
+import {applicationDeclaration,previewDeclaration,applicationDiscovery,analyzeTerminalCommand,spaceFileInspection,spacePublicRead,type TerminalAnalysis,enterpriseApprovalTargets,prepareDiagnosticShell,publicApiReadUrl,terminalDevicePairing,terminalEnterpriseApproval,terminalEnterpriseReadRequest} from '../service/terminal-diagnostics.js';
 import {publicApiReadWorker} from '../service/terminal-diagnostic-workers.js';
 import {configuredModelProbeBases} from '../service/configured-model-probe.js';
 import {isMacPersonalTool} from '../service/mac-personal-member.js';
@@ -137,7 +137,7 @@ export async function createHarness(input:HarnessContext){
  }
  const diagnosticKey=(command:string,base:string)=>JSON.stringify([command,base]);
  const diagnosticsFor=async(query:NonNullable<TerminalAnalysis['diagnostic']>,base:string)=>{
-  if((query.processInfo||query.publicApi?.options.spaceRead)&&!spaceActive(base))return;
+  if((query.processInfo||query.spaceInspection||query.publicApi?.options.spaceRead)&&!spaceActive(base))return;
   if(query?.openApiUrl&&base!==cwd)return;
   if(query?.device&&(!input.deviceDiagnostics||input.discussionOnly||input.unattended))return;
   if(query?.enterprise&&(!input.enterpriseAccountReads||input.discussionOnly))return;
@@ -310,7 +310,7 @@ export async function createHarness(input:HarnessContext){
      if(integrations.tools.disabled.includes('web_fetch')||!toolPolicy.permits('web_fetch',fetch,effective)||
         await super.check('web_fetch',fetch)==='deny')return 'deny';
     }
-    const query=terminal.diagnostic??spaceRead;
+    const query=terminal.diagnostic??spaceRead??(inSpace&&terminal.kind==='other'?spaceFileInspection(command):undefined);
     const pairing=terminalDevicePairing(command);
     if(pairing)return !pairing.target||input.unattended?defer(name,normalized,this.base):'prompt';
     if(query?.processInfo&&(input.discussionOnly||input.unattended))return 'deny';

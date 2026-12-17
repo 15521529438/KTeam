@@ -1,3 +1,4 @@
+import {datedFindExecution} from './read-only-shell.js';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {accessSync,constants,lstatSync,readdirSync,readFileSync,realpathSync,statSync} from 'node:fs';
 import {homedir,tmpdir} from 'node:os';
@@ -436,7 +437,7 @@ function publicCurlOptions(words:Word[],jsonUrl?:(raw:string)=>string|undefined,
   const attached=/^-(m|A|H|X|o|w)(.+)$/.exec(argument);
   const value=attached?'-'+attached[1]:argument;
   const operand=()=>attached?attached[2]:args[++i];
-  if(space&&['-H','--header','-o','--output','-w','--write-out'].includes(value))return;
+  if(space&&['-H','--header'].includes(value))return;
   if(/^-[fsSL]+$/.test(value)){options.fail ||= value.includes('f');options.redirect ||= value.includes('L');continue;}
   if(['--fail','--silent','--show-error','--location'].includes(value)){options.fail ||= value==='--fail';options.redirect ||= value==='--location';continue;}
   if(['-A','--user-agent'].includes(value)){
@@ -470,6 +471,10 @@ function publicCurlOptions(words:Word[],jsonUrl?:(raw:string)=>string|undefined,
   }catch{return;}
  }
  if(!options.url||jsonUrl&&options.redirect&&!space)return;
+ if(space&&(options.destination||options.format)){
+  if(options.destination!=='/dev/null'||!/%\{(?:http_code|response_code|time_total|size_download|content_type)\}/.test(options.format))return;
+  return options;
+ }
  if(output==='stdout')return !options.destination||options.destination==='-'?options:undefined;
  if(options.destination&&options.destination!=='/dev/null'&&options.destination!=='-')return options;
 }
@@ -619,14 +624,16 @@ function publicApiPipeline(original:Stage[],space=false){
  const start=stages.findIndex(stage=>stage.words[0]?.value==='curl');
  if(start<0||stages.slice(0,start).some(stage=>{
   const [name,...args]=stage.words;
+  if(space&&['command','type','which'].includes(name?.value??''))
+   return ![';','&&'].includes(stage.next)||!!stage.redirect||!stage.words.every(literal)||!pathLookupArguments(name!.value,args);
   return stage.next!=='&&'||stage.redirect||stage.words.some(word=>!literal(word)||word.unquotedGlob)||
    !(name?.value==='echo'||name?.value==='cd'&&args.length===1&&args[0]?.value);
  }))return;
  const [request,...rest]=stages.slice(start);
- if(request!.redirect||!request!.words.every(literal)||
+ if(!request!.words.every(literal)||
     [request!,...rest].some((stage,index)=>stage.next!==(index<rest.length?'|':'')))return;
  const options=publicCurlOptions(request!.words.slice(1),space?spacePublicUrl:publicApiReadUrl,'stdout',space);
- if(!options)return;
+ if(!options||request!.redirect&&!(space&&options.destination==='/dev/null'&&request!.redirect===' 2>&1'))return;
  const filters:PublicFilter[]=[];
  let retry=rest.length>8;
  for(const stage of rest){
@@ -642,11 +649,16 @@ function publicApiPipeline(original:Stage[],space=false){
 
 // Opt-in only. Callers must bind this plan to a live Space and web_fetch permission.
 export function spacePublicRead(command:string):TerminalAnalysis['diagnostic']{
- if(process.platform==='win32'||command.length>8192||!/^\s*(?:\/usr\/bin\/)?curl[ \t]/.test(command))return;
- const stages=stagesOf(command);
+ if(process.platform==='win32'||command.length>8192||!/^\s*(?:(?:\/usr\/bin\/)?curl|command|which|type)[ \t]/.test(command))return;
+ // The shell lexer rejects backslashes in double quotes. Only normalize a verified
+ // curl format string, whose substitutions are expanded by the worker.
+ const source=command.replace(/((?:-w|--write-out)[ \t]+)"([^"\r\n]{1,160})"/g,(raw,prefix,format)=>
+  safeOutputFormat.test(format)?prefix+"'"+format+"'":raw);
+ const stages=stagesOf(source);
  if(!stages||stages.length>5)return;
  const read=publicApiPipeline(stages,true);
- if(read?.kind!=='execute'||read.start!==0)return;
+ if(read?.kind!=='execute'||read.start!==0&&(read.start!==1||read.options.destination!=='/dev/null'||
+    !['command','type','which'].includes(stages[0]!.words[0]!.value)))return;
  return {stages:read.stages,device:false,enterprise:false,download:false,publicApi:read};
 }
 
@@ -742,6 +754,60 @@ function metadataArguments(name:string,args:Word[],piped:boolean,downloadFilter=
  return {flags,paths:args};
 }
 
+// A directory search selects names only. It cannot expand the content-read scope
+// of cat, grep, checksum or the reference file, even in a compound command.
+function recentNames(words:Word[]){
+ if(words.some(w=>!literal(w)||w.unquotedGlob))return;
+ const args=words.map(w=>w.value),roots:string[]=[];
+ while(args.length&&args[0]&&!args[0].startsWith('-'))roots.push(args.shift()!);
+ if(!roots.length||roots.length>8||args.shift()!=='-maxdepth')return;
+ const maxDepth=args.shift();
+ if(!maxDepth||!/^[1-4]$/.test(maxDepth)||args.shift()!=='-newer')return;
+ const reference=args.shift();
+ if(!reference||reference.startsWith('-'))return;
+ const grouped=args[0]==='(';
+ if(grouped){args.shift();if(args.pop()!==')')return;}
+ const names:string[]=[];
+ while(args.length){
+  const flag=args.shift(),pattern=args.shift();
+  if(!flag||!['-name','-iname'].includes(flag)||!pattern||pattern.startsWith('.')||
+     !/^[\p{L}\p{N}_.?* -]{1,100}$/u.test(pattern)||names.length>=47)return;
+  names.push(flag,pattern);
+  if(!args.length)break;
+  if(!grouped||args.shift()!=='-o'||!args.length)return;
+  names.push('-o');
+ }
+ if(!names.length)return;
+ return {roots,reference,maxDepth:Number(maxDepth),names};
+}
+function inspectionOptions(name:string,args:Word[],piped:boolean){
+ if(name!=='grep')return metadataArguments(name,args,piped);
+ const flags:string[]=[];
+ while(/^-[niEFvc]+$/.test(args[0]?.value??''))flags.push(args.shift()!.value);
+ const pattern=args.shift();
+ if(!pattern?.value||!args.length&&!piped||args.some(a=>a.value.startsWith('-')))return;
+ return {flags:[...flags,'-e',pattern.value],paths:args};
+}
+export function spaceFileInspection(command:string):Diagnostics|undefined{
+ if(process.platform==='win32'||!/(?:^|[;&\s])find\s/.test(command)||command.length>8192)return;
+ const stages=stagesOf(command.replace(/(^|\s)\\([()])(?=\s|$)/g,"$1'$2'"));
+ if(!stages?.length||stages.length>16)return;
+ let found=false;
+ for(const [index,stage] of stages.entries()){
+  const [head,...args]=stage.words,name=head?.value,piped=stages[index-1]?.next==='|';
+  if(!name||stage.words.some(w=>!literal(w)||w.unquotedGlob)||stage.next==='||')return;
+  if(name==='find'){
+   if(piped||found||!recentNames(args))return;
+   found=true;
+  }else if(name==='cd'){
+   if(piped||index!==0||args.length!==1||stage.next!=='&&')return;
+  }else if(name==='echo'){
+   if(!args.every(w=>echoArgument(w)!==undefined))return;
+  }else if(!['cat','grep','shasum','stat','head','tail'].includes(name)||!inspectionOptions(name,args,piped))return;
+ }
+ if(found)return {stages,download:false,device:false,enterprise:false,spaceInspection:true};
+}
+
 function otherDiagnostic(stages:Stage[]):Diagnostics|undefined{
  let download=false,diagnostic=false,device=false,enterprise=false,processInfo=false,modelRequested=false,modelProbeBase:string|undefined;
  for(let i=0;i<stages.length;i++){
@@ -781,7 +847,7 @@ function otherDiagnostic(stages:Stage[]):Diagnostics|undefined{
 
 type DownloadOptions=NonNullable<ReturnType<typeof publicCurlOptions>>;
 type Diagnostics={
- stages:Stage[];download:boolean;device:boolean;enterprise:boolean;processInfo?:boolean;
+ stages:Stage[];download:boolean;device:boolean;enterprise:boolean;processInfo?:boolean;spaceInspection?:boolean;
  jsonBatch?:NonNullable<ReturnType<typeof publicJsonBatch<DownloadOptions>>>;
  downloadFilters?:NonNullable<ReturnType<typeof filteredDownload>>;
  publicApi?:Extract<NonNullable<ReturnType<typeof publicApiPipeline>>,{kind:'execute'}>;
@@ -933,10 +999,30 @@ export function prepareDiagnosticShell(plan:Diagnostics,cwd:string,workspace:str
    const {words,redirect,next}=plan.stages[i]!,{value:name}=words[0]!;
    const args=words.slice(1),piped=plan.stages[i-1]?.next==='|';
    let invocation:string;
-   if(name==='cd'){
+   if(plan.spaceInspection&&name==='find'){
+    const search=recentNames(args);
+    if(!search)return;
+    const reference=normalize(search.reference,base);
+    if(!insideDirectory(workspace,reference)||!safePath(reference,'cat','file'))return;
+    touched.set(reference,'read');
+    const lists:string[]=[];
+    for(const raw of search.roots){
+     const root=normalize(raw,base);
+     if(root===home||!safePath(root,'find','directory'))return;
+     const query={root,maxDepth:search.maxDepth,quiet:false,commands:[],grep:undefined,head:undefined,
+      predicates:['-newer',reference,'(',...search.names,')']};
+     const listing=datedFindExecution(query,base,workspace,permitted,privateRoot);
+     if(!listing)return;
+     touched.set(root,'read');
+     lists.push(listing.command);
+    }
+    invocation='( '+lists.join(' ; ')+' )';
+    effective.push(...lists);
+   }else if(name==='cd'){
     const path=normalize(args[0]!.value,base);
+    if(plan.spaceInspection&&!insideDirectory(workspace,path))return;
     if(!safePath(path,'cd','directory'))return;
-    if(plan.publicApi||plan.downloadFilters||plan.publicDownload)touched.set(path,'read');
+    if(plan.publicApi||plan.downloadFilters||plan.publicDownload||plan.spaceInspection)touched.set(path,'read');
     base=path;invocation='cd '+quote(path);
    }else if(name==='curl'){
     if(plan.openApiUrl){
@@ -1041,13 +1127,14 @@ export function prepareDiagnosticShell(plan:Diagnostics,cwd:string,workspace:str
      invocation=node+quote(signedCliDiagnosticWorker)+' '+quote(JSON.stringify({source:path,requirement,query,home:usesAccount?home:undefined}));
     }
    }else{
-    const {flags,paths}=metadataArguments(name,args,piped)!;
+    const {flags,paths}=(plan.spaceInspection?inspectionOptions:metadataArguments)(name,args,piped)!;
     const references=paths.length?paths:[...(name==='ls'?[{value:'.',unquotedGlob:false}]:[])];
     const files=references.flatMap(word=>{
      const path=normalize(word.value,base);
      return word.unquotedGlob?resolveGlobs(path,parent=>safePath(parent,name,'directory')):[path];
     });
     const kind=name==='ls'||name==='stat'?'any':'file';
+    if(plan.spaceInspection&&files.some(path=>!insideDirectory(workspace,path)||!safePath(path,'cat','file')))return;
     if(files.some(path=>!safePath(path,name,kind)))return;
     for(const path of files)if(!touched.has(path))touched.set(path,'read');
     const executable=commands[name]!;
