@@ -240,30 +240,36 @@ const systemAppPattern=/^(?:\/System)?\/Applications\/[\p{L}\p{N}_. ()+-]+\.app/
 function systemAppBundle(path:string){
  return systemAppPattern.exec(path)?.[0];
 }
-/** Root-owned. A file also must not be writable by the group or others. Extra
- * hard links do not change those bytes: only the owner can add a link, and the owner is root. */
-function rootOwned(path:string,kind:'file'|'directory'){
+/** Final path only: not a symlink and not world-writable. Owner is root, or the
+ * current user when the tool is inside the Xcode they installed. Group write stays
+ * allowed because the hosted image gives /Applications to the admin group. */
+function trustedPath(path:string,kind:'file'|'directory',allowCurrentUser:boolean){
  const stat=lstatSync(path,{bigint:true});
- if(stat.isSymbolicLink()||stat.uid!==0n||realpathSync(path)!==path)return;
- if(kind==='file'){if(!stat.isFile()||(stat.mode&0o022n)!==0n)return;}
- else if(!stat.isDirectory())return;
+ if(stat.isSymbolicLink()||realpathSync(path)!==path)return;
+ const uid=stat.uid,me=BigInt(process.getuid?.()??-1);
+ if(uid!==0n&&!(allowCurrentUser&&uid===me))return;
+ if((stat.mode&0o002n)!==0n)return;
+ if(kind==='file'?!stat.isFile():!stat.isDirectory())return;
  return stat;
 }
-/** Xcode's scripting tool may live in the developer bin or the default toolchain,
- * and the unversioned app name may point at Xcode_<version>.app. */
+/** Xcode's scripting tool may live in the developer bin or the default toolchain.
+ * /Applications/Xcode.app may point at Xcode_<version>.app on the data volume.
+ * /usr/bin/sdef is only the developer-directory shim and is never executed. */
 function systemDeclarationBinary(plist:boolean){
  try{
   if(plist){
    const real=realpathSync('/usr/bin/plutil');
-   if(real!=='/usr/bin/plutil'&&!/^\/System\/(?:Volumes\/Preboot\/)?Cryptexes\/OS\/usr\/bin\/plutil$/.test(real))return;
-   return rootOwned(real,'file')?real:undefined;
+   // Reached only from the fixed /usr/bin/plutil path. A root-owned, non-world-writable
+   // file is the system tool even when a cryptex or firmlink rewrites the prefix.
+   if(basename(real)!=='plutil'||!trustedPath(real,'file',false))return;
+   return real;
   }
   const root=realpathSync('/Applications/Xcode.app');
-  if(!/^\/Applications\/Xcode(?:_\d+(?:\.\d+){0,3})?\.app$/.test(root)||!rootOwned(root,'directory'))return;
+  if(!/^Xcode(?:_\d+(?:\.\d+){0,3})?\.app$/.test(basename(root))||!trustedPath(root,'directory',true))return;
   for(const suffix of ['Contents/Developer/usr/bin/sdef','Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/sdef']){
    let real:string;
    try{real=realpathSync(join(root,suffix));}catch{continue;}
-   if(!real.startsWith(root+'/')||basename(real)!=='sdef'||!real.endsWith('/usr/bin/sdef')||!rootOwned(real,'file'))continue;
+   if(!real.startsWith(root+'/')||basename(real)!=='sdef'||!real.endsWith('/usr/bin/sdef')||!trustedPath(real,'file',true))continue;
    return real;
   }
  }catch{return;}
@@ -293,9 +299,11 @@ function parseApplicationDeclaration(command:string,cwd:string){
      name!=='sdef'||first.words.length!==2)return;
   const requestedBundle=systemAppBundle(requested);
   if(!requestedBundle||first.redirect===' 2>&1')return;
-  const path=realpathSync(requested),resolvedBundle=systemAppBundle(path);
-  if(!resolvedBundle||realpathSync(requestedBundle)!==realpathSync(resolvedBundle))return;
-  const stat=rootOwned(path,plist?'file':'directory'),parent=statSync(cwd,{bigint:true});
+  // The visible app may be a symlink into a sealed cryptex. The bytes we read must
+  // still be inside that same bundle, not a different path that merely shares a name.
+  const bundleReal=realpathSync(requestedBundle),path=realpathSync(requested);
+  if(path!==bundleReal&&!path.startsWith(bundleReal+'/'))return;
+  const stat=trustedPath(path,plist?'file':'directory',false),parent=statSync(cwd,{bigint:true});
   if(!stat||plist&&stat.size>1048576n)return;
   const binary=systemDeclarationBinary(plist);
   if(!binary)return;

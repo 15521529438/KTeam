@@ -189,7 +189,7 @@ test('Space reads system application declarations and saves a fresh dictionary w
  ];
  for(const command of commands){
   const input={command,workdir:workspace};
-  assert.ok(applicationDeclaration(command,workspace));
+  assert.ok(applicationDeclaration(command,workspace),command);
   assert.equal(await pm.check('bash',input),'allow');
   assert.ok(h.spaceReceipt(command,workspace));
   const result=await registry.executeTool('bash',input);
