@@ -3,7 +3,7 @@ import {accessSync,constants,realpathSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {delimiter,join} from 'node:path';
 import {promisify} from 'node:util';
-import {sharedRuntime} from '../runtime/native.js';
+import {assessAssistWrite} from './assist-write-capability.js';
 
 export type CuaControlAction = 'inspect' | 'enable' | 'disable' | 'install';
 export type CuaReadiness = 'ready' | 'driver-missing' | 'permissions-missing' | 'unverified' | 'driver-unavailable';
@@ -85,12 +85,25 @@ export async function inspectCuaDriver(driver:string,config:{command:string;args
  if(permissions.accessibility!==true||permissions.screenRecording!==true)return {readiness:'unverified',...permissions};
 
  try{
-  const core=await sharedRuntime();
-  const connection=await core.createMcpClientConnection('kteam-cua-readiness',{type:'stdio',command,args:config.args},{startupSignal:AbortSignal.timeout(6000)});
-  try{
-   const catalog=await connection.client.listTools(undefined,{timeout:5000});
-   core.selectMacosCuaAbiProfile(core.macosCuaCatalog(catalog.tools));
-   return {readiness:'ready',...permissions};
-  }finally{await connection.close();}
+  await inspectCuaCatalog(command);
+  return {readiness:'ready',...permissions};
  }catch{return {readiness:'driver-unavailable',...permissions};}
+}
+
+async function inspectCuaCatalog(command:string){
+ const {sharedRuntime}=await import('../runtime/native.js');
+ const core=await sharedRuntime();
+ const connection=await core.createMcpClientConnection('kteam-cua-readiness',{type:'stdio',command,args:['mcp']},{startupSignal:AbortSignal.timeout(6000)});
+ try{
+  const catalog=await connection.client.listTools(undefined,{timeout:5000});
+  core.selectMacosCuaAbiProfile(core.macosCuaCatalog(catalog.tools));
+  return assessAssistWrite(catalog.tools);
+ }finally{await connection.close();}
+}
+
+// Probe only the driver tool descriptions, without enumerating windows or reading content.
+export async function probeAssistWrite(){
+ const command=findCuaDriver();
+ if(command)try{return await inspectCuaCatalog(command);}catch{}
+ return assessAssistWrite([]);
 }

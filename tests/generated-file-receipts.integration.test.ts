@@ -38,3 +38,29 @@ test('message file entries use the last successful save per host and path withou
  const check=(store:TeamStore)=>{const files=store.generatedFilesForJob(f.roomId,job.id);assert.deepEqual(files.map((file:any)=>file.id).sort(),['different-path','last-save']);assert.ok(!JSON.stringify(files).includes(f.path));assert.equal(store.generatedFilesForJob(f.other,job.id).length,0);assert.throws(()=>generatedFilePath(store,f.roomId,first.id),/generated_file_changed/);assert.equal(generatedFilePath(store,f.roomId,last.id),f.path);assert.equal(generatedFileRecords(store,f.roomId).items.length,3);};
  check(f.store);const restarted=new TeamStore(f.root);try{check(restarted);}finally{restarted.close();}
  }finally{await f.close();}});
+
+test('同一作者同一位置的网页回执跨工作关联，路径不出宿主，旧文件仍校验原始字节',async()=>{
+ const f=await fixture();
+ try{
+  const path=join(dirname(f.path),'report.html'),other=join(dirname(f.path),'another','report.html');
+  mkdirSync(dirname(other));
+  const save=(jobId:string,target:string,botId:string)=>{
+   f.store.enqueue(jobId,f.roomId,'origin-'+jobId);
+   const job=f.store.job(jobId);
+   writeFileSync(target,'<!doctype html><title>'+jobId+'</title>');
+   const file=captureGeneratedFile(target,f.root,f.roomId);
+   recordGeneratedFile(f.store,job,{id:jobId,name:'write',state:'completed',botId,file});
+   const projected=f.store.generatedFilesForJob(f.roomId,jobId)[0]!.file;
+   assert.equal(projected.sha256,file.sha256);
+   assert.equal(typeof projected.savedAt,'number');
+   assert.match(String(projected.htmlSeries),/^[a-f0-9]{64}$/);
+   assert.ok(!JSON.stringify(projected).includes(dirname(f.path)));
+   return projected.htmlSeries;
+  };
+  const series=save('v1',path,f.botId);
+  assert.equal(save('v2',path,f.botId),series);
+  assert.notEqual(save('other-path',other,f.botId),series);
+  assert.notEqual(save('other-author',path,'another-author'),series);
+  assert.throws(()=>generatedFilePath(f.store,f.roomId,'v1'),/generated_file_changed/);
+ }finally{await f.close();}
+});

@@ -1,0 +1,171 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import sharp from 'sharp';
+import {performWithRecheck,VoiceSelectionChanged} from '../desktop/assist-capture.js';
+import {voiceSurface,verifyLocalChange,type VoiceAction,type VoiceSurface} from '../desktop/voice-controls.js';
+import {disclosureSample,recordControlRegions} from '../desktop/voice-region.js';
+
+const bounds={x:-600,y:40,width:320,height:200};
+const button={role:'AXButton',label:'展开报表',enabled:true,actions:['AXPress'],element_token:'old',
+ frame:{x:-350,y:120,w:40,h:28}};
+const click={action:'click',id:1} as const;
+const signal=new AbortController().signal;
+async function scene(x:number,y:number,nodes:unknown[]=[button],width=480,title='视图'){
+ const height=300;
+ const raw=Buffer.alloc(width*height*3,200);
+ raw[(y*width+x)*3]=10;
+ const png=await sharp(raw,{raw:{width,height,channels:3}}).png().toBuffer();
+ const {surface}=voiceSurface('应用',title,bounds,nodes,png);
+ await recordControlRegions(surface,{width,height,png},bounds,signal);
+ png.fill(0);
+ return surface;
+}
+async function read(before:VoiceSurface,after:VoiceSurface,action:VoiceAction=click,superseded?:string){
+ let reads=0,sends=0;
+ const result=performWithRecheck(before,action,signal,async inspect=>{
+  reads++;
+  await inspect(after,async a=>{assert.deepEqual(a,action);sends++;});
+  return {width:1,height:1,png:Buffer.alloc(3)};
+ },superseded);
+ try{await result;return {reads,sends};}
+ catch(error){assert.equal(sends,0);throw error;}
+}
+
+test('窗口内无关区域的刷新不打断已确认的导航，局部摘要不出主进程',async()=>{
+ const before=await scene(1,1),after=await scene(20,120,[{...button,element_token:'new'}]);
+ assert.notEqual(before.image,after.image);
+ assert.deepEqual(await read(before,after),{reads:1,sends:1});
+ assert.deepEqual(Object.keys(after).sort(),['axRevision','controls','fields','identity','image','revision']);
+ assert.doesNotMatch(JSON.stringify(after),/element_token|new|frame|pixels/);
+ const radio={...button,role:'AXRadioButton',label:'趋势',value:'0'};
+ assert.equal((await read(await scene(1,1,[radio]),await scene(2,1,[radio]))).sends,1);
+});
+
+test('远处链接和内部静态文字同步刷新计数，仅首批且目标局部不变时允许导航',async()=>{
+ const root={role:'AXWindow',element_index:0,frame:{x:-600,y:40,w:320,h:200}};
+ const target={...button,element_index:1,parent_index:0};
+ function counter(count:string,width:number,x=-570){
+  const text=count+' 次浏览',label='项目动态 · '+text;
+  const link={role:'AXLink',element_index:2,parent_index:0,enabled:true,label,title:label,description:label,
+   value:'https://example.test/item/42',actions:['AXPress','AXShowMenu','AXScrollToVisible'],frame:{x,y:100,w:150,h:72}};
+  const caption={role:'AXStaticText',element_index:3,parent_index:2,enabled:true,label:text,value:text,
+   actions:['AXShowMenu','AXScrollToVisible'],frame:{x:x+20,y:112,w:width,h:16}};
+  return {link,caption};
+ }
+ const first=counter('123',83),next=counter('124',82);
+ const picture=(pixel:number,link:unknown,caption:unknown)=>scene(pixel,120,[root,target,link,caption].filter(Boolean));
+ const before=await picture(100,first.link,first.caption),after=await picture(101,next.link,next.caption);
+ assert.notEqual(before.axRevision,after.axRevision);
+ assert.notEqual(before.image,after.image);
+ assert.deepEqual(await read(before,after),{reads:1,sends:1});
+ await assert.rejects(read(before,await picture(100,next.link,next.caption)),/assist_changed/);
+ await assert.rejects(read(before,await scene(399,138,[root,target,next.link,next.caption])),/assist_changed/);
+ await assert.rejects(read(before,after,click,'previous'),/assist_changed/);
+ const {link,caption}=next,punctuated=counter('1.24',82);
+ for(const [a,b] of [
+  [{...link,enabled:false},caption],
+  [{...link,description:link.description.replace('·',',')},caption],
+  [punctuated.link,punctuated.caption],
+  [{...link,value:'https://example.test/item/43'},caption],
+  [first.link,{...first.caption,frame:caption.frame}],
+  [link,{...caption,frame:{...caption.frame,w:88}}],
+  [first.link,caption],[link,first.caption],[link,undefined],[undefined,caption]
+ ]){
+  await assert.rejects(read(before,await picture(101,a,b)),/assist_changed/);
+ }
+ for(const mode of ['near','outside','unrelated']){
+  const sample=({link,caption}:ReturnType<typeof counter>,pixel:number)=>picture(pixel,link,{
+   ...caption,parent_index:mode==='unrelated'?0:2,
+   frame:{...caption.frame,y:mode==='outside'?180:caption.frame.y}
+  });
+  // Keep the same invalid relationship in both trees so that the changing
+  // count alone exercises the distance and containment checks.
+  const x=mode==='near'?-525:-570;
+  await assert.rejects(read(await sample(counter('123',83,x),100),await sample(counter('124',82,x),101)),/assist_changed/);
+ }
+});
+
+test('目标或边界的单像素变化、缩放改变和重批都不能沿用原确认',async()=>{
+ const before=await scene(1,1);
+ for(const scenePromise of [scene(399,138),scene(363,113),scene(446,170),scene(13,100,[button],512)]){
+  await assert.rejects(read(before,await scenePromise),VoiceSelectionChanged);
+ }
+ await assert.rejects(read(before,await scene(50,20),click,'previous'),VoiceSelectionChanged);
+});
+
+test('目标移动、遮挡、名称重复、其他控件变化、非导航操作和未确认的导航均拒绝复用',async()=>{
+ const before=await scene(1,1);
+ const tip={role:'AXHelpTag',frame:button.frame};
+ for(const group of [[tip,button],[{...button,frame:{...button.frame,x:-349}}],[{...button,expanded:true}],
+  [{...button,enabled:false}],[button,{...button,element_token:'other'}],[button,{...button,role:'AXStaticText',value:'已修改'}]]){
+  await assert.rejects(read(before,await scene(2,1,group)),/assist_changed/);
+ }
+ await assert.rejects(read(before,await scene(2,1,[button],480,'新窗口')),/assist_changed/);
+ for(const label of ['选择报表','下一页','展开详情']){
+  const node={...button,label};
+  await assert.rejects(read(await scene(1,1,[node]),await scene(2,1,[node])),/assist_changed/);
+ }
+ const field={...button,role:'AXTextField',label:'摘要',value:'原文'};
+ await assert.rejects(read(await scene(1,1,[field]),await scene(2,1,[field]),{action:'setText',id:1,text:'修改'}),/assist_changed/);
+});
+
+test('按下展开仅在同名面板新出现且唯一的收起按钮和原位置均在面板内时认定生效',()=>{
+ const panel={role:'AXGroup',label:'报表',frame:{x:-420,y:65,w:130,h:90}};
+ const back={...button,label:'收起',frame:{x:-355,y:72,w:24,h:24}};
+ const make=(nodes:unknown[],groups:unknown[]=[])=>voiceSurface('应用','视图',bounds,nodes,Buffer.alloc(0),groups).surface;
+ const before=make([button]),after=make([back],[panel]);
+ assert.equal(verifyLocalChange(before,click,after),true);
+ assert.equal(verifyLocalChange(make([button],[panel]),click,after),false);
+ assert.equal(verifyLocalChange(make([button,back]),click,after),false);
+ for(const other of [make([back]),make([back],[panel,panel]),make([back],[{...panel,label:'预算'}]),
+  make([back],[{...panel,hidden:true}]),make([back,back],[panel]),make([button,back],[panel]),
+  make([back],[{...panel,frame:{...panel.frame,h:34}}]),
+  make([{...back,frame:{...back.frame,x:-500}}],[panel])]){
+  assert.equal(verifyLocalChange(before,click,other),false);
+ }
+});
+
+test('超过规划条数上限的同名按钮也阻止复用，所在分组改变须重新选定窗口',async()=>{
+ const extras=Array.from({length:99},(_,i)=>({...button,label:'项目'+i}));
+ const controls=[button,...extras,{...button,element_token:'late'}];
+ const s=await scene(1,1,controls);
+ assert.equal(s.controls.length,100);
+ await assert.rejects(read(s,await scene(2,1,controls)),VoiceSelectionChanged);
+ const panel={role:'AXGroup',label:'图表',frame:{x:-420,y:65,w:130,h:90}};
+ const create=(name:string)=>voiceSurface('应用','视图',bounds,[button],Buffer.alloc(0),[{...panel,label:name}]).surface;
+ assert.notEqual(create('图表').axRevision,create('订单').axRevision);
+});
+
+test('低幅色差只能用于等动画结束，不能沿用旧批准，跨窗、取消或释放后不能再比较',async()=>{
+ const controller=new AbortController();
+ async function snapshot(n:number,title='视图'){
+  const width=320,height=200;
+  const png=await sharp({create:{width,height,channels:3,background:{r:n,g:120,b:120}}}).png().toBuffer();
+  const {surface}=voiceSurface('应用',title,bounds,[button],png);
+  const frame={png,width,height};
+  await recordControlRegions(surface,frame,bounds,controller.signal);
+  return {surface,frame};
+ }
+ const a=await snapshot(120),b=await snapshot(121),other=await snapshot(121,'另一窗口');
+ const sample=await disclosureSample(a.surface,1,a.frame,controller.signal);
+ assert.ok(sample);
+ try{
+  assert.equal(await sample.stable(b.surface,1,b.frame),true);
+  assert.equal(await sample.stable(b.surface,2,b.frame),false);
+  assert.equal(await sample.stable(b.surface,1,a.frame),false);
+  assert.equal(await sample.stable(other.surface,1,other.frame),false);
+  await assert.rejects(read(a.surface,b.surface),VoiceSelectionChanged);
+  await assert.rejects(read(a.surface,b.surface,click,'superseded'),VoiceSelectionChanged);
+  sample.clear();
+  assert.equal(await sample.stable(b.surface,1,b.frame),false);
+  const next=await disclosureSample(a.surface,1,a.frame,controller.signal);
+  assert.ok(next);
+  controller.abort();
+  assert.equal(await next.stable(b.surface,1,b.frame),false);
+  assert.equal(await disclosureSample(a.surface,1,a.frame,controller.signal),undefined);
+ }finally{
+  controller.abort();
+  sample.clear();
+  for(const s of [a,b,other])s.frame.png.fill(0);
+ }
+});

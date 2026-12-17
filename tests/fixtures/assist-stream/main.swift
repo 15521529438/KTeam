@@ -1,0 +1,101 @@
+import CoreMedia
+import AppKit
+import ScreenCaptureKit
+
+if CommandLine.arguments.dropFirst().first == "--assist-stream" {
+    AssistStream.run(Array(CommandLine.arguments.dropFirst(2)))
+}
+if CommandLine.arguments.dropFirst().first == "--assist" {
+    let result = AssistCapture.run(Array(CommandLine.arguments.dropFirst(2)))
+    print(String(data:try JSONSerialization.data(withJSONObject:result),encoding:.utf8)!)
+    exit(0)
+}
+
+func picture() -> CVPixelBuffer {
+    var image:CVPixelBuffer?
+    let options = [kCVPixelBufferBytesPerRowAlignmentKey:64] as CFDictionary
+    precondition(CVPixelBufferCreate(nil,2,2,kCVPixelFormatType_32BGRA,options,&image) == kCVReturnSuccess)
+    return image!
+}
+
+let first = picture()
+precondition(CVPixelBufferLockBaseAddress(first,[]) == kCVReturnSuccess)
+let stride = CVPixelBufferGetBytesPerRow(first)
+precondition(stride > 8)
+let bytes = CVPixelBufferGetBaseAddress(first)!.assumingMemoryBound(to:UInt8.self)
+memset(bytes,42,stride*2)
+for (i,byte) in [UInt8(1),2,3,255,8,0,5,128].enumerated() { bytes[i] = byte }
+for (i,byte) in [UInt8(37),18,3,0,1,2,3,200].enumerated() { bytes[i+stride] = byte }
+CVPixelBufferUnlockBaseAddress(first,[])
+let packed = try WindowPixels.copy(first,width:2,height:2)
+precondition(Array(packed) == [1,2,3,255,135,127,132,255,255,255,255,255,56,57,58,255])
+for width in [1,3,1153] {
+    do { _ = try WindowPixels.copy(first,width:width,height:2); fatalError("unexpected width") }
+    catch AssistStream.Failure.invalid {}
+}
+
+if #available(macOS 14.2,*) {
+    precondition(AssistStream.waitRevision("wait \(UInt64.max)\n") == UInt64.max)
+    for command in ["wait -1\n","wait 1","wait 01\n","wait +1\n","wait 1\nframe\n"] {
+        precondition(AssistStream.waitRevision(command) == nil)
+    }
+    let next = picture()
+    precondition(CVPixelBufferLockBaseAddress(next,[]) == kCVReturnSuccess)
+    let copy = CVPixelBufferGetBaseAddress(next)!.assumingMemoryBound(to:UInt8.self)
+    let nextStride = CVPixelBufferGetBytesPerRow(next)
+    memset(copy,0,nextStride*2)
+    precondition(CVPixelBufferLockBaseAddress(first,.readOnly) == kCVReturnSuccess)
+    for row in 0..<2 {
+        memcpy(copy+nextStride*row,CVPixelBufferGetBaseAddress(first)!+stride*row,8)
+    }
+    CVPixelBufferUnlockBaseAddress(first,.readOnly)
+    CVPixelBufferUnlockBaseAddress(next,[])
+    precondition(AssistStream.freshFrameBudget >= AssistStream.cadence.seconds * 2)
+    precondition(AssistStream.freshFrameBudget < 0.15)
+    let frames = WindowFrames()
+    func image(since time:UInt64) -> CVPixelBuffer? {
+        try! frames.next(since:time,until:.distantPast)
+    }
+    let before = frames.revision
+    frames.offer(.idle,at:1,image:nil)
+    precondition(image(since:1) == nil && frames.revision == before)
+    frames.offer(.complete,at:4,image:first)
+    let initial = frames.revision
+    precondition(initial != before)
+    precondition(image(since:4) === first && image(since:5) == nil)
+    frames.offer(.idle,at:5,image:nil)
+    precondition(image(since:5) === first && frames.revision == initial)
+    frames.offer(.complete,at:7,image:next)
+    precondition(image(since:5) === next && frames.revision == initial)
+    let stale = try frames.sampled(first,since:6)
+    precondition(stale == nil)
+    precondition(CVPixelBufferLockBaseAddress(first,[]) == kCVReturnSuccess)
+    CVPixelBufferGetBaseAddress(first)!.assumingMemoryBound(to:UInt8.self)[stride+7] = 201
+    CVPixelBufferUnlockBaseAddress(first,[])
+    let still = try frames.sampled(first,since:8)
+    precondition(still != nil && frames.revision == still && still != initial)
+    try frames.waitForChange(since:initial)
+    let previous = frames.revision
+    try frames.waitForChange(since:previous)
+    precondition(frames.revision == previous)
+    frames.notifyChange()
+    try frames.waitForChange(since:previous)
+    precondition(frames.revision != previous)
+    frames.offer(.complete,at:0,image:first)
+    frames.offer(.idle,at:9,image:nil)
+    precondition(image(since:9) == nil)
+    frames.offer(.complete,at:10,image:first)
+    precondition(image(since:10) === first)
+    for status in [SCFrameStatus.blank,.suspended,.stopped] {
+        let closed = WindowFrames()
+        closed.offer(.started,at:14,image:first)
+        closed.offer(status,at:15,image:nil)
+        closed.offer(.complete,at:16,image:next)
+        precondition(!closed.active)
+        do { _ = try closed.next(since:10,until:.distantPast); fatalError("unexpected recovery") }
+        catch AssistStream.Failure.changed {}
+        do { try closed.waitForChange(since:0); fatalError("unexpected change") }
+        catch AssistStream.Failure.changed {}
+    }
+}
+print("passed")

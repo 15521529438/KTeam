@@ -1,0 +1,301 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {setImmediate as flush} from 'node:timers/promises';
+import {voiceBarTurns,type VoiceBarState} from '../desktop/renderer/src/voice-bar-turns.js';
+
+type Request=Parameters<typeof voiceBarTurns>[0]['request'];
+type Input=Parameters<Request>[0];
+function session(handle:(input:Input)=>ReturnType<Request>|undefined,streaming=true){
+ const controller=new AbortController(),actions:Input[]=[],errors:unknown[]=[],edges:string[]=[],states:VoiceBarState[]=[];
+ let stream=0;
+ const quiet:number[]=[],ends:number[]=[];
+ const turns=voiceBarTurns({signal:controller.signal,control:true,streaming,
+  update:state=>states.push(state),fail:e=>errors.push(e),
+  onSpeechStart:()=>edges.push('start'),onSpeechQuiet:()=>quiet.push(edges.length),
+  onSpeechEnd:ms=>{ends.push(ms);edges.push('end');},
+  async request(input){
+   actions.push(input);
+   const response=handle(input);
+   if(response)return response;
+   if(input.action==='audio'&&input.packet.action==='start')return {id:'stream-'+ ++stream};
+   if(input.action==='draft')return {answer:{draft:input.question,suggestion:'',tradeoff:''}};
+   return {ok:true};
+  }
+ });
+ async function feed(n:number,level:number){
+  for(let i=0;i<n;i++){
+   turns.receive(new Int16Array(320).fill(level));
+   if(i%5===4)await flush();
+  }
+  await flush();
+ }
+ return {...turns,feed,edges,quiet,ends,actions,states,controller,errors,
+  model:()=>actions.filter(a=>a.action!=='audio').map(x=>x.action),
+  packets:()=>actions.flatMap(a=>a.action==='audio'&&'pcm' in a.packet?[a.packet]:[])};
+}
+
+test('控制流在回包拥堵时合并最多十帧，逐字节保持顺序并只结束一次',async()=>{
+ let ack!:(result:{ok:boolean})=>void;
+ const stalled=new Promise<{ok:boolean}>(resolve=>{ack=resolve;});
+ const s=session(a=>a.action==='audio'&&a.packet.action==='audio'&&a.packet.sequence===0?stalled:undefined);
+ const original:Buffer[]=[];
+ for(let i=0;i<250;i++){
+  const frame=new Int16Array(320).fill(i<185?1200+i:0);
+  original.push(Buffer.from(new Uint8Array(frame.buffer)));
+  s.receive(frame);
+  if(i===4)await flush();
+ }
+ await flush();
+ assert.deepEqual(s.edges,['start','end']);
+ assert.equal(s.packets().length,1); // No overlapping requests on one stream.
+ ack({ok:true});await flush();
+ const packets=s.packets(),bytes=packets.map(p=>Buffer.from(p.pcm,'base64'));
+ assert.equal(bytes[0]?.length,3200);
+ assert.ok(bytes.some(b=>b.length===6400));
+ assert.ok(bytes.every(b=>b.length>0&&b.length<=6400));
+ assert.deepEqual(Buffer.concat(bytes),Buffer.concat(original));
+ assert.deepEqual(packets.map(p=>p.sequence),packets.map((_,i)=>i));
+ assert.ok(packets.slice(0,-1).every(p=>p.action==='audio'));
+ assert.equal(packets.at(-1)?.action,'finish');
+ assert.deepEqual(s.model(),[]);assert.deepEqual(s.errors,[]);s.controller.abort();
+});
+
+test('仅在转写稳定且连续静音时提前收尾，操作一定等待最终口令',async()=>{
+ let finish!:(result:{text:string})=>void;
+ const pending=new Promise<{text:string}>(resolve=>{finish=resolve;});
+ const s=session(a=>a.action==='audio'&&a.packet.action==='audio'?Promise.resolve({text:'翻到下一页。'}):
+  a.action==='audio'&&a.packet.action==='finish'?pending:undefined);
+ await s.feed(50,950);await s.feed(39,0);
+ assert.deepEqual(s.edges,['start']);
+ await s.feed(1,0);
+ assert.deepEqual(s.edges,['start','end']);
+ assert.equal(s.packets().at(-1)?.action,'finish');assert.deepEqual(s.ends,[800]);
+ assert.deepEqual(s.model(),[]);
+ finish({text:'改为翻到上一页。'});await flush();
+ assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'改为翻到上一页。'}]);
+ assert.deepEqual(s.model(),['draft','accept']);assert.deepEqual(s.errors,[]);s.controller.abort();
+});
+
+test('复合、未完、变动及滞后转写均保留长停顿',async()=>{
+ for(const text of ['先打开目录。','打开第一个，然后。','Open the report and.', '输入“会议记录。','下一项','变化','阻塞']){
+  let hold=false,release!:(result:{text:string})=>void;
+  const pending=new Promise<{text:string}>(resolve=>{release=resolve;});
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   const p=a.packet;
+   if(p.action==='finish')return Promise.resolve({text:'最终口令'});
+   if(p.action!=='audio')return;
+   if(text==='阻塞')return hold?pending:Promise.resolve({text:'下一项。'});
+   return Promise.resolve({text:text==='变化'?'这是第'+p.sequence+'项。':text});
+  });
+  await s.feed(45,980);hold=true;await s.feed(50,0);
+  assert.deepEqual(s.edges,['start']);assert.deepEqual(s.model(),[]);
+  await s.feed(10,920);await s.feed(65,0);release({text});await flush();
+  assert.deepEqual(s.edges,['start','end']);
+  assert.deepEqual(s.model(),['draft','accept']);assert.deepEqual(s.errors,[]);
+  s.controller.abort();
+ }
+});
+
+test('短候选静音后保留有限的噪声估计，相同弱声不再暂停，真实改口依然可以打断',async()=>{
+ for(const streaming of [true,false]){
+  let segments=0;
+  const s=session(a=>{
+   if(a.action==='draft'&&a.sequence===1)return new Promise(()=>{});
+   if(a.action==='audio'&&['finish','transcribe'].includes(a.packet.action))
+    return Promise.resolve({text:['原口令','','改口'][segments++]!});
+  },streaming);
+  function speak(count:number,amplitude:number){
+   for(let j=0;j<count;j++)s.receive(Int16Array.from({length:320},(_,i)=>{
+    const t=(320*j+i)/16000,phase=2*Math.PI*(165*t+280*t*t);
+    return amplitude*(Math.sin(phase)+.3*Math.sin(2*phase));
+   }));
+  }
+  speak(22,2600);await s.feed(65,0);
+  speak(4,600);await s.feed(65,0);
+  assert.deepEqual(s.model(),['draft','hold']);assert.equal(s.states.at(-1)?.phase,'acting');
+  speak(4,600);await s.feed(65,0);
+  assert.deepEqual(s.edges,['start','end','start','end']);
+  speak(9,1200);await s.feed(65,0);
+  assert.deepEqual(s.model(),['draft','hold','hold','interrupt','draft','accept']);
+  assert.equal(s.states.at(-1)?.text,'改口');assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});
+
+test('手动中断和关闭不伪造自然断句，迟到的回包不会刷新预取或发出终包',async()=>{
+ for(const mode of ['manual','abort']){
+  let resolve!:(result:{text:string})=>void;
+  const pending=new Promise<{text:string}>(r=>{resolve=r;});
+  const s=session(a=>a.action==='audio'&&a.packet.action==='audio'?pending:undefined);
+  await s.feed(2,1500);await s.feed(20,0);assert.deepEqual(s.edges,[]);
+  await s.feed(60,1600);
+  if(mode==='manual')s.interrupt();else s.controller.abort();
+  resolve({text:'过时。'});await s.feed(70,0);
+  assert.deepEqual(s.edges,['start']);assert.equal(s.packets().length,1);
+  assert.deepEqual(s.errors,[]);assert.deepEqual(s.model(),[]);s.controller.abort();
+ }
+});
+
+test('真实静音达到 120 毫秒只预取一次，续说再静音可重新预取，空闲和普通语音不触发',async()=>{
+ for(const streaming of [true,false]){
+  const s=session(()=>undefined,streaming);
+  await s.feed(85,0);assert.deepEqual(s.quiet,[]);
+  await s.feed(40,1050);await s.feed(5,0);assert.deepEqual(s.quiet,[]);
+  await s.feed(1,0);assert.deepEqual(s.quiet,[1]);
+  await s.feed(38,0);assert.deepEqual(s.quiet,[1]);assert.deepEqual(s.ends,[]);
+  await s.feed(30,1050);await s.feed(13,0);assert.deepEqual(s.quiet,[1,1]);
+  await s.feed(120,0);assert.deepEqual(s.quiet,[1,1]);assert.deepEqual(s.ends,[1300]);
+  await s.feed(10,900);await s.feed(40,0);assert.deepEqual(s.ends,[1300,660]);
+  assert.deepEqual(s.quiet,[1,1,3]);assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+ const controller=new AbortController(),ends:number[]=[];
+ let quiet=0;
+ const plain=voiceBarTurns({streaming:false,signal:controller.signal,request:async()=>({text:''}),
+  update:()=>{},fail:e=>assert.fail(String(e)),onSpeechQuiet:()=>{quiet++;},onSpeechEnd:n=>ends.push(n)});
+ for(let i=0;i<100;i++)plain.receive(new Int16Array(320).fill(i<10?1700:0));
+ await flush();controller.abort();
+ assert.equal(quiet,0);assert.deepEqual(ends,[660]);
+});
+
+test('流式识别只在终稿补标点时，完整单句的静音等待比不确定句短半秒',async()=>{
+ for(const [partial,ms] of [
+  ['请展开图层面板',800],['选中颜色选项',800],['打开偏好设置窗口',800],
+  ['请展开图层',1300],['请展开图层面板然后选中颜色选项',1300],
+  ['请选中预览和打印选项',1300],['请点击删除按钮',1300],['键入打开偏好设置窗口',1300],['',1300]
+ ] as const){
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio')return Promise.resolve({text:partial});
+   if(a.packet.action==='finish')return Promise.resolve({text:'改成查看当前页面。'});
+  });
+  await s.feed(75,1000);await s.feed(ms/20-1,0);
+  assert.deepEqual(s.edges,['start']);assert.deepEqual(s.model(),[]);
+  await s.feed(1,0);
+  assert.deepEqual(s.ends,[ms],partial);assert.deepEqual(s.model(),['draft','accept']);
+  assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'改成查看当前页面。'}]);
+  assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});
+
+test('句中停顿后续说即作废前半句提示，滞后的短句不能抢先截断后半句',async()=>{
+ for(const partial of ['选中字号选项','选中字号选项。']){
+  const end='选中字号选项，然后再打开对齐菜单。';
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio')return Promise.resolve({text:partial});
+   if(a.packet.action==='finish')return Promise.resolve({text:end});
+  });
+  await s.feed(50,950);await s.feed(38,0);await s.feed(20,550);await s.feed(64,0);
+  assert.deepEqual(s.edges,['start']);assert.deepEqual(s.model(),[]);
+  await s.feed(1,0);
+  assert.deepEqual(s.ends,[1300]);assert.deepEqual(s.quiet,[1,1]);
+  assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:end}]);
+  assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});
+
+test('迟到和变动的部分转写须在静音中重新稳定，关闭或打断不补发结果',async()=>{
+ for(const reset of ['change','empty','late']){
+  let i=0,release!:(result:{text:string})=>void;
+  const pending=new Promise<{text:string}>(resolve=>{release=resolve;});
+  const partial={text:'切换到时间线视图'};
+  const s=session(a=>{
+   if(a.action!=='audio'||a.packet.action!=='audio')return;
+   if(++i===15){
+    if(reset==='late')return pending;
+    return Promise.resolve({text:reset==='change'?'切换到时间线':' '});
+   }
+   return Promise.resolve(partial);
+  });
+  await s.feed(50,950);await s.feed(38,0);
+  if(reset==='late'){release(partial);await flush();}
+  await s.feed(2,0);
+  assert.deepEqual(s.edges,['start'],reset);assert.deepEqual(s.model(),[]);
+  if(reset==='change')s.interrupt();else s.controller.abort();
+  await s.feed(35,0);
+  assert.deepEqual(s.model(),[]);assert.deepEqual(s.ends,[]);assert.deepEqual(s.errors,[]);
+  s.controller.abort();
+ }
+});
+
+test('流式转写逐步补全并在尾部稳定才缩短导航和完整多步口令，派发仍需终稿',async()=>{
+ for(const [text,ms] of [
+  ['请把导航栏重新显示',400],['把它打开',1300],['把设置窗口打开之后',1300],
+  ['先隐藏工具栏，然后显示它',660],['先展开目录，再把它收起',660],
+  ['先折叠选项面板，然后把它展开，两个动作按顺序执行',660],
+  ['点击视图，再点击平铺这两个操作按顺序执行',660],
+  ['先收起目录，然后展开预览',1300],['先显示菜单，然后显示它',1300],
+  ['先打开菜单，再把它收起三个动作按顺序执行',1300],
+  ['点击视图，再点击平铺十二个操作按顺序执行',1300],
+  ['点击视图，再点击执行按钮，两个动作按顺序执行',1300],
+  ['把支付窗口打开',1300],['先显示菜单，再把它隐藏，两个操作按顺序执行吗',1300],
+  ['请选中皮肤选项',400],['打开工具面板。',400],
+  ['请先点击视图，然后点平铺，最后点击预览',660],
+  ['依次点击文案、字号、边框这三个选项',660],
+  ['点击视图，最后切换到',1300],['先展开目录，再点击文件',1300],
+  ['依次点击文案、边框这三个选项',1300],['点击提交按钮',1300],
+  ['点击蓝色按钮，然后不要打开预览，最后点击概述',1300]
+ ] as const){
+  let partial=text.slice(0,3),complete!:(result:{text:string})=>void;
+  const final=new Promise<{text:string}>(resolve=>{complete=resolve;});
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio')return Promise.resolve({text:partial});
+   if(a.packet.action==='finish')return final;
+  });
+  await s.feed(40,980);partial=text;await s.feed(15,910);
+  await s.feed(ms/20-1,0);
+  assert.deepEqual(s.ends,[],text);assert.deepEqual(s.model(),[]);
+  await s.feed(1,0);
+  assert.deepEqual(s.ends,[ms],text);assert.deepEqual(s.model(),[]);
+  complete({text:'等一下，不要操作。'});await flush();
+  assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'等一下，不要操作。'}]);
+  assert.equal(s.packets().filter(p=>p.action==='finish').length,1);
+  assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});
+
+test('增长后出现续音、快照迟到或换词时撤销短停顿，旧指令不派发',async()=>{
+ for(const mode of ['resume','late','replaced','old','punctuation']){
+  let partial=mode==='punctuation'?'请打开颜色面板':'请打开',delay=false,release!:(result:{text:string})=>void;
+  const late=new Promise<{text:string}>(resolve=>{release=resolve;});
+  const s=session(a=>{
+   if(a.action!=='audio'||a.packet.action!=='audio')return;
+   return delay?late:Promise.resolve({text:partial});
+  });
+  await s.feed(40,940);partial=mode==='punctuation'?'请打开颜色面板。':'请打开颜色面板';
+  await s.feed(mode==='old'?40:10,980);
+  if(mode==='replaced'){partial='请打开样式面板';await s.feed(5,920);}
+  await s.feed(10,0);
+  if(mode==='late')delay=true;
+  else if(mode==='resume')await s.feed(12,830);
+  await s.feed(12,0);
+  assert.deepEqual(s.ends,[],mode);assert.deepEqual(s.model(),[]);
+  s.controller.abort();release({text:partial});await flush();
+  assert.deepEqual(s.model(),[]);assert.deepEqual(s.errors,[]);
+ }
+});
+
+test('换气后只有新包实际补全口令才可提前收尾，计数短语断句不影响新动词',async()=>{
+ for(const [before,after,ms] of [
+  ['请把工具栏','请把工具栏隐藏',400],
+  ['请把工具栏隐藏','请把工具栏隐藏',1300],
+  ['请把工具栏隐藏','请把工具栏隐藏。',1300],
+  ['先显示面板，再隐藏它，两个操作，按顺序','先显示面板，再隐藏它，两个操作按顺序执行',660],
+  ['先显示面板，再隐藏它，两个操作，按顺序','先显示面板，再隐藏它，三个操作按顺序执行',1300],
+ ] as const){
+  let partial:string=before;
+  const s=session(a=>{
+   if(a.action!=='audio')return;
+   if(a.packet.action==='audio')return Promise.resolve({text:partial});
+   if(a.packet.action==='finish')return Promise.resolve({text:'停止。'});
+  });
+  await s.feed(45,1000);await s.feed(15,0);
+  await s.feed(10,960);partial=after;await s.feed(10,960);
+  await s.feed(ms/20-1,0);
+  assert.deepEqual(s.ends,[],after);assert.deepEqual(s.model(),[]);
+  await s.feed(1,0);assert.deepEqual(s.ends,[ms],after);
+  assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:'停止。'}]);
+  assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});

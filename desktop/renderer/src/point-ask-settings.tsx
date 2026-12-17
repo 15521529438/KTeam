@@ -1,6 +1,7 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {ArrowUpRight, Check, MousePointer2, Scan} from 'lucide-react';
-import type {PointPermission, PointPermissions} from '../../point-shortcut';
+import type {PointPermission, PointPermissions, PointShortcutChange} from '../../point-shortcut';
+import {inputSourceHint, shortcutKeys, voiceShortcuts, type VoiceShortcut} from '../../voice-shortcut';
 import {api} from './api';
 import {clientPlatform} from './platform';
 
@@ -13,6 +14,7 @@ export function PointAskSettings() {
   const [busy, setBusy] = useState(false);
   const [opening, setOpening] = useState<PointPermission>();
   const [error, setError] = useState('');
+  const [voiceError, setVoiceError] = useState(false);
   const readId = useRef(0);
   const saving = useRef(false);
   const refreshAfterSave = useRef(false);
@@ -31,7 +33,8 @@ export function PointAskSettings() {
     } catch {
       if (id !== readId.current) return;
       setSettings(undefined);
-      setError('随处问快捷键读取失败。');
+      setVoiceError(false);
+      setError('快捷键读取失败。');
     } finally {
       if (id === readId.current) setBusy(false);
     }
@@ -52,21 +55,27 @@ export function PointAskSettings() {
     };
   }, [available, refresh]);
 
-  async function save(shortcut: Shortcut) {
-    if (!settings?.supported || busy || saving.current || (shortcut === settings.shortcut && !settings.conflict)) return;
+  async function save(input: PointShortcutChange) {
+    if (!settings?.supported || busy || saving.current) return;
+    const voice = 'voiceShortcut' in input;
+    const name = voice ? '语音协作' : '随处问';
+    setVoiceError(voice);
     saving.current = true;
     setBusy(true);
     setError('');
     let notice = '';
     try {
-      setSettings(await api.savePointAskSettings({shortcut, expectedRevision: settings.revision}));
+      setSettings(await api.savePointAskSettings(input));
     } catch (e) {
       const code = e instanceof Error ? e.message : String(e);
       if (code === 'point_settings_changed') {
-        notice = '随处问快捷键已在其他位置更改，请重新选择。';
+        notice = name + '快捷键已在其他位置更改，请重新选择。';
         refreshAfterSave.current = true;
       } else {
-        notice = code === 'point_shortcut_taken' ? '这个快捷键已被占用，请选择其他组合。' : '随处问快捷键保存失败，请重试。';
+        const ctrlSpace = voice && shortcutKeys(input.voiceShortcut).includes('Control+Space');
+        notice = code === 'point_shortcut_taken'
+          ? '这个快捷键已被占用。' + (ctrlSpace ? inputSourceHint : '请选择其他组合。')
+          : name + '快捷键保存失败，请重试。';
       }
     } finally {
       saving.current = false;
@@ -83,6 +92,7 @@ export function PointAskSettings() {
   async function openPermission(permission: PointPermission) {
     if (opening || busy || !settings?.supported) return;
     setError('');
+    setVoiceError(false);
     setOpening(permission);
     try {
       await api.openPointAskPermission({permission});
@@ -95,9 +105,12 @@ export function PointAskSettings() {
 
   if (!available) return null;
   return <>
-    <PointAskShortcutField settings={settings} busy={busy || !!opening} error={error} onSave={save} retry={() => void refresh()}/>
+    <PointAskShortcutField settings={settings} busy={busy || !!opening} error={voiceError ? '' : error}
+      onSave={shortcut => settings && void save({shortcut, expectedRevision: settings.revision})} retry={() => void refresh()}/>
     {settings?.supported && settings.permissions && <PointAskPermissions permissions={settings.permissions}
       busy={busy} opening={opening} onOpen={openPermission}/>}
+    {settings?.supported && settings.voice && <VoiceShortcutField settings={settings.voice} busy={busy || !!opening}
+      error={voiceError ? error : ''} onSave={voiceShortcut => settings.voice && void save({voiceShortcut, expectedRevision: settings.voice.revision})}/>}
   </>;
 }
 
@@ -150,6 +163,27 @@ export function PointAskShortcutField({settings, busy, error, onSave, retry}: {
       <p>{error || '原快捷键已被占用，上方显示的是当前生效的设置。'}</p>
       {!settings && <button className="secondary" disabled={busy} onClick={retry}>重新读取</button>}
       {settings?.conflict && <button className="secondary" disabled={busy} onClick={() => onSave(settings.shortcut)}>保留当前设置</button>}
+    </div>}
+  </>;
+}
+
+export function VoiceShortcutField({settings, busy, error, onSave}: {
+  settings: NonNullable<Settings['voice']>; busy: boolean; error: string; onSave: (shortcut: VoiceShortcut) => void;
+}) {
+  const keys = shortcutKeys(settings.shortcut);
+  return <>
+    <label className="settings-field">
+      <span>语音协作快捷键<small>在任意应用中打开协作面板。{keys.includes('OptionTap') && '单独按下左或右 Option，松开时触发，组合键不触发。再次轻按可收起空白语音条或打断当前一轮。'}不会自动开麦或共享画面。{keys.includes('Control+Space') && inputSourceHint}</small></span>
+      <select aria-label="语音协作快捷键" disabled={busy} value={settings.shortcut}
+        onChange={event => onSave(event.target.value as VoiceShortcut)}>
+        {voiceShortcuts.map(([key, title]) => <option key={key} value={key}>{title}</option>)}
+      </select>
+    </label>
+    {(error || settings.conflict) && <div className="settings-error" role="alert">
+      <p>{error || '原快捷键不可用，上方显示的是当前生效的设置。'}</p>
+      {settings.conflict && <button className="secondary" disabled={busy} onClick={() => onSave(settings.shortcut)}>
+        保留当前设置
+      </button>}
     </div>}
   </>;
 }

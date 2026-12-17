@@ -180,7 +180,7 @@ export class BusinessFollowups{
   return {ok:true,items,...(items.length<records.length?{limited:true}:{})};
  }
 
- async change(value:unknown):Promise<FollowupResponse>{
+ async change(value:unknown,beforeCommit?:(saved:FollowupView)=>void):Promise<FollowupResponse>{
   const input=parseFollowupWrite(value),{roomId,messageId,expectedRevision}=input;
   await this.owner(roomId);
   const sourceHash=await this.anchor(roomId,messageId);
@@ -194,6 +194,7 @@ export class BusinessFollowups{
    const item=projectFollowup(visible(row),signal,now);
    try{this.store.saveOperation(row,expectedRevision);}
    catch(error){if(error instanceof KTeamError&&error.code==='operation_conflict')throw new KTeamError('followup_conflict',409);throw error;}
+   beforeCommit?.(item);
    return {ok:true,item};
   });
  }

@@ -1,0 +1,260 @@
+import {pinyin} from 'pinyin-pro';
+import {controlStepLimit,dangerousVoiceControl,type VoiceControl,type ControlPlan} from '../protocol/voice-control.js';
+
+type Target={label:string;role:string};
+export type Navigation={targets:Target[];notice?:string};
+const blocked=(notice:string):Navigation=>({targets:[],notice});
+const unclear=()=>blocked('没有找到唯一匹配的控件。请说出窗口上的完整名称。');
+const direction=/^(?:左|右|上|下)(?:侧|边|方)(?:上方|下方)?(?:的)?/u;
+const change=/^(?:点击|点按|单击|点一下|点|切换至|切换到|切换回|切回到|切到|切回|换到|换回|回到|恢复到|恢复|选中|选择)/u;
+const expand=/^(展开|收起|折叠|显示|隐藏|打开)(.+)$/u;
+const inverse:Record<string,string>={收起:'展开',展开:'收起',显示:'隐藏',隐藏:'显示'};
+const question=/[?？]|吗|什么|怎么|呢|如何|是否|如果|假如|能否|可否|哪个|哪些|哪里|在哪|怎样|能不能|可不可以|会不会|请问|教我|解释|告诉我|举例|复述|引用|这句话|的意思/u;
+const negative=/不要|不用|不必|不准|不能|不得|不许|禁止|停止|暂停|保持(?:原样|不动)|先停|算了|(?:^|[,。!;])(?:请)?(?:先)?(?:勿|别|取消)/u;
+const stop=/^(?:请)?(?:先)?(?:停下来|停下|停住|暂停|停止|停|取消)(?:一下)?(?=$|[,。!]|不要|别)/u;
+const end=/[。.!！]+$/u;
+// Fold only ASCII case for matching. Receipts and refreshed controls still
+// have to carry the exact label originally observed in the window.
+const clean=(s:string)=>s.normalize('NFKC').replace(/\s+/gu,'').replace(/[A-Z]/gu,c=>c.toLowerCase());
+export function narrationOnly(speech:string){
+ const text=clean(speech);
+ return question.test(text)||stop.test(text)||negative.test(text)||/^["'「“【<]|(?:例如|比如|原话|示例|假设|写着|提到|转述|描述|读出|念出|说的是|意思是)/u.test(text);
+}
+
+// This identifies an unfulfilled instruction, never a target or permission.
+// In particular, merely mentioning an action in a question cannot trigger a retry.
+export function operationRequested(speech:string,step:number){
+ const text=clean(speech);
+ if(narrationOnly(text)||/发送|发布|支付|购买|删除|授权|批准|权限|安全设置|执行命令|提交|转账|安装|登录|密码|验证码/u.test(text))return false;
+ if(step===1)return imperative(text);
+ // A quoted or dictated field value may itself contain commas and verbs.
+ if(/["'「」“”【】<>]|填写|输入|写入|键入|填入|改成|改为/u.test(text))return false;
+ const clauses=parts(text).slice(0,step);
+ return clauses.length===step&&clauses.every(imperative);
+}
+function imperative(phrase:string){
+ const verb=phrase.replace(/^(?:现在)?(?:请|麻烦|劳驾)?(?:你)?(?:帮我|替我|给我)?(?:先|依次|直接)?/u,'');
+ return change.test(verb)||expand.test(verb)||
+  /^(?:按一下|勾选|选取|填写|填入|输入|键入|写入|滚动|滑动|翻到|翻页|下拉|上滑|下滑|[向往][上下](?:滚|滑|翻))/u.test(verb)||
+  /^(?:把|将|在).{1,100}(?:点击|点一下|切换|切到|展开|收起|勾选|选中|滚动|填写|填入|输入|键入|写入|改成|改为)/u.test(verb);
+}
+
+function names(raw:string){
+ const location=raw.replace(/^(?:在)?(?:工具栏|菜单栏|导航栏|侧边栏)(?:中|上|里)?的?/u,'');
+ const variants=[raw,location,location.replace(direction,''),location.replace(/^[左右](?=侧)/u,'')];
+ return new Set(variants.flatMap(v=>[v,v.replace(/(?:按钮|选项卡|标签页|标签|选项)$/u,'')]).filter(Boolean));
+}
+// ASR can substitute homophones, split a word with punctuation, drop
+// or repeat a syllable in the role suffix. Never guess a syllable in the target name.
+// Only radio choices have both a mandatory confirmation and a checked state.
+const sound=(s:string)=>pinyin(s,{toneType:'none',type:'array'}).join(' ');
+function spokenChoice(raw:string,controls:VoiceControl[]){
+ const forms=[...names(raw)].filter(x=>/^\p{Script=Han}{2,24}$/u.test(x)).map(sound);
+ if(!forms.length)return;
+ const suffixes=new Set(['']);
+ for(const role of ['按钮','标签','标签页','选项卡','选项']){
+  const syllables=sound(role).split(' ');
+  suffixes.add(' '+syllables.join(' '));
+  if(syllables.length>=3){
+   // ASR may attach the onset of a role to the preceding word and
+   // then repeat the full role. Require the entire label and suffix.
+   suffixes.add(' '+syllables[0]+' '+syllables.join(' '));
+   for(let i=0;i<syllables.length;i++)suffixes.add(' '+syllables.filter((_,j)=>j!==i).join(' '));
+  }
+ }
+ const matches=controls.filter(c=>{
+  const label=clean(c.label);
+  if(!/^\p{Script=Han}{2,24}$/u.test(label))return false;
+  const key=sound(label);
+  return forms.some(v=>v.startsWith(key)&&suffixes.has(v.slice(key.length)));
+ });
+ const match=matches[0];
+ return matches.length===1&&match?.role==='AXRadioButton'&&match.actions.includes('click')?match:undefined;
+}
+function parts(text:string){
+ return text.replace(/^(?:现在)?(?:请|麻烦)?(?:帮我)?(?:在[左右上下](?:侧|边|方))?/u,'')
+  .replace(/[,、。]?(?:这?[一二两三四五六1-6]个)?(?:动作|操作)按顺序执行$/u,'')
+  .replace(/这[一二两三四五六1-6]个(?:按钮|标签页|选项)$/u,'')
+  .replace(/(?:然后|接着|最后|再)(?=(?:请|再|把|点|切|换|回到|选择|选中|展开|收起|打开|折叠|显示|隐藏))/gu,',')
+  .split(/[,、。;]+/u).map(s=>s.replace(/^(?:请)?(?:按顺序|依次|按次序)?(?:首先|先|然后|接着|最后)?(?:再)?/u,''));
+}
+function toggle(phrase:string,prior?:Target){
+ const postfix=/^把(.+?)(?:重新|再)?(展开|收起|折叠|显示|隐藏|打开)(?:来)?$/u.exec(phrase);
+ const prefix=expand.exec(phrase);
+ let object=postfix?.[1]??prefix?.[2];
+ let verb=postfix?.[2]??prefix?.[1];
+ if(!verb||!object)return;
+ if(object==='它'){
+  const previous=prior&&expand.exec(prior.label);
+  if(!previous)return;
+  object=previous[2]!;
+  if(verb==='打开'&&previous[1]==='收起')verb='展开';
+ }
+ const options=names(clean(object));
+ const verbs=verb==='折叠'?['折叠','收起']:verb==='打开'?['打开','展开']:[verb];
+ return {options:new Set(verbs.flatMap(v=>Array.from(options,name=>v+name)))};
+}
+
+// Compare monosyllables with a stop + liquid onset and a final stop.
+// Preserve voicing at both edges. Allow a trailing vowel glide only when
+// the full onset and the first vowel are an exact match.
+function matchingStops(label:string,heard:string){
+ const pattern=/^([bdgptk])([rl][aeiou])([iuyw]?)([bdgptk])$/u;
+ const a=pattern.exec(label),b=pattern.exec(heard);
+ if(!a||!b||a[2]!==b[2])return false;
+ const voiced=(letter:string)=>'bdg'.includes(letter);
+ if(voiced(a[4]!)!==voiced(b[4]!))return false;
+ return a[3]===b[3]?voiced(a[1]!)===voiced(b[1]!):a[1]===b[1]&&(!a[3]||!b[3]);
+}
+
+// Only a named, reversible button can offer its actual label for confirmation.
+// Keep the original transcript and use the visible name for the approval.
+function disclosureCandidate(verb:string,heard:string,controls:VoiceControl[]):Navigation{
+ if(controls.length>=100)return unclear();
+ const options=controls.filter(c=>clean(c.label).startsWith(verb));
+ const target=options[0];
+ if(options.length!==1||!target||target.role!=='AXButton'||!target.actions.includes('click'))return unclear();
+ const word=clean(target.label).slice(verb.length);
+ const unsafe=(s:string)=>!/^[a-z]{3,32}$/u.test(s)||dangerousVoiceControl.test(s)||
+  /^(?:stop|cancel|no|not|never|pause|deny|reject|refuse|skip|undo)$/u.test(s);
+ if(unsafe(heard)||unsafe(word)||dangerousVoiceControl.test(target.label)||
+    !target.label.startsWith(verb)||/[a-z]\s+[a-z]/iu.test(target.label))return unclear();
+ const cluster=/^[bcdfghjklmnpqrstvwxyz](?=[bcdfghjklmnpqrstvwxyz][aeiou])/u;
+ const label=word.replace(/ck$/u,'k'),spoken=heard.replace(/ck$/u,'k');
+ const stem=label.replace(cluster,'');
+ const initial=stem!==label&&stem.length>=3&&stem===spoken.replace(cluster,'');
+ // A weak final consonant can be lost or substituted after a vowel.
+ // The two single-edge rules must never be combined.
+ const ending=/(?<=[aeiou])[bcdfghjklmnpqrstvwxyz]$/u;
+ const prefix=label.replace(ending,'');
+ // The recognizer may spell the final consonant with a silent e. Require
+ // the full initial cluster and the same vowel, with no other correction.
+ const finalSound=spoken.replace(/^([bcdfghjklmnpqrstvwxyz]{2}[aeiou][bcdfghjklmnpqrstvwxyz])e$/u,'$1');
+ const terminal=prefix!==label&&prefix.length>=3&&prefix===finalSound.replace(ending,'');
+ if(!/[aeiou]/u.test(label)||label.length<3||
+    label!==spoken&&!initial&&!terminal&&!matchingStops(label,spoken))return unclear();
+ const conflict=new Set([word,heard,inverse[verb]+word,inverse[verb]+heard]);
+ if(controls.some(c=>conflict.has(clean(c.label).replace(/按钮$/u,''))))return unclear();
+ return {targets:[{role:target.role,label:target.label}]};
+}
+
+// Bind names from the final utterance to visible controls. The plan never
+// holds an AX token or a numeric ID across observations.
+export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigation|undefined{
+ let text=clean(speech).replace(end,'');
+ if(!text||text.length>320||question.test(text)||/["'「」“”【】<>{}]/u.test(text))return;
+ if(stop.test(text)){
+  // A correction needs a separate, affirmative command. Never treat the
+  // body of a negation as the new target.
+  const rest=text.replace(stop,'');
+  const correction=/^(?:[,。!](?:不要|别)(?:切换到|点击|选择|切到|换到)[^,。!]{1,40})?[,。!]请((?:切回|换回|回到|恢复到)[^,。!]+)$/u.exec(rest);
+  if(!correction||/(?:转述|执行|复述|说|收到|听到|响应|引用)/u.test(rest))return blocked('已停止本轮，不会继续操作。');
+  text=correction[1]!;
+ }
+ if(narrationOnly(text))return;
+ // Composite requests involving content, input or scrolling need the full scene.
+ if(/填写|输入|写入|勾选|滚动|查找|搜索|阅读|并告诉/u.test(text))return;
+ // A pause can separate a disclosure verb and a complete Latin name.
+ // Do not join a split word, a list of controls or two instructions.
+ const disclosure=/^(?:请[。,]?)?(?:(?:点击|点按|单击)[。,]?)?(展开|收起|显示|隐藏)([。,]?)([a-z][a-z0-9]*)(?:[。,]?(按钮))?$/u.exec(text);
+ if(disclosure){
+  const [,verb,separator,name,suffix='']=disclosure;
+  if(!verb||!name)return unclear();
+  if(separator&&controls.some(c=>clean(c.label)===verb))return unclear();
+  const exact=names(verb+name+suffix);
+  if(!controls.some(c=>exact.has(clean(c.label)))){
+   if(/[a-z]\s+[a-z]/iu.test(speech.normalize('NFKC')))return unclear();
+   return disclosureCandidate(verb,name,controls);
+  }
+  text=text.replace(/[。,]/gu,'');
+ }
+ // Match whole words in a single selection. Never join a split name or verb.
+ const split=/^(?:请([。,])?)?(?:点击|点按|单击|选择|选中|切换到|切换至|切到|切回)([。,])?(?:([左右][侧边])[。,]?)?(?:([上下]方)[。,]?)?(的)?(\p{Script=Han}{2,24})(按钮|标签页|标签|选项卡|选项)$/u.exec(text);
+ if(split&&(split[1]||split[2])){
+  const [,,,side='',vertical='',de='',label,suffix]=split;
+  const position=[side,vertical].filter(Boolean);
+  if(!label||!suffix||de&&!position.length||narrationOnly(label)||imperative(label)||dangerousVoiceControl.test(label)||
+     /^(?:停|不|别|勿|取消|拒绝)/u.test(label)||controls.some(c=>position.includes(clean(c.label))))return unclear();
+  const found=spokenChoice(side+vertical+de+label+suffix,controls);
+  if(!found||clean(found.label)!==label)return unclear();
+  return {targets:[{role:found.role,label:found.label}]};
+ }
+ const phrases=parts(text);
+ // A homophone of an order word can only qualify an explicit verb and
+ // a counted list. Never infer a verb, change a single target or permit
+ // a button without a separately confirmed, verifiable selection state.
+ const order=phrases[0]?.match(/^(\p{Script=Han}{2,3})(?=点击|点按|选择|选中|切换到|切换至)/u)?.[1];
+ const spokenOrder=!!order&&/这[二两三四五六2-6]个(?:按钮|标签页|选项)$/u.test(text)&&
+  ['依次','按顺序','按次序'].some(word=>sound(word)===sound(order));
+ if(spokenOrder)phrases[0]=phrases[0]!.slice(order.length);
+ // Join a trailing single syllable only when the entire phrase resolves
+ // phonetically to a labelled choice and its spoken role.
+ if(phrases.length===2&&/^\p{Script=Han}$/u.test(phrases[1]!)&&text.endsWith(','+phrases[1])){
+  const first=phrases[0]!,verb=change.exec(first);
+  if(verb){
+   const name=first.slice(verb[0].length),candidate=spokenChoice(name+phrases[1],controls);
+   if(candidate&&![...names(name)].some(n=>controls.some(c=>clean(c.label)===n)))
+    return {targets:[{role:candidate.role,label:candidate.label}]};
+  }
+ }
+ if(!phrases[0]||!change.test(phrases[0])&&!toggle(phrases[0]))return;
+ const count=/(?<!第)([一二两三四五六1-6])个(?:按钮|标签页|选项|动作|操作)(?:按顺序执行)?$/u.exec(text)?.[1];
+ if(count){
+  const number=count==='两'?2:Number(count)||'一二三四五六'.indexOf(count)+1;
+  if(phrases.length!==number)return blocked('控件数量和口述不一致，未执行。请逐个说出控件名称。');
+ }
+ if(phrases.some(p=>!p))return;
+ const targets:Target[]=[];
+ let list=false;
+ for(const phrase of phrases){
+  const direct=change.exec(phrase);
+  const action=direct?undefined:toggle(phrase,targets.at(-1));
+  if(!direct&&!action&&!list)return;
+  const labels=action?.options??names(phrase.slice(direct?.[0].length??0));
+  const matches=controls.filter(c=>labels.has(clean(c.label))&&c.actions.includes('click'));
+  if(matches.length>1)return unclear();
+  let target:Target|undefined;
+  // The leading verb also governs the following names in a spoken list.
+  const choice=direct||(!action&&list);
+  const found=matches[0]??(choice?spokenChoice(phrase.slice(direct?.[0].length??0),controls):undefined);
+  if(spokenOrder&&found?.role!=='AXRadioButton')return unclear();
+  if(found&&(dangerousVoiceControl.test(found.label)||dangerousVoiceControl.test(clean(found.label))))return unclear();
+  if(found&&!['AXRadioButton','AXButton'].includes(found.role))return;
+  if(found){
+   target={role:found.role,label:found.label};
+  }else if(action&&targets.length){
+   // The inverse of a disclosure is exposed only after its first click.
+   const last=targets.at(-1)!;
+   const old=expand.exec(last.label),verb=old&&inverse[old[1]!];
+   if(old&&last.role==='AXButton'&&verb&&labels.has(clean(verb+old[2])))target={role:last.role,label:verb+old[2]};
+  }
+  if(!target){
+   // A named control disappearing must not let a planner choose an unrelated ID.
+   const descriptive=/颜色|[色角]|图案|带有|图标旁|第.+个|最[左右上下]|附近|旁边|开头|结尾/u.test(phrase);
+   if(descriptive)return;
+   if(targets.length||direct||/^(?:展开|收起|显示|隐藏)[a-z]+(?:按钮)?$/u.test(phrase))return unclear();
+   return;
+  }
+  if(targets.length>=controlStepLimit-1||targets.some(t=>t.label===target.label))return blocked('请分开说出重复操作或过长的操作。');
+  targets.push(target);
+  list=!!direct||(!action&&list);
+ }
+ return {targets};
+}
+
+export function navigationStep(plan:Navigation,step:number,controls:VoiceControl[]):ControlPlan{
+ const target=plan.targets[step-1];
+ const verified=step-1;
+ const answer=(text:string):ControlPlan=>({action:'answer',text});
+ if(plan.notice)return answer(plan.notice);
+ if(!target)return answer('已逐步核对 '+verified+' 步操作。'+plan.targets.map(t=>'「'+t.label+'」').join(' → '));
+ const matching=controls.filter(c=>clean(c.label)===clean(target.label)&&c.actions.includes('click'));
+ const current=matching[0];
+ if(matching.length!==1||!current||current.role!==target.role||current.label!==target.label)
+  return answer('已核对 '+verified+' 步。下一项控件已变化，已停止。');
+ if(current.role==='AXRadioButton'&&current.value!=='未选中'){
+  if(current.value==='已选中'&&plan.targets.length===1)return answer('「'+target.label+'」已经选中，无需切换。');
+  return answer('已核对 '+verified+' 步。下一项选中状态与预期不符，已停止。');
+ }
+ return {action:'click',id:current.id};
+}

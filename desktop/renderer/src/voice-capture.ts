@@ -7,8 +7,24 @@ export function base64(bytes:Uint8Array){
  return btoa(result);
 }
 
-export async function microphone(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void){
- const audio=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+export async function microphone(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void,mode:'conversation'|'control'='conversation'){
+ const reserve=window.kteam&&Object.hasOwn(window.kteam,'mainMicrophone')?window.kteam.mainMicrophone:undefined;
+ if(!reserve)return capture(signal,receive,onFailure,mode);
+ const token=await reserve();
+ if(!token)throw Error('voice_panel_busy');
+ const release=()=>{void reserve(token).catch(()=>{});};
+ try{
+  signal.throwIfAborted();
+  await capture(signal,receive,onFailure,mode);
+  if(signal.aborted)release();
+  else signal.addEventListener('abort',release,{once:true});
+ }catch(error){release();throw error;}
+}
+
+async function capture(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void,mode:'conversation'|'control'){
+ // Keep the mic gain stable while comparing a speaker against a quiet gap.
+ // Automatic gain can amplify room noise while the computer is acting.
+ const audio=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:mode!=='control'}});
  let context:AudioContext|undefined,node:AudioWorkletNode|undefined;
  const release=()=>{
   if(node){node.port.onmessage=null;node.disconnect();node.port.close();}
@@ -35,9 +51,12 @@ export function utterance(config:any,partial:(text:string)=>void,fail:(e:unknown
  const live=profile?.provider==='volcengine'&&/^wss?:/.test(profile.baseUrl);
  const frames:Int16Array[]=[];
  let pending=Promise.resolve(),sequence=0,id='',closed=false,latest='',count=0;
+ let cancellation:Promise<boolean>|undefined;
  const cancel=()=>{
   closed=true;
-  if(id)void api.voiceStream({action:'cancel',id}).catch(()=>{});
+  for(const frame of frames)frame.fill(0);
+  frames.length=0;
+  if(id&&!cancellation)cancellation=api.voiceStream({action:'cancel',id}).then(()=>true,()=>false);
  };
  const send=(final:boolean)=>{
   const samples=new Int16Array(frames.length*320);
@@ -54,7 +73,7 @@ export function utterance(config:any,partial:(text:string)=>void,fail:(e:unknown
    if(!closed&&text&&text!==latest){latest=text;if(!final)partial(text);}
   }).catch(e=>{if(!closed){cancel();fail(e);}});
  };
- return {live,cancel,
+ return {live,cancel,async drained(){await pending;return cancellation??true;},
   feed(frame:Int16Array){
    if(closed||count>=3000)return;
    if(live&&frames.length===5)send(false);

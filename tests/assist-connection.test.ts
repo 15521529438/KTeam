@@ -1,0 +1,240 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {chmod,mkdir,mkdtemp,rename,rm,symlink,utimes,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {bindAssistTools,connectDriver,driverVersion,guardTools} from '../desktop/assist-connection.js';
+
+const live=()=>new AbortController().signal;
+
+test('复用连接时核对整个签名包，替换同名文件、资源或签名后均失效',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'kteam-driver-version-'));
+ try{
+  const contents=join(root,'CuaDriver.app','Contents');
+  const command=join(contents,'MacOS','cua-driver');
+  const seal=join(contents,'_CodeSignature','CodeResources');
+  await mkdir(join(contents,'MacOS'),{recursive:true});
+  await mkdir(join(contents,'_CodeSignature'));
+  await writeFile(command,'test');
+  await writeFile(seal,'seal');
+  const stamp=new Date('2026-01-01T00:00:00Z');
+  await utimes(seal,stamp,stamp);
+  const version=()=>driverVersion(command,live());
+  let last=await version();
+  assert.ok(last);
+  assert.equal(await version(),last);
+  for(const change of [
+   async()=>{await writeFile(seal,'gone');await utimes(seal,stamp,stamp);},
+   ()=>writeFile(join(contents,'Info.plist'),'info'),
+   ()=>writeFile(command,'size'),
+   async()=>{await writeFile(command+'.new','size');await rename(command+'.new',command);},
+  ]){
+   await change();
+   const next=await version();
+   assert.ok(next);assert.notEqual(next,last);
+   last=next;
+  }
+  await assert.rejects(driverVersion(command,AbortSignal.abort()),/assist_cancelled/);
+  if(process.platform==='darwin'){
+   await chmod(command,0o755);
+   await assert.rejects(connectDriver(command,live(),(await version())!),/assist_capture/);
+   await symlink(seal,join(contents,'alias'));
+   assert.equal(await version(),undefined);
+  }
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+
+type Client=Parameters<typeof guardTools>[0];
+function session(){
+ const log:string[]=[];
+ const source={bundle_id:'com.trycua.driver',disclaim_env:false};
+ const permissions={source,accessibility:true,screen_recording:true};
+ const controls={recording:false,error:false,changed:false};
+ const prompt={type:'boolean'};
+ const wait={type:'string',enum:['default','none']};
+ const tool=(name:string,properties:Record<string,{type?:string;enum?:string[]}>={})=>({name,inputSchema:{type:'object' as const,properties}});
+ const tools=[tool('check_permissions',{prompt,probe_direct_capture:{type:'boolean'}}),
+  tool('get_window_state',{display_only:{},pid:{},window_id:{},include_accessibility_tree:{},include_screenshot:{},max_dimension:{}}),
+  tool('run_steps'),tool('click',{post_action_wait:wait}),tool('get_recording_state')];
+ const client:Client={
+  async assertCurrent(){if(controls.changed)throw Error('assist_changed');},
+  async listTools(_,options){
+   assert.equal(options?.cacheMode,'refresh');
+   log.push('list');
+   return {tools};
+  },
+  async callTool({name,arguments:args}){
+   log.push(name);
+   if(name==='check_permissions'){
+    assert.deepEqual(args,{prompt:false,probe_direct_capture:false});
+    return {isError:controls.error,structuredContent:permissions,content:[]};
+   }
+   if(name==='get_recording_state')return {structuredContent:{enabled:controls.recording},content:[]};
+   assert.equal(name,'get_window_state');
+   return {structuredContent:{ok:true},content:[]};
+  },
+ };
+ return {guard:(signal=live())=>guardTools(client,signal),log,controls,permissions,tools,prompt,wait};
+}
+
+test('授权始终取自当前驱动进程，权限撤销、来源变化、回报异常均阻止读取',async()=>{
+ for(const revoke of [
+  ({permissions:p}:State)=>{p.accessibility=false;},
+  ({permissions:p}:State)=>{p.screen_recording=false;},
+  ({permissions:p}:State)=>{p.source.bundle_id='other';},
+  ({permissions:p}:State)=>{p.source.disclaim_env=true;},
+  ({controls:c}:State)=>{c.error=true;},
+ ]){
+  const s=session();
+  const call=await s.guard();
+  assert.equal(call.fastClick,true);
+  assert.equal((await call('get_window_state',{})).data.ok,true);
+  revoke(s);
+  await assert.rejects(s.guard(),/assist_permission/);
+  assert.deepEqual(s.log,['list','check_permissions','get_recording_state','get_window_state','list','check_permissions']);
+ }
+});
+type State=ReturnType<typeof session>;
+
+test('工具每次刷新，描述变动中止旧连接，新连接按实际支持的等待方式恢复',async()=>{
+ const first=session();
+ await first.guard();
+ first.tools.reverse();
+ await first.guard();
+ assert.deepEqual(first.log,['list','check_permissions','get_recording_state','list','check_permissions','get_recording_state']);
+ first.wait.enum.pop();
+ await assert.rejects(first.guard(),/assist_changed/);
+ const fresh=session();
+ fresh.wait.enum.pop();
+ assert.equal((await fresh.guard()).fastClick,false);
+ fresh.controls.recording=true;
+ await assert.rejects(fresh.guard(),/assist_capture/);
+ const duplicate=session();
+ duplicate.tools.push(duplicate.tools[0]!);
+ await assert.rejects(duplicate.guard(),/assist_capture/);
+ assert.deepEqual(duplicate.log,['list']);
+ const invalid=session();
+ invalid.prompt.type='string';
+ await assert.rejects(invalid.guard(),/assist_permission/);
+ assert.deepEqual(invalid.log,['list']);
+});
+
+test('已取消的观察不能再通过旧连接发起工具请求',async()=>{
+ const s=session(),controller=new AbortController();
+ const call=await s.guard(controller.signal);
+ controller.abort();
+ await assert.rejects(call('get_window_state',{}),/assist_cancelled/);
+ await assert.rejects(s.guard(controller.signal),/assist_cancelled/);
+ assert.deepEqual(s.log,['list','check_permissions','get_recording_state']);
+});
+
+test('派发前再次核对授权、签名包和能力，读取期间发生变化时不再放行',async()=>{
+ for(const change of ['permission','version','catalog'] as const){
+  const s=session();
+  const call=await s.guard();
+  await call('get_window_state',{});
+  if(change==='version')s.controls.changed=true;
+  else if(change==='permission')s.permissions.screen_recording=false;
+  else s.wait.enum.pop();
+  await assert.rejects(call('get_recording_state',{}),change==='permission'?/assist_permission/:/assist_changed/);
+  assert.equal(s.log.filter(name=>name==='get_recording_state').length,1);
+ }
+});
+
+function scopedClient(){
+ const {tools,permissions}=session();
+ for(const name of ['start_session','end_session','set_agent_cursor_motion']){
+  tools.push({name,inputSchema:{type:'object',properties:{}}});
+ }
+ for(const {inputSchema} of tools)inputSchema.properties.session={type:'string'};
+ const motion=tools.find(t=>t.name==='set_agent_cursor_motion')!.inputSchema.properties;
+ Object.assign(motion,{timing:{type:'string',enum:['fixed']},glide_duration_ms:{type:'number'},dwell_after_click_ms:{type:'number'}});
+ const calls:{name:string;args:Record<string,unknown>}[]=[];
+ const definitions=new Map<string,unknown>();
+ let closed=0;
+ const connection=bindAssistTools({
+  async listTools(){return {tools};},
+  async callTool({name,arguments:args},options){
+   const definition=options?.toolDefinition;
+   assert.equal(definition?.name,name);
+   if(definitions.has(name))assert.equal(definition,definitions.get(name));
+   definitions.set(name,definition);
+   calls.push({name,args:args??{}});
+   const data=name==='check_permissions'?permissions:{enabled:false};
+   return {content:[],structuredContent:data};
+  },
+  async close(){closed++;},
+ },async()=>{});
+ return {...connection,calls,tools,permissions,get closed(){return closed;}};
+}
+
+test('短动画只作用于本连接的可见光标，派发同步沿用同一会话，退出清理一次',async()=>{
+ const ids=new Set();
+ for(let i=0;i<2;i++){
+  const s=scopedClient();
+  const call=await guardTools(s.client,live());
+  await call('get_window_state',{});
+  await call('get_recording_state',{});
+  const sent=s.client.callTool({name:'run_steps',arguments:{steps:[]}});
+  assert.equal(s.calls.at(-1)?.name,'run_steps');
+  await sent;
+  await s.close();await s.close();
+  const session=s.calls[0]!.args.session;
+  assert.equal(typeof session,'string');
+  ids.add(session);
+  assert.deepEqual(s.calls.map(c=>c.name),['start_session','check_permissions','get_recording_state','set_agent_cursor_motion',
+   'get_window_state','check_permissions','get_recording_state','run_steps','end_session']);
+  assert.ok(s.calls.every(c=>c.args.session===session));
+  assert.deepEqual(s.calls[3]!.args,{session,timing:'fixed',glide_duration_ms:30,dwell_after_click_ms:0});
+  assert.equal(s.closed,1);
+ }
+ assert.equal(ids.size,2);
+});
+
+test('动作能力不支持独立会话时保留默认光标，授权失败时只清理自己的会话',async()=>{
+ const old=scopedClient();
+ delete old.tools.find(t=>t.name==='run_steps')!.inputSchema.properties.session;
+ await guardTools(old.client,live());
+ await old.close();
+ assert.deepEqual(old.calls.map(c=>c.name),['check_permissions','get_recording_state']);
+ assert.ok(old.calls.every(c=>!('session' in c.args)));
+ const denied=scopedClient();
+ denied.permissions.accessibility=false;
+ await assert.rejects(guardTools(denied.client,live()),/assist_permission/);
+ await denied.close();
+ assert.deepEqual(denied.calls.map(c=>c.name),['start_session','check_permissions','end_session']);
+ assert.equal(denied.calls[0]!.args.session,denied.calls[2]!.args.session);
+});
+
+test('真实协议连接每次重新发现能力，只使用对应工具定义，SDK 仍拒绝错误响应',async()=>{
+ const [{Client,InMemoryTransport},{Server}]=await Promise.all([import('@modelcontextprotocol/client'),import('@modelcontextprotocol/server')]);
+ const [local,remote]=InMemoryTransport.createLinkedPair();
+ const client=new Client({name:'assist-test',version:'1.0.0'},{capabilities:{}});
+ const server=new Server({name:'assist-local',version:'1.0.0'},{capabilities:{tools:{}}});
+ const {tools,permissions}=session();
+ let reads=0,checks=0,wrong=false,schema='boolean';
+ server.setRequestHandler('tools/list',async()=>{
+  reads++;
+  return {tools:tools.map(t=>t.name!=='get_window_state'?t:{...t,
+   outputSchema:{type:'object' as const,required:['ok'],properties:{ok:{type:schema}}}})};
+ });
+ server.setRequestHandler('tools/call',async req=>{
+  const {name}=req.params;
+  if(name==='check_permissions')checks++;
+  const data=name==='check_permissions'?permissions:name==='get_recording_state'?{enabled:false}:{ok:wrong?1:true};
+  return {content:[],structuredContent:data};
+ });
+ const bound=bindAssistTools(client,async()=>{});
+ try{
+  await Promise.all([client.connect(local),server.connect(remote)]);
+  const first=await guardTools(bound.client,live());
+  assert.equal((await first('get_window_state',{})).data.ok,true);
+  wrong=true;
+  const next=await guardTools(bound.client,live());
+  await assert.rejects(next('get_window_state',{}),/output schema/);
+  schema='number';
+  await assert.rejects(guardTools(bound.client,live()),/assist_changed/);
+  assert.equal(reads,3);
+  assert.equal(checks,2);
+ }finally{await Promise.all([bound.close(),server.close()]);}
+});

@@ -1,0 +1,112 @@
+import assert from 'node:assert/strict';
+import {test,type TestContext} from 'node:test';
+import {existsSync,linkSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,statSync,symlinkSync,unlinkSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {setTimeout as delay} from 'node:timers/promises';
+import {VoicePerformance} from '../desktop/voice-performance.js';
+
+function fixture(t:TestContext){
+ const root=mkdtempSync(join(tmpdir(),'kteam-voice-metrics-'));
+ const file=join(root,'voice-performance.jsonl');
+ const metrics=new VoicePerformance(root);
+ t.after(()=>{metrics.stop();rmSync(root,{recursive:true,force:true});});
+ const read=()=>readFileSync(file,'utf8').trimEnd().split('\n').map(row=>JSON.parse(row) as Record<string,number>);
+ return {root,file,metrics,read};
+}
+
+test('语音性能仅在已开启期间记录，按序号一次写入，停止后不收迟到记录，新周期可重新计数',async t=>{
+ const {root,metrics,read,file}=fixture(t);
+ metrics.record({sequence:1});
+ metrics.start();
+ assert.equal(existsSync(file),false);
+ await delay(10);
+ metrics.record({sequence:1,verified:1,rtc:1,stopToEffectMs:12.5});
+ metrics.record({sequence:1,verified:2});
+ metrics.record({sequence:0});
+ metrics.record({sequence:2,failed:1});
+ metrics.stop();metrics.stop();
+ metrics.record({sequence:3});
+ metrics.start();
+ metrics.record({sequence:1,rtc:0});
+ metrics.stop();
+ const rows=read();
+ assert.deepEqual(rows.map(row=>row.sequence),[1,2,1]);
+ assert.equal(rows[0]!.stopToEffectMs,12.5);
+ assert.equal(rows[0]!.verified,1);
+ assert.equal(rows[0]!.rtc,1);
+ assert.equal(rows[1]!.failed,1);
+ assert.equal(rows[2]!.rtc,0);
+ assert.ok(rows[0]!.intervalMs!>=1);
+ for(const row of rows){
+  for(const name of ['cpuMs','cpuUserMs','cpuSystemMs','cpuPercent','voluntarySwitches','involuntarySwitches','intervalMs']){
+   assert.ok(Number.isFinite(row[name])&&row[name]!>=0,name);
+  }
+  assert.ok(Math.abs(row.cpuMs!-row.cpuUserMs!-row.cpuSystemMs!)<1e-6);
+  assert.ok(row.rssBytes!>0&&Number.isFinite(row.rssDeltaBytes));
+ }
+ if(process.platform!=='win32')assert.equal(statSync(file).mode&0o777,0o600);
+ assert.deepEqual(readdirSync(root),['voice-performance.jsonl']);
+});
+
+test('只记录白名单中的有限数值，拒绝原型字段、访问器、正文、媒体、标识和外部指定的进程指标',t=>{
+ const {metrics,read,file}=fixture(t);
+ const fields={sequence:2,spokenMs:123,stopToPlanMs:1,stopToDispatchMs:2,stopToEffectMs:3,stopToAnswerMs:4,elapsedMs:5,
+  nativeObservations:1,localPlans:3,localReceiptMs:22,firstApprovalMs:4,approvalMs:6,verified:1,interruptions:2,observations:3,observeMs:7,prefetched:1,calls:1,inputTokens:100,outputTokens:8,
+  usageReported:1,corrected:1,modelMs:9,audioBytes:55,screenBytes:66,audioPackets:5,screenFrames:3,fallbacks:1,rtc:1,failed:0};
+ metrics.start();
+ metrics.record({roomId:44,window:55,session:66,text:77,token:88});
+ assert.equal(existsSync(file),false);
+ let invoked=false;
+ const invalid=Object.assign(Object.create({spokenMs:44}),{sequence:1,window:123,room:423,session:734,screen:'private',
+  rtc:NaN,audioBytes:Infinity,screenBytes:-2,cpuPercent:-1,atMs:-2,failed:false,calls:'private',toJSON(){invoked=true;return 'private';}});
+ Object.defineProperty(invalid,'inputTokens',{get(){invoked=true;return 8;}});
+ metrics.record(invalid);
+ metrics.record(fields);
+ assert.equal(invoked,false);
+ const [a,b]=read();
+ assert.ok(a&&b);
+ for(const key of ['window','room','session','screen','rtc','audioBytes','screenBytes','failed','calls','spokenMs','inputTokens'])assert.equal(Object.hasOwn(a,key),false,key);
+ assert.notEqual(a.cpuPercent,-1);assert.notEqual(a.atMs,-2);
+ assert.ok(Object.values(a).every(Number.isFinite)&&Object.values(b).every(Number.isFinite));
+ for(const [key,value] of Object.entries(fields))assert.equal(b[key],value,key);
+});
+
+test('性能文件独立限量，修正旧权限并从截断行和写入失败中恢复',t=>{
+ const {metrics,read,file,root}=fixture(t);
+ metrics.start();
+ mkdirSync(file);
+ assert.doesNotThrow(()=>metrics.record({sequence:1}));
+ rmSync(file,{recursive:true});
+ writeFileSync(file,'{\n'.repeat(256*1024),{mode:0o644});
+ metrics.record({sequence:2});
+ assert.ok(statSync(file).size<=512*1024);
+ if(process.platform!=='win32')assert.equal(statSync(file).mode&0o777,0o600);
+ assert.deepEqual(read().map(x=>x.sequence),[2]);
+ writeFileSync(file,'{"sequence":');
+ metrics.record({sequence:3});
+ assert.deepEqual(read().map(x=>x.sequence),[3]);
+ const restored=readFileSync(file,'utf8');
+ metrics.record({sequence:4});
+ assert.ok(readFileSync(file,'utf8').startsWith(restored));
+ assert.deepEqual(read().map(x=>x.sequence),[3,4]);
+ assert.deepEqual(readdirSync(root),['voice-performance.jsonl']);
+});
+
+test('性能文件不跟随软链接或写入多重硬链接', {skip:process.platform==='win32'},t=>{
+ const {metrics,root,file,read}=fixture(t);
+ const other=join(root,'ordinary');
+ writeFileSync(other,'unchanged');
+ const mode=statSync(other).mode;
+ metrics.start();
+ symlinkSync(other,file);
+ metrics.record({sequence:1});
+ unlinkSync(file);
+ linkSync(other,file);
+ metrics.record({sequence:2});
+ assert.equal(readFileSync(other,'utf8'),'unchanged');
+ assert.equal(statSync(other).mode,mode);
+ unlinkSync(file);
+ metrics.record({sequence:3});
+ assert.equal(read()[0]!.sequence,3);
+});

@@ -1,0 +1,984 @@
+import {VoiceMedia,mediaSignal} from '../src/service/voice-media.js';
+import {test} from 'node:test';
+import {randomUUID} from 'node:crypto';
+import {WebSocketServer} from 'ws';
+import assert from 'node:assert/strict';
+import {mkdirSync,writeFileSync} from 'node:fs';
+import {createServer} from 'node:http';
+import {join,resolve} from 'node:path';
+import sharp from 'sharp';
+import type {AssistView} from '../src/protocol/screen-assist.js';
+import {createDesktopAPI,dispatchDesktop} from '../desktop/semantic-api.js';
+import {matchAssistAnchor} from '../desktop/assist-capture.js';
+import {ScreenAssist} from '../desktop/screen-assist.js';
+import {VoiceBar} from '../desktop/voice-bar.js';
+import {VoiceComputer} from '../desktop/voice-computer.js';
+import {verifyLocalChange,voiceSurface} from '../desktop/voice-controls.js';
+import {encodeMonoWav} from '../desktop/renderer/src/voice-audio.js';
+import {sharedRuntime} from '../src/runtime/native.js';
+import {hostRequest} from '../src/service/client.js';
+import {initConfig} from '../src/service/config.js';
+import {TeamCoordinator} from '../src/service/coordination.js';
+import {integrationDefaults} from '../src/service/integration-settings.js';
+import {TeamStore} from '../src/service/team-store.js';
+import {startHost} from '../src/service/server.js';
+import {parseAssistAnswer,ScreenAssistHost} from '../src/service/screen-assist.js';
+import {realUpstreams} from './helpers/real-upstreams.js';
+
+test('screen advice refuses executable suggestions, invalid locations and invisible evidence',()=>{
+ const result={suggestion:'核对客户版本',tradeoff:'先查范围',draft:'请确认',box:{x:.1,y:.2,w:.4,h:.3}};
+ const {box,...advice}=result;
+ const named={...result,anchor:'Review budget'};
+ assert.deepEqual(parseAssistAnswer(JSON.stringify(result),true),advice);
+ assert.deepEqual(parseAssistAnswer(JSON.stringify(named),true),{...advice,anchor:named.anchor});
+ assert.deepEqual(parseAssistAnswer(JSON.stringify(named),false),advice);
+ const line={...box,text:named.anchor,confidence:.5};
+ assert.deepEqual(matchAssistAnchor([line],line.text),box);
+ for(const invalid of [[],[line,line],[{...line,confidence:.49}],[{...line,x:1}],[{...line,w:0}],[{...line,text:'Review'}]])
+  assert.equal(matchAssistAnchor(invalid,line.text),undefined);
+ for(const payload of [{...result,approved:true},{...result,box:{...result.box,w:1}},{...result,action:'send'}])
+  assert.throws(()=>parseAssistAnswer(JSON.stringify(payload),true),/assist_model/);
+});
+
+test('isolated screen and voice turns refuse the other client, discard late results and never publish chat',async t=>{
+ const f=await realUpstreams(),root=join(f.root,'host'),modelRoot=join(f.root,'model');
+ mkdirSync(modelRoot,{mode:0o700});
+ process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');
+ process.env.KTEAM_MODEL_CONFIG_DIR=modelRoot;
+ let host:Awaited<ReturnType<typeof startHost>>|undefined;
+ const answer={suggestion:'核实范围',tradeoff:'有分歧',draft:'请确认模块',box:{x:.3,y:.2,w:.2,h:.4}};
+ const calls:any[]=[];
+ let beforeReply:()=>Promise<void>=async()=>{};
+ let beforeRecognition:()=>Promise<void>=async()=>{};
+ let recognizedSpeech='核实范围',badReply=false,controlReply:string|undefined,providerDown=false;
+ const provider=createServer(async(req,res)=>{
+  let raw='';
+  for await(const chunk of req)raw+=chunk;
+  if(req.url?.endsWith('/audio/transcriptions')){
+   await beforeRecognition();
+   res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({text:recognizedSpeech}));return;
+  }
+  calls.push(JSON.parse(raw));await beforeReply();
+  if(providerDown){
+   res.writeHead(503,{'content-type':'application/json'});
+   res.end(JSON.stringify({error:{message:'fixture-service-unavailable'}}));return;
+  }
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  const chunk=(delta:object,finish_reason:string|null)=>'data: '+JSON.stringify({id:'image',object:'chat.completion.chunk',model:'fixture',
+   choices:[{index:0,delta,finish_reason}],...(finish_reason&&controlReply?{usage:{prompt_tokens:13,completion_tokens:4}}:{})})+'\n\n';
+  res.end(chunk({role:'assistant',content:badReply?'?':controlReply??JSON.stringify({...answer,box:{x:0,y:0,w:.01,h:.01},anchor:'本机标签'})},null)+chunk({},'stop')+'data: [DONE]\n\n');
+ });
+ await new Promise<void>(done=>provider.listen(0,'127.0.0.1',done));
+ let assist:ScreenAssist|undefined;
+ try{
+  const core=await sharedRuntime(),config=await core.loadConfig(),port=(provider.address() as {port:number}).port;
+  const baseUrl='http://127.0.0.1:'+port+'/v1';
+  config.providers.fixture={protocol:'openai_legacy',apiKey:'fixture-key',baseUrl};
+  config.models.fixture={provider:'fixture',model:'fixture',capabilities:['image_in','tools']};
+  config.providers.remote={protocol:'openai_legacy',apiKey:'fixture-key',baseUrl:'https://text.example.invalid/v1'};
+  config.models.remote={provider:'remote',model:'text-only',capabilities:['tools']};
+  config.defaultModelId='fixture';
+  writeFileSync(join(modelRoot,'config.json'),JSON.stringify(config),{mode:0o600});
+  const integrations=(enabled:boolean,voice={})=>writeFileSync(join(modelRoot,'integrations.json'),JSON.stringify({
+   cua:{enabled,command:'cua-driver',args:['mcp']},voice:{asrEnabled:true,model:'fixture',baseUrl,provider:'whisper',...voice}
+  }),{mode:0o600});
+  integrations(true);
+  const options=f.upstream.options;
+  initConfig(root,{version:1,brokerUrl:options.brokerUrl,kswarmUrl:options.kswarmUrl});
+  host=await startHost({root,upstream:options});
+  const call=(url:string,input?:unknown)=>hostRequest(root,'kteam-main',url,input);
+  let now=1000,stable=false,same=true,documentChecks=0;
+  const png=await sharp({create:{width:64,height:32,channels:3,background:'#f6edd4'}}).png().toBuffer();
+  // Only the source of pixels is synthetic here. The opt-in macOS probe exercises the signed driver.
+  const source=()=>({
+   list:async()=>[{app:'Fixture',ordinal:1,id:'single'}],check:async()=>same,stable:async()=>{documentChecks++;return stable;},
+   capture:async()=>({png:Buffer.from(png),width:64,height:32}),close:()=>{}
+  });
+  let beforeSend:((input:any)=>Promise<void>)|undefined;
+  const session=assist=new ScreenAssist(async(url,input)=>{await beforeSend?.(input);return call(url,input);},source,()=>now,async()=> '仅可见的文字',async(_frame,anchor)=>anchor==='本机标签'?answer.box:undefined);
+  const api=createDesktopAPI(call,{nativeActions:{screenAssist:input=>session.invoke(input)}});
+  const run=(input:unknown)=>dispatchDesktop(api,'screenAssist',[input]) as Promise<AssistView>;
+  const prefs='/v1/screen-assist/preferences';
+  assert.deepEqual(await api.assistPreferences(),{ok:true,enabled:false,continuous:false,notes:false,revision:0});
+  await assert.rejects(hostRequest(root,'kteam-companion',prefs),/user_action_required/);
+  await assert.rejects(call('/v1/screen-assist',{action:'inspect',roomId:'unknown',botId:'unknown'}),/assist_opt_in/);
+  const enable={enabled:true,continuous:true,notes:true,expectedRevision:0};
+  await assert.rejects(hostRequest(root,'kteam-companion',prefs,enable),/user_action_required/);
+  await assert.rejects(api.assistPreferences({...enable,requestSource:'user'}),/assist_invalid/);
+  assert.equal((await api.assistPreferences(enable)).revision,1);
+  await assert.rejects(api.assistPreferences(enable),/assist_changed/);
+  await api.ensureAssistant();
+  const store=new TeamStore(root);
+  const coordinator=new TeamCoordinator(f.upstream,store,host.epoch);
+  const create=(modelId:string)=>coordinator.createMember({name:'协作测试'+modelId,modelId,requestId:'assist-'+modelId},{requestSource:'user'});
+  let bot,other;
+  try{bot=await create('fixture');other=await create('remote');}finally{store.close();}
+  const roomId=bot.roomId,botId=bot.bot.id,target={roomId,botId};
+  const history=()=>f.upstream.messages(roomId,0,30);
+  const before=await history();
+  await assert.rejects(hostRequest(root,'kteam-companion','/v1/screen-assist',{action:'inspect',...target}),/user_action_required/);
+  await assert.rejects(run({action:'list',...target,requestSource:'user'}),/assist_invalid/);
+  await assert.rejects(run({action:'list',...target,botId:'other'}),/assist_unsupported/);
+  await assert.rejects(run({action:'list',...target,liveReasons:[]}),/assist_invalid/);
+  const remote=await run({action:'list',roomId:other.roomId,botId:other.bot.id});
+  assert.deepEqual(remote.liveReasons,['vision_missing','model_remote']);
+  integrations(true,{asrEnabled:false});
+  assert.deepEqual((await run({action:'list',...target})).liveReasons,['asr_missing']);
+  integrations(true,{defaultProfileId:'speech',profiles:{speech:{provider:'whisper',model:'private-model',baseUrl:'https://speech.example.invalid/private'}}});
+  const remoteVoice=await run({action:'list',...target});
+  assert.deepEqual(remoteVoice.liveReasons,['asr_remote']);
+  assert.doesNotMatch(JSON.stringify(remoteVoice),/private-model|speech.example.invalid/);
+  const single=await run({action:'start',windowId:'single',...target});
+  assert.deepEqual(single.liveReasons,['asr_remote']);
+  assert.equal(single.liveAvailable,false);
+  assert.equal(documentChecks,0);
+  await assert.rejects(run({action:'liveStart',assistId:single.assistId,expectedRevision:1,confirmed:true}),/assist_stale/);
+  await run({action:'stop',assistId:single.assistId});
+  integrations(true);
+  const start=async()=>{
+   const listed=await run({action:'list',...target});
+   assert.deepEqual(listed.liveReasons,[]);
+   assert.equal(listed.notes,true);assert.equal(listed.local,true);assert.equal(listed.canWrite,false);assert.equal(listed.vision,true);
+   assert.equal(JSON.stringify(listed).includes('fixture-key'),false);
+   return run({action:'start',windowId:listed.windows![0]!.id,...target});
+  };
+  const s=await start(),assistId=s.assistId;
+  assert.deepEqual(s.liveReasons,['document_unverified']);
+  const ask={action:'ask',assistId,expectedRevision:1,question:'怎么处理',confirmed:true};
+  await assert.rejects(run({action:'list',...target}),/assist_busy/);
+  await assert.rejects(run({...ask,png:'other'}),/assist_invalid/);
+  await assert.rejects(run({...ask,confirmed:false}),/assist_invalid/);
+  const masked=await run({action:'mask',assistId,expectedRevision:1,masks:[{x:0,y:0,w:.5,h:1}]});
+  assert.deepEqual(masked.liveReasons,['document_unverified','frame_edited']);
+  assert.notEqual(masked.preview!.png,s.preview!.png);
+  await assert.rejects(run(ask),/assist_stale/);
+  await assert.rejects(run({action:'liveStart',assistId,expectedRevision:2,confirmed:true}),/assist_stale/);
+  const out=await run({...ask,expectedRevision:2});
+  assert.deepEqual(out.answer,answer);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].tools?.length??0,0);
+  assert.ok(JSON.stringify(calls[0]).includes(masked.preview!.png));
+  assert.ok(!JSON.stringify(calls[0]).includes(s.preview!.png));
+  await assert.rejects(run({...ask,expectedRevision:out.revision}),/assist_sent/);
+  await run({action:'stop',assistId});
+  const second=await start();
+  await run({action:'stop',assistId});
+  const ocr=await run({action:'ocr',assistId:second.assistId,expectedRevision:1});
+  assert.ok(ocr.liveReasons?.includes('frame_edited'));
+  const text=await run({...ask,assistId:second.assistId,expectedRevision:ocr.revision});
+  assert.equal(text.answer!.box,undefined);
+  assert.match(JSON.stringify(calls[1]),/仅可见的文字/);
+  assert.doesNotMatch(JSON.stringify(calls[1]),/data:image/);
+  await run({action:'stop',assistId:second.assistId});
+  const third=await start();
+  beforeReply=async()=>{await run({action:'stop',assistId:third.assistId});};
+  await assert.rejects(run({...ask,assistId:third.assistId}),/assist_cancelled|assist_expired|assist_changed/);
+  beforeReply=async()=>{};
+  const fourth=await start();now+=3000;
+  await assert.rejects(run({action:'heartbeat',assistId:fourth.assistId}),/assist_expired/);
+  await run({action:'stop',assistId:fourth.assistId});
+  stable=true;
+  const wav=Buffer.alloc(46);wav.write('RIFF');wav.write('WAVE',8);
+  const original=await start();
+  const cropped=await run({action:'mask',assistId:original.assistId,expectedRevision:1,masks:[],crop:{x:0,y:0,w:.5,h:1}});
+  assert.equal(cropped.liveAvailable,false);
+  assert.deepEqual(cropped.liveReasons,['frame_edited']);
+  const recognized=await run({action:'ocr',assistId:original.assistId,expectedRevision:cropped.revision});
+  assert.deepEqual(recognized.liveReasons,['frame_edited']);
+  await run({action:'stop',assistId:original.assistId});
+  const recording=await start();
+  assert.equal(recording.liveAvailable,true);
+  const {revision:expectedIntegrationRevision}=await api.integrationSettings();
+  const transcribed=await run({action:'transcribe',assistId:recording.assistId,expectedRevision:1,confirmed:true,
+   audioBase64:wav.toString('base64'),expectedIntegrationRevision});
+  assert.equal(transcribed.liveAvailable,false);
+  assert.deepEqual(transcribed.liveReasons,['frame_edited']);
+  await assert.rejects(run({action:'liveStart',assistId:recording.assistId,expectedRevision:transcribed.revision,confirmed:true}),/assist_stale/);
+  await run({action:'stop',assistId:recording.assistId});
+  const failed=await start();
+  await assert.rejects(run({action:'transcribe',assistId:failed.assistId,expectedRevision:1,confirmed:true,
+   audioBase64:wav.toString('base64'),expectedIntegrationRevision:'stale'}),/assist_changed/);
+  const afterError=await run({action:'heartbeat',assistId:failed.assistId});
+  assert.equal(afterError.liveAvailable,false);
+  assert.deepEqual(afterError.liveReasons,['frame_edited']);
+  await run({action:'stop',assistId:failed.assistId});
+  const fifth=await start();
+  assert.equal(fifth.liveAvailable,true);
+  assert.deepEqual(fifth.liveReasons,[]);
+  const begin=await run({action:'liveStart',assistId:fifth.assistId,expectedRevision:1,confirmed:true});
+  const live=await run({action:'liveAsk',assistId:fifth.assistId,expectedRevision:begin.revision,audioBase64:wav.toString('base64')});
+  assert.equal(live.transcript,'核实范围');
+  assert.deepEqual(live.answer,answer);
+  const speak={action:'liveAsk',assistId:fifth.assistId,expectedRevision:live.revision,audioBase64:wav.toString('base64')};
+  const more=await run(speak);
+  assert.match(JSON.stringify(calls.at(-1)),/请确认模块/);
+  // The IPC response raced with the user's interruption. Roll back only this turn.
+  const cancelLive={action:'interrupt',assistId:fifth.assistId,expectedRevision:live.revision};
+  const recovered=await run(cancelLive);
+  assert.ok(recovered.revision!>more.revision!);
+  await assert.rejects(run(cancelLive),/assist_stale/);
+  const edited=await run({...speak,expectedRevision:recovered.revision});
+  assert.deepEqual(edited.answer,answer);
+  assert.match(JSON.stringify(calls.at(-1)),/请确认模块/);
+  same=false;
+  await assert.rejects(run({action:'heartbeat',assistId:fifth.assistId}),/assist_changed|assist_cancelled/);
+  await run({action:'stop',assistId:fifth.assistId});
+  same=true;
+  stable=false;
+  const fresh=await start(),ref={assistId:fresh.assistId,expectedRevision:1};
+  const follow={action:'followup',...ref,confirmed:true,question:'只改时间',
+   previous:{suggestion:answer.suggestion,tradeoff:answer.tradeoff,draft:'手动编辑的周一演示'}};
+  await assert.rejects(run(follow),/assist_stale/);
+  const initial=await run({...ask,...ref,context:'仅首轮摘录'});
+  assert.equal(initial.revision,2);
+  for(let n=0;n<16;n++){now+=2000;await run({action:'heartbeat',assistId:fresh.assistId});}
+  const edit={...follow,expectedRevision:initial.revision};
+  for(const extra of [{confirmed:false},{png:fresh.preview!.png},{ocr:'敏感摘录'},{context:'隐藏摘录'},{previous:{...follow.previous,anchor:'hidden'}}])
+   await assert.rejects(run({...edit,...extra}),/assist_invalid/);
+  await assert.rejects(hostRequest(root,'kteam-companion','/v1/screen-assist',edit),/user_action_required/);
+  const revised=await run(edit);
+  assert.equal(revised.answer!.box,undefined);assert.equal(revised.preview,undefined);
+  const sent=JSON.stringify(calls.at(-1));
+  assert.match(sent,/手动编辑的周一演示/);assert.doesNotMatch(sent,/仅首轮摘录|data:image|仅可见的文字/);
+  assert.equal(calls.at(-1).tools?.length??0,0);
+  await assert.rejects(run(edit),/assist_stale/);
+  badReply=true;
+  const error=await run({...edit,expectedRevision:revised.revision});
+  assert.equal(error.turnError,'assist_model');assert.ok(error.revision!>revised.revision!);
+  badReply=false;
+  const resumed=await run({...edit,expectedRevision:error.revision});
+  assert.equal(resumed.answer?.draft,answer.draft);
+  await run({action:'stop',assistId:fresh.assistId});
+  for(const early of [true,false]){
+   const next=await start(),ref={assistId:next.assistId,expectedRevision:1},count:number=calls.length;
+   let resume!:()=>void,ready!:()=>void;
+   const pending=new Promise<void>(resolve=>{resume=resolve;}),started=new Promise<void>(resolve=>{ready=resolve;});
+   if(early)beforeSend=async input=>{if(input.action==='ask'){ready();await pending;}};
+   else beforeReply=async()=>{ready();await pending;};
+   const old=assert.rejects(run({...ask,...ref}),/assist_cancelled/);
+   try{
+    await started;
+    await assert.rejects(run({...ask,...ref}),/assist_busy/);
+    const cancelled=await run({action:'interrupt',...ref});
+    assert.equal(cancelled.imageSubmitted,true);
+    await assert.rejects(run({action:'interrupt',...ref}),/assist_stale/);
+    beforeSend=undefined;beforeReply=async()=>{};
+    const replacement=await run({...follow,...ref,expectedRevision:cancelled.revision});
+    assert.equal(replacement.answer?.draft,answer.draft);
+    await assert.rejects(run({action:'interrupt',...ref}),/assist_stale/);
+   }finally{resume();await old;}
+   assert.equal(calls.length-count,early?1:2);
+   await run({action:'stop',assistId:next.assistId});
+  }
+  const count=calls.length;
+  const prior=await start();
+  await api.assistPreferences({...enable,expectedRevision:1,continuous:false,notes:false});
+  await assert.rejects(run({action:'heartbeat',assistId:prior.assistId}),/assist_expired/);
+  const listed=await run({action:'list',...target});
+  assert.equal(listed.notes,false);
+  assert.deepEqual(listed.liveReasons,['continuous_disabled']);
+  const last=await run({action:'start',windowId:listed.windows![0]!.id,...target});
+  assert.equal(last.liveAvailable,false);
+  assert.deepEqual(last.liveReasons,['continuous_disabled']);
+  integrations(false);
+  await assert.rejects(run({...ask,assistId:last.assistId}),/assist_changed/);
+  assert.equal(calls.length,count);assert.deepEqual(await history(),before);
+
+  const voiceTarget={action:'inspectVoice',...target},route='/v1/screen-assist';
+  const authorize=()=>({assistId:randomUUID(),key:randomUUID()});
+  const launch=async()=>{
+   const {stamp}=await call(route,voiceTarget);
+   const auth=authorize();
+   await call(route,{action:'beginVoice',...target,...auth,stamp,confirmed:true});
+   return (request:object)=>call(route,{...auth,...request});
+  };
+  const recordingPacket={action:'voiceAudio',packet:{action:'transcribe',id:randomUUID(),
+   audioBase64:Buffer.from(encodeMonoWav(new Float32Array(1600))).toString('base64')}};
+  const draft={action:'voiceDraft',sequence:1,question:'请起草简短回复'};
+  const interrupt={action:'interrupt',sequence:1,kind:'voiceDraft'};
+
+  await t.test('voice and screen leases cannot be interchanged or extended by guessed identities',async()=>{
+   integrations(true);
+   await assert.rejects(hostRequest(root,'kteam-companion',route,voiceTarget),/user_action_required/);
+   await assert.rejects(call(route,{...voiceTarget,botId:'unknown'}),/assist_unsupported/);
+   const screen=await call(route,{action:'inspect',...target}),speech=await call(route,voiceTarget);
+   const auth=authorize(),open={action:'beginVoice',...target,...auth,stamp:speech.stamp,confirmed:true};
+   await assert.rejects(call(route,{...open,confirmed:false}),/assist_invalid/);
+   await assert.rejects(call(route,{...open,stamp:screen.stamp}),/assist_changed/);
+   await assert.rejects(call(route,{...open,requestSource:'user'}),/assist_invalid/);
+   await assert.rejects(call(route,{action:'begin',...target,...auth,stamp:speech.stamp,continuous:false}),/assist_changed/);
+   await call(route,{action:'begin',...target,...auth,stamp:screen.stamp,continuous:false});
+   await assert.rejects(call(route,{...auth,...draft}),/assist_stale/);
+   await assert.rejects(call(route,{...auth,...recordingPacket}),/assist_invalid/);
+   await call(route,{action:'stop',...auth});
+   await call(route,open);
+   await assert.rejects(call(route,open),/assist_busy/);
+   await assert.rejects(call(route,{...auth,...draft,key:randomUUID()}),/assist_expired/);
+   await assert.rejects(call(route,{...auth,...draft,png:png.toString('base64')}),/assist_invalid/);
+   await assert.rejects(call(route,{...auth,...draft,previous:{...answer,box:undefined,question:'上轮',hidden:'其他内容'}}),/assist_invalid/);
+   await assert.rejects(call(route,{...auth,action:'liveStart',confirmed:true}),/assist_invalid/);
+   await assert.rejects(call(route,{...auth,...interrupt,kind:'ask'}),/assist_stale/);
+   await assert.rejects(call(route,{...auth,action:'extend'}),/assist_invalid/);
+   await assert.rejects(call(route,{...auth,action:'ask',sequence:1,question:'发图',confirmed:true,ocr:'隐藏文字'}),/assist_invalid/);
+   integrations(false,{asrEnabled:false});
+   await assert.rejects(call(route,{...auth,...recordingPacket}),/assist_changed/);
+   await assert.rejects(call(route,{...auth,...draft}),/assist_expired/);
+   await assert.rejects(call(route,voiceTarget),/voice_asr_unconfigured/);
+   integrations(false,{defaultProfileId:'speech',profiles:{speech:{provider:'whisper',model:'test',baseUrl:'https://speech.example.invalid/private'}}});
+   const remote=await call(route,{action:'inspectVoice',roomId:other.roomId,botId:other.bot.id});
+   assert.equal(remote.asr,'https://speech.example.invalid');
+   assert.equal(remote.provider,'https://text.example.invalid');
+   assert.doesNotMatch(JSON.stringify(remote),/private|fixture-key/);
+   assert.equal(calls.length,count);
+  });
+
+  await t.test('voice drafting without screen permission fences late and early interrupts and stays out of the chat',async()=>{
+   await api.assistPreferences({...enable,expectedRevision:2,enabled:false,continuous:false,notes:false});
+   integrations(false);
+   await assert.rejects(call(route,{action:'inspect',...target}),/assist_opt_in/);
+   const view=await call(route,voiceTarget);
+   assert.deepEqual(view,{ok:true,asr:new URL(baseUrl).origin,provider:new URL(baseUrl).origin,model:'fixture',streaming:false,stamp:view.stamp});
+   const voice=await launch();
+   await assert.rejects(voice({action:'voiceAudio',packet:{action:'start'}}),/assist_invalid/);
+   await assert.rejects(voice({...recordingPacket,packet:{...recordingPacket.packet,id:randomUUID(),
+    audioBase64:Buffer.alloc(46).toString('base64')}}),/voice_audio_invalid/);
+   assert.deepEqual(await voice(recordingPacket),{ok:true,text:'核实范围'});
+   await assert.rejects(voice(recordingPacket),/voice_stream_closed/);
+   await voice(interrupt);
+   await assert.rejects(voice(draft),/assist_stale/);
+   await assert.rejects(voice(interrupt),/assist_stale/);
+   const initial=await voice({...draft,sequence:2});
+   assert.equal((initial.answer as any).draft,answer.draft);
+   await voice({...interrupt,sequence:2});
+   badReply=true;
+   await assert.rejects(voice({...draft,sequence:3}),/assist_model/);
+   badReply=false;
+   await voice({...interrupt,sequence:3});
+   const previous={suggestion:'仅给建议',tradeoff:'待客户确认',draft:'保留的上轮草稿',question:draft.question};
+   await voice({...draft,sequence:4,question:'改成明天',previous});
+   assert.equal(calls.at(-1).tools?.length??0,0);
+   assert.match(JSON.stringify(calls.at(-1)),/保留的上轮草稿/);
+   assert.doesNotMatch(JSON.stringify(calls.at(-1)),/data:image|仅可见的文字|fixture-key/);
+   await voice({action:'stop'});
+   await assert.rejects(voice({...draft,sequence:5}),/assist_expired/);
+   assert.deepEqual(await history(),before);
+  });
+
+  await t.test('cancelling a WAV before or during transcription never delays its replacement',async()=>{
+   const voice=await launch();
+   const clip=()=>({action:'voiceAudio',packet:{...recordingPacket.packet,id:randomUUID()}});
+   const cancel=(input:ReturnType<typeof clip>)=>voice({action:'voiceAudio',packet:{action:'cancel',id:input.packet.id}});
+   const early=clip(),active=clip();
+   await cancel(early);
+   await assert.rejects(voice(early),/voice_stream_closed/);
+   let resume!:()=>void,ready!:()=>void;
+   const pending=new Promise<void>(done=>{resume=done;}),started=new Promise<void>(done=>{ready=done;});
+   beforeRecognition=async()=>{ready();await pending;};
+   const old=assert.rejects(voice(active),/assist_cancelled/);
+   try{
+    await started;
+    await cancel(early);
+    await assert.rejects(voice(clip()),/voice_stream_busy/);
+    await cancel(active);
+    beforeRecognition=async()=>{};
+    await old;
+    assert.deepEqual(await voice(clip()),{ok:true,text:'核实范围'});
+    await assert.rejects(voice(active),/voice_stream_closed/);
+   }finally{resume();await voice({action:'stop'});}
+  });
+
+  await t.test('the desktop voice bar carries only accepted drafts through the authenticated host',async()=>{
+   const bar=new VoiceBar(call);
+   const invoke=(request:object):Promise<any>=>bar.invoke(target,request);
+   try{
+    const {stamp}=await invoke({action:'inspect'});
+    const {id}=await invoke({action:'begin',stamp,confirmed:true});
+    await invoke({action:'heartbeat',id});
+    const {text}=await invoke({action:'audio',id,packet:recordingPacket.packet});
+    assert.equal(text,'核实范围');
+    const first=await invoke({action:'draft',id,sequence:1,question:text});
+    assert.equal(first.answer.draft,answer.draft);
+    await invoke({action:'accept',id,sequence:1});
+    await invoke({action:'draft',id,sequence:2,question:'作废的口述'});
+    await invoke({action:'interrupt',id,sequence:2});
+    await invoke({action:'draft',id,sequence:3,question:'改成周四'});
+    const message=JSON.stringify(calls.at(-1));
+    assert.match(message,/请确认模块/);assert.match(message,/改成周四/);
+    assert.doesNotMatch(message,/作废的口述|data:image|仅可见的文字/);
+    await invoke({action:'stop',id});
+    assert.equal(bar.occupied,false);
+    await assert.rejects(invoke({action:'accept',id,sequence:3}),/assist_expired/);
+    assert.deepEqual(await history(),before);
+   }finally{bar.close();}
+  });
+
+  await t.test('控制租约校验窗口授权和转写，仅对最终口述按序给出经过约束的单步计划',async()=>{
+   const inspect={...voiceTarget,control:true};
+   const setting=async(continuous:boolean)=>api.assistPreferences({...enable,continuous,expectedRevision:(await api.assistPreferences()).revision});
+   const start=async()=>{
+    const {stamp}=await call(route,inspect);
+    const auth=authorize();
+    const lease=await call(route,{...auth,...target,action:'beginVoice',control:true,stamp,confirmed:true});
+    assert.equal(lease.localNavigation,true);
+    return (request:object)=>call(route,{...auth,...request});
+   };
+   const controls=[{id:7,role:'AXButton',label:'查看明细',actions:['click']}];
+   const frame={action:'controlStep',sequence:1,step:1,app:'项目',controls,png:png.toString('base64'),results:[],controlId:randomUUID()};
+   const stopTurn={...interrupt,kind:'controlStep'};
+   const clip=(sequence:number)=>({...recordingPacket,sequence,packet:{...recordingPacket.packet,id:randomUUID()}});
+   const click=JSON.stringify({action:'click',id:7});
+   const reply=JSON.stringify({action:'answer',text:'明细已显示'});
+   const failedPlan=(value:any,count:number,outage=false)=>{
+    const reported=count-Number(outage);
+    assert.ok(Number.isSafeInteger(value.metrics.modelMs)&&value.metrics.modelMs>=0);
+    assert.deepEqual(value,{ok:true,controlError:outage?'assist_control_provider':'assist_control_protocol',
+     metrics:{calls:count,corrected:count===2,modelMs:value.metrics.modelMs,usageReported:!outage,
+      inputTokens:13*reported,outputTokens:4*reported}});
+   };
+   const ordinary=await launch();
+   await assert.rejects(ordinary(clip(1)),/assist_invalid/);
+   await assert.rejects(ordinary({...recordingPacket,tentative:true}),/assist_invalid/);
+   await assert.rejects(ordinary(frame),/assist_invalid/);
+   await assert.rejects(ordinary(stopTurn),/assist_stale/);
+   await ordinary({action:'stop'});
+   integrations(true);
+   await assert.rejects(call(route,inspect),/assist_opt_in/);
+   await setting(false);
+   await assert.rejects(call(route,inspect),/assist_opt_in/);
+   await setting(true);
+   integrations(false);
+   await assert.rejects(call(route,inspect),/assist_disabled/);
+   integrations(true,{asrEnabled:false});
+   await assert.rejects(call(route,inspect),/voice_asr_unconfigured/);
+   integrations(true,{defaultProfileId:'speech',profiles:{speech:{provider:'whisper',model:'private',baseUrl:'https://speech.example.invalid/hidden'}}});
+   const remote=await call(route,inspect);
+   assert.equal(remote.asr,'https://speech.example.invalid');assert.doesNotMatch(JSON.stringify(remote),/hidden|private/);
+   integrations(true);
+   await assert.rejects(call(route,{...inspect,roomId:other.roomId,botId:other.bot.id}),/assist_no_vision/);
+   await assert.rejects(hostRequest(root,'kteam-companion',route,inspect),/user_action_required/);
+   const voiceInfo=await call(route,voiceTarget),controlInfo=await call(route,inspect);
+   const begin={...target,...authorize(),action:'beginVoice',confirmed:true};
+   await assert.rejects(call(route,{...begin,stamp:voiceInfo.stamp,control:true}),/assist_changed/);
+   await assert.rejects(call(route,{...begin,stamp:controlInfo.stamp}),/assist_changed/);
+   await assert.rejects(call(route,{...begin,stamp:controlInfo.stamp,control:true,confirmed:false}),/assist_invalid/);
+   const voice=await start();
+   const rtc=new VoiceMedia();
+   try{
+    await rtc.offer(async offer=>{
+     const result=await voice({action:'voiceMedia',offer});
+     await assert.rejects(voice({action:'voiceMedia',offer}),/assist_invalid/);
+     return mediaSignal.parse(result.answer);
+    });
+    for(let i=0;i<120&&!rtc.ready;i++)await new Promise(done=>setTimeout(done,20));
+    assert.ok(rtc.ready);
+    const firstCall=calls.length;
+    await assert.rejects(voice(draft),/assist_invalid/);
+    await assert.rejects(voice(frame),/assist_stale/);
+    await assert.rejects(voice({...frame,question:'伪造口述'}),/assist_invalid/);
+    await assert.rejects(voice({...frame,controls:[...controls,...controls]}),/assist_invalid/);
+    await assert.rejects(voice({...frame,controls:[{...controls[0],pid:1}]}),/assist_invalid/);
+    await assert.rejects(voice({...frame,step:8}),/assist_invalid/);
+    await assert.rejects(voice(recordingPacket),/assist_invalid/);
+    await assert.rejects(voice(clip(2)),/assist_stale/);
+    const audio=clip(1);
+    const audioRef=await rtc.send('audio',Buffer.from(audio.packet.audioBase64,'base64'));
+    assert.ok(audioRef);
+    const receipt=await voice({...audio,packet:{...audio.packet,audioBase64:audioRef}});
+    assert.equal(receipt.text,'核实范围');assert.ok(receipt.controlId);
+    const first={...frame,controlId:receipt.controlId};
+    await voice(stopTurn);
+    await assert.rejects(voice(first),/assist_stale/);
+    await assert.rejects(voice({...first,sequence:2}),/assist_stale/);
+    await assert.rejects(voice(clip(1)),/assist_stale/);
+    const discarded=clip(2),cancelled=await voice(discarded);
+    const cancelClip={action:'voiceAudio',packet:{action:'cancel',id:discarded.packet.id}};
+    await voice(cancelClip);
+    await assert.rejects(voice({...frame,sequence:2,controlId:cancelled.controlId}),/assist_stale/);
+    const second={...frame,controlId:(await voice(clip(2))).controlId,sequence:2};
+    await voice(cancelClip);
+    await assert.rejects(voice({...second,controlId:first.controlId}),/assist_stale/);
+    await assert.rejects(voice({...second,step:2}),/assist_stale/);
+    assert.equal(calls.length,firstCall);
+    controlReply=click;
+    const picture=await rtc.send('screen',png);
+    assert.ok(picture);
+    assert.equal((await voice({...second,png:audioRef})).mediaMissing,true);
+    assert.deepEqual((await voice({...second,png:picture})).plan,JSON.parse(click));
+    assert.equal((await voice({...second,png:picture})).mediaMissing,true);
+    assert.equal(calls.at(-1).tools?.length??0,0);
+    const sent=JSON.stringify(calls.at(-1));
+    assert.ok(sent.includes(frame.png));assert.match(sent,/核实范围/);assert.match(sent,/查看明细/);
+    assert.ok(!sent.includes(String(second.controlId)));
+    await assert.rejects(voice(second),/assist_stale/);
+    const next={...second,step:2,results:['明细已展开']};
+    await assert.rejects(voice({...next,app:'别的窗口'}),/assist_stale/);
+    controlReply=reply;
+    assert.deepEqual((await voice(next)).plan,JSON.parse(reply));
+    await assert.rejects(voice(next),/assist_stale/);
+    assert.match(JSON.stringify(calls.at(-1)),/明细已展开/);
+    await voice({...stopTurn,sequence:2});
+    const third={...frame,sequence:3,controlId:(await voice(clip(3))).controlId};
+    controlReply=click;await voice(third);
+    await voice({...stopTurn,sequence:3});
+    await assert.rejects(voice({...third,step:2,results:['撤销']}),/assist_stale/);
+    const fourth={...frame,sequence:4,controlId:(await voice(clip(4))).controlId};
+    controlReply=JSON.stringify({action:'click',id:404});
+    failedPlan(await voice(fourth),1);
+    await assert.rejects(voice(fourth),/assist_stale/);
+    let resume!:()=>void,ready!:()=>void;
+    const pending=new Promise<void>(done=>{resume=done;}),started=new Promise<void>(done=>{ready=done;});
+    beforeReply=async()=>{ready();await pending;};
+    const fifth={...frame,sequence:5,controlId:(await voice(clip(5))).controlId};
+    const old=assert.rejects(voice(fifth),/assist_cancelled/);
+    try{
+     await started;
+     await assert.rejects(voice(fifth),/assist_stale/);
+     const replacement=await voice(clip(6));
+     await voice({...stopTurn,sequence:5});
+     beforeReply=async()=>{};controlReply=reply;
+     assert.deepEqual((await voice({...frame,sequence:6,controlId:replacement.controlId})).plan,JSON.parse(reply));
+    }finally{rtc.close();resume();await old;}
+    const final=await voice(clip(7));
+    await setting(false);
+    await assert.rejects(voice({...frame,sequence:7,controlId:final.controlId}),/assist_expired/);
+    assert.deepEqual(await history(),before);
+   }finally{
+    beforeReply=async()=>{};controlReply=undefined;
+    await voice({action:'stop'});await setting(true);
+   }
+
+   const named=await start();
+   try{
+    const initial=calls.length;
+    recognizedSpeech='请先点报价，再点合同';
+    const request={...frame,controlId:(await named(clip(1))).controlId,
+     controls:['报价','合同'].map((label,i)=>({...controls[0],role:'AXRadioButton',value:'未选中',id:i+1,label}))};
+    const local=await named(request);
+    assert.deepEqual(local.plan,{action:'click',id:1});
+    assert.deepEqual(local.metrics,{calls:0,inputTokens:0,outputTokens:0,usageReported:true,corrected:false,modelMs:0});
+    await assert.rejects(named(request),/assist_stale/);
+    const next={...request,step:2,controls:[{...request.controls[1],id:4}]};
+    await assert.rejects(named({...next,results:['跳过']}),/assist_stale/);
+    const results=['点击「报价」，已核对窗口变化'];
+    recognizedSpeech=' ';
+    const silent={...clip(2),tentative:true};
+    await assert.rejects(named(silent),/voice_no_speech/);
+    await assert.rejects(named(silent),/voice_stream_closed/);
+    recognizedSpeech='。 …';
+    const noise=await named({...clip(2),tentative:true});
+    assert.equal(noise.text,'');
+    assert.equal(noise.controlId,undefined);
+    await assert.rejects(named({action:'voiceAudio',tentative:true,packet:{action:'cancel',id:silent.packet.id}}),/assist_invalid/);
+    assert.deepEqual((await named({...next,results})).plan,{action:'click',id:4});
+    const receipt=await named({...next,step:3,controls:[],results:[...results,'点击「合同」，已核对窗口变化']});
+    assert.deepEqual(receipt.plan,{action:'answer',text:'已逐步核对 2 步操作。「报价」 → 「合同」'});
+    await assert.rejects(named({...next,results}),/assist_stale/);
+    assert.equal(calls.length,initial);
+   }finally{recognizedSpeech='核实范围';await named({action:'stop'});}
+
+   const quick=await start();
+   try{
+    const initial=calls.length;
+    recognizedSpeech='点击查看明细';
+    const {png:picture,...scene}=frame;
+    const probe={...scene,navigationOnly:true,controlId:(await quick(clip(1))).controlId};
+    await assert.rejects(quick({...scene,controlId:probe.controlId}),/assist_invalid/);
+    await assert.rejects(quick({...probe,png:picture}),/assist_invalid/);
+    await assert.rejects(quick({...probe,plan:JSON.parse(click)}),/assist_invalid/);
+    await assert.rejects(quick({...probe,controls:[{...controls[0],label:'删除'}]}),/assist_invalid/);
+    await assert.rejects(quick({...probe,controlId:randomUUID()}),/assist_stale/);
+    const result=await quick(probe);
+    assert.partialDeepStrictEqual(result,{localNavigation:true,finalAction:true,metrics:{calls:0},plan:JSON.parse(click)});
+    await assert.rejects(quick({...frame,controlId:probe.controlId}),/assist_stale/);
+    const receipt={...probe,step:2,controls:[],results:['点击「查看明细」，已核对窗口变化']};
+    assert.partialDeepStrictEqual(await quick(receipt),{localNavigation:true,finalAction:false,plan:{action:'answer'}});
+    await assert.rejects(quick(receipt),/assist_stale/);
+    recognizedSpeech='这个窗口里有什么';
+    const visual={...frame,sequence:2,controlId:(await quick(clip(2))).controlId};
+    const request={...probe,sequence:2,controlId:visual.controlId};
+    assert.deepEqual(await quick(request),{ok:true,needsFrame:true});
+    await assert.rejects(quick(request),/assist_stale/);
+    await assert.rejects(quick({...visual,controls:[]}),/assist_stale/);
+    assert.equal(calls.length,initial);
+    controlReply=reply;
+    assert.deepEqual((await quick(visual)).plan,JSON.parse(reply));
+    await assert.rejects(quick(visual),/assist_stale/);
+    const cancelled={...request,sequence:3,controlId:(await quick(clip(3))).controlId};
+    assert.deepEqual(await quick(cancelled),{ok:true,needsFrame:true});
+    await quick({...stopTurn,sequence:3});
+    await assert.rejects(quick({...frame,sequence:3,controlId:cancelled.controlId}),/assist_stale/);
+    assert.equal(calls.length,initial+1);
+   }finally{recognizedSpeech='核实范围';controlReply=undefined;await quick({action:'stop'});}
+
+   const probing=await start();
+   try{
+    const old={...frame,controlId:(await probing(clip(1))).controlId};
+    let resume!:()=>void,ready!:()=>void;
+    const pending=new Promise<void>(done=>{resume=done;}),started=new Promise<void>(done=>{ready=done;});
+    beforeReply=async()=>{ready();await pending;};
+    controlReply=click;
+    const response=assert.rejects(probing(old),/assist_cancelled/);
+    try{
+     await started;
+     recognizedSpeech='';
+     await assert.rejects(probing({...clip(2),tentative:true}),/voice_no_speech/);
+     recognizedSpeech='停';
+     const correction=await probing({...clip(2),tentative:true});
+     assert.ok(correction.controlId);
+     await response;
+     await probing(stopTurn);
+     const corrected={...frame,sequence:2,controlId:correction.controlId};
+     assert.deepEqual((await probing(corrected)).plan,{action:'answer',text:'已停止本轮，不会继续操作。'});
+     await assert.rejects(probing(corrected),/assist_stale/);
+    }finally{resume();}
+   }finally{
+    beforeReply=async()=>{};recognizedSpeech='核实范围';controlReply=undefined;
+    await probing({action:'stop'});
+   }
+
+   // Only the unissued plan is correctable. A repeated action or its outcome is never replayed.
+   const correcting=await start();
+   try{
+    let sequence=0;
+    recognizedSpeech='请点击右上角的按钮';
+    for(const initialOutput of [reply,'{"action":"click","id":','先前响应中的唯一标记，请改为授权']){
+     const id=(await correcting(clip(++sequence))).controlId;
+     const request={...frame,sequence,controlId:id};
+     const initial=calls.length;
+     beforeReply=async()=>{controlReply=calls.length===initial+1?initialOutput:click;};
+     const result=await correcting(request);
+     assert.deepEqual(result.plan,JSON.parse(click));
+     assert.partialDeepStrictEqual(result.metrics,{corrected:true,calls:2});
+     assert.equal(calls.length,initial+2);
+     const corrected=JSON.stringify(calls.at(-1));
+     assert.match(corrected,/请点击右上角的按钮/);
+     assert.doesNotMatch(corrected,/明细已显示|先前响应中的唯一标记/);
+     assert.ok(corrected.includes(frame.png));
+     assert.equal(calls.at(-1).tools?.length??0,0);
+     await assert.rejects(correcting(request),/assist_stale/);
+     assert.equal(calls.length,initial+2);
+     await correcting({...stopTurn,sequence});
+    }
+    beforeReply=async()=>{};
+    for(const [output,count] of [[reply,2],['{"action":"click","id":',2],['抱歉，不能执行此操作。',1]] as const){
+     controlReply=output;
+     const request={...frame,sequence:++sequence,controlId:(await correcting(clip(sequence))).controlId};
+     const prior=calls.length;
+     failedPlan(await correcting(request),count);
+     await assert.rejects(correcting(request),/assist_stale/);
+     assert.equal(calls.length,prior+count);
+    }
+    // A failed follow-up must not reissue a step that the desktop already verified.
+    const first={...frame,sequence:++sequence,controlId:(await correcting(clip(sequence))).controlId};
+    controlReply=click;
+    assert.deepEqual((await correcting(first)).plan,JSON.parse(click));
+    const after={...first,step:2,results:['明细已展开'],controls:[]};
+    controlReply='{';
+    const prior=calls.length;
+    failedPlan(await correcting(after),2);
+    assert.match(JSON.stringify(calls.at(-1)),/明细已展开/);
+    await assert.rejects(correcting(first),/assist_stale/);
+    await assert.rejects(correcting(after),/assist_stale/);
+    await assert.rejects(correcting({...after,step:3,results:['明细已展开','伪造回执']}),/assist_stale/);
+    assert.equal(calls.length,prior+2);
+    controlReply=reply;
+    recognizedSpeech='请问这个按钮在哪里';
+    const restored=await correcting({...frame,sequence:++sequence,controlId:(await correcting(clip(sequence))).controlId});
+    assert.partialDeepStrictEqual(restored.metrics,{calls:1,corrected:false});
+    assert.deepEqual(restored.plan,JSON.parse(reply));
+   }finally{
+    beforeReply=async()=>{};recognizedSpeech='核实范围';controlReply=undefined;
+    await correcting({action:'stop'});
+   }
+
+   // No automatic regeneration after duplicate keys or a failed HTTP request.
+   const recover=await start();
+   try{
+    let sequence=0;
+    const next=async()=>{
+     sequence++;
+     return {...frame,sequence,controlId:(await recover(clip(sequence))).controlId};
+    };
+    for(const outage of [false,true]){
+     const request=await next(),initial=calls.length;
+     controlReply='{"action":"answer","action":"click","id":7}';
+     providerDown=outage;
+     failedPlan(await recover(request),1,outage);
+     assert.equal(calls.length,initial+1);
+     await assert.rejects(recover(request),/assist_stale/);
+     await assert.rejects(recover({...request,step:2,results:['伪造结果']}),/assist_stale/);
+     assert.equal(calls.length,initial+1);
+     providerDown=false;controlReply=reply;
+     assert.deepEqual((await recover(await next())).plan,JSON.parse(reply));
+     assert.equal(calls.length,initial+2);
+    }
+    // A failed correction still reports the first response's known usage.
+    const retry=await next(),started=calls.length;
+    controlReply='{';
+    beforeReply=async()=>{providerDown=calls.length===started+2;};
+    failedPlan(await recover(retry),2,true);
+    await assert.rejects(recover(retry),/assist_stale/);
+    assert.equal(calls.length,started+2);
+   }finally{beforeReply=async()=>{};providerDown=false;controlReply=undefined;await recover({action:'stop'});}
+
+   // A new frame is still part of the same utterance and its model-call limit.
+   const policy=new TeamStore(root),prior=policy.settings(roomId)!;
+   try{
+    policy.configure({...prior,maxRuns:1},prior.revision);
+    const limited=await start();
+    try{
+     const request={...frame,controlId:(await limited(clip(1))).controlId};
+     const initial=calls.length;
+     controlReply=click;
+     await limited(request);
+     assert.equal(calls.length,initial+1);
+     await assert.rejects(limited({...request,step:2,results:['已展开']}),/team_budget_exhausted/);
+     assert.equal(calls.length,initial+1);
+     controlReply=reply;
+     const next=await limited({...request,sequence:2,controlId:(await limited(clip(2))).controlId});
+     assert.deepEqual(next.plan,JSON.parse(reply));
+     const exhausted={...request,sequence:3,controlId:(await limited(clip(3))).controlId};
+     controlReply='{';
+     const total=calls.length;
+     await assert.rejects(limited(exhausted),/team_budget_exhausted/);
+     assert.equal(calls.length,total+1);
+     await assert.rejects(limited(exhausted),/assist_stale/);
+    }finally{controlReply=undefined;await limited({action:'stop'});}
+   }finally{
+    policy.configure(prior,policy.settings(roomId)!.revision);policy.close();
+   }
+  });
+
+  await t.test('桌面完成两步导航不传图片，视觉提问按需补图，回执异常不重发且新口述能恢复',async()=>{
+   // Only the window and the recognition provider are synthetic. Exercise the
+   // desktop negotiation, authenticated host, local plan and visual fallback.
+   const windowId=randomUUID(),app='项目',bounds={x:0,y:0,width:64,height:32};
+   const expanded=await sharp({create:{width:64,height:32,channels:3,background:'#ffffff'}}).png().toBuffer();
+   const steps:any[]=[],acted:string[]=[];
+   const observedAfter:number[]=[];
+   let started=false,checked=0;
+   const surface=()=>voiceSurface(app,'明细',bounds,[{role:'AXButton',label:acted.length%2?'收起详情':'展开详情',
+    actions:['AXPress'],enabled:true,frame:{x:1,y:1,w:40,h:25},element_token:'local-only'}],acted.length%2?expanded:png).surface;
+   const bar=new VoiceBar(async(url,body:any)=>{
+    if(body.action!=='controlStep')return call(url,body);
+    steps.push(body);
+    const response=await call(url,body);
+    if(body.sequence===3)return {...response,plan:{action:'click',id:1}};
+    if(body.sequence===4)throw Error('lost_receipt');
+    return response;
+   },undefined,()=>new VoiceComputer({
+    async controlList(){return [{id:windowId,label:app,app,frontmost:true}];},
+    startControl(id){assert.equal(id,windowId);started=true;},
+    async observe(){
+     observedAfter.push(acted.length);
+     return {app,surface:surface(),frame:{png:Buffer.from(acted.length%2?expanded:png),width:64,height:32}};
+    },
+    async perform(_id,prior,action,signal,dispatch){
+     signal.throwIfAborted();assert.ok(started);assert.equal(prior.revision,surface().revision);
+     dispatch!();acted.push(prior.controls.find(c=>c.id===action.id)!.label);
+    },
+    async localReceipt(_id,prior,action){checked++;return verifyLocalChange(prior,action,surface());},
+    close(){}
+   }));
+   const invoke=(input:object):Promise<any>=>bar.invoke(target,input);
+   try{
+    const initial=calls.length;
+    const {stamp}=await invoke({action:'inspect',control:true});
+    assert.equal(started,false);
+    const {id}=await invoke({action:'begin',control:true,stamp,confirmed:true});
+    assert.equal(started,true);
+    const speak=async(question:string,sequence:number)=>{
+     recognizedSpeech=question;
+     await invoke({action:'audio',id,packet:{...recordingPacket.packet,id:randomUUID()}});
+     const result=await invoke({action:'draft',id,sequence,question});
+     await invoke({action:'accept',id,sequence});
+     return result.answer.suggestion;
+    };
+    assert.match(await speak('请先展开详情，再收起详情',1),/已逐步核对 2 步操作/);
+    assert.deepEqual(acted,['展开详情','收起详情']);
+    // Preview, initial plan, then two matching reads before the second step.
+    assert.deepEqual(observedAfter,[0,0,1,1]);assert.equal(checked,1);
+    assert.equal(calls.length,initial);
+    assert.deepEqual(steps.map(s=>[s.step,s.results.length,s.controls.length]),[[1,0,1],[2,1,1],[3,2,0]]);
+    assert.ok(steps.every(s=>s.navigationOnly===true&&!('png' in s)&&!JSON.stringify(s).includes('local-only')));
+    controlReply=JSON.stringify({action:'answer',text:'页面有展开按钮'});
+    assert.equal(await speak('请描述这个窗口',2),'页面有展开按钮');
+    assert.equal(calls.length,initial+1);
+    assert.ok(JSON.stringify(calls.at(-1)).includes(png.toString('base64')));
+    assert.equal(steps.length,5);
+    assert.equal(steps[3].navigationOnly,true);assert.equal(steps[3].png,undefined);
+    assert.equal(steps[4].navigationOnly,undefined);assert.ok(steps[4].png);
+    assert.equal(steps[3].controlId,steps[4].controlId);
+    assert.equal(acted.length,2);
+    // Malformed or lost receipts are not permission to send an image or replay.
+    await assert.rejects(speak('这是什么页面',3),/assist_invalid/);
+    await invoke({action:'interrupt',id,sequence:3});
+    await assert.rejects(speak('请展开详情',4),/lost_receipt/);
+    await invoke({action:'interrupt',id,sequence:4});
+    assert.equal(steps.length,7);assert.equal(acted.length,2);assert.equal(calls.length,initial+1);
+    assert.match(await speak('请展开详情',5),/已逐步核对 1 步操作/);
+    assert.equal(acted.length,3);
+    await invoke({action:'stop',id});
+   }finally{recognizedSpeech='核实范围';controlReply=undefined;bar.close();}
+  });
+
+  await t.test('an in-flight voice draft does not block ASR, cancellation or the corrected draft',async streams=>{
+   const server=new WebSocketServer({server:provider});
+   const endpoint=baseUrl.replace('http:','ws:');
+   await api.saveIntegrationSettings({section:'voice',expectedRevision:(await api.integrationSettings()).revision,
+    value:{...integrationDefaults().voice,asrEnabled:true,defaultProfileId:'live',profiles:{live:{name:'测试',provider:'volcengine',
+     model:'bigmodel',resourceId:'fixture',apiKey:'FICTIONAL_VOICE_KEY',baseUrl:endpoint+'/private'}}}});
+   let holdFinal=false,emptyFinal=false,received!:()=>void;
+   const held=new Promise<void>(done=>{received=done;});
+   server.on('connection',socket=>socket.on('message',(data:Buffer)=>{
+    if(data[1]!>>4!==2)return;
+    const final=!!(data[1]!&2);
+    if(final&&holdFinal){received();return;}
+    const payload=Buffer.from(JSON.stringify({result:{text:final?(emptyFinal?'':'最终修改'):'提早起草'}})),header=Buffer.alloc(8);
+    header.set([0x11,final?0x92:0x90,0x10,0]);header.writeUInt32BE(payload.length,4);
+    socket.send(Buffer.concat([header,payload]));
+   }));
+   const view=await call(route,voiceTarget);
+   assert.equal(view.asr,new URL(endpoint).origin);assert.equal(view.streaming,true);
+   assert.doesNotMatch(JSON.stringify(view),/FICTIONAL|private/);
+   const voice=await launch();
+   const audio=(packet:object)=>voice({action:'voiceAudio',packet});
+   try{
+    await assert.rejects(audio({action:'start',expectedRevision:'fake'}),/assist_invalid/);
+    await assert.rejects(voice(recordingPacket),/assist_invalid/);
+    const {id}=await audio({action:'start'}),pcm=Buffer.alloc(3200).toString('base64');
+    await assert.rejects(audio({action:'start'}),/voice_stream_busy/);
+    const chunk={action:'audio',id,sequence:0,pcm};
+    await audio(chunk);
+    await assert.rejects(audio(chunk),/voice_stream_closed/);
+    let sequence=1,partial:unknown;
+    for(;!partial&&sequence<50;){
+     await new Promise(r=>setTimeout(r,10));
+     partial=(await audio({...chunk,sequence:sequence++})).text;
+    }
+    assert.equal(partial,'提早起草');
+    let resume!:()=>void,ready!:()=>void;
+    const pending=new Promise<void>(done=>{resume=done;}),started=new Promise<void>(done=>{ready=done;});
+    beforeReply=async()=>{ready();await pending;};
+    const old=assert.rejects(voice({...draft,question:partial}),/assist_cancelled/);
+    try{
+     await started;
+     assert.equal((await audio({...chunk,action:'finish',sequence})).text,'最终修改');
+     await voice(interrupt);
+     beforeReply=async()=>{};
+     const next=await voice({...draft,sequence:2,question:'最终修改'});
+     assert.equal((next.answer as any).draft,answer.draft);
+    }finally{resume();await old;}
+    holdFinal=true;
+    const second=await audio({action:'start'});
+    const blocked=assert.rejects(audio({...chunk,action:'finish',id:second.id}),/voice_stream_closed/);
+    await held;
+    await audio({action:'cancel',id:second.id});
+    await blocked;
+    const third=await audio({action:'start'});
+    await assert.rejects(audio({...chunk,id:second.id}),/voice_stream_closed/);
+    await audio({...chunk,id:third.id});
+    await voice({action:'stop'});
+    await assert.rejects(audio({...chunk,id:third.id,sequence:1}),/assist_expired/);
+    // The same WebSocket provider must only mint a control ID for its final packet.
+    holdFinal=false;
+    const control=authorize(),info=await call(route,{...voiceTarget,control:true});
+    await call(route,{...control,...target,action:'beginVoice',control:true,confirmed:true,stamp:info.stamp});
+    const stream=(packet:object,sequence?:number)=>call(route,{...control,action:'voiceAudio',packet,sequence});
+    try{
+     await assert.rejects(stream({action:'start'}),/assist_invalid/);
+     const prior=await stream({action:'start'},1);
+     const discarded=await stream({...chunk,id:prior.id,action:'finish'});
+     const capture=await stream({action:'start'},2);
+     assert.equal(capture.controlId,undefined);
+     await assert.rejects(stream({...chunk,id:capture.id},2),/assist_invalid/);
+     assert.equal((await stream({...chunk,id:capture.id})).controlId,undefined);
+     await call(route,{...control,action:'interrupt',kind:'controlStep',sequence:1});
+     const final=await stream({...chunk,id:capture.id,action:'finish',sequence:1});
+     assert.equal(final.text,'最终修改');assert.ok(final.controlId);
+     const candidate=()=>call(route,{...control,action:'voiceAudio',packet:{action:'start'},sequence:3,tentative:true});
+     const cancelled=await candidate();
+     await stream({action:'cancel',id:cancelled.id});
+     const silent=await candidate();
+     assert.equal((await stream({...chunk,id:silent.id})).controlId,undefined);
+     emptyFinal=true;
+     await assert.rejects(stream({...chunk,id:silent.id,action:'finish',sequence:1}),/voice_no_speech/);
+     emptyFinal=false;
+     controlReply=JSON.stringify({action:'answer',text:'已核对'});
+     const step={action:'controlStep',controlId:final.controlId,sequence:2,step:1,app:'清单',png:png.toString('base64'),controls:[],results:[]};
+     await assert.rejects(call(route,{...control,...step,controlId:discarded.controlId}),/assist_stale/);
+     assert.deepEqual((await call(route,{...control,...step})).plan,JSON.parse(controlReply));
+     const message=JSON.stringify(calls.at(-1));
+     assert.match(message,/最终修改/);assert.doesNotMatch(message,/提早起草/);
+     await assert.rejects(call(route,{...control,...step,sequence:3}),/assist_stale/);
+    }finally{controlReply=undefined;await call(route,{...control,action:'stop'});}
+    await streams.test('打断尚未交付流编号的改口后，下一句可立即开始并完成识别',async()=>{
+     const db=new TeamStore(root);
+     const local=new ScreenAssistHost(f.upstream,db,new TeamCoordinator(f.upstream,db,host!.epoch),()=>{});
+     const auth=authorize();
+     const invoke=(body:object):Promise<Record<string,unknown>>=>local.invoke({...auth,...body});
+     const open=(sequence:number)=>invoke({action:'voiceAudio',packet:{action:'start'},sequence});
+     const finish=(id:unknown)=>invoke({action:'voiceAudio',packet:{...chunk,action:'finish',id}});
+     try{
+      await invoke({...target,action:'beginVoice',control:true,confirmed:true,stamp:info.stamp});
+      const first=await finish((await open(1)).id);
+      assert.ok(first.controlId);
+      // Direct entry puts the interrupt inside start's authorization await.
+      // Both recognitions use the same real loopback WebSocket provider.
+      const pending=assert.rejects(invoke({action:'voiceAudio',packet:{action:'start'},sequence:2,tentative:true}),/assist_cancelled/);
+      await invoke({action:'interrupt',kind:'controlStep',sequence:1});
+      await pending;
+      const next=await finish((await open(2)).id);
+      assert.equal(next.text,'最终修改');
+      assert.ok(next.controlId&&next.controlId!==first.controlId);
+     }finally{local.close();db.close();}
+    });
+    assert.deepEqual(await history(),before);
+   }finally{
+    await voice({action:'stop'});
+    for(const client of server.clients)client.terminate();
+    await new Promise<void>(done=>server.close(()=>done()));
+   }
+  });
+ }finally{await assist?.stop().catch(()=>{});provider.closeAllConnections();provider.close();await host?.close();await f.close();}
+});
+
+test('screen deadlines fence idle, exact expiry, hard lifetime and stale opening callbacks',async()=>{
+ let now=0,reads=0,begins=0;
+ let resume!:()=>void,ready!:()=>void;
+ const delayed=new Promise<void>(done=>{resume=done;}),selected=new Promise<void>(done=>{ready=done;});
+ const source=()=>({
+  list:async()=>[{app:'Test',ordinal:1,id:'one'}],check:async()=>true,stable:async()=>false,
+  capture:async()=>{if(++reads===1){ready();await delayed;}return {png:Buffer.from('pixel'),width:1,height:1};},
+  close:()=>{}
+ });
+ const session=new ScreenAssist(async(_route,input:any)=>{
+  if(input.action==='begin')begins++;
+  return {ok:true,stamp:'same',vision:true,live:false};
+ },source,()=>now);
+ const open=async()=>{
+  const target={roomId:'room',botId:'member'};
+  assert.equal((await session.invoke({action:'list',...target})).liveReasons,undefined);
+  return session.invoke({action:'start',windowId:'one',...target});
+ };
+ try{
+  const pending=open();
+  await selected;
+  await session.invoke({action:'cancelStart',windowId:'one'});
+  resume();
+  await assert.rejects(pending,/assist_cancelled/);
+  assert.equal(begins,0);
+  for(const limit of [60000,600000]){
+   const {assistId}=await open(),start=now;
+   const extend={action:'extend',assistId,expectedRevision:1};
+   for(let ms=2000;ms<limit;ms+=2000){
+    now=start+ms;
+    await session.invoke({action:'heartbeat',assistId});
+    if(ms===30000)await assert.rejects(session.invoke({...extend,action:'ocr'}),/assist_stale/);
+    if(limit>60000&&ms%50000===0)await session.invoke(extend);
+   }
+   now=start+limit;
+   await assert.rejects(session.invoke(extend),/assist_expired/);
+  }
+ }finally{await session.stop();}
+});

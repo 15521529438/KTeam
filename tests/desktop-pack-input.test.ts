@@ -80,9 +80,9 @@ test('staging preserves the macOS packaging hook and its Swift source',()=>{
     mkdirSync(join(dir,'desktop','mac-personal'),{recursive:true});
     mkdirSync(join(dir,'desktop','point-ask'),{recursive:true});
     const files=['scripts/pack-mac-personal.mjs','desktop/mac-personal/bridge.swift',
-      'desktop/point-ask/main.swift','desktop/point-ask/Selection.swift','desktop/point-ask/MessageSelection.swift',
+      'desktop/point-ask/AssistCapture.swift','desktop/point-ask/AssistStream.swift','desktop/point-ask/AssistGuide.swift','desktop/point-ask/main.swift','desktop/point-ask/Selection.swift','desktop/point-ask/MessageSelection.swift',
       'desktop/point-ask/CanvasSelection.swift','desktop/point-ask/LocalRecognition.swift','desktop/point-ask/PanelLayout.swift','desktop/point-ask/Chat.swift',
-      'desktop/point-ask/PermissionCard.swift','desktop/point-ask/PermissionGuide.swift'];
+      'desktop/point-ask/PermissionCard.swift','desktop/point-ask/PermissionGuide.swift','desktop/point-ask/VoiceOption.swift'];
     for(const rel of [...files,'scripts/another-script.mjs'])
       writeFileSync(join(dir,rel),rel);
     pack.stagePackTree(dir,stage);

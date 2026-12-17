@@ -1,0 +1,2 @@
+.conversation-controls :is(.voice-assist-entry,.voice-call-entry){flex-shrink:0}
+.conversation-controls .voice-assist-entry{color:var(--green)}

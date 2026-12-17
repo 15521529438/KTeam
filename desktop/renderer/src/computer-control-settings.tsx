@@ -2,6 +2,8 @@ import {useEffect,useEffectEvent,useRef,useState} from 'react';
 import {Monitor} from 'lucide-react';
 import type {CuaControlAction,CuaDriverVersions,CuaStatus} from '../../../src/service/cua-driver.js';
 import {api} from './api';
+import {clientPlatform} from './platform';
+import {AssistSettings} from './screen-assist-settings';
 import {SettingsFeedback,SettingsLoading,useIntegrationSettings} from './settings-shared';
 
 export function CUASettings(){
@@ -94,5 +96,6 @@ export function CUASettings(){
    </div>}
   </div>}
   <SettingsFeedback state={settings}/>
+  {data&&clientPlatform()==='mac'&&<AssistSettings computerEnabled={enabled}/>}
  </section>;
 }

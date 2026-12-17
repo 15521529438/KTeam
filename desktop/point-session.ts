@@ -1,5 +1,6 @@
 import {randomBytes} from 'node:crypto';
 import {encodeAttachmentMessage,type MessageAttachment} from '../src/protocol/message-attachments.js';
+import {pointMemberName} from './point-assist-access.js';
 import type {createDesktopAPI} from './semantic-api.js';
 
 type API=Pick<ReturnType<typeof createDesktopAPI>,'bots'|'ensureAssistant'|'direct'|'send'|'stageAttachment'|'cancelAttachment'|'sendAttachments'|'conversationUpdates'|'conversationMessage'>;
@@ -50,7 +51,7 @@ function prepare(t:Turn){
 async function choices(api:API):Promise<Choice[]>{
  const {bots}=await api.bots();
  return bots.filter((b:any)=>b.binding&&(b.isAssistant===true||b.directoryMember===true)&&!b.archivedAt)
-  .map((b:any)=>({id:b.id,name:b.name.replace(/ · KTeam .+$/,''),revision:b.binding.revision,assistant:b.isAssistant===true}))
+  .map((b:any)=>({id:b.id,name:pointMemberName(b.name),revision:b.binding.revision,assistant:b.isAssistant===true}))
   .sort((a:Choice,b:Choice)=>Number(b.assistant)-Number(a.assistant));
 }
 
@@ -73,7 +74,7 @@ export class PointSession {
  private closed=false;
  private uncertain=false;
  private timer?:NodeJS.Timeout;
- constructor(private api:API,private emit:(event:Event)=>void,private navigate:(room?:string)=>void){}
+ constructor(private api:API,private emit:(event:Event)=>void,private navigate:(room?:string,member?:{botId:string;name:string})=>void){}
  close(){this.closed=true;clearTimeout(this.timer);}
  private post(event:Event){if(!this.closed)this.emit(event);}
  async receive(event:Event){
@@ -85,6 +86,24 @@ export class PointSession {
     this.post({type:'choices',members:this.members,defaultBot:this.members.find(b=>b.assistant)?.id??''});
    }
    catch{this.post({type:'offline'});}
+   return;
+  }
+  if(event.type==='assist'&&!this.busy&&!this.uncertain){
+   const chosen=this.member??this.members.find(m=>m.id===event.bot);
+   if(!chosen||event.bot!==chosen.id||Object.keys(event).some(k=>!['type','bot'].includes(k)))return;
+   this.busy=true;
+   try{
+    const current=(await choices(this.api)).find(m=>m.id===chosen.id);
+    if(!current||current.revision!==chosen.revision||current.name!==chosen.name||current.assistant!==chosen.assistant)throw Error('member_changed');
+    if(this.closed)return;
+    const room=this.room??await privateRoom(this.api,chosen);
+    if(!this.closed){this.navigate(room,{botId:chosen.id,name:chosen.name});this.post({type:'dismiss'});}
+   }catch(error){
+    const reason=error instanceof Error?error.message:'';
+    this.post({type:'error',text:reason==='voice_busy'?'请先结束 KTeam 中的通话或录音。':
+     reason==='assist_busy'?'请先停止已有的窗口协作。':'暂时无法打开窗口协作，请在原单聊中重试。'});
+   }
+   finally{this.busy=false;}
    return;
   }
   if(event.type!=='ask'||this.busy||this.uncertain)return;

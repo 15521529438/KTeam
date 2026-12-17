@@ -52,3 +52,27 @@ KTeam control-plane adaptations (2026-11-15) add host-owned physical request acc
 Conversation attachment previews for model input use sharp (Apache-2.0, Lovell Fuller).
 Platform builds link the libvips binaries distributed by the corresponding @img/sharp-libvips package (LGPL-3.0-or-later).
 The packaged third-party-notices directory includes the dependency license and platform READMEs with the bundled libraries, their terms and source locations. The pinned binary build and sources are available at https://github.com/lovell/sharp-libvips/tree/v1.3.5.
+
+The bundled pinyin-pro library is distributed under the following terms.
+
+MIT License
+
+Copyright (c) 2022-present zh-lx
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -1,6 +1,6 @@
 {
   "name": "@kteam/app",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "private": true,
   "main": "build/main.cjs",
   "type": "module",
@@ -85,9 +85,11 @@
     "noise-handshake": "4.2.1",
     "openai": "7.52.0",
     "pdfjs-dist": "6.0.227",
+    "pinyin-pro": "3.29.5",
     "sharp": "0.35.6",
     "smol-toml": "1.9.1",
     "sodium-javascript": "0.8.0",
+    "werift": "0.29.4",
     "zod": "4.6.7",
     "zod4": "npm:zod@4.6.7"
   },

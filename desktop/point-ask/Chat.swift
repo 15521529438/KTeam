@@ -489,6 +489,8 @@ struct Chat: View {
                 Button(model.references.count > 1 ? "移除全部引用" : "移除引用") { model.removeReference() }
                     .disabled(!model.canReselect)
             }
+            Button("协作此窗口…") { emit(["type":"assist","bot":model.bot]) }
+                .disabled(model.bot.isEmpty || model.busy || model.uncertain)
             Button("在 KTeam 中打开") { emit(["type":"open"]) }
             Button("关闭随处问") { model.dismiss?() }
         } label: {

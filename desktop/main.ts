@@ -1,3 +1,5 @@
+import {installPointAssistPanel} from './point-assist-panel.js';
+import {ScreenAssist} from './screen-assist.js';
 import {installPointAsk} from './point-ask.js';
 import {TelegramConnector,TelegramStore} from '../src/service/telegram/telegram-connector.js';
 import {confirmTelegramSend} from './telegram-approval.js';
@@ -8,7 +10,7 @@ import {SplashService} from './splash-service.js';
 import {SPLASH_SHA256} from './splash-runtime-identity.js';
 import {desktopGeneration} from './host-generation.js';
 import {initStandalone} from '../src/runtime/managed-services.js';
-import {app,BrowserWindow,ipcMain,Menu,Notification,protocol,safeStorage,shell} from 'electron';
+import {app,BrowserWindow,ipcMain,Menu,Notification,powerMonitor,protocol,safeStorage,shell} from 'electron';
 import {join} from 'node:path';
 import {homedir} from 'node:os';
 import {existsSync,openSync,closeSync,readFileSync,appendFileSync} from 'node:fs';
@@ -37,12 +39,14 @@ let window:BrowserWindow|undefined;let pendingNotificationNavigation:any;let not
 const notificationActivations=createNotificationActivationRouter(process.platform);
 const root=dataRoot();
 const previews=htmlPreviews(root);
+let assist:ScreenAssist|undefined;
+let floating:ReturnType<typeof installPointAssistPanel>|undefined;
 protocol.registerSchemesAsPrivileged([{scheme:'kteam-preview',privileges:{standard:true}}]);
 const telegram=new TelegramConnector(new TelegramStore(root,safeStorage),approval=>confirmTelegramSend(window,approval,owner=>window===owner));
 const github=desktopGitHubConnector(root,()=>window);
 const obsidian=desktopObsidianConnector(root,()=>window);
 const splash=new SplashService({runtime:join(resources(),'build','splash-runtime.cjs'),sha256:SPLASH_SHA256,dataDir:join(root,'splash'),openExternal:url=>shell.openExternal(url)});
-app.on('before-quit',()=>{telegram.stop();previews.clear();github.close();obsidian.cancel();void splash.close();});
+app.on('before-quit',()=>{telegram.stop();assist?.close();previews.clear();github.close();obsidian.cancel();void splash.close();});
 const environment=()=>Object.fromEntries(Object.entries(process.env).filter(([name,value])=>value!==undefined&&(['PATH','HOME','USER','LOGNAME','SHELL','TMPDIR','TEMP','TMP','TZ','LANG','LANGUAGE','SystemRoot','APPDATA','LOCALAPPDATA','USERPROFILE',...(process.platform==='win32'?WINDOWS_SYSTEM_ENV:[]),'NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','HTTP_PROXY','HTTPS_PROXY','NO_PROXY','KTEAM_STAGED_DELIVERY_ROOMS','CODEX_HOME','KIMI_HOME','KIMI_CODE_HOME','ZCODE_HOME','XIAOK_HOME','http_proxy','https_proxy','no_proxy'].includes(name)||name.startsWith('LC_'))));
 // Auto-update: KTeam's own GitHub Releases only (see desktop/updater.ts). Log lives in KTeam's data dir.
 function logUpdater(event:string,diagnostic?:string){try{appendFileSync(join(root,'updater.log'),`${new Date().toISOString()} ${event}${diagnostic?' '+redactUpdaterDiagnostic(diagnostic):''}\n`,{mode:0o600});}catch{}}
@@ -117,7 +121,7 @@ async function ensureHostBody(){
 async function show(){
  if(window&&!window.isDestroyed()){window.show();window.focus();return;}
  window=new BrowserWindow({width:1440,height:960,minWidth:950,minHeight:650,title:'KTeam',backgroundColor:'#ffffff',titleBarStyle:'hiddenInset',trafficLightPosition:{x:16,y:18},show:false,
-  webPreferences:{preload:join(app.getAppPath(),'build','preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true}});
+  webPreferences:{preload:join(app.getAppPath(),'build','preload.cjs'),additionalArguments:floating?['--kteam-point-assist']:[],sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true}});
  window.webContents.setWindowOpenHandler(()=>({action:'deny'}));
  window.webContents.on('will-navigate',(event,url)=>{if(url!==window?.webContents.getURL())event.preventDefault();});
  window.webContents.on('will-frame-navigate',event=>{
@@ -126,9 +130,14 @@ async function show(){
  window.once('ready-to-show',()=>window?.show());
  if(!app.isPackaged&&process.env.KTEAM_DEV_URL)await window.loadURL(process.env.KTEAM_DEV_URL);
  else await window.loadFile(join(app.getAppPath(),'build','renderer','index.html'));
- window.webContents.on('did-start-navigation',event=>{if(event.isMainFrame&&!event.isSameDocument){previews.clear();github.close();obsidian.cancel();}});
- window.webContents.on('render-process-gone',()=>{previews.clear();github.close();obsidian.cancel();});
- window.once('closed',()=>{previews.clear();github.close();obsidian.cancel();window=undefined;});
+ window.webContents.on('before-input-event',(_event,input)=>{
+  if(input.type==='keyDown'&&input.key==='Escape'&&!input.isComposing)assist?.close();
+ });
+ window.on('hide',()=>assist?.close());
+ window.on('minimize',()=>assist?.close());
+ window.webContents.on('did-start-navigation',event=>{if(event.isMainFrame&&!event.isSameDocument){floating?.resetMain();assist?.close();previews.clear();github.close();obsidian.cancel();}});
+ window.webContents.on('render-process-gone',()=>{floating?.resetMain();assist?.close();previews.clear();github.close();obsidian.cancel();});
+ window.once('closed',()=>{floating?.resetMain();assist?.close();previews.clear();github.close();obsidian.cancel();window=undefined;});
 }
 if(locked){
  app.once('ready',(_event,launchInfo)=>{if(process.platform==='darwin')void notificationActivations.receive(launchInfo);});
@@ -162,13 +171,40 @@ if(locked){
    process.execPath,
    join(app.isPackaged?join(process.resourcesPath,'app.asar.unpacked'):app.getAppPath(),'build','agent-cli.cjs'),
   ];
-  const pointAsk=installPointAsk(()=>api,roomId=>{
+  if(packagedMac){
+   assist=new ScreenAssist(connectedRequest);
+   floating=installPointAssistPanel({root,controller:assist,call:connectedRequest,main:()=>window,api:()=>api,screenInChat:roomId=>{
+    pendingNotificationNavigation={roomId,screenAssist:true};
+    void show().then(()=>window?.webContents.send('kteam:notification-open'));
+   },settings:page=>{
+    pendingNotificationNavigation={settings:page};
+    void show().then(()=>window?.webContents.send('kteam:notification-open'));
+   }});
+   const stopAssist=()=>{assist?.close();floating?.close();};
+   powerMonitor.on('suspend',stopAssist);
+   powerMonitor.on('lock-screen',stopAssist);
+   powerMonitor.on('shutdown',stopAssist);
+   app.once('before-quit',stopAssist);
+  }
+  const pointAsk=installPointAsk(()=>api,(roomId,member)=>{
+   if(roomId&&member){
+    if(!floating)throw Error('assist_unavailable');
+    floating.open({roomId,...member});return;
+   }
    if(roomId)pendingNotificationNavigation={roomId};
    void show().then(()=>{if(roomId)window?.webContents.send('kteam:notification-open');});
-  },()=>window?.webContents.send('kteam:point-settings-changed'));
-  const api=createDesktopAPI(async(route,value)=>{if(!hostReady)await ensureHost();const result=await connectedRequest(route,value);return route==='/v1/status'?{...result,desktop:buildInfo}:result;},{nativeActions:{...nativeActions(root,()=>window),prepareHtmlPreview:previews.prepare,...pointAsk.nativeActions,telegramConnector:input=>telegram.control(input,'user'),githubConnector:async()=>github.view(),controlGitHubConnector:input=>github.control(input,'user'),obsidianVault:async()=>obsidian.view(),controlObsidianVault:input=>obsidian.control(input,'user'),macPersonalSettings:()=>macPersonal.view(),controlMacPersonal:input=>macPersonal.control(input,'user'),imessageSettings:async()=>imessage.view(),controlIMessage:input=>imessage.control(input,'user'),openSplash:input=>splash.open(input,'user'),updateStatus:async()=>projectUpdate(updater),checkForUpdates:async()=>{await updater.checkForUpdates({requestSource:'user'});return projectUpdate(updater);},downloadUpdate:async()=>{await updater.downloadUpdate({requestSource:'user'});return projectUpdate(updater);},installUpdate:async()=>{if(process.platform==='win32')await stopWindowsHostIfNeeded();const outcome=updaterHandoff.begin({requestSource:'user'});logUpdater('install-requested',outcome.status);return {...projectUpdate(updater),outcome};},openKTeamReleases,takeNotificationNavigation:async()=>{const navigation=pendingNotificationNavigation;pendingNotificationNavigation=undefined;return {ok:true,navigation};},testDesktopNotification:async()=>notificationDelivery!.test(),notificationDeliveryState:async()=>{const state=notificationDelivery!.status();let testInSystemCenter:boolean|undefined;if(process.platform==='darwin'&&state.lastTestId)try{testInSystemCenter=(await Notification.getHistory()).some(notice=>notice.id===state.lastTestId);}catch{}return {ok:true,...state,testInSystemCenter};}},agentLauncher,agentLauncherShell:packagedMac?undefined:process.platform==='win32'?'powershell':'electron-posix'});
+  },()=>window?.webContents.send('kteam:point-settings-changed'),shortcut=>{
+   try{if(shortcut)floating?.shortcut();else floating?.open();}
+   catch(error){
+    if(error instanceof Error&&error.message==='assist_busy'){void show();return;}
+    pendingNotificationNavigation={voiceAssistError:error instanceof Error&&error.message==='voice_busy'?'voice_busy':'assist_unavailable'};
+    void show().then(()=>window?.webContents.send('kteam:notification-open'));
+   }
+  });
+  const api=createDesktopAPI(async(route,value)=>{if(!hostReady)await ensureHost();const result=await connectedRequest(route,value);return route==='/v1/status'?{...result,desktop:buildInfo}:result;},{nativeActions:{...nativeActions(root,()=>window),prepareHtmlPreview:previews.prepare,...pointAsk.nativeActions,screenAssist:input=>floating?.active?Promise.reject({code:'assist_busy'}):assist?.invoke(input)??Promise.reject({code:'assist_unavailable'}),telegramConnector:input=>telegram.control(input,'user'),githubConnector:async()=>github.view(),controlGitHubConnector:input=>github.control(input,'user'),obsidianVault:async()=>obsidian.view(),controlObsidianVault:input=>obsidian.control(input,'user'),macPersonalSettings:()=>macPersonal.view(),controlMacPersonal:input=>macPersonal.control(input,'user'),imessageSettings:async()=>imessage.view(),controlIMessage:input=>imessage.control(input,'user'),openSplash:input=>splash.open(input,'user'),updateStatus:async()=>projectUpdate(updater),checkForUpdates:async()=>{await updater.checkForUpdates({requestSource:'user'});return projectUpdate(updater);},downloadUpdate:async()=>{await updater.downloadUpdate({requestSource:'user'});return projectUpdate(updater);},installUpdate:async()=>{if(process.platform==='win32')await stopWindowsHostIfNeeded();const outcome=updaterHandoff.begin({requestSource:'user'});logUpdater('install-requested',outcome.status);return {...projectUpdate(updater),outcome};},openKTeamReleases,takeNotificationNavigation:async()=>{const navigation=pendingNotificationNavigation;pendingNotificationNavigation=undefined;return {ok:true,navigation};},testDesktopNotification:async()=>notificationDelivery!.test(),notificationDeliveryState:async()=>{const state=notificationDelivery!.status();let testInSystemCenter:boolean|undefined;if(process.platform==='darwin'&&state.lastTestId)try{testInSystemCenter=(await Notification.getHistory()).some(notice=>notice.id===state.lastTestId);}catch{}return {ok:true,...state,testInSystemCenter};}},agentLauncher,agentLauncherShell:packagedMac?undefined:process.platform==='win32'?'powershell':'electron-posix'});
   ipcMain.handle('kteam:semantic',async(event,method,args)=>{
    if(!window||!trustedFrame(event.senderFrame,window.webContents.mainFrame))return {ok:false,code:'desktop_sender_forbidden'};
+   if(floating?.active&&method==='voiceDuplex'&&args?.[0]?.action==='start')return {ok:false,code:'voice_panel_busy'};
    try{return await dispatchDesktop(api,method,args);}catch(error){return {ok:false,code:(error as {code?:string}).code??'desktop_request_failed'};}
   });
   Menu.setApplicationMenu(Menu.buildFromTemplate([{label:'KTeam',submenu:[...pointAsk.menu,{label:'关于 KTeam',role:'about'},{label:'检查更新…',click:()=>void checkForUpdatesFromMenu()},{type:'separator'},{label:'隐藏 KTeam',role:'hide'},{type:'separator'},{label:'退出 KTeam（后台继续工作）',accelerator:'Command+Q',click:()=>app.quit()}]},{label:'编辑',submenu:[{role:'undo'},{role:'redo'},{type:'separator'},{role:'cut'},{role:'copy'},{role:'paste'},{role:'selectAll'}]},{label:'窗口',submenu:[{role:'minimize'},{role:'zoom'}]}]));

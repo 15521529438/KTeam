@@ -1,3 +1,4 @@
+import {isolateRuntimeProfile} from './helpers/private-temp.js';
 import {spawnSync} from 'node:child_process';
 import {processBirth} from '../src/runtime/platform-process.js';
 import {test} from 'node:test';
@@ -12,7 +13,8 @@ import {CollaborationService,LOCAL_HUMAN} from '../src/service/collaboration.js'
 import {createHarness} from '../src/runtime/harness.js';
 import {saveBotProfile} from '../src/service/bot-profile.js';
 
-test('legacy checkpoint-only fences reconcile after the real scope is drained; live owners and unknown processes remain blocked',async()=>{
+test('legacy checkpoint-only fences reconcile after the real scope is drained; live owners and unknown processes remain blocked',async t=>{
+ isolateRuntimeProfile(t);
  process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');const f=await realUpstreams(),root=join(f.root,'host'),workspace=join(f.root,'workspace');mkdirSync(root);mkdirSync(workspace);const store=new TeamStore(root),models={catalog:async()=>({defaultModelId:'fixture'}),identity:async()=>({model:'fixture',fingerprint:'frozen'})},coordinator=new TeamCoordinator(f.upstream,store,1,models);let owner:any;
  try{
   const member=await coordinator.createMember({name:'保存恢复验证员',modelId:'fixture',requestId:'checkpoint'},{requestSource:'user'}),botId=member.bot.id,roomId=member.roomId;await saveBotProfile(f.upstream,store,{botId,expectedRevision:0,description:'合成资料',instructions:'继续已授权任务',participation:'auto',workspace,followup:false});
@@ -29,7 +31,8 @@ test('legacy checkpoint-only fences reconcile after the real scope is drained; l
  }finally{await owner?.close();store.close();await f.close();}
 });
 
-test('the same checkpoint failure gets one automatic continuation across replacement jobs',async()=>{
+test('the same checkpoint failure gets one automatic continuation across replacement jobs',async t=>{
+ isolateRuntimeProfile(t);
  const f=await realUpstreams(),store=new TeamStore(f.root);
  const models={catalog:async()=>({defaultModelId:'fixture'}),identity:async()=>({model:'fixture',fingerprint:'frozen'})};
  const coordinator=new TeamCoordinator(f.upstream,store,1,models);

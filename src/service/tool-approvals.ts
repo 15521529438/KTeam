@@ -1,8 +1,9 @@
+import {spacePythonCandidate} from './space-python-files.js';
 import {pythonJsonQuery} from '../protocol/python-json-query.js';
 import {readOnlyNetworkAllowed} from './read-only-shell.js';
 import {computerApplicationSigning,computerUseTool,computerWindowApplication,computerWindowTarget,invalidIndexedComputerTarget,verifiableApprovalQuery,type ApplicationSigningIdentity} from './tool-approval-policy.js';
 import {postWriteVerification} from './post-write-verification.js';
-import {analyzeTerminalCommand,enterpriseApprovalTargets,terminalDevicePairing,terminalEnterpriseApproval,terminalEnterpriseReadRequest} from './terminal-diagnostics.js';
+import {analyzeTerminalCommand,applicationDiscovery,enterpriseApprovalTargets,terminalDevicePairing,terminalEnterpriseApproval,terminalEnterpriseReadRequest} from './terminal-diagnostics.js';
 import {inspectOperation,pythonDocumentDisplayFacts,type OperationFact} from '../protocol/operation-inspection.js';
 import {fileMutationTarget,sameFileMutation,type FileMutation} from './file-mutation-approval.js';
 import {managedFileCreation} from './managed-file-creation.js';
@@ -393,6 +394,9 @@ export class ToolApprovals{
   if(this.closed)throw new KTeamError('tool_approval_expired',409);
   await assertCurrent();const core=await sharedRuntime(),serialized=JSON.stringify(input,null,2);
   if(Buffer.byteLength(serialized)>64*1024)throw new KTeamError('tool_approval_input_too_large',413);
+  // The receipt binds the reviewed execution plan without changing the original tool intent.
+  const receipt=facts.spaceReceipt;
+  if(receipt!==undefined){facts={...facts};delete facts.spaceReceipt;}
   const id='tool-approval:'+createHash('sha256').update(JSON.stringify([scope.jobId,facts.batchId,facts.index])).digest('hex');
   const intent=createHash('sha256').update(JSON.stringify([scope.roomId,scope.botId,scope.jobId,scope.bindingRevision,scope.profileRevision,toolName,input,facts])).digest('hex');
   const prior=this.store.operation(id);
@@ -417,6 +421,7 @@ export class ToolApprovals{
    if(prior.status==='allowed')await this.assertMailAuthority(prior);
    const current=this.store.operation(id);if(current.revision!==prior.revision||Date.now()>=prior.expiresAt)throw new KTeamError('tool_approval_changed',409);
    if(prior.status==='allowed'){
+    if(prior.spaceReceipt!==receipt)throw new KTeamError('tool_file_changed',409);
     this.assertRemovalBatch(prior);
     this.assertFileVersion(prior);
     const file=this.assertFileMutation(core,prior);
@@ -452,7 +457,7 @@ export class ToolApprovals{
    ?this.windowApproval(scope,input,facts):undefined;
   if(target&&(this.windowApprovalGranted(target)||this.applicationGrant(scope.botId,target)))return true;
   const windowDetails=this.windowApprovalDetails(core,target);
-  const record={id,...scope,...facts,...access,...windowDetails,...this.fileChange(toolName,input,access.directoryAccess),...mail,...(directoryGroupScope?{displayRoomId:directoryGroupScope.roomId,directoryGroupScope}:{}),durable:true,intent,toolName,input:structuredClone(input),display:core.redactSecrets(serialized).text,status:'pending',createdAt:Date.now(),expiresAt};
+  const record={id,...scope,...facts,spaceReceipt:receipt,...access,...windowDetails,...this.fileChange(toolName,input,access.directoryAccess),...mail,...(directoryGroupScope?{displayRoomId:directoryGroupScope.roomId,directoryGroupScope}:{}),durable:true,intent,toolName,input:structuredClone(input),display:core.redactSecrets(serialized).text,status:'pending',createdAt:Date.now(),expiresAt};
   record.hash=createHash('sha256').update(JSON.stringify(record)).digest('hex');
   const run=this.approvalRun(scope);
   const budgetId='tool-approval-budget:'+run.id;
@@ -483,10 +488,12 @@ export class ToolApprovals{
     await this.durableGuard(row);
     const context=await this.policyScope?.(row);
     const terminal=row.toolName==='bash'&&typeof row.input?.command==='string'?analyzeTerminalCommand(row.input.command):undefined;
-    const reviewable=verifiableApprovalQuery(core,row.toolName,row.input??{},context?.approvedProbeUrls,terminal);
+    const spaceScript=row.toolName==='bash'&&!row.requireFreshApproval&&typeof row.input?.command==='string'&&spacePythonCandidate(row.input.command);
+    const ordinaryQuery=verifiableApprovalQuery(core,row.toolName,row.input??{},context?.approvedProbeUrls,terminal);
+    const reviewable=ordinaryQuery||spaceScript;
     const diagnostic=terminal?.diagnostic;
     const potentiallyDeferred=row.toolName==='bash'&&typeof row.input?.command==='string'&&
-     (context?.unattended||terminal?.kind==='retry'||diagnostic?.device||diagnostic?.enterprise||!!terminalDevicePairing(row.input.command)||terminalEnterpriseApproval(row.input.command)||terminalEnterpriseReadRequest(row.input.command));
+     (context?.unattended||terminal?.kind==='retry'||applicationDiscovery(row.input.command,row.cwd)||diagnostic?.device||diagnostic?.enterprise||!!terminalDevicePairing(row.input.command)||terminalEnterpriseApproval(row.input.command)||terminalEnterpriseReadRequest(row.input.command));
     const access=this.access(core,row,row.toolName,row.input??{},row.requireFreshApproval===true,terminal);
     const creation=row.resource?.version==='missing'&&managedFileCreation(core,row.toolName,row.input,row.cwd,context?.managedCreateWorkspace);
     const refreshFile=!!access.fileMutation&&!row.fileMutation;
@@ -512,6 +519,8 @@ export class ToolApprovals{
     const harness=await createHarness({...context,recoveryReview:row.requireFreshApproval===true,workspace:row.sessionCwd??row.cwd,
      permissions:{store:this.permissions,botId:row.botId,bindingRevision:row.bindingRevision},signal:AbortSignal.timeout(10000),assertCurrent:guard});
     const decision=await harness.registryOptions.permissionManager.check(row.toolName,row.input);
+    const receipt=spaceScript?harness.spaceReceipt(row.input.command,row.cwd):undefined;
+    if(spaceScript&&!ordinaryQuery&&!receipt)continue;
     const deferred=potentiallyDeferred&&decision==='deny'&&!!harness.registryOptions.permissionManager.denialMessage(row.toolName,row.input);
     if(!deferred&&(decision==='deny'||reviewable&&decision!=='allow'))continue;
     // A different runtime can retire an unsafe request here, but may never use
@@ -551,7 +560,7 @@ export class ToolApprovals{
     }
     if(decision==='allow'){
      const details=fileGrant?{...access,...this.fileChange(row.toolName,row.input,access.directoryAccess),directoryGroupScope:undefined}:{};
-     this.store.saveOperation({...current,...details,status:'allowed',decision:'policy_allow',policyReviewRevision:activeRevision,policyReconciledAt:new Date().toISOString()},current.revision);
+     this.store.saveOperation({...current,...details,status:'allowed',decision:'policy_allow',spaceReceipt:receipt,policyReviewRevision:activeRevision,policyReconciledAt:new Date().toISOString()},current.revision);
     }
     else if(JSON.stringify([current.canAlways,current.highRisk,current.directoryAccesses,current.commandAccess,current.reason,current.riskTags])!==
      JSON.stringify([access.canAlways,access.highRisk,access.directoryAccesses,access.commandAccess,access.reason,access.riskTags]))

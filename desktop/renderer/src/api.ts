@@ -1,5 +1,5 @@
 import type {FollowupList,FollowupWrite,FollowupResponse} from '../../../src/protocol/business-followup';
-import type {PointAskSettings,PointPermission,PointShortcut} from '../../point-shortcut';
+import type {PointAskSettings,PointPermission,PointShortcutChange} from '../../point-shortcut';
 import type {CodexModelView} from '../../../src/service/codex-model-settings';
 import type {TeamRolesState} from '../../../src/service/team-roles';
 import type {GitHubCommand, GitHubReadResult, GitHubView, GitHubWriteReceipt} from '../../../src/service/github/contract';
@@ -20,13 +20,21 @@ export interface Room {revision?:number;sidebarRevision?:number;manualUnread?:bo
 import type {InlineConversationCard} from '../../../src/protocol/inline-card';
 import type {AssistantDailyCard,DailyAttentionAction,DailyAttentionState,DailyReplyAction,DailyReplyReceipt,DailyAddressAction,DailyQuickReply} from '../../../src/protocol/assistant-daily-card';
 export interface Message {mentions?:string[];introductionSuggestions?:string[];inlineCard?:InlineConversationCard;assistantDailyCard?:AssistantDailyCard;messageId:string;roomId?:string;sender:{kind:string;userId?:string;logicalAgentId?:string};text?:string;roomSequence:number;createdAt?:string;workRef?:string;workRecordAvailable?:boolean;sourceRef?:any;replyToMessageId?:string;artifactReplyMessageId?:string}
+import type {AssistPreferences,AssistRequest,AssistView} from '../../../src/protocol/screen-assist';
+import type {AssistWriteRequest,AssistWriteResult} from '../../../src/protocol/assist-write';
 export interface KTeamAPI {
+ openVoiceAssist?(roomId?:string):Promise<{ok:boolean;code?:string}>;
+ assistVisible?(visible:boolean):void;
+ mainMicrophone?(token?:string):Promise<string|undefined>;
+ assistPreferences(input?:Omit<AssistPreferences,'ok'|'revision'>&{expectedRevision:number}):Promise<AssistPreferences>;
+ screenAssist(input:AssistRequest):Promise<AssistView>;
+ assistWrite(input:AssistWriteRequest):Promise<AssistWriteResult>;
  businessFollowupDue():Promise<import('../../../src/protocol/business-followup').FollowupDue>;
  businessFollowups(input:{roomId:string}):Promise<FollowupList>;
  changeBusinessFollowup(input:FollowupWrite):Promise<FollowupResponse>;
  businessFollowupAdvice(input:{roomId:string;messageId:string;expectedRevision:number;index:number}):Promise<{ok:true;advice:{suggestion:string;tradeoff:string;draft:string}}>;
  pointAskSettings():Promise<PointAskSettings>;
- savePointAskSettings(input:{shortcut:PointShortcut;expectedRevision:number}):Promise<PointAskSettings>;
+ savePointAskSettings(input:PointShortcutChange):Promise<PointAskSettings>;
  openPointAskPermission(input:{permission:PointPermission}):Promise<{ok:true}>;
  onPointAskSettingsChanged?:(listener:()=>void)=>()=>void;
  macPersonalSettings():Promise<MacPersonalView>;controlMacPersonal(input:unknown):Promise<MacPersonalView>;
@@ -162,6 +170,7 @@ async function dev(method:string,args:unknown[]){
 }
 export const api:KTeamAPI=window.kteam??new Proxy({} as KTeamAPI,{get:(_target,key:string)=>(...args:unknown[])=>dev(key,args)});
 const reasons:Record<string,string>={
+ voice_panel_busy:'请先结束窗口协作或正在进行的录音。',
  space_path_invalid:'请选择单独的工作资料目录。',
  space_unavailable:'KTeam Space 当前不可用，请检查目录或存储设备。',member_workspace_unavailable:'工作目录暂不可用。可以核对原因后再恢复。',workspace_changed:'工作目录已变成链接或不是普通文件夹，不会自动改写。',handoff_interrupted:'交接没有可核对的恢复标记，已标成中断，不会自动重派。',
  space_directory_changed:'工作目录已变化，请核对目录后再试。',
