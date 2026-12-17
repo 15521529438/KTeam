@@ -10,11 +10,11 @@ KTeam 的协作建立在 **AIMP（Agent Intent Messaging Protocol，智能体意
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**当前版本 0.14.0**　从 [GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) 下载 macOS Apple 芯片（arm64）、Windows x64 或 Windows ARM64 安装包。Mac 与 Windows 安装版支持自动更新，便携版手动更新。查看 [0.14.0 有什么新功能](#0140-有什么新功能) 或 [历史版本（简略）](#历史版本简略)。
+**当前版本 0.14.1**　从 [GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) 下载 macOS Apple 芯片（arm64）、Windows x64 或 Windows ARM64 安装包。Mac 与 Windows 安装版支持自动更新，便携版手动更新。查看 [0.14.1 有什么新功能](#0141-有什么新功能) 或 [历史版本（简略）](#历史版本简略)。
 
 ---
 
-## 0.14.0 有什么新功能
+## 0.14.1 有什么新功能
 
 ### 在 Mac 上用语音操作一个窗口
 
@@ -35,13 +35,15 @@ KTeam 的协作建立在 **AIMP（Agent Intent Messaging Protocol，智能体意
 
 在 Mac 上，成员可以从已核验的 Space 文件提取网页或表格内容。Mac 和 Linux 上，符合规则的批量重命名和可恢复清理可以直接执行。目标已存在时不会覆盖。终端命令需要确认时，审批卡会标出触发确认的命令段。
 
+在 Mac 上读取应用的公开声明时，会按实际安装位置核对，带版本号的应用包也能读到同一份声明。同一次查找若夹杂进程列表，只读取已核验的声明。会话保存仍写入本次调用绑定的目录。
+
 ### 核对个人跟进、例行任务和网页版本
 
 - 从内置成员单聊进入窗口协作，取得建议后编辑草稿。开启 **允许追加个人跟进** 后，可点 **追加到已有跟进**，核对本会话中的目标和文字再保存。记录仅自己可见。
 - 例行任务如需更新共享纪要，会先发布回帖，再以该回帖为来源写入。期间有人改过纪要时，保留新内容，避免重复发帖。
 - 在 HTML 产物的 **预览** 中，若当前会话已加载同一网页的多个版本，点 **并排比较** 查看差异，点 **仅看此版** 回到单页。
 
-[查看 0.14.0 完整发布说明](release-notes/0.14.0.md)
+[查看 0.14.1 完整发布说明](release-notes/0.14.1.md)
 
 ## 会话与团队协作
 
