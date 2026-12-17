@@ -224,9 +224,67 @@ function stagesOf(command:string,allowProgramLines=false):Stage[]|undefined{
  return used.size===bindings.size?stages:undefined;
 }
 
+function shellSegments(command:string){
+ let tokens:Token[];
+ try{tokens=scanShell(command);}catch{return;}
+ const parts:string[]=[];
+ let from=0;
+ for(let i=0;i<tokens.length;i++){
+  const token=tokens[i]!;
+  if(token.kind!=='op'||(token.value!==';'&&token.value!=='&&'))continue;
+  const prev=tokens[i-1];
+  if(prev?.kind!=='word')return;
+  parts.push(command.slice(from,prev.start+prev.raw.length).trim());
+  const next=tokens[i+1];
+  from=next?.kind==='word'?next.start:command.length;
+ }
+ const tail=command.slice(from).trim();
+ if(tail)parts.push(tail);
+ return parts;
+}
+
+const systemAppPattern=/^(?:\/System)?\/Applications\/[\p{L}\p{N}_. ()+-]+\.app/u;
+function systemAppBundle(path:string){
+ return systemAppPattern.exec(path)?.[0];
+}
+/** Final path only: not a symlink and not world-writable. Owner is root, or the
+ * current user when the tool is inside the Xcode they installed. Group write stays
+ * allowed because the hosted image gives /Applications to the admin group. */
+function trustedPath(path:string,kind:'file'|'directory',allowCurrentUser:boolean){
+ const stat=lstatSync(path,{bigint:true});
+ if(stat.isSymbolicLink()||realpathSync(path)!==path)return;
+ const uid=stat.uid,me=BigInt(process.getuid?.()??-1);
+ if(uid!==0n&&!(allowCurrentUser&&uid===me))return;
+ if((stat.mode&0o002n)!==0n)return;
+ if(kind==='file'?!stat.isFile():!stat.isDirectory())return;
+ return stat;
+}
+/** Xcode's scripting tool may live in the developer bin or the default toolchain.
+ * /Applications/Xcode.app may point at Xcode_<version>.app on the data volume.
+ * /usr/bin/sdef is only the developer-directory shim and is never executed. */
+function systemDeclarationBinary(plist:boolean){
+ try{
+  if(plist){
+   const real=realpathSync('/usr/bin/plutil');
+   // Reached only from the fixed /usr/bin/plutil path. A root-owned, non-world-writable
+   // file is the system tool even when a cryptex or firmlink rewrites the prefix.
+   if(basename(real)!=='plutil'||!trustedPath(real,'file',false))return;
+   return real;
+  }
+  const root=realpathSync('/Applications/Xcode.app');
+  if(!/^Xcode(?:_\d+(?:\.\d+){0,3})?\.app$/.test(basename(root))||!trustedPath(root,'directory',true))return;
+  for(const suffix of ['Contents/Developer/usr/bin/sdef','Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/sdef']){
+   let real:string;
+   try{real=realpathSync(join(root,suffix));}catch{continue;}
+   if(!real.startsWith(root+'/')||basename(real)!=='sdef'||!real.endsWith('/usr/bin/sdef')||!trustedPath(real,'file',true))continue;
+   return real;
+  }
+ }catch{return;}
+}
+
 // Read only the public application declaration with a system utility. Filters receive
 // the returned bytes over stdin. No command text, filename or redirection reaches a shell.
-export function applicationDeclaration(command:string,cwd:string){
+function parseApplicationDeclaration(command:string,cwd:string){
  if(process.platform!=='darwin'||!/^\s*(?:\/usr\/bin\/)?(?:sdef|plutil)\s/.test(command))return;
  try{
   const tokens=scanShell(command.trim());
@@ -242,17 +300,20 @@ export function applicationDeclaration(command:string,cwd:string){
   }
   const stages=stagesOf(source);
   if(!stages?.length||stages.length>16||stages.some(step=>step.words.some(w=>!literal(w)||w.unquotedGlob)))return;
-  const first=stages[0]!,name=basename(first.words[0]!.value),path=first.words.at(-1)!.value;
+  const first=stages[0]!,name=basename(first.words[0]!.value),requested=first.words.at(-1)!.value;
   const plist=name==='plutil';
-  if(plist?(scratch||first.words.length!==3||first.words[1]?.value!=='-p'||!path.endsWith('/Contents/Info.plist')):
+  if(plist?(scratch||first.words.length!==3||first.words[1]?.value!=='-p'||!requested.endsWith('/Contents/Info.plist')):
      name!=='sdef'||first.words.length!==2)return;
-  if(!/^(?:\/System)?\/Applications\/[\p{L}\p{N}_. ()+-]+\.app$/u.test(plist?dirname(dirname(path)):path)||
-     realpathSync(path)!==path||first.redirect===' 2>&1')return;
-  const stat=lstatSync(path,{bigint:true}),parent=statSync(cwd,{bigint:true});
-  if(plist?!stat.isFile()||stat.nlink!==1n||stat.size>1048576n:!stat.isDirectory())return;
-  const binary=plist?'/usr/bin/plutil':'/Applications/Xcode.app/Contents/Developer/usr/bin/sdef';
-  const tool=lstatSync(binary);
-  if(!tool.isFile()||tool.uid!==0||realpathSync(binary)!==binary)return;
+  const requestedBundle=systemAppBundle(requested);
+  if(!requestedBundle||first.redirect===' 2>&1')return;
+  // The visible app may be a symlink into a sealed cryptex. The bytes we read must
+  // still be inside that same bundle, not a different path that merely shares a name.
+  const bundleReal=realpathSync(requestedBundle),path=realpathSync(requested);
+  if(path!==bundleReal&&!path.startsWith(bundleReal+'/'))return;
+  const stat=trustedPath(path,plist?'file':'directory',false),parent=statSync(cwd,{bigint:true});
+  if(!stat||plist&&stat.size>1048576n)return;
+  const binary=systemDeclarationBinary(plist);
+  if(!binary)return;
   const filters:{program:string;args:string[];reset:boolean}[]=[];
   if(first.next&&!(scratch?[';','&&'].includes(first.next):first.next==='|'))return;
   for(let i=1;i<stages.length;i++){
@@ -285,6 +346,22 @@ export function applicationDeclaration(command:string,cwd:string){
    version:[stat.dev,stat.ino,stat.ctimeNs].join(':'),segments:stages.map(step=>step.words.map(w=>w.raw).join(' ')),
    reads:[{path},...(filters.length?writes:[])],writes};
  }catch{return;}
+}
+
+export function applicationDeclaration(command:string,cwd:string){
+ if(process.platform!=='darwin')return;
+ const direct=parseApplicationDeclaration(command,cwd);
+ if(direct)return direct;
+ // Inventory probes may mix process listings with a public declaration read.
+ // Execute only the verified declaration. Process listings and stderr merges stay out.
+ if(!applicationDiscovery(command,cwd))return;
+ const parts=shellSegments(command);
+ if(!parts||parts.length<2)return;
+ for(const part of parts){
+  if(part===command.trim())continue;
+  const plan=parseApplicationDeclaration(part,cwd);
+  if(plan)return plan;
+ }
 }
 
 export function previewDeclaration(plan:NonNullable<ReturnType<typeof applicationDeclaration>>,content:string){
