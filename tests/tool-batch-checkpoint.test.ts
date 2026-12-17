@@ -1,16 +1,18 @@
-import {privateTempDir as mkdtempSync} from './helpers/private-temp.js';
+import {isolateRuntimeProfile,privateTempDir as mkdtempSync} from './helpers/private-temp.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {realpathSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {sharedRuntime} from '../src/runtime/native.js';
-test('original SessionStore preserves a partial tool batch and rejects malformed cached results without granting permission',async()=>{
+test('original SessionStore preserves a partial tool batch and rejects malformed cached results without granting permission',async t=>{
+ isolateRuntimeProfile(t);
  const root=realpathSync(mkdtempSync(join(tmpdir(),'kteam-tool-batch-'))),core=await sharedRuntime();
  try{const session=new core.AgentSessionState();session.restoreSnapshot({...session.exportSnapshot(),sessionId:'batch-fixture',cwd:root});const calls=[{type:'tool_use',id:'first',name:'write',input:{file_path:'proof',content:'synthetic'}},{type:'tool_use',id:'second',name:'edit',input:{file_path:'proof',old_string:'synthetic',new_string:'reviewed'}}];session.appendUserText('synthetic request');session.appendAssistantBlocks(calls);const pending={version:1,id:'batch_'+'a'.repeat(32),ownerId:'original-job',calls,results:[{type:'tool_result',tool_use_id:'first',content:'first actual result'}],state:'waiting_approval',approvalId:'tool-approval:fixture'};session.setToolBatch(pending);const store=new core.FileSessionStore(join(root,'sessions'));await store.save(session.exportSnapshot());const restored=new core.AgentSessionState();restored.restoreSnapshot(await store.load('batch-fixture'));assert.deepEqual(restored.getToolBatch(),pending);assert.equal(core.toolBatchCompletedCount(restored.getToolBatch()),1);const copy=restored.getToolBatch();copy.results[0].content='forged';assert.equal(restored.getToolBatch().results[0].content,'first actual result');assert.throws(()=>restored.setToolBatch({...pending,results:[{type:'tool_result',tool_use_id:'second',content:'out of order'}]}),/tool_batch_checkpoint_invalid/);assert.throws(()=>restored.restoreSnapshot({...restored.exportSnapshot(),toolBatch:{...pending,calls:[calls[0],calls[0]]}}),/tool_batch_checkpoint_invalid/);assert.equal(core.isToolApprovalPause({message:'tool_approval_waiting',approvalId:'tool-approval:fixture'}),false);assert.equal(core.isToolApprovalPause(core.toolApprovalPause('tool-approval:fixture')),true);
  }finally{rmSync(root,{recursive:true,force:true});}
 });
-for(const approved of [true,false])test(`original runtime resumes only the unexecuted suffix after a durable ${approved?'allow':'deny'} and does not rerun permission hooks before review`,async()=>{
+for(const approved of [true,false])test(`original runtime resumes only the unexecuted suffix after a durable ${approved?'allow':'deny'} and does not rerun permission hooks before review`,async t=>{
+ isolateRuntimeProfile(t);
  const root=realpathSync(mkdtempSync(join(tmpdir(),'kteam-tool-resume-'))),core=await sharedRuntime();let first=0,second=0,requests=0,hooks=0,livePrompts=0,granted:boolean|undefined;
  const calls=[{type:'tool_use',id:'first',name:'fixture_first',input:{}},{type:'tool_use',id:'second',name:'fixture_second',input:{}}],store=new core.FileSessionStore(join(root,'sessions'));
  const tools=[{permission:'safe',definition:{name:'fixture_first',description:'fixture',inputSchema:{type:'object'}},async execute(_input:any,context:any){assert.equal(context.prepareToolApproval,undefined);first++;return 'ACTUAL_FIRST_RESULT';}},{permission:'confirm',definition:{name:'fixture_second',description:'fixture',inputSchema:{type:'object'}},async execute(_input:any,context:any){assert.equal(context.prepareToolApproval,undefined);second++;return 'ACTUAL_SECOND_RESULT';}}];
@@ -22,7 +24,8 @@ for(const approved of [true,false])test(`original runtime resumes only the unexe
  try{const events:any[]=[];await open().run('ORIGINAL_INPUT',(event:any)=>events.push(event));assert.equal(first,1,JSON.stringify(session.getMessages()));assert.equal(second,0);assert.equal(hooks,0);assert.equal(requests,1);assert.ok(events.some(event=>event.type==='run_suspended'));const saved=await store.load('batch-resume');assert.equal(saved.toolBatch.results[0].content,'ACTUAL_FIRST_RESULT');session=new core.AgentSessionState();session.restoreSnapshot(saved);granted=approved;const resumed:any[]=[];await open().run('MUST_NOT_APPEND_ANOTHER_USER_TURN',(event:any)=>resumed.push(event));assert.equal(first,1);assert.equal(second,approved?1:0);assert.equal(hooks,approved?1:0);assert.equal(livePrompts,0);assert.equal(requests,2);assert.equal(session.getToolBatch(),undefined);const history=JSON.stringify(session.getMessages());assert.doesNotMatch(history,/MUST_NOT_APPEND/);assert.match(history,/ACTUAL_FIRST_RESULT/);assert.match(history,approved?/ACTUAL_SECOND_RESULT/:/权限不足/);assert.equal(resumed.some(event=>event.type==='tool_started'&&event.toolName==='fixture_first'),false);
  }finally{registry.dispose();rmSync(root,{recursive:true,force:true});}
 });
-for(const failure of ['checkpoint','receipt'])test(`an actual completed tool remains frozen after a failed ${failure}, preserving its result without replay`,async()=>{
+for(const failure of ['checkpoint','receipt'])test(`an actual completed tool remains frozen after a failed ${failure}, preserving its result without replay`,async t=>{
+ isolateRuntimeProfile(t);
  const root=realpathSync(mkdtempSync(join(tmpdir(),'kteam-tool-unknown-'))),core=await sharedRuntime();
  let effects=0,requests=0;const session=new core.AgentSessionState();session.restoreSnapshot({...session.exportSnapshot(),sessionId:'unknown-batch',cwd:root});
  const store=new core.FileSessionStore(join(root,'sessions')),registry=new core.ToolRegistry({},[{permission:'safe',definition:{name:'fixture_effect',description:'synthetic observable counter',inputSchema:{type:'object'}},async execute(){effects++;return 'ACTUAL_COMMITTED_RESULT';}}]);
