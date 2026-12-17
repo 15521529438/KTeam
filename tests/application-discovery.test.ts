@@ -188,3 +188,27 @@ test('Space reads system application declarations and saves a fresh dictionary w
  }
  assert.deepEqual(prompts,[]);
 });
+
+test('Space checksums and formatted file metadata honor the resolved read targets',
+ {skip:process.platform!=='darwin'},async t=>{
+ const {workspace,context,core,prompts,configure}=await fixture(t);
+ const shared=join(workspace,'..','other member');
+ mkdirSync(shared);
+ const file=join(shared,'result-01.txt');
+ writeFileSync(file,'abc');
+ const command='cd "'+shared+'" && shasum -a 256 result-* && stat -f \'%N | %z | %Sm\' result-*';
+ const a={command,workdir:workspace},h=await createHarness(context);
+ const registry=new core.ToolRegistry(h.registryOptions,h.tools);
+ t.after(()=>registry.dispose());
+ assert.equal(await h.registryOptions.permissionManager.check('bash',a),'allow');
+ const result=await registry.executeTool('bash',a);
+ assert.match(result,/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad/);
+ assert.match(result,/result-01\.txt \| 3 \| /);
+ assert.deepEqual(prompts,[]);
+ assert.equal(diagnosticShell(command.replace('%Sm','%9999999X')),undefined);
+ configure({approval:{mode:'auto-review',rules:[{action:'tool',target:'read',decision:'ask',id:'read-ask'}]}});
+ const asked=await createHarness(context);
+ assert.equal(await asked.registryOptions.permissionManager.check('bash',a),'prompt');
+ configure({tools:{disabled:['read'],descriptions:{}}});
+ assert.equal(await (await createHarness(context)).registryOptions.permissionManager.check('bash',a),'deny');
+});

@@ -689,7 +689,7 @@ function metadataArguments(name:string,args:Word[],piped:boolean,downloadFilter=
   }
  }else if(name==='stat'&&args[0]?.value==='-f'){
   const [option,pattern]=args.splice(0,2);
-  if(process.platform!=='darwin'||!pattern||!/^(?:%[ildNpsz]|\s){1,64}$/.test(pattern.value))return;
+  if(process.platform!=='darwin'||!pattern||!/^(?:%[ildNpsz]|%S?[amcB]|[ |,:.-]){1,64}$/.test(pattern.value))return;
   flags.push(option!.value,pattern.value);
  }else if(name==='head'||name==='tail'){
   const first=args[0]?.value;
