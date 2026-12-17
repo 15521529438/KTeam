@@ -236,16 +236,36 @@ function shellSegments(command:string){
  return parts;
 }
 
-/** Root-owned system utilities only. Xcode's developer directory may be reached
- * through the versioned app the unversioned name points at. */
+const systemAppPattern=/^(?:\/System)?\/Applications\/[\p{L}\p{N}_. ()+-]+\.app/u;
+function systemAppBundle(path:string){
+ return systemAppPattern.exec(path)?.[0];
+}
+/** Root-owned. A file also must not be writable by the group or others. Extra
+ * hard links do not change those bytes: only the owner can add a link, and the owner is root. */
+function rootOwned(path:string,kind:'file'|'directory'){
+ const stat=lstatSync(path,{bigint:true});
+ if(stat.isSymbolicLink()||stat.uid!==0n||realpathSync(path)!==path)return;
+ if(kind==='file'){if(!stat.isFile()||(stat.mode&0o022n)!==0n)return;}
+ else if(!stat.isDirectory())return;
+ return stat;
+}
+/** Xcode's scripting tool may live in the developer bin or the default toolchain,
+ * and the unversioned app name may point at Xcode_<version>.app. */
 function systemDeclarationBinary(plist:boolean){
- const link=plist?'/usr/bin/plutil':'/Applications/Xcode.app/Contents/Developer/usr/bin/sdef';
  try{
-  const real=realpathSync(link);
-  if(plist?real!=='/usr/bin/plutil':!/^\/Applications\/Xcode(?:_\d+(?:\.\d+){0,3})?\.app\/Contents\/Developer\/usr\/bin\/sdef$/.test(real))return;
-  const tool=lstatSync(real);
-  if(!tool.isFile()||tool.isSymbolicLink()||tool.uid!==0||tool.nlink!==1||realpathSync(real)!==real)return;
-  return real;
+  if(plist){
+   const real=realpathSync('/usr/bin/plutil');
+   if(real!=='/usr/bin/plutil'&&!/^\/System\/(?:Volumes\/Preboot\/)?Cryptexes\/OS\/usr\/bin\/plutil$/.test(real))return;
+   return rootOwned(real,'file')?real:undefined;
+  }
+  const root=realpathSync('/Applications/Xcode.app');
+  if(!/^\/Applications\/Xcode(?:_\d+(?:\.\d+){0,3})?\.app$/.test(root)||!rootOwned(root,'directory'))return;
+  for(const suffix of ['Contents/Developer/usr/bin/sdef','Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/sdef']){
+   let real:string;
+   try{real=realpathSync(join(root,suffix));}catch{continue;}
+   if(!real.startsWith(root+'/')||basename(real)!=='sdef'||!real.endsWith('/usr/bin/sdef')||!rootOwned(real,'file'))continue;
+   return real;
+  }
  }catch{return;}
 }
 
@@ -267,14 +287,16 @@ function parseApplicationDeclaration(command:string,cwd:string){
   }
   const stages=stagesOf(source);
   if(!stages?.length||stages.length>16||stages.some(step=>step.words.some(w=>!literal(w)||w.unquotedGlob)))return;
-  const first=stages[0]!,name=basename(first.words[0]!.value),path=first.words.at(-1)!.value;
+  const first=stages[0]!,name=basename(first.words[0]!.value),requested=first.words.at(-1)!.value;
   const plist=name==='plutil';
-  if(plist?(scratch||first.words.length!==3||first.words[1]?.value!=='-p'||!path.endsWith('/Contents/Info.plist')):
+  if(plist?(scratch||first.words.length!==3||first.words[1]?.value!=='-p'||!requested.endsWith('/Contents/Info.plist')):
      name!=='sdef'||first.words.length!==2)return;
-  if(!/^(?:\/System)?\/Applications\/[\p{L}\p{N}_. ()+-]+\.app$/u.test(plist?dirname(dirname(path)):path)||
-     realpathSync(path)!==path||first.redirect===' 2>&1')return;
-  const stat=lstatSync(path,{bigint:true}),parent=statSync(cwd,{bigint:true});
-  if(plist?!stat.isFile()||stat.nlink!==1n||stat.size>1048576n:!stat.isDirectory())return;
+  const requestedBundle=systemAppBundle(requested);
+  if(!requestedBundle||first.redirect===' 2>&1')return;
+  const path=realpathSync(requested),resolvedBundle=systemAppBundle(path);
+  if(!resolvedBundle||realpathSync(requestedBundle)!==realpathSync(resolvedBundle))return;
+  const stat=rootOwned(path,plist?'file':'directory'),parent=statSync(cwd,{bigint:true});
+  if(!stat||plist&&stat.size>1048576n)return;
   const binary=systemDeclarationBinary(plist);
   if(!binary)return;
   const filters:{program:string;args:string[];reset:boolean}[]=[];
