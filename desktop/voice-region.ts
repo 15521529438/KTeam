@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {canVerifyLocally,describeAction,localGuideTarget,remoteCounterChanged,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyLocally,describeAction,localGuideTarget,quickNavigationTarget,remoteCounterChanged,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 // Geometry and digests are never serialized to the planner.
 type Frame={width:number;height:number;png:Buffer};
@@ -47,6 +47,15 @@ export async function recordControlRegions(surface:VoiceSurface,frame:Frame,
   }
   fingerprints.set(surface,parts);
  }finally{data.fill(0);}
+}
+
+// Eligibility for extra read-only observations. Matching geometry alone
+// never authorizes input, even for a previously approved disclosure.
+export function canWaitForRepaint(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
+ if(action.action!=='click'||before.identity!==current.identity||before.axRevision!==current.axRevision)return false;
+ const region=fingerprints.get(before)?.get(action.id);
+ return !!region&&region.geometry===fingerprints.get(current)?.get(action.id)?.geometry&&
+  quickNavigationTarget(before,action)&&quickNavigationTarget(current,action);
 }
 
 export function sameControlRegion(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){

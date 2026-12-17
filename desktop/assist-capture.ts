@@ -1,4 +1,5 @@
-import {recordControlRegions,sameControlRegion} from './voice-region.js';
+import {setTimeout as delay} from 'node:timers/promises';
+import {canWaitForRepaint,recordControlRegions,sameControlRegion} from './voice-region.js';
 import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame} from './assist-stream.js';
@@ -529,6 +530,35 @@ export class VoiceSelectionChanged extends Error{
  constructor(readonly surface:VoiceSurface){super('assist_changed');}
 }
 
+// A background toolbar can repaint for a second with an identical control
+// tree. Never broaden the pixel match. Require two fresh copies of the
+// approved revision, or let a settled replacement request its own decision.
+async function waitForRepaint(before:VoiceSurface,first:VoiceSurface,action:VoiceAction,signal:AbortSignal,
+ read:(inspect:Inspect)=>Promise<AssistFrame>,renewed:boolean){
+ const start=performance.now(),deadline=start+2400;
+ let prior=first;
+ for(let i=0;i<8&&performance.now()<deadline;i++){
+  check(signal);
+  await delay(175,undefined,{signal}).catch(()=>check(signal));
+  check(signal);
+  if(performance.now()>=deadline)break;
+  let next:VoiceSurface|undefined;
+  const frame=await read(async (surface,send)=>{
+   check(signal);
+   if(performance.now()>=deadline||!canWaitForRepaint(before,action,surface))fail('assist_changed');
+   if(surface.revision===before.revision&&prior.revision===before.revision)return send(action);
+   next=surface;
+  });
+  frame.png.fill(0);
+  if(!next)return;
+  check(signal);
+  if(!renewed&&performance.now()-start>=1300&&next.revision===prior.revision&&next.revision!==before.revision)
+   throw new VoiceSelectionChanged(next);
+  prior=next;
+ }
+ return fail('assist_changed');
+}
+
 // Recheck an image-only change once. If two matching reads require a new
 // decision, finish the successful read first so the driver keeps its connection.
 // Only the newly approved image can authorize a click, even if a caret cycles
@@ -552,6 +582,8 @@ export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,
   frame.png.fill(0);
   if(!changed)return;
   check(signal);
+  if(pass===0&&canWaitForRepaint(before,action,changed))
+   return waitForRepaint(before,changed,action,signal,read,supersededImage!==undefined);
   if(!alternate){alternate=changed;continue;}
   if(action.action!=='click'||!canVerifyLocally(changed,action))return fail('assist_changed');
   if(alternate.revision!==changed.revision){

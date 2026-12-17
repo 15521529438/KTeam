@@ -177,3 +177,39 @@ test('低幅色差只能用于等动画结束，不能沿用旧批准，跨窗�
   for(const s of [a,b,other])s.frame.png.fill(0);
  }
 });
+
+test('可逆栏重绘后只在连续两次完整回到批准图时派发，读到新图不得沿用，迟到和取消不重试',async t=>{
+ const sidebar={...button,label:'隐藏侧边栏'};
+ const before=await scene(1,1,[sidebar]),other=await scene(399,137,[sidebar]),third=await scene(381,124,[sidebar]);
+ const moved=await scene(399,137,[{...sidebar,frame:{...sidebar.frame,x:-345}}]);
+ const resized=await scene(399,137,[sidebar],510);
+ const renamed=await scene(399,137,[sidebar],480,'新标题');
+ let clock=0;
+ t.mock.method(performance,'now',()=>clock);
+ for(const mode of ['recover','new','denied','oscillate','resize','move','rename','timeout','cancel','unknown'] as const){
+  const controller=new AbortController(),buffers:Buffer[]=[],sent:number[]=[];
+  const rows=[other,third,before,before];clock=0;
+  const task=performWithRecheck(before,click,controller.signal,async inspect=>{
+   const i=buffers.length;
+   const surface=i===0?other:mode==='resize'?resized:mode==='move'?moved:mode==='rename'?renamed:
+    mode==='oscillate'?(i%2?before:other):mode==='new'||mode==='denied'?other:rows[i]!;
+   if(i>0)clock+=mode==='timeout'?2500:mode==='oscillate'?850:mode==='new'||mode==='denied'?1450:300;
+   const png=Buffer.from('frame');buffers.push(png);
+   try{
+    await inspect(surface,async action=>{
+     assert.deepEqual(action,click);
+     sent.push(i);
+     if(mode==='unknown')throw Error('assist_effect_unknown');
+    });
+    if(mode==='cancel')controller.abort();
+    return {png,width:320,height:200};
+   }catch(error){png.fill(0);throw error;}
+  },mode==='denied'||mode==='recover'?other.image:undefined);
+  if(mode==='recover')await task;
+  else if(mode==='new')await assert.rejects(task,e=>e instanceof VoiceSelectionChanged&&e.surface===other);
+  else await assert.rejects(task,e=>e instanceof Error&&!(e instanceof VoiceSelectionChanged)&&
+   e.message===(mode==='unknown'?'assist_effect_unknown':mode==='cancel'?'assist_cancelled':'assist_changed'));
+  assert.deepEqual(sent,mode==='recover'||mode==='unknown'?[3]:[]);
+  assert.ok(buffers.length<=4&&buffers.every(x=>x.every(b=>b===0)));
+ }
+});
