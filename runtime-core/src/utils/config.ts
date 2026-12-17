@@ -6,9 +6,10 @@ import { homedir } from 'os';
 import type { Config, LegacyConfig } from '../types.js';
 import { DEFAULT_CONFIG, isValidLegacyProvider } from '../types.js';
 import { normalizeConfig } from '../ai/providers/normalize.js';
+import {modelConfigDirectoryOverride} from '../runtime/verification/model-config-dir.js';
 
 export function getConfigDir(subdir?: string): string {
-  const base = (process.env.KTEAM_MODEL_CONFIG_DIR ?? join(process.env.KTEAM_DATA_DIR ?? join(homedir(), '.kteam'), 'runtime'));
+  const base = (modelConfigDirectoryOverride() ?? join(process.env.KTEAM_DATA_DIR ?? join(homedir(), '.kteam'), 'runtime'));
   return subdir ? join(base, subdir) : base;
 }
 
