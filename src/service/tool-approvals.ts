@@ -2,7 +2,7 @@ import {pythonJsonQuery} from '../protocol/python-json-query.js';
 import {readOnlyNetworkAllowed} from './read-only-shell.js';
 import {computerApplicationSigning,computerUseTool,computerWindowApplication,computerWindowTarget,invalidIndexedComputerTarget,verifiableApprovalQuery,type ApplicationSigningIdentity} from './tool-approval-policy.js';
 import {postWriteVerification} from './post-write-verification.js';
-import {analyzeTerminalCommand,enterpriseApprovalTargets,terminalDevicePairing,terminalEnterpriseApproval,terminalEnterpriseReadRequest} from './terminal-diagnostics.js';
+import {analyzeTerminalCommand,applicationDiscovery,enterpriseApprovalTargets,terminalDevicePairing,terminalEnterpriseApproval,terminalEnterpriseReadRequest} from './terminal-diagnostics.js';
 import {inspectOperation,pythonDocumentDisplayFacts,type OperationFact} from '../protocol/operation-inspection.js';
 import {fileMutationTarget,sameFileMutation,type FileMutation} from './file-mutation-approval.js';
 import {managedFileCreation} from './managed-file-creation.js';
@@ -486,7 +486,7 @@ export class ToolApprovals{
     const reviewable=verifiableApprovalQuery(core,row.toolName,row.input??{},context?.approvedProbeUrls,terminal);
     const diagnostic=terminal?.diagnostic;
     const potentiallyDeferred=row.toolName==='bash'&&typeof row.input?.command==='string'&&
-     (context?.unattended||terminal?.kind==='retry'||diagnostic?.device||diagnostic?.enterprise||!!terminalDevicePairing(row.input.command)||terminalEnterpriseApproval(row.input.command)||terminalEnterpriseReadRequest(row.input.command));
+     (context?.unattended||terminal?.kind==='retry'||applicationDiscovery(row.input.command)||diagnostic?.device||diagnostic?.enterprise||!!terminalDevicePairing(row.input.command)||terminalEnterpriseApproval(row.input.command)||terminalEnterpriseReadRequest(row.input.command));
     const access=this.access(core,row,row.toolName,row.input??{},row.requireFreshApproval===true,terminal);
     const creation=row.resource?.version==='missing'&&managedFileCreation(core,row.toolName,row.input,row.cwd,context?.managedCreateWorkspace);
     const refreshFile=!!access.fileMutation&&!row.fileMutation;
