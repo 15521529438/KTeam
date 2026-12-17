@@ -10,11 +10,34 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Current version 0.13.0** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.13.0](#whats-new-in-0130) or [Earlier versions (brief)](#earlier-versions-brief).
+**Current version 0.14.0** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.14.0](#whats-new-in-0140) or [Earlier versions (brief)](#earlier-versions-brief).
 
 ---
 
-## What's new in 0.13.0
+## What's new in 0.14.0
+
+### Control one Mac window by voice
+
+Tap and release either <kbd>⌥ Option</kbd> key on its own to open the voice bar at the top of the screen. You can also click the waveform icon in a direct chat or choose **KTeam → Open voice collaboration**. Opening the bar leaves the microphone and screen sharing off.
+
+1. **Set up speech input.** In **Settings → Voice**, add a speech recognition service, select it as the default and enable voice input. Set up the **小K** assistant or open a direct chat with a built-in member. Allow microphone access when macOS asks.
+2. **Choose what to do.** To draft text, click the microphone, review the services and confirm. For window control, check the driver under **Settings → Tools → Computer use** and enable **Computer use**, **Window collaboration** and **Continuous collaboration**. Grant KTeam screen recording and accessibility permissions. Choose a built-in member with access to computer use and a model that accepts images.
+3. **Check the preview before speaking.** Click the pointer icon (**看屏并操作**), select a window, check the speech service and vision model, and click the checkmark to begin. Ask what status the window shows. Then try a command using the actual button labels, such as “显示边栏，然后隐藏边栏” (show the sidebar, then hide it). A turn can take up to six steps. Review each prompt before clicking **Allow once**.
+4. **Interrupt or stop.** Speak up to change the instruction or click the hand icon to interrupt. Click the square to stop listening. An action already issued cannot be undone by stopping. Check the original window if the outcome is unclear. You handle actions such as sending or deleting yourself. An arrow pointing to Send is a visual cue only.
+
+**Shortcuts.** Under **Settings → General → Voice collaboration shortcut** or in the **KTeam** menu, choose <kbd>Ctrl</kbd> + <kbd>Space</kbd> alone or select **轻按 ⌥ Option 或 ⌃ 空格** to use either shortcut independently. If Ctrl + Space switches input sources, keep Option or change the binding in **System Settings → Keyboard → Keyboard Shortcuts → Input Sources**. You can disable the global shortcut and still use the icon or menu.
+
+**Privacy.** Microphone mode drafts text without reading the screen. Window control reads the selected window locally while you speak. The configured speech service processes audio, and the selected model may receive screenshots and control descriptions as needed. To share less, click the monitor icon (**选择窗口协作**), pick a window and choose **View once**. Crop or mask the local preview, or choose **Send recognized text only** before confirming the question.
+
+### Review follow-ups, routine replies and HTML versions
+
+- Open window collaboration from a built-in member’s direct chat and edit the suggested draft. With **Allow additions to personal follow-ups** enabled, choose **Append to existing follow-up**. Check the goal in that chat and review the text before saving. Only you can see the record.
+- When a routine updates shared notes, it posts its reply first and cites that reply as the source. If someone edited the notes in the meantime, KTeam keeps their changes and avoids posting the reply again.
+- In an HTML **Preview**, choose **Compare side by side** when the conversation has loaded multiple versions of the same page. Choose **Show only this version** to return to a single page.
+
+[Full 0.14.0 release notes](release-notes/0.14.0.md)
+
+## Working in chats and teams
 
 ### Start a private follow-up in chat
 
@@ -38,8 +61,6 @@ In a Mac direct chat, a local Codex member can read and write its own managed KT
 - Open **Settings → Connectors → App connectors**. At the top of the page, find all Lingee sessions in one row under **Enterprise connectors**. Switch sessions to check connection status and recent inbox activity.
 - On Mac, open the **Messages** connector and follow the link to the required system permission. Choose one member and enable reading and sending separately for that direct chat. Review the recipient and full text before approving each send.
 - In a local Codex member’s **Bot settings → Agent**, click **Test connection** to check the selected model. If your account cannot use it, open that member’s model settings from the chat notice. Changing models does not retry the original task.
-
-[Full 0.13.0 release notes in Chinese](release-notes/0.13.0.md)
 
 ## Ask about anything on your Mac
 
@@ -182,6 +203,7 @@ Official releases publish automatically after GitHub Actions passes Mac/Windows 
 
 See [release notes](release-notes/) for the full history.
 
+- **0.13.0** — [Chat follow-ups, HTML previews, team progress and connectors](release-notes/0.13.0.md)
 - **0.12.0** — [Team Command Room, recurring tasks, KTeam Space and send approvals](release-notes/0.12.0.md)
 - **0.11.x** — [Ask from any app, dictation and calls](release-notes/0.11.3.md), [mobile sync](release-notes/0.11.2.md), [group mentions](release-notes/0.11.1.md) and [member setup](release-notes/0.11.0.md)
 - **0.10.x and earlier** — [Tools and permissions](release-notes/0.10.10.md), [connectors and Windows ARM64](release-notes/0.10.6.md), multi-bot collaboration and delivery
