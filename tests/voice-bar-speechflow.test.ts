@@ -512,3 +512,38 @@ test('换气后只有新包实际补全口令才可提前收尾，计数短语�
   assert.deepEqual(s.errors,[]);s.controller.abort();
  }
 });
+
+test('完整导航才提示识别器准备终稿，句中续音立即撤销提示并保留原始单句时序',async()=>{
+ for(const mode of ['complete','resume','change','question','field','unsafe']){
+  let text='请隐';
+  const s=session(input=>{
+   if(input.action!=='audio')return;
+   if(input.packet.action==='audio')return Promise.resolve({text});
+   if(input.packet.action==='finish')return Promise.resolve({text:'停下。'});
+  });
+  await s.feed(30,920);
+  text=mode==='question'?'请隐藏边栏吗？':mode==='field'?'请填写电话号码':mode==='unsafe'?'请打开支付窗口':'请隐藏边栏';
+  await s.feed(15,920);
+  for(let i=0;i<15;i++)await s.feed(1,0);
+  const suggested=s.packets().some(p=>p.quietTail);
+  assert.equal(suggested,['complete','resume','change'].includes(mode));
+  assert.deepEqual(s.model(),[]);
+  assert.deepEqual(s.ends,[]);
+  if(mode==='resume'){
+   const count=s.packets().length;
+   await s.feed(10,900);text='请隐藏边栏然后显示边栏。';await s.feed(15,920);
+   for(let i=0;i<13;i++)await s.feed(1,0);
+   assert.ok(s.packets().slice(count).every(p=>!p.quietTail));
+   assert.deepEqual(s.ends,[260]);
+  }else if(mode==='complete'){
+   await s.feed(4,0);
+   assert.deepEqual(s.ends,[380]);
+   assert.equal(s.packets().at(-1)?.quietTail,true);
+  }else if(mode==='change'){
+   text='不要点击。';await s.feed(8,0);
+   assert.deepEqual(s.ends,[]);assert.deepEqual(s.model(),[]);
+  }
+  for(const action of s.actions)if(action.action==='draft')assert.equal(action.question,'停下。');
+  assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});

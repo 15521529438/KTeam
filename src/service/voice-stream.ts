@@ -4,7 +4,58 @@ import {readIntegrations,integrationRevision} from './integration-settings.js';
 import {volcHeaders} from './voice.js';
 import {openVolcengine} from './voice-volcengine.js';
 
-type Capture={id:string;revision:string;next:number;bytes:number;socket:ReturnType<typeof openVolcengine>};
+type Socket=ReturnType<typeof openVolcengine>;
+type Tail={audio:Buffer[];silence:number;sealed?:number;open:()=>Socket};
+type Capture={id:string;revision:string;next:number;bytes:number;socket:Socket;tail?:Tail};
+function release(capture:Capture){
+ const tail=capture.tail;
+ capture.tail=undefined;
+ if(tail)for(const bytes of tail.audio)bytes.fill(0);
+}
+
+// The hint is not a transcript or an endpoint. Count only consecutive
+// quiet 20 ms PCM frames in the authenticated stream, even across packets.
+function quietBytes(bytes:Buffer,prior:number){
+ if(bytes.length%640)return 0;
+ let count=prior;
+ for(let i=0;i<bytes.length;i+=640){
+  let energy=0;
+  for(let j=i;j<i+640;j+=2)energy+=bytes.readInt16LE(j)**2;
+  count=energy<=320*240**2?count+640:0;
+ }
+ return count;
+}
+
+function write(capture:Capture,pcm:Buffer,final:boolean,quiet:boolean){
+ const tail=capture.tail;
+ if(!tail)return capture.socket.write(pcm,final);
+ const last=tail.silence;
+ tail.silence=quietBytes(pcm,last);
+ if(tail.sealed!==undefined){
+  const partial=capture.socket.partial;
+  if(quiet&&tail.silence===last+pcm.length){
+   // Allow the full 1300 ms pause plus packet slack. A stuck hint must
+   // neither retain an unbounded clip nor trigger another recognition.
+   if(capture.bytes-tail.sealed>2*32000)throw new KTeamError('voice_audio_invalid');
+   if(!final)tail.audio.push(pcm);
+   return partial;
+  }
+  // Speech resumed. Replace the provisional recognition with the complete
+  // longer utterance, once, on the same pinned provider. No model request,
+  // control receipt, or user action was issued for the shorter clip.
+  capture.socket.close();
+  capture.socket=tail.open();
+  for(const bytes of tail.audio)capture.socket.write(bytes,false);
+  release(capture);
+ }else if(!final&&capture.bytes<=8*32000){
+  tail.audio.push(pcm);
+  if(quiet&&tail.silence>=5*640&&capture.bytes-tail.silence>=10*640){
+   tail.sealed=capture.bytes;
+   return capture.socket.write(pcm,true);
+  }
+ }else release(capture);
+ return capture.socket.write(pcm,final);
+}
 export class VoiceStream {
  private active?:Capture;
  private timeout?:NodeJS.Timeout;
@@ -13,6 +64,7 @@ export class VoiceStream {
   if(!capture||capture!==this.active)return;
   clearTimeout(this.timeout);
   this.active=undefined;
+  release(capture);
   capture.socket.close();
  }
  close(){this.stopped=true;this.end(this.active);}
@@ -20,7 +72,7 @@ export class VoiceStream {
   clearTimeout(this.timeout);
   this.timeout=setTimeout(()=>this.end(capture),ms);
  }
- async handle(value:unknown){
+ async handle(value:unknown,{prepareFinal=false,quiet=false}:{prepareFinal?:boolean;quiet?:boolean}={}){
   const v=record(value);
   if(v.action==='start'){
    fields(v,['action','expectedRevision']);
@@ -32,7 +84,8 @@ export class VoiceStream {
    if(revision!==await integrationRevision())throw new KTeamError('integration_changed',409);
    if(this.stopped||this.active)throw new KTeamError('voice_stream_busy',409);
    const id=randomUUID();
-   this.active={id,revision,next:0,bytes:0,socket:openVolcengine(profile,volcHeaders(profile))};
+   const open=()=>openVolcengine(profile,volcHeaders(profile));
+   this.active={id,revision,next:0,bytes:0,socket:open(),tail:prepareFinal?{audio:[],silence:0,open}:undefined};
    this.resetTimeout(this.active);
    return {ok:true,id};
   }
@@ -57,9 +110,16 @@ export class VoiceStream {
       (capture.bytes+=pcm.length)>16000*2*60)throw new KTeamError('voice_audio_invalid');
    capture.next=final?-1:capture.next+1;
    this.resetTimeout(capture,final?15000:10000);
-   const text=capture.socket.write(pcm,final);
+   let text:string;
+   try{text=write(capture,pcm,final,quiet);}
+   finally{if(capture.tail?.audio.at(-1)!==pcm)pcm.fill(0);}
    if(!final)return {ok:true,text};
-   try{return {ok:true,text:await capture.socket.result};}finally{this.end(capture);}
+   release(capture);
+   try{
+    const result=await capture.socket.result;
+    if(this.active!==capture)throw new KTeamError('voice_stream_closed',409);
+    return {ok:true,text:result};
+   }finally{this.end(capture);}
   }catch(error){this.end(capture);throw error;}
  }
 }

@@ -1083,3 +1083,23 @@ test('明确口述填入空字段仍需本次确认，拒绝不写、批准一�
   }finally{computer.close();}
  }
 });
+
+test('静音末段只预查一次当前窗口，未完成转写不能操作，取消使检查失效',async t=>{
+ const f=fixture(true,true);
+ t.after(()=>f.bar.close());
+ const probe=t.mock.method(VoiceComputer.prototype,'prepareTurn');
+ const {id}=await f.start((await f.inspect()).stamp);
+ await f.send({action:'speechStart',id});
+ const clip=await f.send({action:'audio',id,packet:{action:'start'}});
+ const packet={action:'audio',id:clip.id,pcm:Buffer.alloc(640).toString('base64'),quietTail:true};
+ for(const sequence of [0,1])await f.send({action:'audio',id,packet:{...packet,sequence}});
+ assert.equal(probe.mock.callCount(),1);
+ const active=probe.mock.calls[0]!.arguments[0];
+ assert.equal(active(),true);
+ await assert.rejects(f.draft(id),/assist_stale/);
+ await f.send({action:'audio',id,packet:{action:'cancel',id:clip.id}});
+ assert.equal(active(),false);
+ await assert.rejects(f.send({action:'audio',id,packet:{...packet,sequence:2}}),/voice_stream_closed/);
+ assert.equal(probe.mock.callCount(),1);
+ assert.deepEqual(f.ops,[]);
+});

@@ -38,7 +38,7 @@ type Hold={release:()=>void;started:boolean};
 type Session=Target&{
  quickNavigation?:boolean;video?:{cadence:AdaptiveVideoCadence;last?:string;busy:boolean;awake:number;timer?:NodeJS.Timeout};
  localNavigation?:boolean;media?:VoiceMedia;timing?:VoiceTiming;endTurn?:(failed:boolean,interrupted:boolean)=>void;
- speech?:{ended:boolean};
+ speech?:{ended:boolean;probing?:boolean};
  assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;idle:number;hard:number;
  sequence:number;failedControl?:number;turn?:{question:string;answer?:AssistText;hold?:Hold};previous?:Context;interrupting:boolean;
  computer?:VoiceComputer;instruction?:{question:string;controlId:string;clip:string;sequence:number};
@@ -286,6 +286,15 @@ export class VoiceBar{
   if(!stream||stream.id!==packet.id||stream.pending||stream.next!==packet.sequence)throw fail('voice_stream_closed');
   stream.pending=true;
   try{
+   const speech=s.speech;
+   if(packet.action==='audio'&&packet.quietTail&&s.computer&&speech&&!speech.ended&&!speech.probing&&
+      !s.turn&&!s.interrupting&&!stream.hold){
+    // Recheck the cached frame while recognition is still running. A new
+    // clip or pause cannot claim the pending refresh of a cancelled clip.
+    speech.probing=true;
+    s.computer.prepareTurn(()=>this.current===s&&s.speech===speech&&s.stream===stream&&
+     !this.expired(s)&&!s.turn&&!s.interrupting);
+   }
    const result=await send();
    const reply=transcript(result,stream);
    stream.next++;

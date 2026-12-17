@@ -65,7 +65,10 @@ export function openVolcengine(settings:{baseUrl:string;model:string},headers:Re
  });
  // A disconnect may precede the next microphone packet.
  void result.catch(()=>{});
- return {result,close:close!,write(bytes:Buffer,final:boolean){
+ return {result,close:close!,get partial(){
+  if(failure&&failure.code!=='voice_no_speech')throw failure;
+  return partial;
+ },write(bytes:Buffer,final:boolean){
   if(failure)throw failure;
   if(ended)throw new KTeamError('voice_stream_closed',409);
   ended=final;

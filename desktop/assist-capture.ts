@@ -4,7 +4,7 @@ import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame} from './assist-stream.js';
 import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
-import {actionStep,canVerifyLocally,verifyLocalChange,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,canVerifyLocally,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
@@ -225,16 +225,16 @@ export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(ar
   }
  }
  return {title:String(value.window_title??''),nodes:value.elements as unknown[],observations:Array.isArray(value.observations)?value.observations:[],
-  // A driver reporting incomplete snapshots cannot furnish the optional
-  // one-call receipt. Use the normal independent post-dispatch read.
-  snapshot:value.elements_complete===false?undefined:snapshotId(value.snapshot_id)};
+  // Only explicitly complete, window-bound snapshots qualify for the
+  // optional one-call receipt. Other drivers need an independent read.
+  bounds:value.window_bounds,snapshot:value.elements_complete===true?snapshotId(value.snapshot_id):undefined};
 }
 
 function snapshotId(value:unknown){
  return typeof value==='string'&&value.length>0&&value.length<=256?value:
   typeof value==='number'&&Number.isSafeInteger(value)&&value>=0?String(value):undefined;
 }
-// Only the single, successful dispatch can supply this terminal receipt.
+// Only the single, successful dispatch can supply this receipt.
 // Never use a diff, filtered or partial tree, or the preceding snapshot.
 export async function verifiedClickObservation(response:Item,ref:Pick<WindowRef,'pid'|'window'|'app'|'x'|'y'|'width'|'height'>,
  before:VoiceSurface,action:VoiceAction,previous:string,treeText:AssistTreeText){
@@ -247,9 +247,9 @@ export async function verifiedClickObservation(response:Item,ref:Pick<WindowRef,
  if(nested&&(packet.ok!==true||packet.tool!=='get_window_state'||packet.elements!==undefined))return false;
  const raw=nested?packet.state:packet;
  if(!record(raw)||raw.screenshot_file_path||raw.error||raw.isError||raw.ok===false||
-    raw.elements_complete===false||raw.tree_format!==undefined&&raw.tree_format!=='elements'||
+    raw.elements_complete!==true||raw.tree_format!==undefined&&raw.tree_format!=='elements'||
     raw.returned_element_count!==undefined&&raw.returned_element_count!==raw.total_element_count||
-    raw.window_bounds!==undefined&&!sameFrame(raw.window_bounds,ref)||
+    !sameFrame(raw.window_bounds,ref)||
     raw.since!=null||raw.query!=null||raw.diff!=null||raw.since_status!=null||raw.truncation_reason||raw.ax_host_window_id!=null||
     !Array.isArray(raw.elements)||raw.elements.length>2000||
     raw.elements.some((element,i)=>!record(element)||element.element_index!==i||typeof element.role!=='string')||
@@ -369,7 +369,9 @@ class ControlStream{
  }
  async afterDispatch(signal:AbortSignal,receiptOnly=false,settleDisclosure=false){
   const revision=this.pending;
-  this.pending=undefined;
+  // A state-only receipt cannot settle the next frame. Keep the revision
+  // for the following visual check, including after a failed receipt.
+  if(!receiptOnly)this.pending=undefined;
   if(!this.stream||revision===undefined)return;
   try{
    await this.stream.waitForChange(revision,signal);
@@ -500,13 +502,14 @@ async function sample(ref:WindowRef,{client,images,treeText}:Connection,signal:A
       Object.assign(step.args,{post_action_wait:'none'});
      }
      await review.watch?.check();
-     const observe=review.receipt&&stream&&last.snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
+     const snapshot=sameFrame(last.bounds,ref)?last.snapshot:undefined;
+     const observe=review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
       {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget}:undefined;
      const started=performance.now();
      const response=await dispatchVoiceStep(signal,review.beforeDispatch,()=>client.callTool({name:'run_steps',
       arguments:{...target,steps:[step],...(observe?{observe}:{})}},{signal,timeout:observe?treeBudget+5000:5000}));
      stream?.dispatched(revision,surface.controls.some(c=>c.id===action.id&&c.role==='AXButton'));
-     if(observe&&stream&&last.snapshot&&await verifiedClickObservation(response,ref,surface,action,last.snapshot,treeText)){
+     if(observe&&stream&&snapshot&&await verifiedClickObservation(response,ref,surface,action,snapshot,treeText)){
       await together(guardTools(client,signal),stream.check(signal,title));
       await review.watch?.check();
       check(signal);
@@ -680,14 +683,18 @@ export function createAssistCapture(){
    if(!feed||!canVerifyLocally(before,action))return false;
    const result=await withControl(id,ref,signalFor(signal),async({client,images,treeText},active,stream)=>{
     images.takeBaseline();
-    const [call]=await together(guardTools(client,active),Promise.resolve(stream?.afterDispatch(active,true)));
-    const tree=await readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
     if(!stream)return fail('assist_changed');
+    // A fresh, guarded AX read can overlap the native repaint wait. Join
+    // both before revalidating the window. A wakeup alone proves nothing.
+    const [tree]=await together(guardTools(client,active).then(call=>
+     readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText)),
+     stream.afterDispatch(active,true));
     await stream.check(active,tree.title);
     check(active);
-    const {surface}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
+    const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
     if(surface.identity!==before.identity)fail('assist_changed');
-    return {frame:undefined,verified:verifyLocalChange(before,action,surface)};
+    const target=verifiedLocalTarget(before,action,surface);
+    return {frame:undefined,verified:target!==undefined&&tokens.has(target)};
    });
    return result.verified;
   },

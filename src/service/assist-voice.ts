@@ -25,11 +25,15 @@ export class AssistVoiceAudio{
   if(streaming)this.stream=new VoiceStream();
   signal.addEventListener('abort',()=>this.stream?.close(),{once:true});
  }
- async handle(packet:VoicePacket){
+ async handle(packet:VoicePacket,prepareFinal=false){
   this.signal.throwIfAborted();
   if(this.stream){
    if(packet.action==='transcribe')throw new KTeamError('assist_invalid');
-   return this.stream.handle(packet.action==='start'?{...packet,expectedRevision:this.revision}:packet);
+   if('pcm' in packet){
+    const {quietTail,...audio}=packet;
+    return this.stream.handle(audio,{quiet:prepareFinal&&quietTail===true});
+   }
+   return this.stream.handle(packet.action==='start'?{...packet,expectedRevision:this.revision}:packet,{prepareFinal});
   }
   if(packet.action!=='transcribe'&&packet.action!=='cancel')throw new KTeamError('assist_invalid');
   // A cancellation can arrive before its larger recording. Never dispatch the same clip twice.

@@ -305,7 +305,7 @@ export class ScreenAssistHost{
      l.liveClip=undefined;
      if(packet.action==='cancel')l.realtime?.endSpeech(false);
     }
-    const result=await l.voice.handle(input.packet);
+    const result=await l.voice.handle(input.packet,!!l.control&&!l.realtime&&!recording?.tentative);
     if(input.packet.action==='start'&&'id' in result)opened=result.id;
     this.verify(l);
     if(l.realtime&&'pcm' in input.packet&&input.packet.id===clip&&

@@ -19,7 +19,7 @@ type Options={
 type Draft={sequence?:number;answer?:AssistText};
 type Turn={
  frames:Int16Array[];count:number;ended:boolean;id?:string;next:number;sending:boolean;
- boundary?:SpeechBoundary;boundaryFrame?:number;quietStableFrom?:number;grewAt?:number;resumedAt?:number;tailRevised?:boolean;
+ boundary?:SpeechBoundary;boundaryFrame?:number;quietStableFrom?:number;grewAt?:number;resumedAt?:number;tailRevised?:boolean;quietTail?:boolean;
  text:string;stable:number;previewClosed:boolean;final:boolean;draft?:Draft;
 };
 
@@ -276,6 +276,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
    turn.boundary=held&&stable&&!turn.resumedAt&&/^(?:请)?(?:先)?(?:停|停止|暂停|停下|别动|取消)(?:一下)?[。.!！]?$/u.test(text)?
     'halt':hint==='sentence'&&!stable?undefined:hint;
    turn.boundaryFrame=sentThrough;
+   if(turn.quietTail&&changed&&!navigationHint(turn.boundary))turn.quietTail=false;
   }
   if(held&&final){
    if(!text){
@@ -333,10 +334,17 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
     const minimum=quiet>=180&&quiet<=300?1:quiet>=40&&quiet<=600?2:5;
     if(!turn.ended&&turn.frames.length<minimum)break;
     const final=turn.ended&&turn.frames.length<=packetFrames;
+    // Overlap server recognition only. The actual endpoint, all PCM,
+    // approval and the single finish packet still follow the detector.
+    if(control&&!held&&!turn.ended&&turn.quietTail===undefined&&quiet>=140&&quiet<=360&&
+       turn.frames.length<=packetFrames&&turn.count<=400&&!turn.tailRevised&&turn.grewAt!==undefined&&
+       turn.count-(turn.boundaryFrame??0)<5&&navigationHint(turn.boundary)){
+     turn.quietTail=true;
+    }
     const pcm=encode(turn.frames.splice(0,packetFrames),false);
     const sentThrough=turn.count-turn.frames.length;
     const result=await request({action:'audio',packet:{
-     action:final?'finish':'audio',id,sequence:turn.next++,pcm
+     action:final?'finish':'audio',id,sequence:turn.next++,pcm,...(turn.quietTail?{quietTail:true as const}:{})
     }});
     if(final)turn.id=undefined;
     transcript(turn,result,final,sentThrough);
@@ -411,6 +419,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   if(++turn.count>1500){failed(Error('voice_audio_too_long'));return;}
   const silentMs=detector.silentMs,kind=detector.endpointKind;
   if(control&&priorQuiet&&silentMs===0){
+   if(turn.quietTail)turn.quietTail=false;
    if(priorQuiet>=160){turn.resumedAt=turn.count;turn.grewAt=undefined;}
    turn.boundary=undefined;turn.quietStableFrom=undefined;turn.tailRevised=undefined;
   }

@@ -303,17 +303,17 @@ export class VoiceComputer{
    input.guard();
   };
   const results:string[]=[],used=new Set<string>();
-  let pending:{before:VoiceSurface;action:VoiceAction;label:string;app:string;last:boolean;
+  let pending:{before:VoiceSurface;action:VoiceAction;label:string;app:string;last:boolean;checkReceipt:boolean;
    receipt?:{generation:number;elapsed:number}}|undefined;
   let navigating=false,completed=false;
   let ahead:Promise<Observation|{error:unknown}|undefined>|undefined;
   let reusable:Observation|undefined;
-  const read=async()=>{
+  const read=async(settleDisclosure=false)=>{
    const next=ahead;
    ahead=undefined;
    const result=await next;
    if(result&&'error' in result)throw result.error;
-   return result??this.capture.observe(windowId,signal);
+   return result??this.capture.observe(windowId,signal,settleDisclosure);
   };
   try{
    watch=this.capture.watchInput?.(input.panelBounds,()=>{
@@ -330,43 +330,50 @@ export class VoiceComputer{
     turn.progress={sequence,step,message:pending?'正在核对操作结果':'正在查看窗口'};
     input.notify?.({...turn.progress});
     const observed=performance.now();
-    // Only a host-confirmed final navigation step can finish without another
-    // picture. A missing predicate falls back to observation, never another click.
+    // The same positive OS transition proves a click anywhere in a local
+    // sequence. Only a final step can finish on that evidence alone: an
+    // intermediate step still needs the settled frame before continuing.
     const receiptOnly=pending?.last;
-    if(pending?.last&&!ahead&&this.capture.localReceipt){
-     const local=pending.receipt?.generation===turn.generation?pending.receipt:undefined;
+    let verifiedByReceipt=false;
+    if(pending?.checkReceipt&&this.capture.localReceipt){
+     const generation=turn.generation;
+     const local=pending.receipt?.generation===generation?pending.receipt:undefined;
      const verified=!!local||await this.capture.localReceipt(windowId,pending.before,pending.action,signal);
+     if(verified&&!local)await watch?.check();
      while(turn.held)await turn.held;
      guard();
-     if(verified){
-      unverified=false;
+     if(verified&&generation===turn.generation){
+      verifiedByReceipt=true;
       input.metric?.('localReceipt',local?.elapsed??performance.now()-observed);
       input.metric?.('verified');
-      results.push(verifiedControlResult(pending.label));
-      const app=pending.app;
-      pending=undefined;
-      const result=await request({sequence,step,controlId,app,controls:[],results:[...results],previous});
-      while(turn.held)await turn.held;
-      guard();
-      const receipt=controlPlan.parse(result);
-      if(receipt.action!=='answer')throw failure('assist_invalid');
-      completed=true;
-      return answer(receipt.text);
+      if(pending.last){
+       unverified=false;
+       results.push(verifiedControlResult(pending.label));
+       const app=pending.app;
+       pending=undefined;
+       const result=await request({sequence,step,controlId,app,controls:[],results:[...results],previous});
+       while(turn.held)await turn.held;
+       guard();
+       const receipt=controlPlan.parse(result);
+       if(receipt.action!=='answer')throw failure('assist_invalid');
+       completed=true;
+       return answer(receipt.text);
+      }
      }
     }
-    let observation=step===1?await this.firstObservation(windowId,signal,input.metric):await read();
     const effect=(current:VoiceSurface)=>{
      if(!pending)return false;
      return navigating&&canVerifyLocally(pending.before,pending.action)?
       verifyLocalChange(pending.before,pending.action,current):verifyAction(pending.before,pending.action,current);
     };
-    input.metric?.('observe',performance.now()-observed);
     // A disclosure can expose its reverse button while the panel is still
     // changing layout. Even when the tree has settled, the inverse control
     // can still be animating. Require consecutive matching views of it.
     const dispatched=pending;
     const settle=dispatched&&!dispatched.last&&navigating&&canVerifyLocally(dispatched.before,dispatched.action)&&
      dispatched.before.controls.some(c=>c.id===dispatched.action.id&&c.role==='AXButton');
+    let observation=step===1?await this.firstObservation(windowId,signal,input.metric):await read(!!settle);
+    input.metric?.('observe',performance.now()-observed);
     let previousEffect:VoiceSurface|undefined;
     let sample:Awaited<ReturnType<typeof disclosureSample>>;
     try{
@@ -407,7 +414,7 @@ export class VoiceComputer{
      if(pending){
       if(!effect(surface))throw failure('assist_effect_unknown');
       unverified=false;
-      input.metric?.('verified');
+      if(!verifiedByReceipt)input.metric?.('verified');
       results.push(verifiedControlResult(pending.label));
       pending=undefined;
      }
@@ -487,7 +494,8 @@ export class VoiceComputer{
      if(generation!==turn.generation)continue;
      const held=new Error('assist_held');
      let passedDispatchCheck=false;
-     pending={before:approved,action,label,app,last};
+     const checkReceipt=localStep&&!!this.capture.localReceipt&&canVerifyLocally(approved,action);
+     pending={before:approved,action,label,app,last,checkReceipt};
      const current=pending;
      try{
       await this.capture.perform(windowId,approved,action,signal,()=>{
@@ -498,7 +506,7 @@ export class VoiceComputer{
        input.metric?.('dispatch');
        // The production capture serializes reads behind the running action.
        // Queue at most one result, never a second action or an approval.
-       if(navigating&&!(last&&this.capture.localReceipt)&&this.capture.startControl&&this.capture.checkControl&&canVerifyLocally(approved,action)){
+       if(navigating&&!checkReceipt&&this.capture.startControl&&this.capture.checkControl&&canVerifyLocally(approved,action)){
         ahead=Promise.resolve().then(()=>{
          guard();
          if(turn.held||generation!==turn.generation)return;
@@ -506,7 +514,7 @@ export class VoiceComputer{
         }).catch((error:unknown)=>({error}));
        }
       },approved===surface?undefined:surface.image,watch,
-      last&&localStep&&this.capture.localReceipt&&canVerifyLocally(approved,action)?elapsed=>{
+      checkReceipt?elapsed=>{
        if(passedDispatchCheck&&pending===current&&generation===turn.generation&&!signal.aborted)
         current.receipt={generation,elapsed};
       }:undefined);

@@ -285,7 +285,7 @@ export function verifyAction(before:VoiceSurface,plan:VoiceAction,after:VoiceSur
 }
 
 // These predicates require a positive OS state change, not just a redraw or
-// the disappearance of a button. They only produce a terminal receipt.
+// the disappearance of a button. They cannot authorize a following step.
 const reversedButton=/^(收起|展开|显示|隐藏)(.+)$/u;
 export function canVerifyLocally(before:VoiceSurface,plan:VoiceAction){
  if(plan.action!=='click')return false;

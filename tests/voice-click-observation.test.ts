@@ -12,7 +12,8 @@ const show={role:'AXButton',label:'显示边栏',enabled:true,actions:['AXPress'
 const hide={...show,label:'隐藏边栏',element_token:'fresh:1'};
 const before=voiceSurface(ref.app,'单窗',ref,[root,show],Buffer.from('sample')).surface;
 const click={action:'click',id:1} as const;
-const full={pid:5,window_id:7,window_title:'单窗',snapshot_id:'fresh',elements:[root,hide],total_element_count:2,truncated:false};
+const full={pid:5,window_id:7,window_title:'单窗',snapshot_id:'fresh',elements:[root,hide],total_element_count:2,
+ elements_complete:true,window_bounds:{x:0,y:0,width:640,height:480},truncated:false};
 
 test('随点击回传的 AX 必须是同窗新快照、未经筛选的完整树和唯一可见反向目标',async()=>{
  const text=new AssistTreeText();
@@ -28,7 +29,7 @@ test('随点击回传的 AX 必须是同窗新快照、未经筛选的完整树�
  for(const patch of [{ok:false},{executed:0},{executed:2}])assert.equal(await verify(full,patch),false);
  for(const change of [
   {pid:4},{window_id:8},{window_title:'另一窗'},{window_bounds:{...ref,width:650}},
-  {elements_complete:false},{tree_format:'summary'},{returned_element_count:1},{truncated:true},{snapshot_id:'old'},{snapshot_id:undefined},{total_element_count:3},
+  {window_bounds:undefined},{elements_complete:undefined},{elements_complete:false},{tree_format:'summary'},{returned_element_count:1},{truncated:true},{snapshot_id:'old'},{snapshot_id:undefined},{total_element_count:3},
   {since:'latest'},{query:'隐藏'},{diff:[]},{truncation_reason:'over_budget'},{degraded:true},
   {observations_truncated:true},{observations:[{role:'AXTextField',is_password:true}]},
   {observations:[{role:'AXSheet'}]},{observations:[{value:'验证码'}]},
@@ -43,8 +44,8 @@ test('随点击回传的 AX 必须是同窗新快照、未经筛选的完整树�
  assert.equal(await verify(undefined),false);
 });
 
-test('仅末步消费即时回执，缺证、打断后恢复或审批切换都只重读，不重发点击',async()=>{
- for(const mode of ['immediate','missing','held','interrupt','noLocal'] as const){
+test('末步消费即时回执，缺证、打断后恢复或审批切换都只重读，不重发点击',async()=>{
+ for(const mode of ['immediate','missing','held','duringRead','interrupt','noLocal'] as const){
   const id=randomUUID();
   let clicks=0,reads=0,receipts=0,confirmations=0;
   const measured:number[]=[];
@@ -61,11 +62,15 @@ test('仅末步消费即时回执，缺证、打断后恢复或审批切换都�
     clicks++;
     if(mode==='noLocal'){assert.equal(receipt,undefined);return;}
     assert.ok(receipt);
-    if(mode!=='missing')receipt(86);
+    if(mode!=='missing'&&mode!=='duringRead')receipt(86);
     if(mode==='held')computer.hold(1)();
     if(mode==='interrupt')computer.interrupt();
    },
-   async localReceipt(){receipts++;return true;},
+   async localReceipt(){
+    receipts++;
+    if(mode==='duringRead')computer.hold(1)();
+    return true;
+   },
    close(){}
   });
   try{
@@ -85,52 +90,70 @@ test('仅末步消费即时回执，缺证、打断后恢复或审批切换都�
    if(mode==='interrupt')await assert.rejects(result,/assist_cancelled/);
    else await result;
    if(mode==='immediate')assert.deepEqual(measured,[86]);
-   assert.equal(receipts,mode==='missing'||mode==='held'?1:0);
+   if(mode==='duringRead')assert.deepEqual(measured,[]);
+   assert.equal(receipts,mode==='missing'||mode==='held'||mode==='duringRead'?1:0);
    assert.equal(confirmations,1);
    assert.equal(clicks,1);
-   assert.equal(reads,mode==='noLocal'?3:2);
+   assert.equal(reads,mode==='noLocal'||mode==='duringRead'?3:2);
   }finally{computer.close();}
  }
 });
 
-test('中间展开步骤只提前启动首读，目标没有连续稳定即停止，末步不预读',async()=>{
- for(const unstable of [false,true]){
+test('中间步骤以正向变化核验一次，继续前仍要两次稳定复核，证据缺失、接管或画面不稳不重放',async()=>{
+ for(const mode of ['immediate','read','missing','unstable','cancel','failed'] as const){
   const id=randomUUID(),probes:boolean[]=[];
-  let clicks=0,plans=0;
+  let clicks=0,plans=0,receipts=0,verified=0;
+  const unstable=mode==='unstable';
   const computer=new VoiceComputer({
    async controlList(){return [{id,app:ref.app,label:ref.app,frontmost:true}];},
    async checkControl(){return true;},startControl(){},
    async observe(_id,_signal,settle=false){
-    if(clicks===1)probes.push(settle);
+    if(clicks===1){
+     probes.push(settle);
+     assert.equal(verified,mode==='missing'?0:1);
+    }
     const png=Buffer.from('frame'+clicks);
     const reverse=unstable?{...hide,frame:{...hide.frame,x:20+probes.length}}:hide;
     const surface=voiceSurface(ref.app,'单窗',ref,[root,clicks===1?reverse:show],png).surface;
     return {app:ref.app,frame:{width:64,height:48,png},surface,native:true,revision:String(clicks),capturedAt:performance.now()};
    },
    async perform(_id,_b,_a,_s,dispatch,_prior,_watch,receipt){
-    assert.equal(!!receipt,clicks===1);
+    assert.ok(receipt);
     dispatch!();
     clicks++;
-    receipt?.(70);
+    if(clicks===2||unstable||mode==='immediate')receipt(70);
    },
-   async localReceipt(){assert.fail('已核对末步，不重复读');},close(){}
+   async localReceipt(){
+    receipts++;
+    assert.equal(clicks,1);
+    if(mode==='cancel')computer.interrupt();
+    if(mode==='failed')throw Error('assist_capture');
+    return mode!=='missing';
+   },close(){}
   });
   try{
    await computer.preview();
    computer.startControl();
    const run=computer.run({sequence:1,controlId:randomUUID(),localNavigation:true,quickNavigation:true,
     guard(){},async revalidate(){},
+    metric(name){if(name==='verified')verified++;},
     async request(payload,local){
      plans++;
+     assert.equal(verified,plans-1);
+     if(payload.step===2)assert.equal(probes.length,2);
      if(payload.step===3)return {action:'answer',text:'完成'};
      local!(payload.step===2);
      return click;
     }});
-   if(unstable)await assert.rejects(run,/assist_effect_unknown/);
+   const failed=mode==='cancel'||mode==='failed';
+   if(mode==='cancel')await assert.rejects(run,/assist_cancelled/);
+   else if(unstable||failed)await assert.rejects(run,/assist_effect_unknown/);
    else await run;
-   assert.deepEqual(probes,unstable?[true,false,false]:[true,false]);
-   assert.equal(plans,unstable?1:3);
-   assert.equal(clicks,unstable?1:2);
+   assert.deepEqual(probes,failed?[]:unstable?[true,false,false]:[true,false]);
+   assert.equal(receipts,unstable||mode==='immediate'?0:1);
+   assert.equal(verified,failed?0:unstable?1:2);
+   assert.equal(plans,unstable||failed?1:3);
+   assert.equal(clicks,unstable||failed?1:2);
   }finally{computer.close();}
  }
 });
