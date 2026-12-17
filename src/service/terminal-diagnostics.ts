@@ -68,10 +68,18 @@ function processLookup(name:string,args:Word[]):[string,...string[]]|undefined{
  const values=args.map(arg=>arg.value);
  if((name==='pgrep'||name==='/usr/bin/pgrep')&&values.length===2&&values[0]==='-x'&&/^[\p{L}\p{N}_][\p{L}\p{N}_ -]{0,62}$/u.test(values[1]!))
   return ['/usr/bin/pgrep',...values];
+ if(process.platform==='darwin'&&(name==='lsappinfo'||name==='/usr/bin/lsappinfo')){
+  const [action,only,keys,selector,app]=values;
+  if(values.length===5&&action==='info'&&only==='-only'&&keys&&/^(?:pid|name|isHidden|bundleID)(?:,(?:pid|name|isHidden|bundleID)){0,3}$/.test(keys)&&
+     selector==='-app'&&app&&/^[\p{L}\p{N}_][\p{L}\p{N}_. -]{0,127}$/u.test(app))return ['/usr/bin/lsappinfo',...values];
+  return;
+ }
  if(name!=='ps'&&name!=='/bin/ps')return;
- const [flag,pid,format,fields]=values;
- if(values.length!==4||flag!=='-p'||!pid||!/^[1-9]\d{0,9}$/.test(pid)||Number(pid)>2147483647||
-    format!=='-o'||!fields||!/^(?:pid|ppid|comm|stat|etime)=?(?:,(?:pid|ppid|comm|stat|etime)=?){0,4}$/.test(fields))return;
+ if(values.length!==4)return;
+ const [flag,pid,format,fields]=values[0]==='-o'?[...values.slice(2),...values.slice(0,2)]:values;
+ if(flag!=='-p'||!pid||!/^[1-9]\d{0,9}$/.test(pid)||Number(pid)>2147483647||format!=='-o'||!fields)return;
+ const columns=fields.split(',');
+ if(columns.length>7||columns.some(column=>!/^(?:pid|ppid|comm|stat|state|etime|%cpu|%mem)=?$/.test(column)))return;
  return ['/bin/ps',...values];
 }
 function versionQuery(name:string,args:Word[]){
@@ -208,13 +216,107 @@ function stagesOf(command:string,allowProgramLines=false):Stage[]|undefined{
  return used.size===bindings.size?stages:undefined;
 }
 
+// Read only the public application declaration with a system utility. Filters receive
+// the returned bytes over stdin. No command text, filename or redirection reaches a shell.
+export function applicationDeclaration(command:string,cwd:string){
+ if(process.platform!=='darwin'||!/^\s*(?:\/usr\/bin\/)?(?:sdef|plutil)\s/.test(command))return;
+ try{
+  const tokens=scanShell(command.trim());
+  const out=tokens.findIndex(t=>t.kind==='op');
+  let scratch:string|undefined,source=command.trim();
+  if(out===2&&tokens[out]?.value==='>'){
+   const file=tokens[out+1],last=tokens[out-1];
+   if(!file||!literal(file)||file.raw!==file.value||!last||!literal(last)||
+      !/^[\p{L}\p{N}_][\p{L}\p{N}_.-]{0,120}\.(?:sdef|xml|txt)$/u.test(file.value))return;
+   scratch=file.value;
+   if(lstatSync(join(cwd,scratch),{throwIfNoEntry:false}))return;
+   source=source.slice(0,last.start+last.raw.length)+' '+source.slice(file.start+file.raw.length);
+  }
+  const stages=stagesOf(source);
+  if(!stages?.length||stages.length>16||stages.some(step=>step.words.some(w=>!literal(w)||w.unquotedGlob)))return;
+  const first=stages[0]!,name=basename(first.words[0]!.value),path=first.words.at(-1)!.value;
+  const plist=name==='plutil';
+  if(plist?(scratch||first.words.length!==3||first.words[1]?.value!=='-p'||!path.endsWith('/Contents/Info.plist')):
+     name!=='sdef'||first.words.length!==2)return;
+  if(!/^(?:\/System)?\/Applications\/[\p{L}\p{N}_. ()+-]+\.app$/u.test(plist?dirname(dirname(path)):path)||
+     realpathSync(path)!==path||first.redirect===' 2>&1')return;
+  const stat=lstatSync(path,{bigint:true}),parent=statSync(cwd,{bigint:true});
+  if(plist?!stat.isFile()||stat.nlink!==1n||stat.size>1048576n:!stat.isDirectory())return;
+  const binary=plist?'/usr/bin/plutil':'/Applications/Xcode.app/Contents/Developer/usr/bin/sdef';
+  const tool=lstatSync(binary);
+  if(!tool.isFile()||tool.uid!==0||realpathSync(binary)!==binary)return;
+  const filters:{program:string;args:string[];reset:boolean}[]=[];
+  if(first.next&&!(scratch?[';','&&'].includes(first.next):first.next==='|'))return;
+  for(let i=1;i<stages.length;i++){
+   const stage=stages[i]!,[head,...rest]=stage.words;
+   if(!head||stage.redirect||stage.next&&stage.next!=='|'&&(!scratch||![';','&&'].includes(stage.next)))return;
+   const reset=stages[i-1]!.next!=='|',program=head.value,args=rest.map(arg=>arg.value);
+   if(program==='grep'){
+    if(reset&&args.pop()!==scratch)return;
+    const pattern=args.pop();
+    if(!pattern||pattern.length>200||!args.every(a=>/^-(?:[EinvF]+|[ABC][1-9]\d?)$/.test(a)))return;
+    args.push('-e',pattern);
+   }else if(program==='echo'){
+    if(!reset||args.length!==1||!/^[-=]{1,40}$/.test(args[0]!))return;
+   }else if(reset)return;
+   else if(program==='head'){
+    if(args.length>1||args.length&&!/^-[1-9]\d{0,3}$/.test(args[0]!))return;
+   }else if(program==='sort'){
+    if(args.length>1||args.length&&args[0]!=='-u')return;
+   }else if(program==='sed'){
+    if(args.length!==2||args[0]!=='-E'||!/^s\/[^/\r\n]{1,200}\/[^/\r\n]{0,100}\/[gp]*$/.test(args[1]!))return;
+   }else return;
+   filters.push({program,args,reset});
+  }
+  const profile='(version 1)(deny default)(allow sysctl-read)(allow process-exec (literal '+JSON.stringify(binary)+'))'+
+   '(allow file-read* (literal "/") (subpath "/System/Library") (subpath "/usr/lib") (literal "/dev/null") (literal "/dev/urandom") '+
+   '(literal '+JSON.stringify(binary)+') ('+(plist?'literal':'subpath')+' '+JSON.stringify(path)+'))';
+  const writes=scratch?[{path:join(cwd,scratch),root:cwd,dev:String(parent.dev),ino:String(parent.ino)}]:[];
+  return {command:'/usr/bin/sandbox-exec',profile,args:['-p',profile,binary,...(plist?['-p']:[]),path],
+   env:{PATH:'/usr/bin:/bin',LC_CTYPE:'UTF-8'},stdin:undefined,declaration:path,filters,
+   version:[stat.dev,stat.ino,stat.ctimeNs].join(':'),segments:stages.map(step=>step.words.map(w=>w.raw).join(' ')),
+   reads:[{path},...(filters.length?writes:[])],writes};
+ }catch{return;}
+}
+
+export function previewDeclaration(plan:NonNullable<ReturnType<typeof applicationDeclaration>>,content:string){
+ if(!plan.filters.length)return plan.writes.length?'':content;
+ const output:string[]=[];
+ let current=content;
+ for(const {program,args,reset} of plan.filters){
+  if(reset&&current!==content)output.push(current);
+  if(program==='echo'){current=args[0]+'\n';continue;}
+  const result=spawnSync('/usr/bin/'+program,args,{cwd:'/',env:plan.env,input:reset?content:current,encoding:'utf8',timeout:1500,maxBuffer:1048576});
+  if(result.status!==0&&!(program==='grep'&&result.status===1))throw Error('application_preview_failed');
+  current=result.stdout;
+ }
+ return [...output,current].join('');
+}
+
 /**
  * Redirect app searches that probe processes or filter bundle metadata.
  * This recognizer never grants execution or translates the shell into another operation.
  */
-export function applicationDiscovery(command:string):boolean{
+export function applicationDiscovery(command:string,cwd?:string):boolean{
  if(process.platform!=='darwin'||!/\b(?:ps|pgrep|lsof|strings|sdef|plutil)\b/.test(command))return false;
- const stages=stagesOf(command);
+ // A bundle query may save its output for later filters instead of piping it.
+ // This parse is used only for declining and replanning. Never compile the rewritten text.
+ let stages=stagesOf(command),scratch:string|undefined;
+ if(!stages&&cwd&&isAbsolute(cwd)){
+  let tokens:Token[];
+  try{tokens=scanShell(command);}catch{return false;}
+  const output=tokens.findIndex(t=>t.kind==='op');
+  const target=tokens[output+1];
+  if(output<2||tokens[output]?.value!=='>'||!target||!literal(target)||target.raw!==target.value||
+     !/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,127}$/u.test(target.value))return false;
+  scratch=target.value;
+  try{lstatSync(join(cwd,scratch));return false;}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')return false;}
+  const last=tokens[output-1];
+  if(last?.kind!=='word')return false;
+  stages=stagesOf(command.slice(0,last.start+last.raw.length)+' '+command.slice(target.start+target.raw.length));
+  if(!stages||!['sdef','strings','plutil'].includes(basename(stages[0]!.words[0]!.value))||
+     ![';','&&'].includes(stages[0]!.next))return false;
+ }
  if(!stages||stages.length<2)return false;
  let processes=false,application=false,filteredSearch=false;
  let source:'process'|'bundle'|undefined;
@@ -227,14 +329,16 @@ export function applicationDiscovery(command:string):boolean{
   if(name==='echo'&&echoPath(name,args))continue;
   if(!args.every(literal))return false;
   const bundle=args.some(arg=>/^(?:~|\/System)?\/Applications\/[^/]+\.app(?:\/|$)/i.test(arg.value));
+  if(scratch&&index===0&&!bundle)return false;
   if(['ps','pgrep','lsof'].includes(name)){
    processes=true;
    if(name==='ps'&&args.every(arg=>/^-?[axuefA]+$/.test(arg.value)))source='process';
   }else if(['which','type','command'].includes(name)){
    if(!pathLookupArguments(name,args))return false;
   }else if(name==='grep'||name==='rg'){
-   if(!piped||args.filter(arg=>!arg.value.startsWith('-')).length!==1)return false;
-   if(source&&!args.some(arg=>/^-[^-]*v/.test(arg.value)))filteredSearch=true;
+   const operands=args.filter(arg=>!arg.value.startsWith('-'));
+   if(piped?operands.length!==1:!scratch||operands.length!==2||operands[1]?.value!==scratch)return false;
+   if((source||!piped)&&!args.some(arg=>/^-[^-]*v/.test(arg.value)))filteredSearch=true;
   }else if(name==='sed'){
    if(!piped||args.length!==2||args[0]?.value!=='-E'||!/^s\/[^/]+\/[^/]*\/[gp]*$/.test(args[1]!.value))return false;
   }else if(name==='strings'||name==='sdef'){
@@ -246,7 +350,7 @@ export function applicationDiscovery(command:string):boolean{
   }else if(!['echo','ls','cat','head','tail','cut','file','stat','wc'].includes(name))return false;
   if(bundle&&['ls','cat','strings','sdef','plutil','file','stat'].includes(name))application=true;
  }
- return processes&&application||filteredSearch;
+ return scratch?filteredSearch:processes&&application||filteredSearch;
 }
 
 /** Only one unambiguous named device can be considered for a pairing change. */
@@ -727,7 +831,7 @@ export function analyzeTerminalCommand(command:string):TerminalAnalysis{
   const urls=publicReadLoop(command);
   if(urls)return {kind:'retry',urls};
  }
- if(process.platform!=='win32'&&/\b(?:ls|file|stat|shasum|yzj-cli|iphone-control|curl|defaults|which|type|command|ps|pgrep|uname|sw_vers|ffmpeg|ffprobe)\b/.test(command)){
+ if(process.platform!=='win32'&&/\b(?:ls|file|stat|shasum|yzj-cli|iphone-control|curl|defaults|which|type|command|ps|pgrep|lsappinfo|uname|sw_vers|ffmpeg|ffprobe)\b/.test(command)){
   const stages=stagesOf(command),diagnostic=stages&&otherDiagnostic(stages);
   if(diagnostic)return {kind:'other',diagnostic};
  }
@@ -884,7 +988,7 @@ export function prepareDiagnosticShell(plan:Diagnostics,cwd:string,workspace:str
     invocation=name==='which'?['/usr/bin/which',option,...targets.map(quote)].filter(Boolean).join(' '):
      '/usr/bin/env -u BASH_ENV -u ENV /bin/bash --noprofile --norc -c '+quote(lookup)+' -- '+targets.map(quote).join(' ');
     effective.push(invocation);
-   }else if(name==='ps'||name==='/bin/ps'||name==='pgrep'||name==='/usr/bin/pgrep'){
+   }else if(['ps','pgrep','lsappinfo'].includes(basename(name))){
     const argv=processLookup(name,args);
     if(!argv)return;
     const [binary,...parameters]=argv;

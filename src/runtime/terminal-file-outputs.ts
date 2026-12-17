@@ -7,10 +7,10 @@ import {captureGeneratedFile,generatedFileExtension} from './generated-files.js'
 type FileOutput={path:string;before:string|null};
 
 export async function observeTerminalFileOutputs(
- args:Record<string,unknown>,cwd:string,scope:{root:string;roomId:string},canRead:(path:string)=>Promise<boolean>,
+ args:Record<string,unknown>,cwd:string,scope:{root:string;roomId:string},canRead:(path:string)=>Promise<boolean>,verifiedOutputs:readonly string[]=[],
 ):Promise<FileOutput[]>{
- const outputs=new Set(inspectOperation('bash',args,cwd).facts
-  .filter(fact=>fact.kind==='overwrite').map(fact=>fact.target));
+ const outputs=new Set([...verifiedOutputs,...inspectOperation('bash',args,cwd).facts
+  .filter(fact=>fact.kind==='overwrite').map(fact=>fact.target)]);
  const observed:FileOutput[]=[];
  // Command inspection only suggests candidates. Access and changed bytes must be checked independently.
  for(const path of [...outputs].slice(0,8)){

@@ -1,7 +1,9 @@
+import {spacePythonCandidate} from './space-python-files.js';
+import {pythonJsonQuery} from '../protocol/python-json-query.js';
 import {scanShell} from './shell-words.js';
 import {localTerminalObservation} from './local-terminal-observation.js';
 import {analyzeTerminalCommand,type TerminalAnalysis,terminalDevicePairing,terminalEnterpriseApproval} from './terminal-diagnostics.js';
-export const HARNESS_PERMISSION_POLICY_VERSION='tool-actions-31';
+export const HARNESS_PERMISSION_POLICY_VERSION='tool-actions-33';
 import {readOnlyShell,routineShell} from './read-only-shell.js';
 import {readOnlyWindowsShell} from './windows-shell.js';
 import {gitCommandRisk} from './git-command-risk.js';
@@ -17,7 +19,9 @@ export function terminalCommands(core:any,command:string):string[]|undefined{
  return parsed.segments;
 }
 function probeProgram(segment:string){
- if(!/\b(?:ps|lsof|pgrep|sdef|plutil|strings)\b/.test(segment.replace(/['"\\]/g,'')))return;
+ const direct=/^(?:\/(?:usr\/)?s?bin\/)?(sdef|plutil|strings|ps|lsof|pgrep|lsappinfo)(?:\s|$)/.exec(segment.trim());
+ if(direct)return direct[1];
+ if(!/\b(?:ps|lsof|pgrep|lsappinfo|sdef|plutil|strings)\b/.test(segment.replace(/['"\\]/g,'')))return;
  try{
   const tokens=scanShell(segment);
   for(const token of tokens){
@@ -37,6 +41,8 @@ export function rawTerminalRequiresConfirmation(core:any,command:string,analysis
 export function terminalConfirmation(core:any,command:string,analysis=analyzeTerminalCommand(command)):TerminalConfirmation|undefined{
  if(analysis.kind==='confirm')return {reason:analysis.reason,segment:analysis.segment};
  if(analysis.kind!=='other')return;
+ if(spacePythonCandidate(command)&&!pythonJsonQuery(command,'/'))
+  return {reason:'无法在已授权空间中验证脚本的全部文件操作',segment:'Python 标准输入脚本'};
  const classification=core.classifyBashCommand(command);
  // Generic interpreter capability warnings are not evidence of a dangerous action.
  // Actual destructive operations below and core hard denies still require confirmation.
@@ -83,7 +89,7 @@ export function terminalConfirmation(core:any,command:string,analysis=analyzeTer
   return {reason:'终端网络请求的目标或方法需要核对',segment:parsed.valid?networkSegment:undefined};
  }
  // A working directory cannot authorize access to the machine's process information.
- const processQuery=segments.find(value=>['ps','pgrep','lsof'].includes(probeProgram(value)??''));
+ const processQuery=segments.find(value=>['ps','pgrep','lsof','lsappinfo'].includes(probeProgram(value)??''));
  if(processQuery&&!analysis.diagnostic)return {reason:'查询系统进程、启动参数或打开的连接，超出工作目录的文件权限',segment:processQuery};
  const appProbe=segments.find(value=>value.includes('/Applications/')&&['sdef','strings','plutil'].includes(probeProgram(value)??''));
  if(appProbe)return {reason:'访问系统应用目录中的程序文件，超出工作目录的文件权限',segment:appProbe};
