@@ -1,6 +1,7 @@
 import {lstatSync,readlinkSync,statSync} from 'node:fs';
 import {userInfo} from 'node:os';
 import {dirname,isAbsolute,join,parse,resolve,sep} from 'node:path';
+import {modelConfigDirectoryOverride} from './model-config-dir.js';
 
 type Reason='symlink'|'symlink_target_missing'|'symlink_loop'|'not_directory'|'owner'|'mode'|'unreadable'|'invalid_path';
 export class ProfileAccountHomeError extends Error{
@@ -55,7 +56,7 @@ function validateBase(base:string,display=base){
 }
 /** Config overrides name the .kteam directory itself. UID remains an OS fact. */
 export function resolveProfileAccountHome(){
- const config=process.env.KTEAM_MODEL_CONFIG_DIR??join(process.env.KTEAM_DATA_DIR??join(userInfo().homedir,'.kteam'),'runtime');
+ const config=modelConfigDirectoryOverride()??join(process.env.KTEAM_DATA_DIR??join(userInfo().homedir,'.kteam'),'runtime');
  if(config){if(!isAbsolute(config)||config.includes('\0'))throw Error('profile_source_registry_identity');const base=validateBase(config);return {home:dirname(base),base};}
  const candidate=process.env.HOME,selected=candidate&&isAbsolute(candidate)?candidate:userInfo().homedir;
  const home=validateBase(selected),base=validateBase(join(home,'.kteam'),join(selected,'.kteam'));return {home,base};

@@ -62,6 +62,9 @@
     "loadConfig",
     "saveConfig"
   ],
+  "src/runtime/verification/model-config-dir.ts": [
+    "bindModelConfigDir"
+  ],
   "src/shared/stream-safety/redact.ts": [
     "redactSecrets"
   ],
