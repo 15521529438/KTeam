@@ -1,6 +1,7 @@
+import {scanShell} from './shell-words.js';
 import {localTerminalObservation} from './local-terminal-observation.js';
 import {analyzeTerminalCommand,type TerminalAnalysis,terminalDevicePairing,terminalEnterpriseApproval} from './terminal-diagnostics.js';
-export const HARNESS_PERMISSION_POLICY_VERSION='tool-actions-30';
+export const HARNESS_PERMISSION_POLICY_VERSION='tool-actions-31';
 import {readOnlyShell,routineShell} from './read-only-shell.js';
 import {readOnlyWindowsShell} from './windows-shell.js';
 import {gitCommandRisk} from './git-command-risk.js';
@@ -14,6 +15,18 @@ export function terminalCommands(core:any,command:string):string[]|undefined{
  if(!command||/[\n\r`$]/.test(command))return;
  const parsed=core.parseCommandSegments(command);if(!parsed.valid||!parsed.segments.length)return;
  return parsed.segments;
+}
+function probeProgram(segment:string){
+ if(!/\b(?:ps|lsof|pgrep|sdef|plutil|strings)\b/.test(segment.replace(/['"\\]/g,'')))return;
+ try{
+  const tokens=scanShell(segment);
+  for(const token of tokens){
+   if(token.kind!=='word')return;
+   const word=token.value;
+   if(/^[a-zA-Z_]\w*=/.test(word)||['if','then','elif','else','while','until','do','!','time','exec','command','env','/usr/bin/env','--'].includes(word))continue;
+   return word.replace(/^\/(?:usr\/)?s?bin\//,'');
+  }
+ }catch{/* Invalid shell input cannot produce a trusted process query. */}
 }
 /** A trusted working directory admits commands by risk, never by a command-name allowlist. */
 export interface TerminalConfirmation {reason:string;segment?:string}
@@ -69,6 +82,11 @@ export function terminalConfirmation(core:any,command:string,analysis=analyzeTer
  if(networkSegment){
   return {reason:'终端网络请求的目标或方法需要核对',segment:parsed.valid?networkSegment:undefined};
  }
+ // A working directory cannot authorize access to the machine's process information.
+ const processQuery=segments.find(value=>['ps','pgrep','lsof'].includes(probeProgram(value)??''));
+ if(processQuery&&!analysis.diagnostic)return {reason:'查询系统进程、启动参数或打开的连接，超出工作目录的文件权限',segment:processQuery};
+ const appProbe=segments.find(value=>value.includes('/Applications/')&&['sdef','strings','plutil'].includes(probeProgram(value)??''));
+ if(appProbe)return {reason:'访问系统应用目录中的程序文件，超出工作目录的文件权限',segment:appProbe};
 }
 
 export function lowRiskTerminalQuery(core:any,command:string,analysis=analyzeTerminalCommand(command)){

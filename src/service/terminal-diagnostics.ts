@@ -59,8 +59,20 @@ function pathLookupArguments(name:string,args:Word[]){
  const hasOption=args[0]?.value===option;
  if(!hasOption&&name!=='which')return;
  const targets=hasOption?args.slice(1):args;
- if(targets.length<1||targets.length>(name==='which'?8:1)||targets.some(word=>word.unquotedGlob||!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(word.value)))return;
+ if(targets.length<1||targets.length>8||targets.some(word=>word.unquotedGlob||!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(word.value)))return;
  return {option:hasOption?option:undefined,targets:targets.map(word=>word.value)};
+}
+/** Fixed selectors only. In particular, comm is the executable, never the argument vector or environment. */
+function processLookup(name:string,args:Word[]):[string,...string[]]|undefined{
+ if(process.platform!=='darwin'&&process.platform!=='linux'||args.some(arg=>!literal(arg)||arg.unquotedGlob))return;
+ const values=args.map(arg=>arg.value);
+ if((name==='pgrep'||name==='/usr/bin/pgrep')&&values.length===2&&values[0]==='-x'&&/^[\p{L}\p{N}_][\p{L}\p{N}_ -]{0,62}$/u.test(values[1]!))
+  return ['/usr/bin/pgrep',...values];
+ if(name!=='ps'&&name!=='/bin/ps')return;
+ const [flag,pid,format,fields]=values;
+ if(values.length!==4||flag!=='-p'||!pid||!/^[1-9]\d{0,9}$/.test(pid)||Number(pid)>2147483647||
+    format!=='-o'||!fields||!/^(?:pid|ppid|comm|stat|etime)=?(?:,(?:pid|ppid|comm|stat|etime)=?){0,4}$/.test(fields))return;
+ return ['/bin/ps',...values];
 }
 function versionQuery(name:string,args:Word[]){
  if(name==='uname')return args.length===1&&args[0]?.value==='-m';
@@ -194,6 +206,47 @@ function stagesOf(command:string,allowProgramLines=false):Stage[]|undefined{
   stage.words=stage.words.map(word=>resolved.get(word)??word);
  }
  return used.size===bindings.size?stages:undefined;
+}
+
+/**
+ * Redirect app searches that probe processes or filter bundle metadata.
+ * This recognizer never grants execution or translates the shell into another operation.
+ */
+export function applicationDiscovery(command:string):boolean{
+ if(process.platform!=='darwin'||!/\b(?:ps|pgrep|lsof|strings|sdef|plutil)\b/.test(command))return false;
+ const stages=stagesOf(command);
+ if(!stages||stages.length<2)return false;
+ let processes=false,application=false,filteredSearch=false;
+ let source:'process'|'bundle'|undefined;
+ for(const [index,{words}] of stages.entries()){
+  const [head,...args]=words;
+  if(!head||!literal(head)||head.unquotedGlob)return false;
+  const name=head.value.replace(/^\/(?:usr\/)?s?bin\//,'');
+  const piped=stages[index-1]?.next==='|';
+  if(!piped)source=undefined;
+  if(name==='echo'&&echoPath(name,args))continue;
+  if(!args.every(literal))return false;
+  const bundle=args.some(arg=>/^(?:~|\/System)?\/Applications\/[^/]+\.app(?:\/|$)/i.test(arg.value));
+  if(['ps','pgrep','lsof'].includes(name)){
+   processes=true;
+   if(name==='ps'&&args.every(arg=>/^-?[axuefA]+$/.test(arg.value)))source='process';
+  }else if(['which','type','command'].includes(name)){
+   if(!pathLookupArguments(name,args))return false;
+  }else if(name==='grep'||name==='rg'){
+   if(!piped||args.filter(arg=>!arg.value.startsWith('-')).length!==1)return false;
+   if(source&&!args.some(arg=>/^-[^-]*v/.test(arg.value)))filteredSearch=true;
+  }else if(name==='sed'){
+   if(!piped||args.length!==2||args[0]?.value!=='-E'||!/^s\/[^/]+\/[^/]*\/[gp]*$/.test(args[1]!.value))return false;
+  }else if(name==='strings'||name==='sdef'){
+   if(bundle)source='bundle';
+  }else if(name==='plutil'){
+   if(args.length!==2||args[0]?.value!=='-p')return false;
+  }else if(name==='sort'){
+   if(!piped||args.some(arg=>arg.value!=='-u'))return false;
+  }else if(!['echo','ls','cat','head','tail','cut','file','stat','wc'].includes(name))return false;
+  if(bundle&&['ls','cat','strings','sdef','plutil','file','stat'].includes(name))application=true;
+ }
+ return processes&&application||filteredSearch;
 }
 
 /** Only one unambiguous named device can be considered for a pairing change. */
@@ -586,7 +639,7 @@ function metadataArguments(name:string,args:Word[],piped:boolean,downloadFilter=
 }
 
 function otherDiagnostic(stages:Stage[]):Diagnostics|undefined{
- let download=false,diagnostic=false,device=false,enterprise=false,modelRequested=false,modelProbeBase:string|undefined;
+ let download=false,diagnostic=false,device=false,enterprise=false,processInfo=false,modelRequested=false,modelProbeBase:string|undefined;
  for(let i=0;i<stages.length;i++){
   const [head,...args]=stages[i]!.words,piped=stages[i-1]?.next==='|';
   if(!head||!literal(head)||head.unquotedGlob)return;
@@ -605,6 +658,7 @@ function otherDiagnostic(stages:Stage[]):Diagnostics|undefined{
   else if(name==='date'){if(!dateArguments(args))return;}
   else if(name==='which'||name==='type'||name==='command'){if(piped||!pathLookupArguments(name,args))return;diagnostic=true;}
   else if(!piped&&versionQuery(name,args)){diagnostic=true;}
+  else if(!piped&&processLookup(name,args)){processInfo=true;diagnostic=true;}
   else if(name==='defaults'){if(!bundleMetadataArguments(args))return;diagnostic=true;}
   else if(name==='true'){if(args.length)return;}
   else if(!piped&&args.every(word=>!word.unquotedGlob)&&deviceDiagnosticArguments(name,args.map(word=>word.value))){device=true;}
@@ -618,12 +672,12 @@ function otherDiagnostic(stages:Stage[]):Diagnostics|undefined{
   else return;
  }
  if(enterprise&&(download||modelProbeBase))return;
- if(download||diagnostic||device||modelProbeBase)return {stages,download,device,enterprise,modelProbeBase};
+ if(download||diagnostic||device||modelProbeBase)return {stages,download,device,enterprise,processInfo,modelProbeBase};
 }
 
 type DownloadOptions=NonNullable<ReturnType<typeof publicCurlOptions>>;
 type Diagnostics={
- stages:Stage[];download:boolean;device:boolean;enterprise:boolean;
+ stages:Stage[];download:boolean;device:boolean;enterprise:boolean;processInfo?:boolean;
  jsonBatch?:NonNullable<ReturnType<typeof publicJsonBatch<DownloadOptions>>>;
  downloadFilters?:NonNullable<ReturnType<typeof filteredDownload>>;
  publicApi?:Extract<NonNullable<ReturnType<typeof publicApiPipeline>>,{kind:'execute'}>;
@@ -673,7 +727,7 @@ export function analyzeTerminalCommand(command:string):TerminalAnalysis{
   const urls=publicReadLoop(command);
   if(urls)return {kind:'retry',urls};
  }
- if(process.platform!=='win32'&&/\b(?:ls|file|stat|shasum|yzj-cli|iphone-control|curl|defaults|which|type|command|uname|sw_vers|ffmpeg|ffprobe)\b/.test(command)){
+ if(process.platform!=='win32'&&/\b(?:ls|file|stat|shasum|yzj-cli|iphone-control|curl|defaults|which|type|command|ps|pgrep|uname|sw_vers|ffmpeg|ffprobe)\b/.test(command)){
   const stages=stagesOf(command),diagnostic=stages&&otherDiagnostic(stages);
   if(diagnostic)return {kind:'other',diagnostic};
  }
@@ -825,10 +879,17 @@ export function prepareDiagnosticShell(plan:Diagnostics,cwd:string,workspace:str
     invocation='/bin/date'+dateArguments(args)!.map(arg=>' '+quote(arg)).join('');
    }else if(name==='which'||name==='type'||name==='command'){
     const {option,targets}=pathLookupArguments(name,args)!;
-    const lookup=name==='command'?'builtin command -v "$1"':'builtin type -a "$1"';
+    for(const target of targets)effective.push([name,option,target].filter(Boolean).join(' '));
+    const lookup=name==='command'?'builtin command -v "$@"':'builtin type -a "$@"';
     invocation=name==='which'?['/usr/bin/which',option,...targets.map(quote)].filter(Boolean).join(' '):
-     '/usr/bin/env -u BASH_ENV -u ENV /bin/bash --noprofile --norc -c '+quote(lookup)+' -- '+quote(targets[0]!);
+     '/usr/bin/env -u BASH_ENV -u ENV /bin/bash --noprofile --norc -c '+quote(lookup)+' -- '+targets.map(quote).join(' ');
     effective.push(invocation);
+   }else if(name==='ps'||name==='/bin/ps'||name==='pgrep'||name==='/usr/bin/pgrep'){
+    const argv=processLookup(name,args);
+    if(!argv)return;
+    const [binary,...parameters]=argv;
+    invocation=binary+' '+parameters.map(quote).join(' ');
+    effective.push(binary+' '+parameters.join(' '),basename(binary)+' '+parameters.join(' '));
    }else if(versionQuery(name,args)){
     const executable=name==='uname'?'/usr/bin/uname':name==='sw_vers'?'/usr/bin/sw_vers':mediaVersionExecutable(name);
     invocation=executable?[quote(executable),...args.map(word=>quote(word.value))].join(' '):
