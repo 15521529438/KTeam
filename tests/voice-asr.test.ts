@@ -294,3 +294,78 @@ test('静音尾部可预取识别结果，但只能用最终收音确认，续�
   controller.abort();for(const socket of server.clients)socket.terminate();server.close();await f.close();
  }
 });
+
+test('导航尾词丢失只在同一控制录音中重识别一次，不使用预览补词或更换操作',async()=>{
+ const {AssistVoiceAudio}=await import('../src/service/assist-voice.js');
+ const {WebSocketServer}=createRequire(import.meta.url)('ws');
+ const f=await fixture(),server=new WebSocketServer({server:f.server});
+ const controller=new AbortController();
+ let streams:Buffer[][]=[],mode='';
+ const wait=async(predicate:()=>boolean)=>{
+  for(let i=0;i<150&&!predicate();i++)await new Promise(r=>setTimeout(r,10));
+  assert.ok(predicate());
+ };
+ server.on('connection',(socket:any)=>{
+  const samples:Buffer[]=[];
+  const attempt=streams.push(samples);
+  socket.on('message',(data:Buffer)=>{
+   if(data[1]!>>4!==2)return;
+   samples.push(gunzipSync(data.subarray(8)));
+   const final=!!(data[1]!&2);
+   if(attempt===2&&mode==='cancel')return;
+   const partial=mode==='bare'?'请展开':mode==='unsafe'?'请展开密码':'请展开 Re';
+   const complete=mode==='complete'?'请展开 Review。':'请展开。';
+   const retry=mode==='changed'?'请隐藏 Review。':mode==='again'?'请展开。':mode==='danger'?'请展开密码。':mode==='conflict'?'请展开侧边栏。':'请展开 Review。';
+   const text=!final?partial:attempt===1?complete:retry;
+   const body=gzipSync(Buffer.from(JSON.stringify({result:{text}})));
+   const prefix=Buffer.alloc(12);prefix.set([0x11,final?0x93:0x91,0x11,0]);prefix.writeInt32BE(final?-1:1,4);prefix.writeUInt32BE(body.length,8);
+   socket.send(Buffer.concat([prefix,body]));
+  });
+ });
+ try{
+  const profile={name:'语音',baseUrl:f.baseUrl.replace('http:','ws:'),provider:'volcengine',apiKey:'TEST_SPEECH',model:'bigmodel',resourceId:'volc.bigasr.sauc.duration'};
+  const voice={...integrationDefaults().voice,asrEnabled:true,defaultProfileId:'live',profiles:{live:profile}};
+  const state=await f.settings.save({section:'voice',expectedRevision:(await f.settings.view()).revision,value:voice});
+  const audio=new AssistVoiceAudio(state.revision,true,controller.signal);
+  for(mode of ['lost','sealed','changed','danger','conflict','again','cancel','complete','bare','unsafe','ordinary']){
+   streams=[];
+   const enabled=mode!=='ordinary';
+   const start=await audio.handle({action:'start'},enabled);
+   assert.ok('id'in start&&start.id);
+   const id=start.id;
+   const chunks:Buffer[]=[];
+   const send=(n:number,finish=false,quiet=false)=>{
+    const data=Buffer.alloc(n,quiet?0:12),sequence=chunks.length;
+    chunks.push(data);
+    return audio.handle({action:finish?'finish':'audio',id,sequence,pcm:data.toString('base64'),
+     ...(quiet?{quietTail:true as const}:{})},enabled);
+   };
+   let hint='';
+   await send(6400);
+   for(let i=0;i<60&&!hint;i++){
+    await new Promise(r=>setTimeout(r,5));
+    const response=await send(640);
+    if('text'in response)hint=response.text??'';
+   }
+   assert.ok(hint);
+   if(mode==='sealed')await send(3200,false,true);
+   const result=send(1280,true,true);
+   if(mode==='cancel'){
+    const cancelled=assert.rejects(result,/voice_stream_closed/);
+    await wait(()=>streams.length===2);
+    await audio.handle({action:'cancel',id});
+    await cancelled;
+   }else{
+    const recovered=['lost','sealed','complete'].includes(mode);
+    assert.deepEqual(await result,{ok:true,text:recovered?'请展开 Review。':'请展开。'},mode);
+    const count=['complete','bare','unsafe','ordinary'].includes(mode)?1:2;
+    assert.equal(streams.length,count,mode);
+    assert.deepEqual(Buffer.concat(streams.at(-1)!),Buffer.concat(chunks));
+    await assert.rejects(send(640,true,true),/voice_stream_closed/);
+   }
+   await wait(()=>!server.clients.size);
+  }
+ }finally{
+  controller.abort();for(const socket of server.clients)socket.terminate();server.close();await f.close();
+ }
+});

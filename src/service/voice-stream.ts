@@ -1,11 +1,12 @@
 import {randomUUID} from 'node:crypto';
 import {fields,KTeamError,record} from '../errors.js';
 import {readIntegrations,integrationRevision} from './integration-settings.js';
+import {dangerousVoiceControl} from '../protocol/voice-control.js';
 import {volcHeaders} from './voice.js';
 import {openVolcengine} from './voice-volcengine.js';
 
 type Socket=ReturnType<typeof openVolcengine>;
-type Tail={audio:Buffer[];silence:number;sealed?:number;open:()=>Socket};
+type Tail={audio:Buffer[];preview?:{command:string;object:string};silence:number;sealed?:number;open:()=>Socket};
 type Capture={id:string;revision:string;next:number;bytes:number;socket:Socket;tail?:Tail};
 function release(capture:Capture){
  const tail=capture.tail;
@@ -26,6 +27,15 @@ function quietBytes(bytes:Buffer,prior:number){
  return count;
 }
 
+// A partial can flag a truncated final, never supply the target. Only
+// simple, affirmative navigation in a control session is eligible.
+function navigation(text:string){
+ if(text.length>72||dangerousVoiceControl.test(text)||/别|不|取消|然后|接着|或者|填写|输入|说|吗|么|呢/u.test(text))return;
+ const line=text.normalize('NFKC').replace(/\s+/gu,'').replace(/[。.!]$/u,'');
+ const match=/^((?:请|麻烦)?你?(?:帮我)?先?(?:展开|显示|隐藏|切换到|切换至|选择|点击|点按|单击))([\p{L}\p{N}]{0,24})$/u.exec(line);
+ if(match)return {command:match[1]!,object:match[2]!};
+}
+
 function write(capture:Capture,pcm:Buffer,final:boolean,quiet:boolean){
  const tail=capture.tail;
  if(!tail)return capture.socket.write(pcm,final);
@@ -37,7 +47,7 @@ function write(capture:Capture,pcm:Buffer,final:boolean,quiet:boolean){
    // Allow the full 1300 ms pause plus packet slack. A stuck hint must
    // neither retain an unbounded clip nor trigger another recognition.
    if(capture.bytes-tail.sealed>2*32000)throw new KTeamError('voice_audio_invalid');
-   if(!final)tail.audio.push(pcm);
+   tail.audio.push(pcm);
    return partial;
   }
   // Speech resumed. Replace the provisional recognition with the complete
@@ -47,9 +57,9 @@ function write(capture:Capture,pcm:Buffer,final:boolean,quiet:boolean){
   capture.socket=tail.open();
   for(const bytes of tail.audio)capture.socket.write(bytes,false);
   release(capture);
- }else if(!final&&capture.bytes<=8*32000){
+ }else if(capture.bytes<=8*32000){
   tail.audio.push(pcm);
-  if(quiet&&tail.silence>=5*640&&capture.bytes-tail.silence>=10*640){
+  if(!final&&quiet&&tail.silence>=5*640&&capture.bytes-tail.silence>=10*640){
    tail.sealed=capture.bytes;
    return capture.socket.write(pcm,true);
   }
@@ -113,10 +123,40 @@ export class VoiceStream {
    let text:string;
    try{text=write(capture,pcm,final,quiet);}
    finally{if(capture.tail?.audio.at(-1)!==pcm)pcm.fill(0);}
-   if(!final)return {ok:true,text};
-   release(capture);
+   const tail=capture.tail;
+   if(!final){
+    if(tail&&text){
+     const hint=navigation(text);
+     if(hint?.object)tail.preview=hint;
+     else if(!hint||hint.command!==tail.preview?.command)tail.preview=undefined;
+    }
+    return {ok:true,text};
+   }
+   if(!tail?.preview)release(capture);
    try{
-    const result=await capture.socket.result;
+    let result=await capture.socket.result;
+    if(this.active!==capture)throw new KTeamError('voice_stream_closed',409);
+    const preview=tail?.preview;
+    const original=preview&&navigation(result);
+    if(tail&&preview&&original&&!original.object&&original.command===preview.command){
+     // One fresh recognition of the exact clip, including its quiet tail.
+     // Repacketize for the provider's full-clip path. No extra control turn.
+     const revision=await integrationRevision();
+     if(this.active!==capture)throw new KTeamError('voice_stream_closed',409);
+     if(revision!==capture.revision)throw new KTeamError('integration_changed',409);
+     const clip=Buffer.concat(tail.audio);
+     release(capture);
+     try{
+      capture.socket=tail.open();
+      for(let i=0;i<clip.length;i+=6400)capture.socket.write(clip.subarray(i,i+6400),i+6400>=clip.length);
+     }finally{clip.fill(0);}
+     const second=await capture.socket.result;
+     const verified=navigation(second);
+     // A conflicting target remains unresolved. Only the full final
+     // transcript ever reaches the planner, with its original punctuation.
+     if(verified?.object&&verified.command===original.command&&
+        verified.object.toLowerCase().startsWith(preview.object.toLowerCase()))result=second;
+    }
     if(this.active!==capture)throw new KTeamError('voice_stream_closed',409);
     return {ok:true,text:result};
    }finally{this.end(capture);}

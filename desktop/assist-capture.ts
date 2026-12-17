@@ -4,7 +4,7 @@ import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame} from './assist-stream.js';
 import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
-import {actionStep,canVerifyLocally,navigationReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,canVerifyLocally,matchesReceiptTarget,navigationReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
@@ -282,7 +282,7 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
 
 type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>)=>Promise<void>;
 type Review={observe:(surface:VoiceSurface)=>void;video?:VideoSink;unavailable?:()=>void;settleDisclosure?:boolean}|
- {inspect:Inspect;before:VoiceSurface;beforeDispatch?:()=>void;watch?:InputWatch;receipt?:(elapsed:number)=>void};
+ {inspect:Inspect;before:VoiceSurface;intent:VoiceAction;beforeDispatch?:()=>void;watch?:InputWatch;receipt?:(elapsed:number)=>void};
 
 // Keep a failed read serialized until both local tasks are finished. In
 // particular, the image cannot be discarded while OCR is using its bytes.
@@ -503,6 +503,12 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
   const normalized=frame.png;
   let revision:string|undefined;
   try{
+   // Pinning is read-only. Do it before the authoritative post-image tree,
+   // so the button and its token are always checked after that extra IPC.
+   // Animation ticks alone neither invalidate a button nor authorize it.
+   const candidate=review&&'inspect' in review&&review.receipt&&stream&&shot?.revision!==undefined?
+    navigationReceiptTarget(review.before,review.intent,ref):undefined;
+   const bound=candidate&&stream&&await stream.pin(candidate,signal)?candidate:undefined;
    const last=await images.review(frame,signal,!!review&&'inspect' in review,async()=>{
     const tree=await guard();
     if(tree.title!==title)fail('assist_changed');
@@ -538,15 +544,12 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       Object.assign(step.args,{post_action_wait:'none'});
      }
      const snapshot=sameFrame(last.bounds,ref)?last.snapshot:undefined;
-     const button=review.receipt&&stream&&revision!==undefined&&step.tool==='click'?
-      navigationReceiptTarget(surface,action,ref):undefined;
-     const pinned=!!(button&&stream&&await stream.pin(button,signal));
+     const pinned=bound!==undefined&&revision!==undefined&&matchesReceiptTarget(bound,surface,action,ref);
      const observe=!pinned&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
       {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget}:undefined;
      const isolated=!pinned&&!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
       client.receiptTree:undefined;
-     const baseline=(isolated||button)&&stream?(await stream.check(signal,title)).revision:undefined;
-     if(button&&baseline!==revision)fail('assist_changed');
+     const baseline=isolated&&stream?(await stream.check(signal,title)).revision:undefined;
      await review.watch?.check();
      const started=performance.now();
      let submitted=false;
@@ -595,9 +598,17 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       };
       const ready=together(gate.then(bind),guardTools(client,signal,Promise.race([ack,gate]))).then(([,tools])=>tools);
       images.takeBaseline();
-      let observed:string|undefined;
+      let observed:string|undefined,concurrent=false;
       const proof=independentReceipt(ref,stream,signal,surface,action,treeText,ready,Promise.resolve(),
-       ()=>early&&isolated?Promise.resolve(review.watch?.check()).then(()=>isolated(ref.pid,ref.window,signal)):undefined,
+       ()=>{
+        if(!early||!isolated||!pending)return;
+        return Promise.resolve(review.watch?.check()).then(()=>{
+         // An ACK can arrive during the permission and input checks.
+         // Only reads actually started before it need the extra fence.
+         concurrent=pending;
+         return isolated(ref.pid,ref.window,signal);
+        });
+       },
        value=>{observed=value;});
       // As soon as the driver acknowledges the click we can recheck its
       // privileges while the isolated reader finishes. Keep the final
@@ -608,7 +619,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       });
       const [sentAt,verified]=await together(authorized,proof);
       if(verified){
-       if(early&&(observed===undefined||observed===baseline||await bind()!==observed))return;
+       if(concurrent&&(observed===undefined||observed===baseline||await bind()!==observed))return;
        await review.watch?.check();
        check(signal);
        review.receipt(performance.now()-sentAt);
@@ -829,7 +840,7 @@ export function createAssistCapture(){
    receipt?: (elapsed:number)=>void){
    const ref=controlled(id),active=signalFor(signal);
    await performWithRecheck(before,action,active,async inspect=>{
-    const {frame}=await readControl(id,ref,active,{before,beforeDispatch,watch,receipt,inspect:async(current,send)=>{
+    const {frame}=await readControl(id,ref,active,{before,intent:action,beforeDispatch,watch,receipt,inspect:async(current,send)=>{
      if(ref!==controlled(id))fail('assist_changed');
      await inspect(current,send);
     }});

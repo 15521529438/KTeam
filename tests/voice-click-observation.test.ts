@@ -3,7 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import {AssistTreeText,dispatchVoiceStep,verifiedClickObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
-import {navigationReceiptTarget,voiceSurface} from '../desktop/voice-controls.js';
+import {matchesReceiptTarget,navigationReceiptTarget,voiceSurface} from '../desktop/voice-controls.js';
 
 const ref={pid:5,window:7,app:'测试',x:0,y:0,width:640,height:480};
 const root={role:'AXWindow',subrole:'AXStandardWindow',depth:0,element_index:0};
@@ -26,6 +26,17 @@ test('原生复核只绑定唯一可见的可逆按钮，保留屏幕原点和�
  for(const bad of [{role:'AXCheckBox'},{label:'展开订单'},{label:'确认发送'},{visible:false},
   {enabled:false},{actions:[]},{element_token:undefined},{frame:{...node.frame,x:-1281}}]){
   assert.equal(select({...node,...bad}),undefined);
+ }
+});
+
+test('窗口重绘只允许复用同一位置同一状态的原生回执绑定，仍以最新控件树为准',()=>{
+ const bound=navigationReceiptTarget(before,click,ref)!;
+ const matched=(node:unknown)=>matchesReceiptTarget(bound,
+  voiceSurface(ref.app,'单窗',ref,[root,node],Buffer.from('redraw')).surface,click,ref);
+ assert.equal(matched({...show,element_token:'new:1'}),true);
+ for(const other of [hide,{...show,label:'显示工具栏'},{...show,frame:{...show.frame,x:11}},
+  {...show,frame:{...show.frame,w:79}},{...show,enabled:false},{...show,element_token:undefined}]){
+  assert.equal(matched(other),false);
  }
 });
 

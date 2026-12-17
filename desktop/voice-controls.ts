@@ -324,6 +324,12 @@ export function navigationReceiptTarget(surface:VoiceSurface,plan:VoiceAction,re
  if(![x,y,w,h].every(Number.isFinite)||w<4||h<4||w>1024||h>1024)return;
  return {x,y,w,h,label,inverse};
 }
+export function matchesReceiptTarget(bound:NonNullable<ReturnType<typeof navigationReceiptTarget>>,
+ surface:VoiceSurface,plan:VoiceAction,ref:Rect){
+ const current=navigationReceiptTarget(surface,plan,ref);
+ return !!current&&bound.label===current.label&&bound.inverse===current.inverse&&
+  bound.x===current.x&&bound.y===current.y&&bound.w===current.w&&bound.h===current.h;
+}
 export function verifyLocalChange(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
  return verifiedLocalTarget(before,plan,after)!==undefined;
 }
