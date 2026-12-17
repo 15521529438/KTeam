@@ -52,8 +52,8 @@ test('Space refuses ambiguous URLs, side effects and unverified shell syntax',un
 
 // Exercise the worker and installed filters in a child. Supply deterministic DNS
 // and HTTPS responses so redirects never need a public endpoint in the test suite.
-function runWorker(location:string,rebind=false){
- const options=spacePublicRead(request)!.publicApi!.options;
+function runWorker(location:string,rebind=false,command=request){
+ const options=spacePublicRead(command)!.publicApi!.options;
  const fixture=String.raw`
  const {strict:check}=require('node:assert');
  const {Readable}=require('node:stream');
@@ -96,4 +96,25 @@ test('Space follows only same-origin public redirects and pins a fresh address p
  const denied=runWorker('https://example.org/article',true);
  assert.equal(denied.status,1);
  assert.match(denied.stderr,/不是公开网络地址/);
+});
+
+test('Space checks anonymous HTTPS status after literal tool lookup and discards the body',unix,()=>{
+ const status=String.raw`curl -sS -o /dev/null -m 8 -w "status=%{http_code}\n" https://example.org 2>&1 | tail -2`;
+ const command='command -v curl jq python3; '+status;
+ for(const input of [command,status,'which curl && '+status]){
+  const plan=spacePublicRead(input);
+  assert.equal(plan?.publicApi?.options.destination,'/dev/null');
+  const prepared=prepareDiagnosticShell(plan!,process.cwd(),process.cwd(),()=>false);
+  assert.ok(prepared?.command.includes('ELECTRON_RUN_AS_NODE=1'));
+  const result=runWorker('/article',false,input);
+  assert.equal(result.status,0,result.stderr);
+  assert.equal(result.stdout,'status=302\n');
+ }
+ for(const unsafe of [
+  command.replace('command -v','echo'),command.replace('curl jq','curl $(id)'),
+  status.replace('/dev/null','report.txt'),status.replace('http_code','json'),
+  status.replace('example.org','localhost'),status.replace('example.org','example.org/?key=secret'),
+  status.replace('-sS','-H "Cookie: private"'),status.replace('-sS','-d hello'),
+  status+'; touch note',status+' > note',status.replace('tail -2','tail -2 note.txt'),
+ ])assert.equal(spacePublicRead(unsafe),undefined,unsafe);
 });

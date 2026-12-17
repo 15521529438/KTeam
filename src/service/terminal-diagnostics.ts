@@ -436,7 +436,7 @@ function publicCurlOptions(words:Word[],jsonUrl?:(raw:string)=>string|undefined,
   const attached=/^-(m|A|H|X|o|w)(.+)$/.exec(argument);
   const value=attached?'-'+attached[1]:argument;
   const operand=()=>attached?attached[2]:args[++i];
-  if(space&&['-H','--header','-o','--output','-w','--write-out'].includes(value))return;
+  if(space&&['-H','--header'].includes(value))return;
   if(/^-[fsSL]+$/.test(value)){options.fail ||= value.includes('f');options.redirect ||= value.includes('L');continue;}
   if(['--fail','--silent','--show-error','--location'].includes(value)){options.fail ||= value==='--fail';options.redirect ||= value==='--location';continue;}
   if(['-A','--user-agent'].includes(value)){
@@ -470,6 +470,10 @@ function publicCurlOptions(words:Word[],jsonUrl?:(raw:string)=>string|undefined,
   }catch{return;}
  }
  if(!options.url||jsonUrl&&options.redirect&&!space)return;
+ if(space&&(options.destination||options.format)){
+  if(options.destination!=='/dev/null'||!/%\{(?:http_code|response_code|time_total|size_download|content_type)\}/.test(options.format))return;
+  return options;
+ }
  if(output==='stdout')return !options.destination||options.destination==='-'?options:undefined;
  if(options.destination&&options.destination!=='/dev/null'&&options.destination!=='-')return options;
 }
@@ -619,14 +623,16 @@ function publicApiPipeline(original:Stage[],space=false){
  const start=stages.findIndex(stage=>stage.words[0]?.value==='curl');
  if(start<0||stages.slice(0,start).some(stage=>{
   const [name,...args]=stage.words;
+  if(space&&['command','type','which'].includes(name?.value??''))
+   return ![';','&&'].includes(stage.next)||!!stage.redirect||!stage.words.every(literal)||!pathLookupArguments(name!.value,args);
   return stage.next!=='&&'||stage.redirect||stage.words.some(word=>!literal(word)||word.unquotedGlob)||
    !(name?.value==='echo'||name?.value==='cd'&&args.length===1&&args[0]?.value);
  }))return;
  const [request,...rest]=stages.slice(start);
- if(request!.redirect||!request!.words.every(literal)||
+ if(!request!.words.every(literal)||
     [request!,...rest].some((stage,index)=>stage.next!==(index<rest.length?'|':'')))return;
  const options=publicCurlOptions(request!.words.slice(1),space?spacePublicUrl:publicApiReadUrl,'stdout',space);
- if(!options)return;
+ if(!options||request!.redirect&&!(space&&options.destination==='/dev/null'&&request!.redirect===' 2>&1'))return;
  const filters:PublicFilter[]=[];
  let retry=rest.length>8;
  for(const stage of rest){
@@ -642,11 +648,16 @@ function publicApiPipeline(original:Stage[],space=false){
 
 // Opt-in only. Callers must bind this plan to a live Space and web_fetch permission.
 export function spacePublicRead(command:string):TerminalAnalysis['diagnostic']{
- if(process.platform==='win32'||command.length>8192||!/^\s*(?:\/usr\/bin\/)?curl[ \t]/.test(command))return;
- const stages=stagesOf(command);
+ if(process.platform==='win32'||command.length>8192||!/^\s*(?:(?:\/usr\/bin\/)?curl|command|which|type)[ \t]/.test(command))return;
+ // The shell lexer rejects backslashes in double quotes. Only normalize a verified
+ // curl format string, whose substitutions are expanded by the worker.
+ const source=command.replace(/((?:-w|--write-out)[ \t]+)"([^"\r\n]{1,160})"/g,(raw,prefix,format)=>
+  safeOutputFormat.test(format)?prefix+"'"+format+"'":raw);
+ const stages=stagesOf(source);
  if(!stages||stages.length>5)return;
  const read=publicApiPipeline(stages,true);
- if(read?.kind!=='execute'||read.start!==0)return;
+ if(read?.kind!=='execute'||read.start!==0&&(read.start!==1||read.options.destination!=='/dev/null'||
+    !['command','type','which'].includes(stages[0]!.words[0]!.value)))return;
  return {stages:read.stages,device:false,enterprise:false,download:false,publicApi:read};
 }
 
