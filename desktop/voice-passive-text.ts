@@ -5,7 +5,7 @@ type Rect={x:number;y:number;width:number;height:number};
 type Box={x:number;y:number;w:number;h:number};
 type Row=Record<string,unknown>;
 const row=(n:unknown):n is Row=>!!n&&typeof n==='object'&&!Array.isArray(n);
-type Motion=Box&{clip?:Box};
+type Motion=Box&{clip?:Box;copy?:{x:number;w:number}};
 type Snapshot={digest:string;positions:Motion[];width:number;height:number};
 const passive=new WeakMap<VoiceSurface,Snapshot>();
 
@@ -16,7 +16,7 @@ const passive=new WeakMap<VoiceSurface,Snapshot>();
 export function recordPassiveText(surface:VoiceSurface,bounds:Rect,elements:unknown[],observations:unknown[]){
  if(elements.length>2000)return;
  const parents=new Set(elements.filter(row).map(n=>n.parent_index));
- const positions:Motion[]=[];
+ const motion=new Map<number,Motion>();
  const children=new Map<number,Row[]>();
  for(const n of elements)if(row(n)&&typeof n.parent_index==='number'){
   const list=children.get(n.parent_index)??[];
@@ -40,23 +40,54 @@ export function recordPassiveText(surface:VoiceSurface,bounds:Rect,elements:unkn
      x+w>bounds.x+bounds.width||y+h>bounds.y+bounds.height)return link;
   const local={x:x-bounds.x,y:y-bounds.y,w,h};
   if(clip&&(local.x<clip.x||local.y<clip.y||local.x+w>clip.x+clip.w||local.y+h>clip.y+clip.h))return link;
-  positions.push({...local,clip});
+  motion.set(i,{...local,clip});
   if(clip)return {...link,frame:{...n.frame,x:null,w:null}};
   return {...link,frame:{...n.frame,x:null,y:null}};
  });
- if(!positions.length)return;
- const bytes=JSON.stringify([surface.identity,bounds,parts,observations,surface.controls,surface.fields]);
+ if(!motion.size)return;
+ const normalized=collapseCaptions(parts,motion);
+ if(!normalized)return;
+ const positions=[...motion.values()];
+ const bytes=JSON.stringify([surface.identity,bounds,normalized,observations,surface.controls,surface.fields]);
  passive.set(surface,{positions,width:bounds.width,height:bounds.height,digest:createHash('sha256').update(bytes).digest('hex')});
 }
 
-// Two clipped copies of the same caption are common in scrolling links.
+// When a scrolling copy enters or leaves a clipped link, the browser
+// renumbers every subsequent node. Fold only adjacent, identical passive
+// leaves and keep the complete parent graph. No tokens used for dispatch
+// or stored in the original snapshot are changed.
+function collapseCaptions(parts:unknown[],motion:Map<number,Motion>){
+ const copies=new Set<number>();
+ for(const [i,current] of motion){
+  if(!current.clip)continue;
+  const previous=motion.get(i-1),a=parts[i-1],b=parts[i];
+  if(!previous?.clip||!row(a)||!row(b)||a.parent_index!==b.parent_index||
+     JSON.stringify({...a,element_index:i})!==JSON.stringify(b))continue;
+  previous.copy={x:current.x,w:current.w};
+  copies.add(i);
+  motion.delete(i);
+ }
+ if(!copies.size)return parts;
+ const remap:number[]=[],result:Row[]=[];
+ for(const [i,n] of parts.entries()){
+  if(!row(n)||n.element_index!==i)return;
+  const parent=n.parent_index;
+  if(i&&(typeof parent!=='number'||!Number.isInteger(parent)||parent<0||parent>=i||copies.has(parent)))return;
+  if(copies.has(i))continue;
+  remap[i]=result.length;
+  result.push(i===0?n:{...n,element_index:remap[i],parent_index:remap[parent as number]});
+ }
+ return result;
+}
+
+// A clipped link can contain either one or two visible copies.
 // The text, parent, link destination and vertical layout all remain bound.
 function captionClip(elements:unknown[],children:Map<number,Row[]>,node:Row,i:number,bounds:Rect){
  const parent=node.parent_index;
  if(typeof parent!=='number'||parent<0||parent>=i||!recordedPage(elements,parent))return;
  const link=elements[parent],pair=children.get(parent);
  if(!row(link)||link.role!=='AXLink'||link.element_index!==parent||link.enabled!==true||
-    link.hidden===true||link.visible===false||!row(link.frame)||pair?.length!==2||
+    link.hidden===true||link.visible===false||!row(link.frame)||!pair||(pair.length!==1&&pair.length!==2)||
     !Array.isArray(link.actions)||!link.actions.includes('AXPress')||
     typeof node.label!=='string'||!node.label.trim()||!pair.every(n=>n.role==='AXStaticText'&&
      n.label===node.label&&n.value===node.label&&n.in_web_content===true&&
@@ -92,8 +123,11 @@ export function remoteTextMoved(before:VoiceSurface,after:VoiceSurface,box:Box){
  let changes=0;
  for(const [index,p] of a.positions.entries()){
   const q=b.positions[index]!;
-  if(p.x===q.x&&p.y===q.y&&p.w===q.w)continue;
-  if(++changes>2||p.h!==q.h||!!p.clip!==!!q.clip)return false;
+  const moved=p.x!==q.x||p.y!==q.y||p.w!==q.w;
+  const copyMoved=p.copy?.x!==q.copy?.x||p.copy?.w!==q.copy?.w;
+  if(!moved&&!copyMoved)continue;
+  changes+=Number(moved)+Number(copyMoved);
+  if(changes>2||p.h!==q.h||!!p.clip!==!!q.clip)return false;
   if(p.clip){
    const c=p.clip;
    if(c.x+c.w>left&&c.x<right&&c.y+c.h>top&&c.y<bottom)return false;

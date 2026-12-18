@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {readAssistTree,toolbarReceipt,webButtonReceipt,verifiedNavigationObservation} from '../desktop/assist-capture.js';
+import {AssistImageGuard,readAssistTree,toolbarReceipt,webButtonReceipt,verifiedNavigationObservation} from '../desktop/assist-capture.js';
 import {voiceSurface} from '../desktop/voice-controls.js';
 
 const ref={pid:5,window:7,app:'测试',x:0,y:0,width:640,height:480};
@@ -17,6 +17,27 @@ function state(elements:unknown[],snapshot_id:string){
  return {pid:5,window_id:7,window_title:'单窗',snapshot_id,elements,total_element_count:elements.length,
   tree_format:'elements',elements_complete:false,element_count:elements.length,returned_element_count:elements.length,truncated:false};
 }
+
+test('只有支持同批观察且原观察识别到直接工具栏导航时才省略原生预绑定',async()=>{
+ const images=new AssistImageGuard();
+ const tree=await readAssistTree(ref,async()=>state(previous,'old'));
+ const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.from('sample'));
+ assert.equal(images.preferToolbar(true,surface,click),false);
+ images.noteToolbar(ref,tree,surface,tokens);
+ assert.equal(images.preferToolbar(true,surface,click),true);
+ assert.equal(images.preferToolbar(false,surface,click),false);
+ assert.equal(images.preferToolbar(true,surface,{...click,id:2}),false);
+ assert.equal(images.preferToolbar(true,{...surface},click),false);
+ assert.equal(new AssistImageGuard().preferToolbar(true,surface,click),false);
+ for(const change of [{role:'AXGroup'},{visible:false}]){
+  const nodes=[root,{...bar,...change},button,menu];
+  images.noteToolbar(ref,{...tree,nodes},surface,tokens);
+  assert.equal(images.preferToolbar(true,surface,click),false);
+ }
+ images.noteToolbar(ref,tree,surface,tokens);
+ assert.equal(images.preferToolbar(true,surface,click),true);
+ assert.equal(toolbarReceipt(ref,{...tree,entrySnapshot:'fresh'},button.element_token),undefined);
+});
 
 test('原窗直接工具栏的同批反向状态允许水平移动和按钮重排，禁止旧快照、越权和歧义',async()=>{
  const tree=await readAssistTree(ref,async()=>state(previous,'old'));

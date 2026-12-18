@@ -27,7 +27,7 @@ type Edit=(t:ReturnType<typeof tree>)=>void;
 const move:Edit=({a})=>{a.frame.x+=3;};
 type Image='normal'|'unchanged'|'target'|'border';
 
-async function scene(snapshot:string,edit:Edit,image:Image='normal'){
+async function scene(snapshot:string,edit:Edit,image:Image='normal',original?:Edit){
  const nodes=tree(snapshot);
  edit(nodes);
  const {width,height}=bounds;
@@ -36,7 +36,9 @@ async function scene(snapshot:string,edit:Edit,image:Image='normal'){
   if(x>=bounds.x&&x<bounds.x+width&&y>=bounds.y&&y<bounds.y+height)
    pixels[((y-bounds.y)*width+x-bounds.x)*3]=20;
  };
- const {a,b,c}=image==='unchanged'?tree(snapshot):nodes;
+ const painted=image==='unchanged'?tree(snapshot):nodes;
+ if(image==='unchanged')original?.(painted);
+ const {a,b,c}=painted;
  for(const {frame} of [a,b,c])for(let x=0;x<frame.w;x++)paint(frame.x+x,frame.y);
  if(image==='target')paint(215,147);
  if(image==='border')paint(193,136);
@@ -47,7 +49,7 @@ async function scene(snapshot:string,edit:Edit,image:Image='normal'){
 }
 
 async function check(expected:boolean,change:Edit,both:Edit=()=>{},image:Image='normal',renewed=false){
- const before=await scene('prior',both),after=await scene('fresh',t=>{both(t);change(t);},image);
+ const before=await scene('prior',both),after=await scene('fresh',t=>{both(t);change(t);},image,both);
  const sent:string[]=[];
  let reads=0;
  try{
@@ -140,4 +142,51 @@ test('远处同一链接内的两份相同滚动字幕只能在固定边界内�
   ({c})=>{c.actions=['AXPress'];}
  ] satisfies Edit[])await check(false,t=>{scroll(t);unsafe(t);},wrap);
  await check(false,scroll,t=>{wrap(t);t.c.label='不同';});
+});
+
+function marquee(copies:1|2):Edit{
+ return ({rows,a,b,c,other,web,target})=>{
+  Object.assign(a,{role:'AXLink',frame:{x:312,y:240,w:180,h:34},actions:['AXPress'],
+   label:'滚动字幕',value:'https://example.test/news'});
+  for(const child of [b,c]){
+   Object.assign(child,{label:'滚动字幕',value:'滚动字幕',parent_index:3,depth:3,in_web_content:true,
+    actions:['AXShowMenu','AXScrollToVisible']});
+   child.frame={x:child===b?312:472,y:248,w:child===b?(copies===1?165:145):(copies===1?0:20),h:16};
+  }
+  const index=4+copies;
+  const group={...web,role:'AXGroup',element_index:index,parent_index:1,depth:2};
+  Object.assign(other,{element_index:index+1,parent_index:index,depth:3,
+   element_token:target.element_token.replace(/:2$/,':'+(index+1))});
+  rows.splice(3,rows.length-3,a,b,...(copies===2?[c]:[]),group,other);
+ };
+}
+
+test('链接内只显示一份滚动字幕时可水平裁切，不可越界或改变高度和内容',async()=>{
+ const single=marquee(1);
+ const crop:Edit=({b})=>{b.frame.x+=8;b.frame.w-=8;};
+ await check(true,crop,single);
+ for(const unsafe of [
+  ({b})=>{b.frame.x=311;},
+  ({b})=>{b.frame.h--;},
+  ({b})=>{b.label=b.value='其他内容';},
+  ({b})=>{b.actions=['AXPress'];}
+ ] satisfies Edit[])await check(false,t=>{crop(t);unsafe(t);},single);
+});
+
+test('连续字幕副本进出裁剪区时跟随后续节点及父索引，仅首次确认可使用新令牌',async()=>{
+ const single=marquee(1),pair=marquee(2);
+ await check(true,pair,single);
+ await check(true,single,pair);
+ for(const unsafe of [
+  ({c})=>{c.label=c.value='其他内容';},
+  ({c})=>{c.actions=['AXPress'];},
+  ({c})=>{c.element_index--;},
+  ({c})=>{c.parent_index=1;},
+  ({a})=>{a.value='https://example.test/other';},
+  ({other})=>{other.parent_index--;},
+  ({other})=>{other.element_index--;},
+  ({other})=>{other.label='确认提交';}
+ ] satisfies Edit[])await check(false,t=>{pair(t);unsafe(t);},single);
+ for(const image of ['unchanged','target','border'] as const)await check(false,pair,single,image);
+ await check(false,pair,single,'normal',true);
 });

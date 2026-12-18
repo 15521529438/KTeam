@@ -4,7 +4,7 @@ import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame} from './assist-stream.js';
 import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
-import {actionStep,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
@@ -322,6 +322,19 @@ async function together<A,B>(left:Promise<A>,right:Promise<B>){
 // One per selected window connection. Remember only the digest of the last
 // normalized image that passed both checks. Never retain OCR text or tokens.
 export class AssistImageGuard{
+ // A routing hint only. Retain no driver token or node and always
+ // establish the actual receipt site again from the final pre-click tree.
+ private readonly toolbars=new WeakMap<VoiceSurface,Set<number>>();
+ noteToolbar(ref:ToolbarWindow,tree:ToolbarTree,surface:VoiceSurface,tokens:Map<number,string>){
+  const ids=new Set<number>();
+  for(const {id,role,label} of surface.controls){
+   if(role==='AXButton'&&navigationInverse(label)&&toolbarReceipt(ref,tree,tokens.get(id)))ids.add(id);
+  }
+  this.toolbars.set(surface,ids);
+ }
+ preferToolbar(supported:boolean,surface:VoiceSurface,action:VoiceAction){
+  return supported&&action.action==='click'&&this.toolbars.get(surface)?.has(action.id)===true;
+ }
  private last?:string;
  private original?:{digest:string;until:number};
  // A transient redraw may return to the exact approved pixels. Keep only
@@ -781,7 +794,8 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
    // Animation ticks alone neither invalidate a button nor authorize it.
    const candidate=review&&'inspect' in review&&review.receipt&&stream&&shot?.revision!==undefined?
     navigationReceiptTarget(review.before,review.intent,ref):undefined;
-   const bound=candidate&&stream&&stream.frontmost===true&&await stream.pin(candidate,signal)?candidate:undefined;
+   const toolbarHint=review&&'inspect' in review&&images.preferToolbar(call.toolbarObservation,review.before,review.intent);
+   const bound=candidate&&stream&&stream.frontmost===true&&!toolbarHint&&await stream.pin(candidate,signal)?candidate:undefined;
    const last=await guard((get,active)=>images.review(checkedFrame,active,!!review&&'inspect' in review,async()=>{
     const tree=await get();
     if(tree.title!==title)fail('assist_changed');
@@ -798,6 +812,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
     if(sink&&stream)revision=(await stream.check(signal,title)).revision;
     check(signal);
     images.remember(surface,capturedAt);
+    if(call.toolbarObservation)images.noteToolbar(ref,last,surface,tokens);
     if('observe' in review){
      review.observe(surface);
      try{
