@@ -30,14 +30,31 @@ export class VoiceObserver{
  get summary(){return this.input.signal.aborted||this.controller.signal.aborted?undefined:this.last;}
  finish(){this.ended=true;}
  close(){this.controller.abort();this.last=undefined;}
+ // Only background layout summaries need a smaller image. The frame chain
+ // and the coordinates of its lossless tiles stay in original pixels.
+ private async prepare({bytes,media}:CheckedPicture){
+  if(media==='image/png')return this.input.prepare(bytes,media);
+  const {default:sharp}=await import('sharp');
+  if(!this.open)return;
+  const source=sharp(bytes,{limitInputPixels:1152*1152,failOn:'error'});
+  const {format,width,height}=await source.metadata();
+  if(!this.open||format!=='jpeg'||width>1152||height>1152)return;
+  const edge=768;
+  if(Math.max(width,height)<=edge)return this.input.prepare(bytes,media);
+  const overview=await source.resize(edge,edge,{fit:'inside',withoutEnlargement:true})
+   .jpeg({quality:90,chromaSubsampling:'4:4:4'}).toBuffer();
+  try{
+   if(this.open)return await this.input.prepare(overview,media);
+  }finally{overview.fill(0);}
+ }
  async enqueue(picture:CheckedPicture){
   if(!this.ready)return false;
   this.active=true;
   let queued=false;
   try{
    const tile=picture.media==='image/png';
-   const image=await this.input.prepare(picture.bytes,picture.media);
-   if(image.resized||this.controller.signal.aborted||this.ended||this.input.signal.aborted||tile&&!this.last)return false;
+   const image=await this.prepare(picture);
+   if(!image||image.resized||!this.open||tile&&!this.last)return false;
    this.lastSent=performance.now();
    // No frame bytes outlive prepare. A new delta is blocked until the
    // selected provider has answered, independently of the control path.
@@ -53,7 +70,7 @@ export class VoiceObserver{
   try{
    const result=await nativeTurn({modelId,fingerprint,signal,system,
     prompt:position+(tile?'上次布局仅供参考，按本次局部的实际变化更新。'+JSON.stringify({prior:this.last}):''),
-    images:[image],tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',
+    images:[image],tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',voiceObservation:true,
     onRequest:async witness=>{
      signal.throwIfAborted();
      if(calls||this.ended)throw Error('assist_changed');

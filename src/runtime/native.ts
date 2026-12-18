@@ -48,7 +48,14 @@ export async function modelIdentity(modelId:string){
  const binding=core.resolveRuntimeModelBinding(frozen);
  return {core,adapter,origin:new URL(binding.baseUrl).origin,model:adapter.getModelName(),fingerprint:hash({modelId,providerId:binding.providerId,protocol:binding.protocol,baseUrl:binding.baseUrl,wireModel:binding.wireModel,runtimeOptions:binding.runtimeOptions})};
 }
-async function nativeTurnOwned(input:{modelId:string;fingerprint?:string;system:string;prompt:string;images?:any[];signal:AbortSignal;onText?:(text:string)=>void;onRequest?:(witness?:any)=>void|Promise<void>;requestAccountingMode?:'shadow'|'enforce';onRequestWitness?:(witness:any)=>void|Promise<void>;requestKind?:'chat'|'routing'|'distill';tools?:any[];maxIterations?:number;finalAnswerOnLimit?:boolean;disallowToolCalls?:boolean;takePendingInput?:()=>string|undefined;onInputReady?:()=>void|Promise<void>;onInputCheckpoint?:(messages:any[])=>boolean;onInputClosed?:(ok:boolean)=>void;contextRecovery?:()=>Promise<string>;prepareRuntime?:(adapter:any,model:string,system:string,tools:any[])=>Promise<HarnessRuntimeOwner>;registryOptions?:{permissionManager:any;onPrompt?:(name:string,input:Record<string,unknown>,meta?:any)=>Promise<boolean|{approved:true;assertCurrent:()=>void;prepareInput:(input:Record<string,unknown>)=>Record<string,unknown>}>}}):Promise<{text:string;usage:{inputTokens:number;outputTokens:number};usageReported?:boolean;model:any;fingerprint:string}>{
+async function nativeTurnOwned(input:{modelId:string;fingerprint?:string;system:string;prompt:string;images?:any[];voiceObservation?:true;signal:AbortSignal;onText?:(text:string)=>void;onRequest?:(witness?:any)=>void|Promise<void>;requestAccountingMode?:'shadow'|'enforce';onRequestWitness?:(witness:any)=>void|Promise<void>;requestKind?:'chat'|'routing'|'distill';tools?:any[];maxIterations?:number;finalAnswerOnLimit?:boolean;disallowToolCalls?:boolean;takePendingInput?:()=>string|undefined;onInputReady?:()=>void|Promise<void>;onInputCheckpoint?:(messages:any[])=>boolean;onInputClosed?:(ok:boolean)=>void;contextRecovery?:()=>Promise<string>;prepareRuntime?:(adapter:any,model:string,system:string,tools:any[])=>Promise<HarnessRuntimeOwner>;registryOptions?:{permissionManager:any;onPrompt?:(name:string,input:Record<string,unknown>,meta?:any)=>Promise<boolean|{approved:true;assertCurrent:()=>void;prepareInput:(input:Record<string,unknown>)=>Record<string,unknown>}>}}):Promise<{text:string;usage:{inputTokens:number;outputTokens:number};usageReported?:boolean;model:any;fingerprint:string}>{
+ // Only the isolated, metered screen observer may omit calendar context and reasoning.
+ const observing=input.voiceObservation===true;
+ if(observing&&(input.requestKind!=='routing'||input.tools?.length!==0||input.disallowToolCalls!==true||
+  input.maxIterations!==1||input.images?.length!==1||input.images[0]?.type!=='image'||
+  !input.fingerprint||!input.onRequest||input.requestAccountingMode==='shadow'||input.prepareRuntime||
+  input.registryOptions||input.takePendingInput||input.contextRecovery||input.finalAnswerOnLimit))
+  throw new KTeamError('assist_invalid',400);
  const {core,adapter,model,fingerprint,origin}=await modelIdentity(input.modelId);
  if(input.fingerprint&&input.fingerprint!==fingerprint)throw new KTeamError('model_binding_changed',409);
  const tools=input.tools??[];
@@ -70,14 +77,14 @@ async function nativeTurnOwned(input:{modelId:string;fingerprint?:string;system:
   catch(error){budgetFailure=error;budgetAbort.abort(error);throw error;}
  };
  const signal=AbortSignal.any([input.signal,budgetAbort.signal]);
- const calendar=calendarWindow();
- const time=`当前主机时间：${new Date().toISOString()}。用户时区：${calendar.timeZone}。今天是${calendar.today}（${calendar.weekday}）。本周明确为${calendar.weekStart}至${calendar.weekEnd}，上周为${calendar.lastWeekStart}至${calendar.lastWeekEnd}。自然周为周一至周日，周日仍属于本周。用户说本周即使用上述本周日期，不自行改成上周，也不要求用户二选一。`;
- const systemPrompt = owner ? owner.system + '\n' + time : time + '\n' + input.system;
+ const calendar=observing?undefined:calendarWindow();
+ const time=calendar?`当前主机时间：${new Date().toISOString()}。用户时区：${calendar.timeZone}。今天是${calendar.today}（${calendar.weekday}）。本周明确为${calendar.weekStart}至${calendar.weekEnd}，上周为${calendar.lastWeekStart}至${calendar.lastWeekEnd}。自然周为周一至周日，周日仍属于本周。用户说本周即使用上述本周日期，不自行改成上周，也不要求用户二选一。`:'';
+ const systemPrompt = observing ? input.system : owner ? owner.system + '\n' + time : time + '\n' + input.system;
  const snapshot = owner?.promptSnapshot;
  const promptSnapshot = snapshot && {...snapshot,rendered:systemPrompt,segments:[
   ...snapshot.segments,{key:'dynamic_context',title:'Host clock',kind:'background_context',text:time,cacheable:false},
  ]};
- const runtime=new core.AgentRuntime({toolApprovalPort:owner?.toolApprovalPort,adapter,registry,session:owner?.session??new core.AgentSessionState(),controller:new core.AgentRunController(),systemPrompt,promptSnapshot,memoryStore:owner?.memoryStore,takePendingInput:input.takePendingInput,contextRecovery:input.contextRecovery,checkpoint:owner?async()=>{await owner.persist();if(input.onInputCheckpoint?.(owner.session.getMessages())){text='';input.onText?.('');}}:undefined,spillDir:owner?.spillDir,maxIterations:input.maxIterations??3,...(input.finalAnswerOnLimit?{finalAnswerInstruction,finalAnswerRecovery}:{})});
+ const runtime=new core.AgentRuntime({...(observing?{reasoningMode:'disabled'}:{}),toolApprovalPort:owner?.toolApprovalPort,adapter,registry,session:owner?.session??new core.AgentSessionState(),controller:new core.AgentRunController(),systemPrompt,promptSnapshot,memoryStore:owner?.memoryStore,takePendingInput:input.takePendingInput,contextRecovery:input.contextRecovery,checkpoint:owner?async()=>{await owner.persist();if(input.onInputCheckpoint?.(owner.session.getMessages())){text='';input.onText?.('');}}:undefined,spillDir:owner?.spillDir,maxIterations:input.maxIterations??3,...(input.finalAnswerOnLimit?{finalAnswerInstruction,finalAnswerRecovery}:{})});
  try{
   await input.onInputReady?.();
   await requestBudget.run({origin,mode:input.requestAccountingMode??'enforce',before:admit},()=>owner?owner.runOwned(()=>run()):run());

@@ -76,7 +76,10 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
  config.models[modelId]={provider:'fixture',model:'fixture',capabilities:['image_in','tools']};
  config.defaultModelId=modelId;
  writeFileSync(join(configRoot,'config.json'),JSON.stringify(config),{mode:0o600});
- const {fingerprint}=await modelIdentity(modelId);
+ const {fingerprint,adapter}=await modelIdentity(modelId);
+ // Observe the real adapter call without replacing the loopback transport.
+ const streams=t.mock.method(Object.getPrototypeOf(adapter) as {stream:(...args:any[])=>unknown},'stream');
+ const lastOptions=()=>streams.mock.calls.at(-1)!.arguments[3];
  const key:CheckedPicture={bytes:await sharp({create:{width:128,height:96,channels:3,background:'black'}}).jpeg().toBuffer(),
   media:'image/jpeg',position:'整帧_POSITION_01'};
  const patch:CheckedPicture={bytes:await sharp({create:{width:32,height:32,channels:3,background:'orange'}}).png().toBuffer(),
@@ -90,6 +93,18 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
    attempts.push((witness as {attemptId:string}).attemptId);
   }});
 
+ await t.test('精简观察仅限绑定模型、单图、无工具且逐次计费的请求',async()=>{
+  const {image}=await core.prepareConversationImage(key.bytes,key.media);
+  const base:Parameters<typeof nativeTurn>[0]={modelId,fingerprint,signal:signal.signal,
+   system:'观察',prompt:'摘要',images:[image],tools:[],disallowToolCalls:true,maxIterations:1,
+   requestKind:'routing',voiceObservation:true,onRequest:()=>assert.fail('invalid observer reached admission')};
+  const invalid:Partial<typeof base>[]=[{requestKind:'chat'},{fingerprint:''},{images:[]},{images:[image,image]},
+   {images:[{type:'text',text:'test'}]},{tools:[{}]},{disallowToolCalls:false},{maxIterations:2},
+   {requestAccountingMode:'shadow'},{takePendingInput:()=>'追加'},{finalAnswerOnLimit:true}];
+  for(const change of invalid)await assert.rejects(nativeTurn({...base,...change}),/assist_invalid/);
+  assert.equal(requests.length,0);
+ });
+
  await t.test('首帧和局部帧独立计量，局部只附上一次摘要，未报告的用量不冒充零消耗',async()=>{
   const observer=create();
   assert.equal(await observer.enqueue(patch),false);
@@ -99,6 +114,19 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   assert.equal(observer.summary,'测试摘要_PRIVATE_42');
   assert.equal(requests.length,1);
   const full=JSON.stringify(requests[0]);
+  assert.doesNotMatch(full,/当前主机时间|自然周为/);
+  assert.match(full,/只读的屏幕观察员/);
+  assert.equal(lastOptions().reasoningMode,'disabled');
+  assert.equal(requests[0].thinking,undefined);
+  // Preview only. No data or requests leave the isolated test service.
+  const id='deepseek-v4.1-flash-expires-on-0910';
+  const official=core.createAdapter({schemaVersion:2,defaultModelId:id,defaultProvider:'deepseek',
+   models:{[id]:{provider:'deepseek',model:id,capabilities:['image_in','thinking']}},
+   providers:{deepseek:{type:'custom',protocol:'openai_legacy',baseUrl:'https://api.deepseek.com/v1',apiKey:'fictional-key'}}});
+  const preview=official.getObservationRequestPreview([],[],'观察',{reasoningMode:lastOptions().reasoningMode});
+  const body=JSON.parse(preview.serializedBody);
+  assert.deepEqual(body.thinking,{type:'disabled'});
+  assert.equal(body.reasoning_effort,undefined);
   assert.ok(full.includes('data:image/jpeg;base64,'+key.bytes.toString('base64')));
   assert.match(full,/整帧_POSITION_01/);
   assert.deepEqual(rows()[0],{atMs:rows()[0]!.atMs,visionStartMs:start,visionCalls:1,visionReceived:1,
@@ -108,6 +136,8 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   assert.ok(await observer.enqueue(patch));
   await until(()=>rows().length===2);
   const tile=JSON.stringify(requests[1]);
+  assert.doesNotMatch(tile,/当前主机时间|自然周为/);
+  assert.equal(lastOptions().reasoningMode,'disabled');
   assert.match(tile,/测试摘要_PRIVATE_42/);assert.match(tile,/局部_POSITION_02/);
   assert.ok(tile.includes('data:image/png;base64,'+patch.bytes.toString('base64')));
   assert.ok(!tile.includes(key.bytes.toString('base64')));
@@ -180,6 +210,8 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
    const result=await nativeTurn({modelId,fingerprint,signal:AbortSignal.timeout(1500),
     system:'只返回观察摘要。',prompt:'测试',tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing'});
    assert.equal(requests.length,count+1,reply);
+   assert.match(JSON.stringify(requests[count]),/当前主机时间/);
+   assert.equal(lastOptions().reasoningMode,undefined);
    assert.equal(result.text,'测试摘要_PRIVATE_42',reply);
    assert.equal(result.usageReported,reply==='usageTail'||reply==='text',reply);
    if(reply==='usageTail')assert.deepEqual(result.usage,{inputTokens:93,outputTokens:13});
