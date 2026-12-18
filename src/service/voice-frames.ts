@@ -20,12 +20,20 @@ export class VoiceFrames{
  private sending=false;
  private closed=false;
  close(){this.closed=true;this.base=undefined;}
+ // A skipped frame can only refer to the exact previously accepted chain.
+ // During delivery even the previous base is uncertain and cannot be kept.
+ retained({size:key,tile:part}:Geometry){
+  const old=this.base;
+  if(!old||this.closed||this.sending||!!key===!!part)return;
+  if(part&&part.base===old.id&&part.fullWidth===old.width&&part.fullHeight===old.height&&old.depth<4)return old.id;
+  if(key&&key.width===old.width&&key.height===old.height)return old.id;
+ }
  async deliver(area:Geometry,packet:Buffer,signal:AbortSignal,
    send:(frame:CheckedPicture)=>Promise<boolean>,decode=decodeVoiceVideo){
   const {size:key,tile:part}=area;
   if(this.closed||this.sending||signal.aborted||!!key===!!part)return;
   const old=this.base;
-  if(part&&(!old||part.base!==old.id||part.fullWidth!==old.width||part.fullHeight!==old.height||old.depth>=4))return;
+  if(part&&!this.retained(area))return;
   this.sending=true;
   // A failed or uncertain upload forces a full refresh.
   this.base=undefined;

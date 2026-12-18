@@ -14,6 +14,30 @@ const key=(frames:VoiceFrames,send:(f:CheckedPicture)=>Promise<boolean>)=>
  frames.deliver({size},Buffer.alloc(0),signal,send,makeKey);
 const allow=async()=>true;
 
+test('背压只证明仍持有同尺寸同链的基准，不推进局部深度，也不证明失败或已关闭的链',async()=>{
+ const frames=new VoiceFrames(),pixels=await png();
+ assert.equal(frames.retained({size}),undefined);
+ const first=await key(frames,allow);
+ assert.ok(first);
+ const delta={tile:part(first)};
+ assert.equal(frames.retained({size}),first);
+ assert.equal(frames.retained({size:{...size,width:94}}),undefined);
+ assert.equal(frames.retained({tile:part(randomUUID())}),undefined);
+ assert.equal(frames.retained({tile:{...delta.tile,fullWidth:94}}),undefined);
+ for(let i=0;i<6;i++)assert.equal(frames.retained(delta),first);
+ const second=await frames.deliver(delta,pixels,signal,async()=>{
+  assert.equal(frames.retained(delta),undefined);
+  return true;
+ });
+ assert.ok(second&&second!==first);
+ assert.equal(frames.retained(delta),undefined);
+ assert.equal(await frames.deliver({tile:part(second)},pixels,signal,async()=>false),undefined);
+ assert.equal(frames.retained({size}),undefined);
+ assert.ok(await key(frames,allow));
+ frames.close();
+ assert.equal(frames.retained({size}),undefined);
+});
+
 test('局部画面要求同话段已接收的关键帧，限制尺寸、序列、重复、未知结果与恢复',async()=>{
  const frames=new VoiceFrames(),other=new VoiceFrames(),pixels=await png();
  const schema=z.strictObject(voiceFrameFields);

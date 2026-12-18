@@ -263,7 +263,18 @@ export class ScreenAssistHost{
    const live=l.realtime??l.observer,frames=l.frames;
    if(!l.control||!l.realtime&&!l.sampled||!input.frame.startsWith('rtc:')||!!input.size===!!input.tile)throw invalid();
    const skipped={ok:true,skipped:true};
-   if(!frames||input.clip!==l.liveClip||l.busy||!live?.ready)return skipped;
+   if(!frames||input.clip!==l.liveClip||l.busy||!live)return skipped;
+   if(!live.ready){
+    // Only an explicit refusal before delivery can preserve a reference.
+    // Consume the one-use ticket and verify the lease again before replying.
+    if(!(live instanceof VoiceObserver)||!live.backpressured)return skipped;
+    const retained=frames.retained(input),at=this.now();
+    if(!retained||!l.media?.discardScreen(input.frame))return skipped;
+    await this.revalidate(l);
+    if(l.busy||l.frames!==frames||input.clip!==l.liveClip||l.observer!==live||!l.media?.ready||
+       this.now()-at>=900||!(live.backpressured||live.ready)||frames.retained(input)!==retained)return skipped;
+    return {...skipped,backpressure:true,clip:input.clip,retained};
+   }
    const data=materialize('screen',input.frame);
    if(!data)return skipped;
    const packet=Buffer.from(data,'base64'),at=this.now();

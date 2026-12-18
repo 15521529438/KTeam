@@ -103,6 +103,27 @@ test('回执缺失、旧回执、损坏输入和异常发送均撤销基线，�
  assert.equal((await tiles.offer(next,send))?.event,'key');
 });
 
+test('明确背压只能保留原已确认像素，拒收的全图及局部图不能成为下一帧的基准',async t=>{
+ const tiles=new VoiceTiles(),{uploads,send}=recorder();
+ t.after(()=>tiles.close());
+ const first=await frame(),next=await frame(96,rgb=>{rgb[120]=220;});
+ await tiles.offer(first,send);
+ const base=uploads[0]!.id;
+ const refuse:Upload=async()=>({retained:base});
+ for(const rejected of [next,await frame(191),next]){
+  assert.deepEqual(await tiles.offer(rejected,refuse),{event:'skipped',bytes:0,retained:true});
+  assert.equal((await tiles.offer(first,send))?.event,'same');
+ }
+ assert.equal((await tiles.offer(next,send))?.event,'tile');
+ const area=uploads[1]!.area;
+ assert.ok('tile' in area&&area.tile.base===base);
+ assert.deepEqual(await tiles.offer(first,refuse),{event:'skipped',bytes:0});
+ assert.equal((await tiles.offer(first,send))?.event,'key');
+ const other={...next,identity:'other'};
+ assert.deepEqual(await tiles.offer(other,async()=>({retained:uploads.at(-1)!.id})),{event:'skipped',bytes:0});
+ assert.equal((await tiles.offer(first,send))?.event,'key');
+});
+
 test('一帧在途，关闭后迟到回执不会恢复旧画面，传输缓存及时擦除',async()=>{
  const tiles=new VoiceTiles(),first=await frame();
  let resume!:(id:string)=>void,receive!:(data:Buffer)=>void;
@@ -120,7 +141,7 @@ test('一帧在途，关闭后迟到回执不会恢复旧画面，传输缓存�
 
 test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不可复用旧局部帧',async t=>{
  const host=new VoiceMedia(),first=await frame(),next=await frame(96,rgb=>{rgb[2000]=196;});
- let sink:VideoSink|undefined,frames=new VoiceFrames();
+ let sink:VideoSink|undefined,frames=new VoiceFrames(),refused=false;
  const signal=new AbortController().signal;
  let release!:()=>void;
  const stalled=new Promise<void>(resolve=>{release=resolve;});
@@ -136,6 +157,14 @@ test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不
    return {ok:true,id:randomUUID()};
   }
   if(body.action==='voiceVideo'){
+   if(!refused&&uploads.length===1){
+    assert.equal(host.discardScreen(body.frame+'0'),false);
+    assert.equal(host.discardScreen(body.frame),true);
+    assert.equal(host.discardScreen(body.frame),false);
+    assert.equal(host.take('screen',body.frame),undefined);
+    refused=true;
+    return {ok:true,skipped:true,backpressure:true,clip:body.clip,retained:frames.retained(body)};
+   }
    const bytes=Buffer.from(host.take('screen',body.frame)!,'base64');
    const base=await frames.deliver(body,bytes,signal,async picture=>picture.media===(body.tile?'image/png':'image/jpeg'),
     ()=>sharp(first.source.png).extend({right:1,bottom:1}).jpeg().toBuffer());
@@ -174,6 +203,8 @@ test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不
  old(first);await until(()=>uploads.length===1&&!session.video?.busy);
  assert.equal(uploads[0]!.clip,clip);
  assert.deepEqual(uploads[0]!.bytes,first.data);
+ old(next);await until(()=>refused&&!session.video?.busy);
+ assert.equal(uploads.length,1);
  old(next);await until(()=>uploads.length===2&&!session.video?.busy);
  assert.equal(uploads[1]!.tile?.base,uploads[0]!.base);
  assert.equal((await sharp(uploads[1]!.bytes).metadata()).format,'png');

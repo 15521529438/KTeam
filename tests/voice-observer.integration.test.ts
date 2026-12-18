@@ -116,6 +116,7 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   assert.equal(rows()[1]!.visionInputTokens,0);assert.equal(rows()[1]!.visionOutputTokens,0);
   assert.equal(rows()[1]!.visionReceived,1);
   observer.finish();
+  assert.equal(observer.backpressured,false);
   assert.equal(await observer.enqueue(key),false);
   observer.close();assert.equal(observer.summary,undefined);
  });
@@ -125,8 +126,10 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   const observer=create(),count=requests.length,n=rows().length;
   assert.ok(await observer.enqueue(key));
   await until(()=>requests.length===count+1);
+  assert.equal(observer.backpressured,true);
   assert.equal(await observer.enqueue(patch),false);
   observer.close();release();
+  assert.equal(observer.backpressured,false);
   await until(()=>rows().length===n+1);
   assert.equal(observer.summary,undefined);
   assert.equal(await observer.enqueue(key),false);
@@ -140,6 +143,7 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   assert.ok(await observer.enqueue(key));
   await until(()=>rows().length===n+1);
   assert.equal(observer.unavailable,true);
+  assert.equal(observer.backpressured,false);
   assert.equal(observer.summary,undefined);
   assert.equal(await observer.enqueue(key),false);
   assert.equal(requests.length,count+(deny?0:1));

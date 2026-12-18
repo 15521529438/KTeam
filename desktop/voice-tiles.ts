@@ -4,9 +4,9 @@ type Frame=Parameters<VideoSink>[0];
 type Size={width:number;height:number};
 type Patch=Size&{left:number;top:number};
 type Tile=Patch&{base:string;fullWidth:number;fullHeight:number};
-type Upload=(bytes:Buffer,area:{size:Size}|{tile:Tile})=>Promise<string|undefined>;
+type Upload=(bytes:Buffer,area:{size:Size}|{tile:Tile})=>Promise<string|{retained:string}|undefined>;
 type Reference={id:string;pixels:Buffer;size:Size;image:string;ax:string;identity:string;depth:number};
-type Result={event:'key'|'tile'|'near'|'same'|'skipped';bytes:number};
+type Result={event:'key'|'tile'|'near'|'same'|'skipped';bytes:number;retained?:true};
 const block=32;
 const limit=1152;
 const maxDepth=4;
@@ -91,8 +91,10 @@ export class VoiceTiles{
    this.#cancelUpload=()=>{bytes.fill(0);pixels?.fill(0);};
    const id=await send(bytes,region&&prior?{tile:{...region,fullWidth:width,fullHeight:height,base:prior.id}}:{size});
    if(this.#closed)return;
+   // A refusal never advances the chain. Wipe the rejected pixels in finally.
+   if(matches&&typeof id==='object'&&id.retained===prior.id)return {event:'skipped',bytes:0,retained:true};
    this.clear();
-   if(!id||id===prior?.id)return {event:'skipped',bytes:0};
+   if(typeof id!=='string'||!id||id===prior?.id)return {event:'skipped',bytes:0};
    this.#base={id,pixels,size,image,ax,identity,depth:region&&prior?prior.depth+1:0};
    pixels=undefined;
    return {event:region?'tile':'key',bytes:bytes.length};

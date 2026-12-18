@@ -50,6 +50,8 @@ const same=(a:Target,b:Target)=>a.roomId===b.roomId&&a.botId===b.botId;
 const ok={ok:true as const};
 const needsFrame=z.strictObject({ok:z.literal(true),needsFrame:z.literal(true)});
 const missingMedia=z.strictObject({ok:z.literal(true),mediaMissing:z.literal(true)});
+const acceptedVideo=z.strictObject({ok:z.literal(true),base:id});
+const refusedVideo=z.strictObject({ok:z.literal(true),skipped:z.literal(true),backpressure:z.literal(true),clip:id,retained:id});
 const navigationResult=z.strictObject({ok:z.literal(true),localNavigation:z.literal(true),
  finalAction:z.boolean(),plan:controlPlan,metrics:z.unknown().optional()});
 
@@ -188,11 +190,14 @@ export class VoiceBar{
     const ref=await media.send('screen',bytes);
     if(!ref||!current())return;
     const reply=await this.remote(s,'voiceVideo',{clip,frame:ref,...area});
-    if(!reply.skipped&&current())return id.safeParse(reply.base).data;
+    if(!current())return;
+    const refusal=refusedVideo.safeParse(reply).data;
+    if(refusal?.clip===clip)return {retained:refusal.retained};
+    return acceptedVideo.safeParse(reply).data?.base;
    }).then(result=>{
     if(!result||!current())return;
     if(result.event==='key'||result.event==='tile')changed=acknowledged=true;
-    else if(result.event==='skipped')acknowledged=false;
+    else if(result.event==='skipped'&&!result.retained)acknowledged=false;
     s.timing?.video(result.event,result.bytes);
    }).catch(stop).finally(()=>{video.busy=false;});
   },stop);
