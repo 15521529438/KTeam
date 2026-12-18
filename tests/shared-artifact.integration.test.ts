@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {execFileSync} from 'node:child_process';
 import {randomUUID,sign,generateKeyPairSync} from 'node:crypto';
-import {mkdirSync,symlinkSync,renameSync,unlinkSync,readFileSync,linkSync,writeFileSync} from 'node:fs';
+import {mkdirSync,readdirSync,symlinkSync,renameSync,unlinkSync,readFileSync,linkSync,writeFileSync} from 'node:fs';
 import {createServer} from 'node:net';
 import {networkInterfaces} from 'node:os';
 import {join,resolve} from 'node:path';
@@ -24,8 +24,9 @@ import {privateSharedEndpoint,SharedDevices,sharedPairStatement,sharedRequestSta
 import {SharedGateway} from '../src/service/shared-gateway.js';
 import {SharedArtifactWork} from '../src/service/shared-artifact-work.js';
 import {ConversationService} from '../src/service/conversation.js';
-import {auditText,capability,workRoute,sha256,stamp,receiptStatement,validateBlock} from '../src/service/shared-artifact-contract.js';
-import {captureGeneratedFile} from '../src/runtime/generated-files.js';
+import {auditText,capability,normalizeMode,normalizeText,workRoute,sha256,stamp,receiptStatement,validateBlock} from '../src/service/shared-artifact-contract.js';
+import {initializeSpace,spaceSettings} from '../src/service/kteam-space.js';
+import {generatedFileBytes,generatedFilePath,captureGeneratedFile} from '../src/runtime/generated-files.js';
 import {recordGeneratedFile} from '../src/runtime/generated-file-receipts.js';
 
 async function checkPhone(root:string,attempt:string){
@@ -58,6 +59,7 @@ async function setup(group=false){
  process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');
  initConfig(root,{version:1,brokerUrl:f.upstream.options.brokerUrl,kswarmUrl:f.upstream.options.kswarmUrl});
  const store=new TeamStore(root),remoteStore=new TeamStore(remoteRoot);
+ initializeSpace(store);
  if(group){
   const core=await sharedRuntime(),config=await core.loadConfig();
   config.providers.fixture={protocol:'openai_legacy',apiKey:'fixture',baseUrl:'http://127.0.0.1:1/v1'};
@@ -105,7 +107,7 @@ async function setup(group=false){
  }};
 }
 
-test('D01/D02/D03/D04 主端登记与 HTTPS 设备执行，真实分块、原件变更、双端回执和协调端重启',{timeout:90_000},async()=>{
+test('D01/D02/D03/D04 主端登记与 HTTPS 设备执行，分块、隔离写入、撤销、另存修订稿和重启',{timeout:90_000},async()=>{
  const f=await setup();
  let host:Awaited<ReturnType<typeof startHost>>|undefined;
  const remote=new SharedDesktopClient(f.remoteStore);
@@ -174,6 +176,43 @@ test('D01/D02/D03/D04 主端登记与 HTTPS 设备执行，真实分块、原件
   await assert.rejects(receive(),/shared_artifact_workspace_changed/);
   assert.equal((await admin('artifact-assign',assign)).attempt,pending.attempt);
   assert.equal((await admin('artifact-transfers')).recent.length,1);
+  // A separate grant creates a real encrypted revision, returns every block over TLS,
+  // and writes nothing at the source until the local owner has reviewed the digest.
+  await assert.rejects(admin('artifact-assign',{...assign,requestId:randomUUID(),output:'arbitrary'}),/shared_artifact_mode_invalid/);
+  const revise=async()=>{
+   await admin('artifact-assign',{...assign,requestId:randomUUID(),output:normalizeMode});
+   const offer=await other('artifact-probe');
+   assert.equal(offer.output,normalizeMode);
+   const result=await other('artifact-receive',{expectedManifestHash:offer.manifestHash});
+   const row=(await options()).transfers[0];
+   assert.equal(row.resultDigest,result.resultDigest);
+   assert.equal(row.candidateDigest,sha256(normalizeText(readFileSync(f.path))));
+   assert.equal(row.publication,undefined);
+   assert.equal(row.cleanupPending,false);
+   assert.equal(readdirSync(f.remoteStore.root).some(n=>n.startsWith('.kteam-revision-')),false);
+   assert.equal(f.store.generatedFileCount(f.source.roomId,f.botId),1);
+   return {attempt:row.attempt,expectedRevision:row.revision,expectedResult:row.resultDigest,expectedCandidate:row.candidateDigest};
+  };
+  const withdrawn=await revise();
+  await admin('artifact-revoke',{attempt:withdrawn.attempt,expectedRevision:withdrawn.expectedRevision});
+  await assert.rejects(admin('artifact-publish',withdrawn),/shared_artifact_stale/);
+  const proposal=await revise();
+  await assert.rejects(admin('artifact-publish',{...proposal,expectedCandidate:'0'.repeat(64)}),/shared_artifact_stale/);
+  await assert.rejects(admin('artifact-publish',{...proposal,path:f.path}),/unknown_field/);
+  const outputDir=join(spaceSettings(f.store).path,'Revisions');
+  const outside=join(f.root,'outside');
+  mkdirSync(outside);
+  symlinkSync(outside,outputDir,process.platform==='win32'?'junction':'dir');
+  await assert.rejects(admin('artifact-publish',proposal),/shared_artifact_workspace_changed/);
+  assert.deepEqual(readdirSync(outside),[]);
+  unlinkSync(outputDir);
+  const published=await admin('artifact-publish',proposal);
+  assert.deepEqual(await admin('artifact-publish',proposal),published);
+  const newFile=generatedFileBytes(f.store,f.source.roomId,published.publication.toolCallId);
+  assert.equal(newFile.data.toString(),'TODO\n'+'x'.repeat(66000)+'\n<<<<<<< head\n');
+  assert.equal(generatedFilePath(f.store,f.source.roomId,published.publication.toolCallId),join(spaceSettings(f.store).path,'Revisions',published.publication.name));
+  assert.equal(f.store.generatedFileCount(f.source.roomId,f.botId),2);
+  await assert.rejects(admin('artifact-assign',{...assign,requestId:randomUUID(),output:normalizeMode}),/shared_artifact_revision_conflict/);
   assert.equal(sha256(readFileSync(f.path)),f.source.expectedSha256);
   await admin('revoke',{deviceId});
   await assert.rejects(other('artifact-probe'),/shared_device_unauthorized/);
@@ -204,9 +243,9 @@ test('D02–D06 资格、设备重启、旧缓冲、过期、破损块、撤权�
   };
   const profile={capability,programDigest:sha256(auditText.toString()),pathDigest:sha256(process.execPath),available:true};
   const routes=()=>work.admin({action:'artifact-routes',...f.source}) as Promise<any>;
-  const assign=async()=>{
+  const assign=async(revision=false)=>{
    const options=await routes();
-   await work.admin({action:'artifact-assign',requestId:randomUUID(),deviceId:credential.deviceId,
+   await work.admin({action:'artifact-assign',...(revision?{output:normalizeMode}:{}),requestId:randomUUID(),deviceId:credential.deviceId,
     expectedScope:options.scope,expectedAuthority:options.routes[0].authority,...f.source});
    const {offer:{attempt,manifestHash}}=await send('probe',profile);
    return {attempt,manifestHash};
@@ -251,10 +290,17 @@ test('D02–D06 资格、设备重启、旧缓冲、过期、破损块、撤权�
   await work.admin({action:'artifact-revoke',attempt:op.attempt,expectedRevision:op.revision});
   await assert.rejects(send('block',{...next,index:0}),/shared_artifact_stale/);
   await purge(next);
-  const last=await assign();
-  await send('claim',last);
+  const last=await assign(true);
+  const {manifest:edit}=await send('claim',last);
+  for(let index=0;index<edit.blocks.length;index++)await send('block',{...last,index});
+  const proof=sign(null,receiptStatement('stored',last.manifestHash),key.privateKey).toString('base64url');
+  await send('stored',{...last,signature:proof});
+  await assert.rejects(send('output',{...last,index:1,data:'AAAA'}),/shared_artifact_cursor_gap/);
+  await assert.rejects(send('output',{...last,index:0,data:'AAAA'}),/shared_artifact_candidate_changed/);
+  await assert.rejects(send('verified',{...last,report:fake,signature:proof}),/shared_artifact_cursor_gap/);
   devices.revoke(credential.deviceId);
   await assert.rejects(send('block',{...last,index:0}),/shared_device_unauthorized/);
+  await assert.rejects(send('output',{...last,index:0,data:'AAAA'}),/shared_device_unauthorized/);
   assert.equal((await routes()).transfers[0].cleanupPending,true);
   await purge(last);
   await purge(last);
@@ -271,7 +317,7 @@ test('D04/D05/D06 分块重连先重验，已回传响应丢失只查证，离�
  const work=new SharedArtifactWork(f.store,devices,new ConversationService(f.root,f.upstream,f.store),f.upstream);
  const gateway=new SharedGateway(devices,f.upstream,work);
  let failure='block',reports=0;
- const blockRequests:number[]=[];
+ const blockRequests:number[]=[],outputRequests:number[]=[];
  const stage='artifact-worker-stage:v1';
  // Run the real signed gateway and encrypted workspace. Drop exactly one selected response.
  const remote=new SharedDesktopClient(f.remoteStore,Date.now,async(_trust,method,path,body,proof)=>{
@@ -280,6 +326,10 @@ test('D04/D05/D06 分块重连先重验，已回传响应丢失只查证，离�
   if(sent.action==='block'){
    blockRequests.push(sent.index);
    if(failure==='block'&&sent.index===1)throw new KTeamError('shared_coordinator_unreachable',503);
+  }
+  if(sent.action==='output'){
+   outputRequests.push(sent.index);
+   if(failure==='output'&&sent.index===0)throw new KTeamError('shared_coordinator_unreachable',503);
   }
   if(sent.action==='stored'&&failure==='storage')f.remoteStore.setState(stage,null);
   if(sent.action==='verified'){
@@ -295,10 +345,10 @@ test('D04/D05/D06 分块重连先重验，已回传响应丢失只查证，离�
   const deviceId=(await remote.run({action:'state'})).connection.deviceId;
   const routes=()=>work.admin({action:'artifact-routes',...f.source}) as Promise<any>;
   const probe=()=>remote.run({action:'artifact-probe'});
-  const assign=async()=>{
+  const assign=async(revision=false)=>{
    await probe();
    const options=await routes();
-   await work.admin({action:'artifact-assign',requestId:randomUUID(),deviceId,expectedScope:options.scope,
+   await work.admin({action:'artifact-assign',...(revision?{output:normalizeMode}:{}),requestId:randomUUID(),deviceId,expectedScope:options.scope,
     expectedAuthority:options.routes[0].authority,...f.source});
    const {manifestHash}=await probe();
    return ()=>remote.run({action:'artifact-receive',expectedManifestHash:manifestHash});
@@ -325,6 +375,14 @@ test('D04/D05/D06 分块重连先重验，已回传响应丢失只查证，离�
   await work.admin({action:'artifact-revoke',attempt:interrupted.attempt,expectedRevision:interrupted.revision});
   await probe();
   assert.ok((await routes()).transfers[0].cleanedAt);
+  failure='output';
+  const revision=await assign(true);
+  await assert.rejects(revision(),/shared_coordinator_unreachable/);
+  assert.deepEqual(outputRequests,[0]);
+  assert.equal((await revision()).confirmed,true);
+  assert.deepEqual(outputRequests,[0,1,2]);
+  const proposal=(await routes()).transfers[0];
+  assert.ok(proposal.candidateDigest);
   failure='block';
   const third=await assign();
   await assert.rejects(third(),/shared_coordinator_unreachable/);
@@ -334,7 +392,10 @@ test('D04/D05/D06 分块重连先重验，已回传响应丢失只查证，离�
   await assert.rejects(third(),/shared_device_unauthorized/);
   assert.equal(f.remoteStore.state(stage),null);
   assert.equal((await routes()).transfers[0].cleanupPending,false);
-  assert.equal(reports,1);
+  assert.equal(reports,2);
+  await assert.rejects(work.admin({action:'artifact-publish',attempt:proposal.attempt,expectedRevision:proposal.revision,
+   expectedResult:proposal.resultDigest,expectedCandidate:proposal.candidateDigest}),/shared_artifact_stale/);
+  assert.equal(f.store.generatedFileCount(f.source.roomId,f.botId),1);
  }finally{remote.close();await f.close();}
 });
 
@@ -379,6 +440,8 @@ test('D02/D05 关联项目真实领取单限定设备、输入、成员与运行
   assert.equal((await work.admin({action:'artifact-projects',...f.source}) as any).claims[0].runId,project.runId);
   await assert.rejects(work.admin({action:'artifact-routes',...f.source,project:{...project,runId:randomUUID()}}),/shared_artifact_project_lease_invalid/);
   const routes=await options();
+  await assert.rejects(work.admin({action:'artifact-assign',...f.source,project,output:normalizeMode,requestId:randomUUID(),
+   expectedScope:routes.scope,deviceId:credential.deviceId,expectedAuthority:routes.routes[0].authority}),/shared_artifact_mode_invalid/);
   await work.admin({action:'artifact-assign',...f.source,project,requestId:randomUUID(),expectedScope:routes.scope,
    deviceId:credential.deviceId,expectedAuthority:routes.routes[0].authority});
   const {offer:{attempt,manifestHash}}=await probe();

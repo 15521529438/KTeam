@@ -2,12 +2,13 @@ import {randomUUID,verify} from 'node:crypto';
 import {fields,KTeamError,record,text} from '../errors.js';
 import {artifactReviewExtension} from '../runtime/generated-file-policy.js';
 import {generatedFileBytes} from '../runtime/generated-files.js';
+import {destinationDigest,publishCandidate} from './shared-artifact-candidate.js';
 import {SharedInspectionProject} from './shared-inspection-project.js';
 import type {Upstreams} from '../adapters/upstream.js';
 import type {ConversationService} from './conversation.js';
 import type {SharedDevices,SharedSession} from './shared-devices.js';
 import type {TeamStore} from './team-store.js';
-import {auditText,blockBytes,capability,checkAttempt,checkDigest,receiptStatement,sha256,stamp,type Audit,type Manifest} from './shared-artifact-contract.js';
+import {auditText,blockBytes,candidateSummary,normalizeMode,normalizeText,capability,checkAttempt,checkDigest,receiptStatement,sha256,stamp,type Audit,type Manifest} from './shared-artifact-contract.js';
 
 const prefix='shared-artifact-transfer:';
 const probeKey=(deviceId:string)=>'shared-artifact-probe:'+deviceId;
@@ -21,6 +22,7 @@ type Project={projectId:string;taskId:string;runId:string};
 interface Transfer extends Source{
  id:string;revision:number;requestDigest:string;manifest:Manifest;authority:string;project:Project|null;
  sourceScope?:string;projectSubmitted?:boolean;projectConfirmed?:boolean;
+ destination?:string;returned?:number;publication?:ReturnType<typeof publishCandidate>['result'];
  sent?:number;claimedAt?:number;stored?:Receipt;verified?:Receipt;report?:Audit;retired?:string;cleaned?:Receipt;
 }
 function requireCurrent(value:unknown,code='shared_artifact_stale'):asserts value{
@@ -37,11 +39,13 @@ function bindingStamp(probe:Probe){
 const sourceFields=['roomId','toolCallId','expectedSha256','project'];
 const pendingCleanup=(row:Transfer)=>!!row.claimedAt&&!row.cleaned;
 const active=(row:Transfer)=>!row.retired&&!row.verified&&!row.cleaned;
+const pendingRevision=(row:Transfer)=>!!row.report?.candidate&&!row.retired&&!row.publication;
 function view(row:Transfer){
  return {attempt:row.manifest.attempt,revision:row.revision,deviceId:row.manifest.target,
   expiresAt:row.manifest.expiresAt,claimedAt:row.claimedAt,storedAt:row.stored?.at,verifiedAt:row.verified?.at,
   cleanedAt:row.cleaned?.at,cleanupPending:pendingCleanup(row),retired:row.retired,active:active(row),
   projectId:row.sourceScope?row.project?.projectId:undefined,projectSubmitted:row.projectSubmitted,projectConfirmed:row.projectConfirmed,
+  output:row.manifest.output,candidateDigest:row.report?.candidate?.digest,publication:row.publication,
   inputDigest:row.expectedSha256,resultDigest:row.report?stamp(row.report):undefined};
 }
 function sourceInput(input:Record<string,unknown>):Source{
@@ -66,13 +70,13 @@ export class SharedArtifactWork{
   return row;
  }
  private disconnect(row:Transfer,reason:string){
-  if(!active(row))return row;
+  if(!active(row)&&!pendingRevision(row))return row;
   return this.store.saveOperation({...row,retired:reason},row.revision) as Transfer;
  }
  private reconcile(){
   const devices=this.devices.view();
   return this.records().map(row=>{
-   if(!active(row))return row;
+   if(!active(row)&&!pendingRevision(row))return row;
    const m=row.manifest,target=devices.devices.find(d=>d.deviceId===m.target);
    const probe=this.store.state<Probe>(probeKey(m.target));
    if(!target||target.revoked||target.generation!==m.generation||m.source!==devices.coordinatorId||
@@ -213,7 +217,26 @@ export class SharedArtifactWork{
   const current=this.get(row.manifest.attempt);
   return this.store.saveOperation({...current,projectSubmitted:true,projectConfirmed:confirm||!!current.projectConfirmed},current.revision) as Transfer;
  }
+ private async publish(input:Record<string,unknown>){
+  fields(input,['action','attempt','expectedRevision','expectedResult','expectedCandidate']);
+  const attempt=checkAttempt(input.attempt),row=this.get(attempt);
+  requireCurrent(row.report?.candidate&&row.destination&&!row.project&&row.verified&&row.cleaned&&
+   stamp(row.report)===input.expectedResult&&row.report.candidate.digest===input.expectedCandidate);
+  if(row.publication)return view(row);
+  requireCurrent(row.revision===input.expectedRevision&&pendingRevision(row));
+  const current=await this.read(row,null);
+  const latest=this.reconcile().find(r=>r.manifest.attempt===attempt)!;
+  requireCurrent(latest.revision===row.revision&&pendingRevision(latest)&&current.scope===row.manifest.scope);
+  const result=normalizeText(current.data);
+  requireCurrent(stamp(candidateSummary(result))===stamp(row.report.candidate));
+  const receipt=publishCandidate(this.store,row,current.scope,attempt,row.destination,result);
+  return this.store.transaction(()=>{
+   receipt.record();
+   return view(this.store.saveOperation({...row,publication:receipt.result},row.revision));
+  });
+ }
  async admin(input:Record<string,unknown>):Promise<any>{
+  if(input.action==='artifact-publish')return this.publish(input);
   if(input.action==='artifact-claim')return this.attach(input);
   if(input.action==='artifact-confirm'){
    fields(input,['action','attempt','expectedRevision','expectedResult']);
@@ -230,20 +253,23 @@ export class SharedArtifactWork{
   if(input.action==='artifact-transfers'){
    fields(input,['action']);
    const rows=this.reconcile();
-   return {transfers:rows.filter(r=>active(r)||pendingCleanup(r)).map(view),recent:rows.slice(0,10).map(view)};
+   return {transfers:rows.filter(r=>active(r)||pendingCleanup(r)||pendingRevision(r)).map(view),recent:rows.slice(0,10).map(view)};
   }
   if(input.action==='artifact-revoke'){
    fields(input,['action','attempt','expectedRevision']);
    const row=this.get(checkAttempt(input.attempt));
-   if(!row.retired)requireCurrent(row.revision===input.expectedRevision&&active(row));
+   if(!row.retired)requireCurrent(row.revision===input.expectedRevision&&(active(row)||pendingRevision(row)));
    const result=this.disconnect(row,'cancelled');
    if(result.project&&result.sourceScope)await this.inspection.stop(result.project.projectId);
    return view(result);
   }
   const assign=input.action==='artifact-assign';
   if(!assign&&input.action!=='artifact-routes')throw new KTeamError('shared_admin_action_invalid');
-  fields(input,['action',...sourceFields,...assign?['requestId','deviceId','expectedAuthority','expectedScope']:[]]);
+  fields(input,['action',...sourceFields,...assign?['requestId','deviceId','expectedAuthority','expectedScope','output']:[]]);
   const source=sourceInput(input),project=projectInput(input.project);
+  // Read-only project grants cannot be upgraded to a write. A separate owner-selected
+  // revision is always a candidate and never changes a task, a repository or its input.
+  requireCurrent(input.output===undefined||!project&&input.output===normalizeMode,'shared_artifact_mode_invalid');
   const current=await this.read(source,project);
   return this.store.transaction(()=>{
    const rows=this.reconcile(),routes=this.routes(current.endpoint,rows);
@@ -259,14 +285,19 @@ export class SharedArtifactWork{
    requireCurrent(!matches.some(active),'shared_artifact_already_assigned');
    const probe=this.store.state<Probe>(probeKey(route.deviceId))!;
    const data=current.data;
-   const manifest:Manifest={attempt,scope:current.scope,source:this.devices.identity().coordinatorId,target:route.deviceId,
+   const revision=input.output===normalizeMode;
+   if(revision){
+    requireCurrent(auditText(data).whitespace.length,'shared_artifact_no_changes');
+    requireCurrent(!matches.some(r=>pendingRevision(r)||r.publication||pendingCleanup(r)),'shared_artifact_revision_conflict');
+   }
+   const manifest:Manifest={...revision?{output:normalizeMode}:{},attempt,scope:current.scope,source:this.devices.identity().coordinatorId,target:route.deviceId,
     generation:probe.deviceGeneration,coordinatorGeneration:probe.coordinatorGeneration,boot:probe.boot,
     inputDigest:source.expectedSha256,bytes:data.length,blocks:Array.from({length:Math.ceil(data.length/blockBytes)},
      (_,n)=>sha256(data.subarray(n*blockBytes,(n+1)*blockBytes))),expiresAt:Math.min(this.now()+600_000,current.expiresAt??Infinity),
     slot:'input.txt',mediaType:'text/plain'};
    const child=project&&this.inspection.child(project.projectId);
    if(child)requireCurrent(child.attempt===attempt);
-   const row={...source,id:prefix+attempt,manifest,project,requestDigest,authority:route.authority,sourceScope:child?.sourceScope};
+   const row={...source,id:prefix+attempt,manifest,project,requestDigest,destination:revision?destinationDigest(this.store):undefined,authority:route.authority,sourceScope:child?.sourceScope};
    return view(this.store.saveOperation(row,0));
   });
  }
@@ -293,7 +324,7 @@ export class SharedArtifactWork{
    const offer=rows.find(active);
    return {schema:1,cleanup:rows.filter(r=>pendingCleanup(r)&&!active(r)).map(row=>({manifest:row.manifest,
      resultDigest:row.verified&&row.report?stamp(row.report):null})),
-    offer:offer?{attempt:offer.manifest.attempt,bytes:offer.manifest.bytes,expiresAt:offer.manifest.expiresAt,
+    offer:offer?{attempt:offer.manifest.attempt,output:offer.manifest.output,bytes:offer.manifest.bytes,expiresAt:offer.manifest.expiresAt,
      manifestHash:stamp(offer.manifest)}:null};
   });
  }
@@ -302,9 +333,9 @@ export class SharedArtifactWork{
   requireCurrent(input.schema===1,'shared_artifact_incompatible');
   if(input.action==='probe')return this.probe(session,input);
   const action=text(input.action,'artifact_action');
-  if(!['claim','block','stored','verified'].includes(action))throw new KTeamError('shared_artifact_action_invalid');
+  if(!['claim','block','stored','output','verified'].includes(action))throw new KTeamError('shared_artifact_action_invalid');
   fields(input,['schema','action','attempt','manifestHash','boot',...action==='block'?['index']:
-   action==='stored'?['signature']:action==='verified'?['report','signature']:[]]);
+   action==='output'?['index','data']:action==='stored'?['signature']:action==='verified'?['report','signature']:[]]);
   const row=this.get(checkAttempt(input.attempt)),m=row.manifest;
   requireCurrent(m.target===session.deviceId&&m.generation===session.deviceGeneration&&m.boot===input.boot&&
     m.coordinatorGeneration===session.coordinatorGeneration&&m.source===session.coordinatorId&&stamp(m)===input.manifestHash);
@@ -348,10 +379,29 @@ export class SharedArtifactWork{
     requireCurrent((row.sent??0)===m.blocks.length,'shared_artifact_cursor_gap');
     const stored=received(device.publicKey,'stored',row,input.signature,this.now());
     if(!row.stored)this.store.saveOperation({...row,stored},row.revision);
-    return {stored:true};
+    return {stored:true,outputCursor:row.returned??0};
    }
    requireCurrent(row.stored);
-   const report=auditText(current.data);
+   const report:Audit=auditText(current.data);
+   if(m.output){
+    const body=normalizeText(current.data);
+    const summary=candidateSummary(body);
+    const cursor=row.returned??0;
+    if(action==='output'){
+     const index=Number(input.index);
+     requireCurrent(Number.isSafeInteger(input.index)&&index>=0&&index<summary.blocks.length&&index<=cursor,
+      'shared_artifact_cursor_gap');
+     const expected=body.subarray(index*blockBytes,(index+1)*blockBytes);
+     requireCurrent(expected.toString('base64')===input.data,'shared_artifact_candidate_changed');
+     // Every byte has been compared with the pinned input and deterministic transform.
+     // Keep the cursor only. Reconstruct after confirmation rather than caching plaintext.
+     if(index===cursor)this.store.saveOperation({...row,returned:cursor+1},row.revision);
+     return {index,digest:summary.blocks[index]};
+    }
+    requireCurrent(cursor===summary.blocks.length,'shared_artifact_cursor_gap');
+    report.candidate=summary;
+   }
+   requireCurrent(action==='verified','shared_artifact_mode_invalid');
    requireCurrent(stamp(report)===stamp(input.report??null),'shared_artifact_report_mismatch');
    const verified=received(device.publicKey,'verified',row,input.signature,this.now(),report);
    this.store.saveOperation({...row,verified,report},row.revision);

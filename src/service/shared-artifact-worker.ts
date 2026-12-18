@@ -2,7 +2,8 @@ import {createCipheriv,createDecipheriv,randomBytes,randomUUID,sign} from 'node:
 import {freemem} from 'node:os';
 import {KTeamError} from '../errors.js';
 import type {SharedCredential,SharedTrust} from './shared-devices.js';
-import {auditText,capability,checkAttempt,checkDigest,receiptStatement,sha256,stamp,validateBlock,validateManifest,
+import {isolatedCandidate} from './shared-artifact-candidate.js';
+import {auditText,blockBytes,candidateSummary,normalizeText,capability,type Audit,checkAttempt,checkDigest,receiptStatement,sha256,stamp,validateBlock,validateManifest,
  type Manifest} from './shared-artifact-contract.js';
 import type {TeamStore} from './team-store.js';
 
@@ -107,19 +108,20 @@ export class SharedArtifactWorker{
     this.clear(identity);
    await this.flush(purge,credential.coordinatorId);
    if(completed)return completed;
-   if(!expectedManifestHash||!available)return {available,pending:!!offer,bytes:offer?.bytes,manifestHash:offer?.manifestHash};
+   if(!expectedManifestHash||!available)return {available,pending:!!offer,bytes:offer?.bytes,output:offer?.output,manifestHash:offer?.manifestHash};
    same(offer&&offer.manifestHash===expectedManifestHash);
    const attempt=checkAttempt(offer.attempt),manifestHash=checkDigest(offer.manifestHash);
    const ref={attempt,manifestHash};
    const claimed=await send('claim',ref);
    const m:Manifest=claimed.manifest;
    validateManifest(m);
-   same(stamp(m)===manifestHash&&m.attempt===attempt&&m.source===credential.coordinatorId&&m.boot===this.boot&&
+   same(offer.output===m.output&&stamp(m)===manifestHash&&m.attempt===attempt&&m.source===credential.coordinatorId&&m.boot===this.boot&&
     m.target===credential.deviceId&&m.generation===credential.deviceGeneration&&m.coordinatorGeneration===credential.coordinatorGeneration&&
     m.expiresAt>this.now());
    key=Buffer.from(checkDigest(claimed.key),'hex');
    if(!this.stage())this.store.setState(stageKey,{...ref,target:m.target,source:m.source,boot:this.boot,expiresAt:m.expiresAt,blocks:{}} satisfies Staged);
    for(let index=0;index<m.blocks.length;index++){
+    same(!this.store.workPaused());
     const local=this.stored(manifestHash).blocks[index];
     if(local){
      try{validateBlock(m,index,unseal(local,key,manifestHash+':'+index));continue;}
@@ -137,7 +139,23 @@ export class SharedArtifactWorker{
    const receipt=await send('stored',{...ref,signature:sign(null,receiptStatement('stored',manifestHash),identity.privateKey).toString('base64url')});
    same(receipt.stored===true&&!this.store.workPaused());
    // A received message is not a durable file. Re-open and hash the isolated workspace before execution.
-   const report=auditText(this.materialize(m,key,manifestHash));
+   const data=this.materialize(m,key,manifestHash);
+   const report:Audit=auditText(data);
+   if(m.output){
+    const context=manifestHash+':revision';
+    const sealed=isolatedCandidate(this.store,seal(normalizeText(data),key,context));
+    const body=unseal(sealed,key,context);
+    report.candidate=candidateSummary(body);
+    const {blocks}=report.candidate;
+    same(Number.isSafeInteger(receipt.outputCursor)&&receipt.outputCursor>=0&&receipt.outputCursor<=blocks.length);
+    for(let index=receipt.outputCursor;index<blocks.length;index++){
+     same(!this.store.workPaused()&&m.expiresAt>this.now());
+     const bytes=body.subarray(index*blockBytes,(index+1)*blockBytes);
+     const returned=await send('output',{...ref,index,data:bytes.toString('base64')});
+     same(returned.index===index&&returned.digest===blocks[index]);
+    }
+    body.fill(0);
+   }
    const stage=this.stored(manifestHash);
    stage.candidate=seal(Buffer.from(JSON.stringify(report)),key,manifestHash+':candidate');
    this.store.setState(stageKey,stage);
