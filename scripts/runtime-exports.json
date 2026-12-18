@@ -214,5 +214,13 @@
     "isKTeamPhysicalRequest",
     "kteamLogicalStream",
     "kteamRequestOperation"
+  ],
+  "src/platform/mcp/server-classification.ts": [
+    "classifyMcpServer",
+    "validateRegistry"
+  ],
+  "src/platform/mcp/slide-renderer-lazy.ts": [
+    "LazySlideRendererManager",
+    "SLIDE_RENDERER_TOOL_SCHEMAS"
   ]
 }

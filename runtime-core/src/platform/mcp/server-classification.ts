@@ -7,8 +7,6 @@
  *
  * 内置 entry 必须按 pluginName + name 严格匹配,防止第三方同名 server 误命中
  * (round-2 B2)。
- *
- * 第二个 lazy adapter 出现前,本文件不抽象 generic lazy MCP support。
  */
 
 import type { NamedMcpServerConfig } from './types.js';
@@ -16,7 +14,7 @@ import type { NamedMcpServerConfig } from './types.js';
 export type McpActivation =
   | { mode: 'eager' }
   | { mode: 'blocked' }
-  | { mode: 'lazy'; adapter: 'cua-computer-use-wrapper' };
+  | { mode: 'lazy'; adapter: 'cua-computer-use-wrapper' | 'slide-renderer-lazy-stdio' };
 
 export type McpDisposeOwnership =
   | 'owned-child'
@@ -43,6 +41,12 @@ const OFFICIAL_CUA = Object.freeze({
   name: 'cua-driver',
 });
 
+/** 仅这一对身份允许使用 slide-renderer-lazy-stdio adapter。 */
+const OFFICIAL_SLIDE_RENDERER = Object.freeze({
+  pluginName: 'kai-slide-creator',
+  name: 'slide-renderer',
+});
+
 function deepFreeze<T>(obj: T): T {
   if (obj && typeof obj === 'object') {
     Object.freeze(obj);
@@ -66,6 +70,15 @@ const BUILT_IN_RAW: McpClassificationEntry[] = [
       reason: '延迟激活: 避免 cua-driver serve daemon 未使用时常驻 CPU',
     },
   },
+  {
+    match: { pluginName: OFFICIAL_SLIDE_RENDERER.pluginName, name: OFFICIAL_SLIDE_RENDERER.name },
+    policy: {
+      activation: { mode: 'lazy', adapter: 'slide-renderer-lazy-stdio' },
+      disposeOwnership: 'owned-child',
+      diagnostics: [],
+      reason: '延迟激活: 首次调用 mcp__slide-renderer__* 工具时再启动 Python MCP 进程',
+    },
+  },
 ];
 
 export const BUILT_IN_MCP_CLASSIFICATIONS: readonly McpClassificationEntry[] = deepFreeze(
@@ -83,7 +96,7 @@ const DEFAULT_POLICY: McpServerPolicy = Object.freeze({
 /**
  * registry 加载/使用前的一致性校验。
  * - cua-computer-use-wrapper adapter 仅允许匹配官方 CUA 身份。
- *   防止 fake registry 把 wrapper 配在其他 server 上(round-2 m1)。
+ * - slide-renderer-lazy-stdio adapter 仅允许匹配官方 kai-slide-creator/slide-renderer 身份。
  */
 export function validateRegistry(registry: readonly McpClassificationEntry[]): void {
   for (const entry of registry) {
@@ -93,6 +106,15 @@ export function validateRegistry(registry: readonly McpClassificationEntry[]): v
       if (!okPluginName || !okServerName) {
         throw new Error(
           `cua-computer-use-wrapper adapter only allowed for ${OFFICIAL_CUA.pluginName}/${OFFICIAL_CUA.name}, got ${entry.match.pluginName ?? '<any>'}/${entry.match.name}`,
+        );
+      }
+    }
+    if (entry.policy.activation.mode === 'lazy' && entry.policy.activation.adapter === 'slide-renderer-lazy-stdio') {
+      const okPluginName = entry.match.pluginName === OFFICIAL_SLIDE_RENDERER.pluginName;
+      const okServerName = entry.match.name === OFFICIAL_SLIDE_RENDERER.name;
+      if (!okPluginName || !okServerName) {
+        throw new Error(
+          `slide-renderer-lazy-stdio adapter only allowed for ${OFFICIAL_SLIDE_RENDERER.pluginName}/${OFFICIAL_SLIDE_RENDERER.name}, got ${entry.match.pluginName ?? '<any>'}/${entry.match.name}`,
         );
       }
     }

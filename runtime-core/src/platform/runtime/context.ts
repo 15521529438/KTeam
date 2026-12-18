@@ -1,4 +1,4 @@
-import { execFile } from '../../../../src/runtime/harness-child-process.js';
+import { captureHarnessProcessOwner, execFile, withHarnessProcessOwner } from '../../../../src/runtime/harness-child-process.js';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import type { Tool, ToolExecutionContext } from '../../types.js';
@@ -36,6 +36,7 @@ import {
   tryConnect,
 } from '../mcp/transport.js';
 import { resolveBuiltinSlideRendererConfig } from '../mcp/python-server.js';
+import { LazySlideRendererManager, SLIDE_RENDERER_TOOL_SCHEMAS } from '../mcp/slide-renderer-lazy.js';
 import { startMcpToolSubscription } from '../mcp/tool-events.js';
 import type { NamedMcpServerConfig } from '../mcp/types.js';
 import {
@@ -120,7 +121,7 @@ export async function createPlatformRuntimeContext(
   const lspManager = createLspManager();
   const capabilityRegistry = new CapabilityRegistry();
   const capabilityHealth: PlatformCapabilityHealth[] = [];
-  const disposables: Array<{ dispose(): void }> = [];
+  const disposables: Array<{ dispose(): void; close?: () => Promise<void> }> = [];
   const stateRootDir = options.stateRootDir ?? join(options.cwd, '.kteam', 'state');
   const healthStore = new FileCapabilityHealthStore(join(stateRootDir, 'capability-health.json'));
   const teamService = options.teamService ?? createTeamService({ store: new FileTeamStore(join(stateRootDir, 'teams.json')) });
@@ -192,7 +193,7 @@ export async function createPlatformRuntimeContext(
   const health = createPlatformRuntimeHealth(capabilityHealth);
   healthStore.set(options.cwd, health.snapshot());
 
-  const registerDisposable = (disposable: { dispose(): void }): boolean => {
+  const registerDisposable = (disposable: { dispose(): void; close?: () => Promise<void> }): boolean => {
     if (disposed) {
       try {
         disposable.dispose();
@@ -378,7 +379,7 @@ async function connectWorkspaceLspServers(
 async function connectWorkspaceMcpServers(
   servers: NamedMcpServerConfig[],
   capabilityHealth: PlatformCapabilityHealth[],
-  registerDisposable: (disposable: { dispose(): void }) => boolean,
+  registerDisposable: (disposable: { dispose(): void; close?: () => Promise<void> }) => boolean,
   shouldStop: () => boolean = () => false,
   classificationRegistry: readonly McpClassificationEntry[] = BUILT_IN_MCP_CLASSIFICATIONS,
   platform: NodeJS.Platform = process.platform,
@@ -388,6 +389,7 @@ async function connectWorkspaceMcpServers(
   cuaSession?: string,
 ): Promise<Tool[]> {
   const tools: Tool[] = [];
+  const processOwner = captureHarnessProcessOwner();
   const globalCatalogTimeoutMs = resolveMcpCatalogTimeoutMs();
   const globalCallToolTimeoutMs = resolveMcpCallToolTimeoutMs();
 
@@ -454,6 +456,83 @@ async function connectWorkspaceMcpServers(
         status: 'deferred',
         detail: policy.reason || 'lazy activation',
       });
+      continue;
+    }
+
+    if (policy.activation.mode === 'lazy' && policy.activation.adapter === 'slide-renderer-lazy-stdio') {
+      const frozenSnapshot = freezeServerSnapshot(server, platform);
+      const catalogTimeoutMs = server.timeout?.catalog ?? globalCatalogTimeoutMs;
+      const callToolTimeoutMs = server.timeout?.call ?? globalCallToolTimeoutMs;
+      const healthEntry: PlatformCapabilityHealth = {
+        kind: 'mcp',
+        name: server.name,
+        status: 'deferred',
+        detail: policy.reason || 'lazy activation',
+      };
+      capabilityHealth.push(healthEntry);
+      const lazyManager = new LazySlideRendererManager({
+        serverName: server.name,
+        shouldStop,
+        connect: () => withHarnessProcessOwner(processOwner, async () => {
+          const launchServer = await resolveBuiltinSlideRendererConfig(frozenSnapshot, { platform });
+          await assertCurrent?.();
+          const connectResult = await tryConnect(server.name, launchServer);
+          if (connectResult.status === 'disabled') {
+            healthEntry.status = 'degraded';
+            healthEntry.detail = connectResult.error.message;
+            throw connectResult.error;
+          }
+          const activeConnection = connectResult.connection;
+          try {
+            activity?.connected(activeConnection);
+            const toolsResult = await activeConnection.client.listTools(undefined, { timeout: catalogTimeoutMs });
+            const schemas = toolsResult.tools ?? [];
+            healthEntry.status = 'connected';
+            healthEntry.detail = `${schemas.length} tools; protocol ${activeConnection.protocolEra}`;
+            return { connection: activeConnection, schemas };
+          } catch (error) {
+            healthEntry.status = 'degraded';
+            healthEntry.detail = error instanceof Error ? error.message : String(error);
+            await activeConnection.close().catch(() => undefined);
+            throw error;
+          }
+        }),
+        onDisconnected: () => {
+          if (!shouldStop()) {
+            healthEntry.status = 'degraded';
+            healthEntry.detail = 'MCP server disconnected; reconnect on next call';
+          }
+        },
+        invoke: async ({ connection: activeConnection, schemas }, name, input, options) => {
+          const observer = options?.executionContext ? await activity?.observer(options.executionContext, activeConnection) : undefined;
+          const result = await callMcpToolWithTasks(
+            activeConnection,
+            { name, arguments: input },
+            {
+              timeout: callToolTimeoutMs,
+              signal: options?.signal,
+              observer,
+              detachOnTask: Boolean(observer),
+              declaration: schemas.find((schema) => schema.name === name),
+              ...(options?.onProgress ? { onprogress: options.onProgress } : {}),
+            },
+          );
+          options?.signal?.throwIfAborted();
+          return normalizeMcpRuntimeToolResult(result).text;
+        },
+      });
+      if (!registerDisposable(lazyManager)) {
+        continue;
+      }
+      tools.push(...buildMcpRuntimeTools(
+        { name: server.name, command: '' },
+        {
+          listTools: async () => [...SLIDE_RENDERER_TOOL_SCHEMAS],
+          callTool: (name, input, options) => lazyManager.callTool(name, input, options),
+          dispose: () => lazyManager.dispose(),
+        },
+        [...SLIDE_RENDERER_TOOL_SCHEMAS],
+      ));
       continue;
     }
 
@@ -595,9 +674,8 @@ async function connectWorkspaceMcpServers(
  * - stdio: 解析 command + 合并 process.env + 平台特化,激活时不再读 process.env。
  * - 其它 transport: 浅拷贝避免后续 manifest 变更影响。
  */
-function freezeServerSnapshot(server: NamedMcpServerConfig): NamedMcpServerConfig {
+function freezeServerSnapshot(server: NamedMcpServerConfig, platform: NodeJS.Platform = process.platform): NamedMcpServerConfig {
   if (server.type === 'stdio') {
-    const platform = process.platform;
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries({ ...process.env, ...server.env })) {
       if (value !== undefined) {
