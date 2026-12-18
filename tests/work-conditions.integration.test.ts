@@ -34,10 +34,48 @@ test('replacing an ancestor with a symlink while waiting stops the original work
 test('permission revocation and deadline expiry do not wake a model or replay work',async()=>{
  for(const mode of ['permission','expiry','pause']){const f=await fixture({kind:'file_exists',path:'report.txt'});try{await f.automation.tick();if(mode==='permission'){const permissions=new ToolPermissions(f.store),grant=permissions.remember({botId:f.bots[0]!.id,bindingRevision:f.store.binding(f.bots[0]!.id)!.revision,cwd:f.workspace},'read');permissions.revoke({id:grant.id});}else if(mode==='expiry')f.advance(121000);else await f.automation.pause(f.roomId);writeFileSync(join(f.workspace,'report.txt'),'ready');f.advance();await f.automation.tick();assert.ok(['blocked','stopped'].includes(f.store.job('wait-root').state),JSON.stringify(f.store.job('wait-root')));assert.equal(f.calls(),1);f.store.resume(f.roomId);await f.automation.tick();assert.equal(f.calls(),1);}finally{await f.end();}}
 });
-test('an actual same-Room work result is verified before the waiting original task resumes',async()=>{
- const condition:any={kind:'work_result',jobId:'earlier-work'},f=await fixture(condition);try{
-  // First execute an ordinary real task with the original queue/service contracts.
-  const original=f.automation as any,turn=original.turn;original.turn=async(input:any)=>{await input.onRequest?.();return {text:'已核对合成材料。',model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};};const pending=f.store.job('wait-root');pending.state='held';f.store.save(pending);f.store.enqueue('earlier-work',f.roomId,pending.originId);await f.automation.tick();assert.equal(f.store.job('earlier-work').state,'delivered');original.turn=turn;pending.state='queued';f.store.save(pending);await f.automation.tick();assert.equal(f.store.job('wait-root').state,'waiting');await f.automation.tick();const root=f.store.job('wait-root');assert.equal(root.state,'delivered',JSON.stringify(root));assert.equal(root.handoffResume.results[0].messageId,f.store.job('earlier-work').results[0].messageId);assert.equal(f.calls(),2);
+for(const sameOrigin of [false,true])test(sameOrigin
+ ?'a same-origin dependency resumes the waiting task without publishing a second primary answer'
+ :'an actual same-Room work result is verified before the waiting original task resumes',async()=>{
+ const condition={kind:'work_result',jobId:'earlier-work'},f=await fixture(condition);
+ try{
+  const original=f.automation as any,turn=original.turn;
+  original.turn=async(input:any)=>{
+   await input.onRequest?.();
+   return {text:'已核对合成材料。',model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};
+  };
+  const pending=f.store.job('wait-root');
+  pending.state='held';f.store.save(pending);
+  // Independent requests in the same room have distinct source messages.
+  const originId=sameOrigin?pending.originId:String((await new CollaborationService(f.upstream).send({
+   aimp:'1.0',id:'msg_22222222222222222222222222222222',room_id:f.roomId,thread_id:'wait-source',
+   from:LOCAL_HUMAN,to:[],mentions:[],ts:new Date().toISOString(),act:'chat',
+   source_level:'principal',body:'@负责人 核对这份合成资料。',
+  })).messageId);
+  assert.equal(originId===pending.originId,sameOrigin);
+  f.store.enqueue('earlier-work',f.roomId,originId);
+  await f.automation.tick();
+  const earlier=f.store.job('earlier-work');
+  assert.equal(earlier.state,'delivered');
+  original.turn=turn;
+  pending.state='queued';f.store.save(pending);
+  await f.automation.tick();
+  assert.equal(f.store.job('wait-root').state,'waiting');
+  await f.automation.tick();
+  const root=f.store.job('wait-root');
+  assert.equal(root.handoffResume.results[0].messageId,earlier.results[0].messageId);
+  assert.equal(f.calls(),2);
+  if(sameOrigin){
+   assert.equal(root.state,'noop');
+   assert.equal(root.reason,'duplicate_answer');
+  }else{
+   assert.equal(root.state,'delivered');
+   assert.notEqual(root.results[0].messageId,earlier.results[0].messageId);
+  }
+  await f.automation.tick();
+  assert.equal(f.calls(),2);
+  const page=await f.upstream.messages(f.roomId,0,100);
+  assert.equal((page.messages as any[]).filter(m=>m.sourceRef?.kind==='aimp_reply').length,sameOrigin?1:2);
  }finally{await f.end();}
 });
 
