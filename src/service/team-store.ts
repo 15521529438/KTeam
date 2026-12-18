@@ -1,3 +1,4 @@
+import {chargeWork,settleWork} from './root-budget.js';
 import {captureApproval} from './tool-lifecycle.js';
 import {stagedDeliveryEnabled} from './staged-delivery.js';
 import {installViewRevisions} from './view-revisions.js';
@@ -384,11 +385,14 @@ export class TeamStore {
   if(this.workPaused())throw new KTeamError('team_paused',409);
   const previousCalls=job.calls;
   this.db.exec('BEGIN IMMEDIATE');try{
-   const receiptId=witness?'request-attempt:'+witness.attemptId:undefined;if(receiptId&&this.operation(receiptId)?.counted){this.db.exec('COMMIT');return;}
+   const receiptId=witness?'request-attempt:'+witness.attemptId:undefined;const priorReceipt=receiptId?this.operation(receiptId):null;
+   if(priorReceipt&&(priorReceipt.jobId!==job.id||priorReceipt.roomId!==job.roomId||['logicalCallId','adapter','kind','requestDigest'].some(k=>priorReceipt.witness[k]!==witness[k])))throw new KTeamError('request_witness_changed',409);
+   if(priorReceipt?.counted){this.db.exec('COMMIT');return;}
    const day=calendarWindow().today+':'+team.roomId;const calls=Number(this.db.prepare('SELECT calls FROM team_call_budgets WHERE day=?').get(day)?.calls??0);
    if(job.calls>=team.maxRuns||calls>=team.dailyCalls)throw new KTeamError('team_budget_exhausted',409);
    this.db.prepare('INSERT INTO team_call_budgets VALUES(?,1) ON CONFLICT(day) DO UPDATE SET calls=calls+1').run(day);
-   job.calls++;if(persistJob)this.save(job);if(receiptId){const prior=this.operation(receiptId);this.saveOperation({...prior,id:receiptId,roomId:job.roomId,jobId:job.id,witness,counted:true,createdAt:prior?.createdAt??Date.now()},prior?.revision??0);}this.db.exec('COMMIT');
+   const budgetRoot=persistJob&&job.id?chargeWork(this,job,team,'call',!!receiptId):undefined;
+   job.calls++;if(persistJob)this.save(job);if(receiptId){const prior=this.operation(receiptId);this.saveOperation({...prior,id:receiptId,roomId:job.roomId,jobId:job.id,witness,budgetRoot,counted:true,createdAt:prior?.createdAt??Date.now()},prior?.revision??0);}this.db.exec('COMMIT');
   }catch(e){this.db.exec('ROLLBACK');job.calls=previousCalls;throw e;}
  }
  withModelBudgetEvidence(job:any){
@@ -404,7 +408,7 @@ export class TeamStore {
  }
  observeRequest(job:any,witness:any){
   if(!witness||witness.version!==1||typeof witness.attemptId!=='string'||!/^[a-z0-9-]{36}$/.test(witness.attemptId)||!['reserved','responded','unknown'].includes(witness.phase))throw new KTeamError('request_witness_invalid');
-  this.transaction(()=>{const id='request-attempt:'+witness.attemptId,prior=this.operation(id);if(prior&&JSON.stringify([prior.witness.logicalCallId,prior.witness.adapter,prior.witness.kind,prior.witness.requestDigest])!==JSON.stringify([witness.logicalCallId,witness.adapter,witness.kind,witness.requestDigest]))throw new KTeamError('request_witness_changed',409);if(prior?.witness.phase==='responded')return;this.saveOperation({...prior,id,roomId:job.roomId,jobId:job.id,witness,counted:prior?.counted??false,createdAt:prior?.createdAt??Date.now()},prior?.revision??0);});
+  this.transaction(()=>{const id='request-attempt:'+witness.attemptId,prior=this.operation(id);if(prior&&JSON.stringify([prior.witness.logicalCallId,prior.witness.adapter,prior.witness.kind,prior.witness.requestDigest])!==JSON.stringify([witness.logicalCallId,witness.adapter,witness.kind,witness.requestDigest]))throw new KTeamError('request_witness_changed',409);if(prior&&(prior.jobId!==job.id||prior.roomId!==job.roomId))throw new KTeamError('request_witness_changed',409);if(prior?.witness.phase==='responded'||(prior&&witness.phase==='reserved'))return;if(prior?.budgetRoot)settleWork(this,prior.budgetRoot,prior.witness.phase,witness.phase);this.saveOperation({...prior,id,roomId:job.roomId,jobId:job.id,witness,counted:prior?.counted??false,createdAt:prior?.createdAt??Date.now()},prior?.revision??0);});
  }
  markSeen(roomId:string,sequences:number[]){const statement=this.db.prepare('INSERT OR IGNORE INTO team_seen VALUES(?,?)');for(const seq of sequences)statement.run(roomId,seq);}
  seen(roomId:string):number[]{return this.db.prepare('SELECT sequence FROM team_seen WHERE room_id=? ORDER BY sequence').all(roomId).map(row=>Number(row.sequence));}

@@ -41,6 +41,8 @@ export interface KTeamAPI {
  imessageSettings():Promise<IMessageView>;controlIMessage(input:unknown):Promise<IMessageView>;
  sharedGroupSettings():Promise<any>;changeSharedGroupSettings(input:unknown):Promise<any>;sharedGroupClient(input:unknown):Promise<any>;
  mobileSettings():Promise<any>;changeMobileSettings(input:any):Promise<any>;
+ workFacts():Promise<any>;locateWorkFact(input:{id:string;roomId:string;version:string}):Promise<any>;
+ projectReview(roomId:string):Promise<any>;changeProjectReview(input:any):Promise<any>;
  teamWorkspace(roomId:string):Promise<any>;saveTeamWorkspace(input:any):Promise<any>;
  groupMembers(roomId:string):Promise<any>;changeGroupMembers(input:any):Promise<any>;
  copyMobileInvitation(input:{link:string}):Promise<{ok:true}>;

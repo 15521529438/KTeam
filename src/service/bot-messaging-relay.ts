@@ -94,7 +94,7 @@ export class BotMessagingRelay {
    catch(error){const current=this.store.operation(id);this.store.saveOperation({...current,status:error instanceof KTeamError&&error.code==='upstream_operation_unknown'?'unknown':'failed'},current.revision);throw error;}
   }
   await this.source(scope);await this.target(roomId,botId,senderId);if(!message?.messageId)throw new KTeamError('upstream_response_invalid',502);
-  const jobId='job-'+id,relay={consultation:!!op.wait,sourceRoomId:scope.roomId,sourceJobId:scope.jobId,rootJobId:scope.rootJobId??scope.jobId,fromBotId:scope.botId,toBotId:botId,path:[...(scope.path??[scope.botId]),...(botId?[botId]:[])],masterRelay:true};
+  const jobId='job-'+id,relay={consultation:true,sourceRoomId:scope.roomId,sourceJobId:scope.jobId,rootJobId:scope.rootJobId??scope.jobId,fromBotId:scope.botId,toBotId:botId,path:[...(scope.path??[scope.botId]),...(botId?[botId]:[])],masterRelay:true};
   this.store.transaction(()=>{const current=this.store.operation(id);if(current.status==='sent')return;this.store.saveOperation({...current,status:'sent',messageId:message.messageId,jobId},current.revision);if(this.store.settings(roomId))this.store.enqueueFollowup({id:jobId,roomId,originId:message.messageId,trigger:botId?'peer':'assistant-relay',masterRelay:relay,...(botId?{peer:relay}:{})});});this.dispatch();
   if(!this.store.settings(roomId)){
    finishContactWait(this.store,id);

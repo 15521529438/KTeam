@@ -121,10 +121,10 @@ export class PrivateConversations {
   const handoff=this.store.operation(invocationId),durable=invocationId.startsWith('work-handoff:')&&handoff?.jobId===scope.jobId&&handoff?.botId===scope.botId&&handoff?.status==='creating'&&handoff.requests?.some((request:any)=>request.botId===toId&&request.message===body);
   if(!sameRoom||!durable&&this.relay.isMaster(scope.botId))return this.relay.contact(scope,{...args,botId:toId});
   const id='bot-contact:'+hash([scope.jobId,scope.botId,toId,body]);
-  const consultation=!durable&&args.wait!==false;
+  const consultation=!durable;
   let op=reserveContact(this.store,scope,{id,handoffId:durable?invocationId:undefined,status:'preparing',sourceRoomId:scope.roomId,
    sourceJobId:scope.jobId,originMessageId:scope.originId,rootJobId,fromBotId:scope.botId,toBotId:toId,path:[...path,toId]},
-   durable||consultation?[toId]:[]);
+   durable||args.wait!==false?[toId]:[]);
   let room;
   try{room=await this.coordinator.privatePair(scope.botId,toId,scope.roomId,()=>this.source(scope,toId).then(()=>{}));}
   catch(error){

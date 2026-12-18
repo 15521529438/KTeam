@@ -79,6 +79,11 @@ function originalTree(path:string,c:ReviewTree){
  if(workspaceId(path)!==c.workspaceId||git.read('cat-file','-t',oid(c.base))!=='commit'||git.read('cat-file','-t',oid(c.tree))!=='tree')fail('workspace_changed');
  return git;
 }
+export function stagedTreeMatches(path:string,c:ReviewTree){
+ const {read,run}=originalTree(path,c);
+ return read('rev-parse','--verify','HEAD^{commit}')===c.base&&
+  run(['diff-index','--no-ext-diff','--cached','--name-only','-z',oid(c.tree),'--']).length===0;
+}
 export function frozenPatch(path:string,c:ReviewTree):string{
  recheckTree(path,c);
  const {run}=originalTree(path,c);
@@ -194,7 +199,7 @@ export function inspectCommit(path:string,c:ReviewTree,id:string){
  if(gitDigest('commit',id,bytes)!==id||!bytes.toString().startsWith('tree '+c.tree+'\nparent '+c.base+'\nauthor '))return 'conflict';
  return 'verified';
 }
-export function applyCommit(path:string,c:ReviewTree,plan:{id:string;content:string}){
+export function applyCommit(path:string,c:ReviewTree,plan:{id:string;content:string},beforeRef?:()=>void){
  recheckTree(path,c);
  const seconds=Number(/^author KTeam <local@kteam\.invalid> (\d+) \+0000$/m.exec(plan.content)?.[1]);
  if(plan.content!==commitContent(c,seconds)||gitDigest('commit',c.tree,Buffer.from(plan.content))!==oid(plan.id))fail('commit_mismatch');
@@ -204,6 +209,7 @@ export function applyCommit(path:string,c:ReviewTree,plan:{id:string;content:str
  const {read,run}=repo(path);
  if(run(['hash-object','-t','commit','-w','--stdin'],plan.content).toString().trim()!==oid(plan.id))fail('commit_mismatch');
  recheckTree(path,c);
+ beforeRef?.();
  read('update-ref','--no-deref',c.ref,plan.id,'0'.repeat(plan.id.length));
  if(inspectCommit(path,c,plan.id)!=='verified')return fail('commit_unconfirmed');
  return 'verified';
