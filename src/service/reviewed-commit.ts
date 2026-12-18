@@ -97,18 +97,92 @@ export function frozenPatch(path:string,c:ReviewTree):string{
  if(c.paths.some(file=>isSensitivePath(file.toLowerCase())||isSensitiveFilePath(file))||secrets.redacted||secrets.warnings.length||sensitive.test(text))fail('patch_sensitive');
  return text;
 }
+// Node can refuse an operation before the OS sandbox ever sees it. Load this
+// guard in the test child before any candidate module. A policy violation
+// terminates the child without running its catch/finally/exit handlers.
+const childGuard=String.raw`
+'use strict';
+const fs=require('node:fs'),mod=require('node:module'),net=require('node:net'),child=require('node:child_process');
+const {fileURLToPath}=require('node:url'),{resolve,sep}=require('node:path');
+const root=process.cwd(),exit=process.reallyExit.bind(process),write=fs.writeSync;
+const apply=Reflect.apply,starts=Function.call.bind(String.prototype.startsWith);
+const isBuffer=Buffer.isBuffer,decode=Function.call.bind(Buffer.prototype.toString);
+function violation(scope){
+ try{write(2,'KTEAM_TEST_PERMISSION_DENIED '+scope+'\n');}finally{exit(77);}
+}
+function wrap(obj,name,check){
+ const original=obj[name];
+ if(typeof original!=='function')return;
+ const guarded=function(...args){check(...args);return apply(original,this,args);};
+ if(typeof original.native==='function'){
+  const native=original.native;
+  guarded.native=function(...args){check(...args);return apply(native,this,args);};
+ }
+ Object.defineProperty(obj,name,{value:guarded});
+}
+const deny=scope=>function(){violation(scope);};
+const block=(obj,names,scope)=>{for(const name of names)if(typeof obj[name]==='function')Object.defineProperty(obj,name,{value:deny(scope)});};
+function read(file){
+ if(typeof file==='number')return;
+ try{
+  if(isBuffer(file))file=decode(file);
+  if(typeof file!=='string')file=fileURLToPath(file);
+  const path=resolve(root,file);
+  if(path!==root&&!starts(path,root+sep))violation('read');
+ }catch{violation('read');}
+}
+function open(file,flags){
+ read(file);
+ if(flags===undefined||flags==='r'||flags==='rs'||flags==='sr')return;
+ const c=fs.constants;
+ if(typeof flags!=='number'||flags&(c.O_WRONLY|c.O_RDWR|c.O_CREAT|c.O_TRUNC|c.O_APPEND))violation('write');
+}
+const readOps=['access','createReadStream','exists','lstat','opendir','openAsBlob','readdir','readFile','readlink','realpath','stat','statfs','watch','watchFile','ReadStream','FileReadStream'];
+const writeOps=['appendFile','chown','chmod','copyFile','cp','createWriteStream','fchown','fchmod','ftruncate','futimes','lchown','lchmod','link','lutimes','mkdir','mkdtemp','mkdtempDisposable','mkstemp','rename','rm','rmdir','symlink','truncate','unlink','utimes','writeFile','WriteStream','FileWriteStream'];
+for(const api of [fs,fs.promises]){
+ for(const suffix of ['', 'Sync']){
+  for(const op of readOps)wrap(api,op+suffix,read);
+  wrap(api,'open'+suffix,open);
+  wrap(api,'glob'+suffix,(pattern,options)=>{
+   if(options?.cwd!==undefined)read(options.cwd);
+   for(const name of Array.isArray(pattern)?pattern:[pattern])read(name);
+  });
+  block(api,writeOps.map(name=>name+suffix),'write');
+ }
+}
+block(child,['exec','execSync','execFile','execFileSync','spawn','spawnSync','fork'],'child_process');
+block(child.ChildProcess.prototype,['spawn'],'child_process');
+block(require('node:worker_threads'),['Worker'],'worker');
+block(require('node:cluster'),['fork'],'child_process');
+block(net,['connect','createConnection'],'network');
+block(require('node:tls'),['connect'],'network');
+for(const http of [require('node:http'),require('node:https')])block(http,['get','request'],'network');
+block(net.Socket.prototype,['connect'],'network');
+block(net.Server.prototype,['listen'],'network');
+block(require('node:dgram').Socket.prototype,['bind','send','connect'],'network');
+for(const dns of [require('node:dns'),require('node:dns/promises')]){
+ for(const api of [dns,dns.Resolver.prototype])block(api,Object.getOwnPropertyNames(api).filter(k=>/^(lookup|resolve|reverse)/.test(k)),'network');
+}
+block(globalThis,['fetch','WebSocket'],'network');
+mod.syncBuiltinESMExports();
+mod.registerHooks({load(url,context,next){
+ if(starts(url,'file:'))read(fileURLToPath(url));
+ return next(url,context);
+}});
+`;
 // The trusted process only loads builtins. Untrusted tests run in children
 // with Node permissions. Their output is diagnostic TAP, never a verdict.
 const runner=String.raw`
 const {run}=require('node:test');
 const {tap}=require('node:test/reporters');
 const {resolve}=require('node:path');
+const guard=resolve(__dirname,'guard.cjs');
 const files=process.argv.slice(2).map(f=>resolve(f));
 const remaining=new Set(files);
 const controller=new AbortController();
 const timer=setTimeout(()=>controller.abort(),12000);
 const stream=run({files,isolation:'process',concurrency:1,timeout:8000,signal:controller.signal,
- execArgv:['--permission','--allow-fs-read='+process.cwd(),'--max-old-space-size=128']});
+ execArgv:['--permission','--allow-fs-read='+process.cwd(),'--allow-fs-read='+guard,'--require',guard,'--max-old-space-size=128']});
 let valid=true,total=0,summary=false,bytes=0;
 stream.on('data',({type,data})=>{
  if(type==='test:fail')valid=false;
@@ -142,6 +216,7 @@ export function testFrozenTree(path:string,c:ReviewTree,afterCommit=false){
  try{
   mkdirSync(home,{mode:0o700});
   writeFileSync(entry,runner,{flag:'wx',mode:0o400});
+  writeFileSync(join(root,'guard.cjs'),childGuard,{flag:'wx',mode:0o400});
   const names=new Set<string>(),files:{id:string;file:string;bytes:number}[]=[];let size=0;
   for(const row of rows){
    const match=/^100(?:644|755) blob ([0-9a-f]+)\s+(\d+)\t(.+)$/.exec(row);
@@ -169,7 +244,7 @@ export function testFrozenTree(path:string,c:ReviewTree,afterCommit=false){
    '(allow process-fork sysctl-read)','(allow signal (target self) (target children))',
    '(allow file-read* (subpath '+literal(root)+') (subpath "/System/Library") (subpath "/usr/lib") (literal "/dev/null") (literal "/dev/urandom") (subpath '+literal(dirname(dirname(binary)))+'))',
    ...(process.versions.electron?[]:['(allow file-read* (subpath "/opt/homebrew/Cellar") (subpath "/opt/homebrew/opt") (subpath "/usr/local/lib"))']),
-   '(allow file-map-executable)','(allow file-read-metadata)','(deny network*)','(deny file-write*)'].join('\n');
+   '(allow file-map-executable)','(allow file-read-metadata)','(deny network* (with send-signal SIGKILL))','(deny file-write* (with send-signal SIGKILL))'].join('\n');
   const result=spawnSync('/usr/bin/sandbox-exec',['-p',policy,binary,entry,...c.tests],
    {cwd:home,env:{ELECTRON_RUN_AS_NODE:'1',OPENSSL_CONF:'/dev/null',HOME:home,PATH:'/usr/bin:/bin',LANG:'C'},
     stdio:['ignore','pipe','pipe','pipe'],encoding:'utf8',maxBuffer:96*1024,killSignal:'SIGKILL',timeout:16000});
@@ -207,7 +282,17 @@ export function applyCommit(path:string,c:ReviewTree,plan:{id:string;content:str
  if(before==='verified')return before;
  if(before!=='missing')fail('target_changed');
  const {read,run}=repo(path);
- if(run(['hash-object','-t','commit','-w','--stdin'],plan.content).toString().trim()!==oid(plan.id))fail('commit_mismatch');
+ // A crash can leave a valid loose or packed object with no new ref.
+ // Inspect without freshening it. Only an explicit absence authorizes writing.
+ const bytes=Buffer.from(plan.content);
+ const checked=run(['cat-file','--batch-check'],plan.id+'\n').toString();
+ const loose=join(path,'.git','objects',plan.id.slice(0,2),plan.id.slice(2));
+ const entry=lstatSync(loose,{throwIfNoEntry:false});
+ if(entry&&(!entry.isFile()||entry.isSymbolicLink()))fail('commit_mismatch');
+ if(checked===plan.id+' missing\n'){
+  if(entry||run(['hash-object','-t','commit','-w','--stdin'],bytes).toString().trim()!==plan.id)fail('commit_mismatch');
+ }else if(checked!==plan.id+' commit '+bytes.length+'\n')fail('commit_mismatch');
+ if(!run(['cat-file','commit',plan.id]).equals(bytes))fail('commit_mismatch');
  recheckTree(path,c);
  beforeRef?.();
  read('update-ref','--no-deref',c.ref,plan.id,'0'.repeat(plan.id.length));
