@@ -63,6 +63,27 @@ test('ambiguous names select only one spokesperson; delayed inference cannot ove
  }finally{release();await roles.close();await f.close();}
 });
 
+test('a single authenticated addressee bypasses implicit role and speaker selection before and after role assignment',async()=>{
+ process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');
+ const f=await fixture();let guesses=0,answers=0;
+ const roles=new TeamRoles(f.upstream,f.store,async()=>{guesses++;throw Error('unexpected inference');});
+ const automation=new TeamAutomation(f.upstream,f.store,1,async input=>{
+  answers++;await input.onRequest?.();assert.equal(JSON.parse(input.prompt).eligibleSpeakers,undefined);
+  return {text:'由点名成员答复。',model:'fixture',fingerprint:'frozen',usage:{inputTokens:1,outputTokens:1}};
+ },f.coordinator,undefined,undefined,undefined,undefined,roles);
+ try{
+  for(const phase of ['cold','assigned']){
+   if(phase==='assigned')await roles.assign(f.roomId,{coordinatorBotId:f.members[0].id,expectedRevision:0,requestId:'assign-lead'});
+   const target=f.members[1].id;
+   const result=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+randomUUID().replaceAll('-',''),room_id:f.roomId,
+    thread_id:'roles',from:LOCAL_HUMAN,to:[],mentions:['agent://kteam.local/'+target],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:'请答复本次问题 '+phase});
+   f.store.enqueue(phase,f.roomId,String(result.messageId));await automation.tick();
+   const job=f.store.job(phase);assert.equal(job.state,'delivered',job.reason);assert.deepEqual(job.members,[target]);
+   assert.equal(guesses,0);assert.equal(answers,phase==='cold'?1:2);
+  }
+ }finally{await automation.close();await roles.close();await f.close();}
+});
+
 test('real group messages use stable coordinator, preserve @ priority, allow authenticated user handoff and reject bot/quoted handoffs',async()=>{
  process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');const f=await fixture(),roles=new TeamRoles(f.upstream,f.store,async input=>{await input.onRequest?.();return {text:roleAnswer(JSON.parse(input.prompt).members),model:'fixture',fingerprint:'frozen',usage:{inputTokens:1,outputTokens:1}};});
  let automation:TeamAutomation|undefined,requestedTarget=f.members[0].id;

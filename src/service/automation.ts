@@ -446,7 +446,8 @@ export class TeamAutomation {
    const frozenReview=reviewSnapshot();
    if(!eligible.length){job.state='noop';job.reason='external_agent_delivery';this.store.save(job);return;}
    const coordinatorChanged=!peerReview&&!dispatch&&team.kind==='group'&&!continuation&&job.trigger!=='routine'&&job.trigger!=='peer'&&job.trigger!=='group-response'&&job.trigger!=='recovery'?await this.teamRoles?.fromMessage(job.roomId,origin):false;
-   const groupRoles=closingResearch?(await this.teamRoles?.view(job.roomId))?.roles:!peerReview&&!dispatch&&team.kind==='group'?(routineWork(job)||continuation?(await this.teamRoles?.view(job.roomId))?.roles:await this.teamRoles?.ready(job.roomId)):undefined;
+   const directMention=mentionTargets.length===1&&!job.trigger&&!continuation&&!job.groupPlan;
+   const groupRoles=closingResearch?(await this.teamRoles?.view(job.roomId))?.roles:!peerReview&&!dispatch&&team.kind==='group'?(routineWork(job)||continuation||directMention?(await this.teamRoles?.view(job.roomId))?.roles:await this.teamRoles?.ready(job.roomId)):undefined;
    const closure=closingResearch?researchClosureSource(this.store,job,groupRoles):undefined;
    if(closure&&(origin.sender?.kind!=='user'||targeted||origin.replyToMessageId||
       messages.filter(message=>message.sender?.kind==='user'&&!message.internal).at(-1)?.messageId!==origin.messageId))
@@ -464,7 +465,7 @@ export class TeamAutomation {
    if(job.groupPlanPending&&!groupPlanning&&!job.groupPlan&&job.trigger!=='group-discussion'){job.groupPlanPending=false;job.state='queued';this.store.save(job);return;}
    if(job.trigger==='group-discussion'&&!groupPlanning){job.state='noop';job.reason='group_participation_unavailable';this.store.save(job);return;}
    const activeGroupAgents=members.filter(member=>member.status==='active'&&member.subject?.kind==='agent');
-   const addressed=staged&&groupPlanning&&activeGroupAgents.length===1?(targeted&&mentionTargets.length===1?explicit[0]?.id:!targeted?quotedSpeaker:undefined):undefined;
+   const addressed=groupPlanning&&directMention?explicit[0]?.id:staged&&groupPlanning&&activeGroupAgents.length===1?(targeted&&mentionTargets.length===1?explicit[0]?.id:!targeted?quotedSpeaker:undefined):undefined;
    if(groupPlanning&&addressed&&eligible.some(member=>member.id===addressed)){
     selected=[addressed];job.groupPlanPending=false;
     job.groupPlan={mode:'direct',members:selected,reason:'按原消息的明确收件人直接交付',stages:[]};
