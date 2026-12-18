@@ -139,7 +139,46 @@ if #available(macOS 14.2,*) {
         changed[field] = nil
         precondition(AssistStream.difference(original as NSDictionary,changed) == reason)
     }
-    for failure in [AssistStream.Change.secureInput,.screenAccess,.target,.offscreen,.sharing,.appearance,.app,.processIdentity] {
+    let bound:[String:Any] = ["pid":1,"window":7,"title":"test","x":2,"y":0,"width":400,"height":200,
+                              "bundle":"test.editor","app":"Editor","stamp":"a"]
+    let expected = bound as NSDictionary
+    func missing(_ fields:[String:Any],_ bundle:String? = nil,_ name:String? = nil) -> AssistStream.Change {
+        AssistCapture.incompleteApp(original:expected,observed:fields,bundle:bundle,name:name,missing:bundle == nil && name == nil)
+    }
+    precondition(missing(bound) == .appMissing && missing(bound,"test.editor") == .appMetadata)
+    precondition(missing(bound,"test.other") == .app && missing(bound,nil,"钥匙串") == .app)
+    for key in ["pid","window","title","x","y","width","height"] {
+        var altered = bound
+        altered[key] = "changed"
+        precondition(missing(altered) == .app)
+    }
+    var document = bound
+    document["document"] = "doc"
+    precondition(AssistCapture.incompleteApp(original:document as NSDictionary,observed:bound,
+                                              bundle:nil,name:nil,missing:true) == .app)
+    func probe(_ owner:NSDictionary?,_ first:AssistStream.Change,_ next:AssistCapture.TargetResult,
+               _ expectedCalls:Int) -> AssistStream.Change? {
+        var count = 0
+        let result = AssistCapture.readTarget(original:owner) {
+            count += 1
+            return count == 1 ? .failure(first) : next
+        }
+        precondition(count == expectedCalls)
+        if case .failure(let reason) = result { return reason }
+        precondition(expected.isEqual(to:try! result.get()))
+        return nil
+    }
+    for unavailable in [AssistStream.Change.appMissing,.appMetadata] {
+        precondition(probe(nil,unavailable,.success(bound),1) == unavailable)
+        precondition(probe(expected,unavailable,.success(bound),2) == nil)
+        precondition(probe(expected,unavailable,.failure(unavailable),2) == unavailable)
+        precondition(probe(expected,unavailable,.failure(.screenAccess),2) == .screenAccess)
+        var replaced = bound
+        replaced["stamp"] = "b"
+        precondition(probe(expected,unavailable,.success(replaced),2) == .owner)
+    }
+    for failure in [AssistStream.Change.secureInput,.screenAccess,.target,.offscreen,.sharing,.appearance,.app,.appPolicy,.appExited,.processIdentity] {
+        precondition(probe(expected,failure,.success(bound),1) == failure)
         let stopped = WindowFrames()
         stopped.invalidate(failure)
         stopped.offer(.complete,at:1,image:first)

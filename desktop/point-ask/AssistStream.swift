@@ -68,7 +68,7 @@ enum AssistStream {
             if owner == nil && !CGPreflightScreenCaptureAccess() { throw Failure.invalid }
             func current() throws -> [String:Any] {
                 if let reason = source?.invalidation { throw reason }
-                let row = try AssistCapture.checkedTarget(pid:pid,id:id).get()
+                let row = try AssistCapture.checkedTarget(pid:pid,id:id,original:owner).get()
                 if let owner, let reason = difference(owner,row) { throw reason }
                 return row
             }
@@ -636,7 +636,7 @@ private final class WindowFeed {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let reason = self.invalidation ?? {
-                switch AssistCapture.checkedTarget(pid:pid,id:id) {
+                switch AssistCapture.checkedTarget(pid:pid,id:id,original:original) {
                 case .failure(let reason): return reason
                 case .success(let row): return AssistStream.difference(original,row)
                 }

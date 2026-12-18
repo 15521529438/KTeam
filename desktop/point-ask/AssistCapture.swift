@@ -82,11 +82,26 @@ enum AssistCapture {
     enum StreamChange:String,Error {
         case target, owner, title, geometry, document, access, destroyed
         case blank, suspended, stopped, streamError, badSample
-        case secureInput, screenAccess, offscreen, sharing, appearance, app, processIdentity
+        case secureInput, screenAccess, offscreen, sharing, appearance, app, appExited, appPolicy, appMissing, appMetadata, processIdentity
+    }
+
+    // A missing Launch Services record is distinct from a denied application.
+    // Never discard a conflicting field just because a different field is absent.
+    static func incompleteApp(original:NSDictionary?, observed:[String:Any],
+                              bundle:String?, name:String?, missing:Bool) -> StreamChange {
+        guard let original, original["document"] == nil,
+              let expectedBundle = original["bundle"] as? String, let expectedName = original["app"] as? String,
+              allowedApp(expectedBundle,expectedName),
+              bundle == nil || bundle == expectedBundle, name == nil || name == expectedName,
+              ["pid","window","title","x","y","width","height"].allSatisfy({ key in
+                  guard let value = observed[key] as? NSObject else { return false }
+                  return value.isEqual(original[key])
+              }) else { return .app }
+        return missing ? .appMissing : .appMetadata
     }
 
     private static func windows(target:CGWindowID?, pid:pid_t?, bind:Bool, includeTitle:Bool = false,
-                                rejected:(StreamChange)->Void = { _ in }) -> [[String:Any]] {
+                                original:NSDictionary? = nil, rejected:(StreamChange)->Void = { _ in }) -> [[String:Any]] {
         // Avoid enumerating every other app during each selected-window check.
         // Including a window by ID can also return off-screen windows. If the
         // on-screen flag is unavailable, retain the original visibility filter.
@@ -110,16 +125,27 @@ enum AssistCapture {
                   let bounds = row[kCGWindowBounds as String] as? NSDictionary,
                   let frame = CGRect(dictionaryRepresentation:bounds), frame.width >= 100, frame.height >= 64
                   else { rejected(.appearance); continue }
-            guard let app = NSRunningApplication(processIdentifier:owner), app.activationPolicy == .regular,
-                  let bundle = app.bundleIdentifier, let name = app.localizedName, !name.isEmpty,
-                  allowedApp(bundle,name) else { rejected(.app); continue }
-            guard let stamp = identities[owner] ?? identity(owner,bundle) else { rejected(.processIdentity); continue }
-            identities[owner] = stamp
-            var entry:[String:Any] = ["pid":owner,"window":id,"app":name,"bundle":bundle,"stamp":stamp,
+            var entry:[String:Any] = ["pid":owner,"window":id,
                "x":frame.minX,"y":frame.minY,"width":frame.width,"height":frame.height]
             if includeTitle, target != nil, pid != nil {
                 entry["title"] = row[kCGWindowName as String] as? String ?? ""
             }
+            let application = NSRunningApplication(processIdentifier:owner)
+            if let app = application {
+                guard !app.isTerminated else { rejected(.appExited); continue }
+                guard app.activationPolicy == .regular else { rejected(.appPolicy); continue }
+            }
+            let identifier = application?.bundleIdentifier, label = application?.localizedName
+            guard let app = application, let bundle = identifier, let name = label else {
+                rejected(incompleteApp(original:original,observed:entry,bundle:identifier,name:label,missing:application == nil))
+                continue
+            }
+            guard !name.isEmpty, !bundle.isEmpty, allowedApp(bundle,name) else { rejected(.app); continue }
+            guard let stamp = identities[owner] ?? identity(owner,bundle) else { rejected(.processIdentity); continue }
+            identities[owner] = stamp
+            entry["app"] = name
+            entry["bundle"] = bundle
+            entry["stamp"] = stamp
             if bind, let doc = document(app,bundle) { entry["document"] = doc }
             results.append(entry)
         }
@@ -133,15 +159,30 @@ enum AssistCapture {
     static func streamTarget(pid:pid_t, id:CGWindowID) -> [String:Any]? {
         try? checkedTarget(pid:pid,id:id).get()
     }
-    static func checkedTarget(pid:pid_t, id:CGWindowID) -> Result<[String:Any],StreamChange> {
+    typealias TargetResult = Result<[String:Any],StreamChange>
+
+    static func checkedTarget(pid:pid_t, id:CGWindowID, original:NSDictionary? = nil) -> TargetResult {
         targetLock.lock()
         defer { targetLock.unlock() }
-        guard !IsSecureEventInputEnabled() else { return .failure(.secureInput) }
-        guard CGPreflightScreenCaptureAccess() else { return .failure(.screenAccess) }
-        var reason = StreamChange.target
-        let found = windows(target:id,pid:pid,bind:true,includeTitle:true) { reason = $0 }
-        guard found.count == 1, let row = found.first else { return .failure(reason) }
-        return .success(row)
+        return readTarget(original:original) {
+            guard !IsSecureEventInputEnabled() else { return .failure(.secureInput) }
+            guard CGPreflightScreenCaptureAccess() else { return .failure(.screenAccess) }
+            var reason = StreamChange.target
+            let found = windows(target:id,pid:pid,bind:true,includeTitle:true,original:original) { reason = $0 }
+            guard found.count == 1, let row = found.first else { return .failure(reason) }
+            return .success(row)
+        }
+    }
+
+    // One fresh query inside the same check, never a cached identity or a
+    // second action. The caller also checks the stream's invalidation state.
+    static func readTarget(original:NSDictionary?, query:() -> TargetResult) -> TargetResult {
+        let first = query()
+        guard let original, case .failure(let reason) = first,
+              reason == .appMissing || reason == .appMetadata else { return first }
+        let second = query()
+        if case .success(let row) = second, !original.isEqual(to:row) { return .failure(.owner) }
+        return second
     }
 
     private static func recognize(_ data:Data) -> [String:Any]? {
