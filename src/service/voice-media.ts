@@ -117,6 +117,12 @@ export class VoiceMedia{
   const last=this.frames.get(lane);
   if(last){clearTimeout(last.timer);last.data.fill(0);this.frames.delete(lane);}
  }
+ // Consume a refused screen ticket without making a base64 copy of its pixels.
+ discardScreen(ref:string){
+  if(this.dead||this.frames.get('screen')?.ref!==ref)return false;
+  this.clear('screen');
+  return true;
+ }
  take(lane:Lane,ref:string){
   const frame=this.frames.get(lane);
   if(!frame||this.dead||frame.ref!==ref)return;
