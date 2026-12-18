@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {AssistTreeText,dispatchVoiceStep,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
+import {AssistTreeText,checkedMotionFrame,dispatchVoiceStep,readAssistTree,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {matchesReceiptTarget,navigationReceiptTarget,voiceSurface} from '../desktop/voice-controls.js';
 
@@ -14,6 +14,27 @@ const before=voiceSurface(ref.app,'单窗',ref,[root,show],Buffer.from('sample')
 const click={action:'click',id:1} as const;
 const full={pid:5,window_id:7,window_title:'单窗',snapshot_id:'fresh',elements:[root,hide],total_element_count:2,
  elements_complete:true,window_bounds:{x:0,y:0,width:640,height:480},truncated:false};
+
+test('动态画面只用包围本帧的同窗双读，拒绝过期、复用或变化的控件',async()=>{
+ const read=(id:string,extra:Record<string,unknown>={})=>readAssistTree(ref,async()=>({
+  ...full,tree_format:'elements',element_count:2,returned_element_count:2,snapshot_id:id,
+  elements:[root,{...show,element_token:id+':1'}],...extra
+ }));
+ const first=await read('first'),last=await read('last');
+ const surface=voiceSurface(ref.app,last.title,ref,last.nodes,Buffer.from('moving')).surface;
+ assert.notEqual(surface.image,before.image);
+ assert.equal(checkedMotionFrame(ref,first,last,surface,300),true);
+ for(const age of [1350,Infinity,-1,NaN])assert.equal(checkedMotionFrame(ref,first,last,surface,age),false);
+ for(const invalid of [last,await read('a',{window_title:'其他窗口'}),await read('b',{max_depth:3}),
+  await read('c',{window_bounds:{...full.window_bounds,x:1}}),await read('d',{elements:[root,hide]})]){
+  assert.equal(checkedMotionFrame(ref,invalid,last,surface,300),false);
+ }
+ assert.equal(checkedMotionFrame(ref,first,await read('e',{query:'过滤'}),surface,300),false);
+ await assert.rejects(read('f',{truncated:true}));
+ await assert.rejects(read('g',{window_id:9}));
+ await assert.rejects(read('h',{elements:[root,{...show,is_password:true}]}));
+ assert.equal(checkedMotionFrame(ref,first,await read('recovered'),surface,300),true);
+});
 
 test('快速回读沿用同窗按钮的祖先路径，不信任旧索引、循环或重复令牌',()=>{
  const page={role:'AXWebArea',depth:2,element_index:1,parent_index:0};
@@ -49,23 +70,43 @@ test('浏览器工具栏回读至少包含第二层的按钮，区分网页和�
   field.element_token)?.depth,2);
 });
 
-test('工具栏按下态重绘不能消耗单次投影，派发失败时不能读，网页保留提前只读复核',async()=>{
- for(const mode of ['toolbar','page','timeout','failed']){
-  const parent={role:mode==='toolbar'||mode==='failed'?'AXToolbar':'AXWebArea',depth:1,element_index:1,parent_index:0};
+test('直属工具栏成功派发后直接完整回读，按下态重绘不能提前读，网页保留独立投影',async()=>{
+ for(const mode of ['toolbar','toolbar-timeout','page','timeout','failed']){
+  const toolbar=mode.startsWith('toolbar')||mode==='failed';
+  const parent={role:toolbar?'AXToolbar':'AXWebArea',depth:1,element_index:1,parent_index:0};
   const button={...show,depth:2,element_index:2,parent_index:1};
   const path=receiptPath([root,parent,button],button.element_token)!;
-  let finish!:()=>void,reads=0;
+  let finish!:()=>void;
+  const reads:string[]=[];
   const ack=new Promise<void>((resolve,reject)=>{
    finish=()=>mode==='failed'?reject(Error('assist_effect_unknown')):resolve();
   });
-  const read=receiptReadStart(ack,Promise.resolve(mode!=='timeout'),path).then(()=>{reads++;});
+  const read=receiptReadStart(ack,Promise.resolve(!mode.endsWith('timeout')),path).then(reader=>reads.push(reader));
   await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(reads,mode==='page'?1:0,mode);
+  assert.deepEqual(reads,mode==='page'?['isolated']:[],mode);
   finish();
   if(mode==='failed')await assert.rejects(read,/assist_effect_unknown/);
   else await read;
-  assert.equal(reads,mode==='failed'?0:1,mode);
+  assert.deepEqual(reads,mode==='failed'?[]:[toolbar?'primary':'isolated'],mode);
  }
+});
+
+test('工具栏完整回读可与尚未完成的重绘并行，嵌套工具栏不借用直属路径',async()=>{
+ const button={...show,depth:2,element_index:2,parent_index:1};
+ const bar={role:'AXToolbar',depth:1,element_index:1,parent_index:0};
+ const path=receiptPath([root,bar,button],button.element_token)!;
+ let wake!:()=>void;
+ const redraw=new Promise<boolean>(resolve=>{wake=()=>resolve(true);});
+ const chosen:string[]=[];
+ const read=receiptReadStart(Promise.resolve(),redraw,path).then(reader=>chosen.push(reader));
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(chosen,['primary']);
+ wake();
+ await read;
+ assert.deepEqual(chosen,['primary']);
+ const nested=receiptPath([root,{...bar,role:'AXGroup'},{...bar,depth:2,element_index:2,parent_index:1},
+  {...button,depth:3,element_index:3,parent_index:2}],button.element_token)!;
+ assert.equal(await receiptReadStart(Promise.resolve(),redraw,nested),'isolated');
 });
 
 test('原生复核只绑定唯一可见的可逆按钮，保留屏幕原点和逆操作间距',()=>{

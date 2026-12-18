@@ -180,6 +180,7 @@ export class VoiceBar{
   computer.setVideoSink(frame=>{
    const clip=s.stream?.id;
    if(!clip||!valid()||video.busy||!media.ready)return;
+   if(frame.moving)s.timing?.video('moving');
    const current=()=>valid()&&s.stream?.id===clip;
    video.busy=true;
    void tiles.offer(frame,async(bytes,area)=>{

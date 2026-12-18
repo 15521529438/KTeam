@@ -3,7 +3,7 @@ import type {VoiceMedia} from '../src/service/voice-media.js';
 import type {VoicePerformance} from './voice-performance.js';
 
 type Stats=VoiceMedia['stats'];
-const videoFields={key:'videoKeyFrames',tile:'videoTiles',same:'videoDuplicates',near:'videoSimilar',skipped:'videoSkipped'} as const;
+const videoFields={moving:'videoMoving',key:'videoKeyFrames',tile:'videoTiles',same:'videoDuplicates',near:'videoSimilar',skipped:'videoSkipped'} as const;
 type Mark={video?:Record<string,number>;start:number;hintAt?:number;stop?:number;quiet?:number;kind?:number;base:Stats};
 const empty=()=>({audioBytes:0,screenBytes:0,audioPackets:0,screenFrames:0,fallbacks:0});
 

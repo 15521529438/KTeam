@@ -3,7 +3,7 @@ import {appendVoiceMetrics} from '../src/service/voice-diagnostics.js';
 const fields=[
  'effect1Ms','effect2Ms','effect3Ms','effect4Ms','effect5Ms','effect6Ms','effect7Ms',
  'driverAckMs','repaintWaitMs','axReadMs','receiptCheckMs','nativePinned','nativeProven',
- 'visionStartMs','videoKeyFrames','videoTiles','videoDuplicates','videoSimilar','videoSkipped','videoKeyBytes','videoTileBytes',
+ 'visionStartMs','videoKeyFrames','videoMoving','videoTiles','videoDuplicates','videoSimilar','videoSkipped','videoKeyBytes','videoTileBytes',
  'stopToTurnMs','tailHintLeadMs','quietMs','boundaryKind','nativeObservations','localPlans','localReceiptMs','sequence','spokenMs','stopToPlanMs','stopToDispatchMs','stopToEffectMs','stopToAnswerMs','elapsedMs','approvalMs','firstApprovalMs',
  'verified','interruptions','observations','observeMs','prefetched','calls','inputTokens','outputTokens','usageReported',
  'corrected','modelMs','audioBytes','screenBytes','audioPackets','screenFrames','fallbacks','rtc','failed',

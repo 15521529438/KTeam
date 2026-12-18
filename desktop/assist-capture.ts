@@ -13,7 +13,7 @@ import {join} from 'node:path';
 import type {AssistBox} from '../src/protocol/screen-assist.js';
 
 export type AssistFrame={png:Buffer;width:number;height:number};
-export type VideoSink=(frame:HardwareVideoFrame&{stableHash:string;identity:string;axRevision:string;source:AssistFrame})=>void;
+export type VideoSink=(frame:HardwareVideoFrame&{stableHash:string;identity:string;axRevision:string;moving?:true;source:AssistFrame})=>void;
 type Region={crop?:AssistBox;masks?:AssistBox[]};
 type WindowRef={
  pid:number;window:number;bundle:string;stamp:string;app:string;frontmost?:boolean;
@@ -491,14 +491,18 @@ export function receiptPath(nodes:unknown[],token:string|undefined){
  }
 }
 
-// In an animated toolbar the initial redraw can be just mouse-down.
-// Start its short projection immediately after ACK so a stale press cannot
-// consume the one-shot read. Page controls still benefit from early repaint.
-// The caller always joins both waits before validating the native binding.
+// Toolbar buttons can move during disclosure. A bounded projection can
+// only prove a transition at the original site. Go straight to the guarded
+// unfiltered read after ACK and overlap it with the native redraw check.
+// Page controls still benefit from an isolated read on early repaint.
 const toolbarPath=JSON.stringify(['2-AXButton','1-AXToolbar','0-AXWindow']);
-export function receiptReadStart(ack:Promise<unknown>,wake:Promise<boolean>,path?:ReturnType<typeof receiptPath>){
- if(path?.depth===2&&path.key===toolbarPath)return ack;
- return Promise.race([ack,wake.then(async changed=>{if(!changed)await ack;})]);
+export async function receiptReadStart(ack:Promise<unknown>,wake:Promise<boolean>,path?:ReturnType<typeof receiptPath>){
+ if(path?.depth===2&&path.key===toolbarPath){
+  await ack;
+  return 'primary';
+ }
+ await Promise.race([ack,wake.then(async changed=>{if(!changed)await ack;})]);
+ return 'isolated';
 }
 
 // Only the issuing connection may supply this fresh unfiltered read. Compare
@@ -553,6 +557,20 @@ async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:Abor
   surface,{action:'click',id:target},ref);
 }
 
+// Live video is an observation only. A moving window can repaint while
+// its exact captured pixels are being checked by OCR. Require two fresh,
+// unfiltered reads of the bound window around that frame in this case.
+// This rule must never be used to claim a warm frame or authorize input.
+export function checkedMotionFrame(ref:Pick<WindowRef,'app'|'x'|'y'|'width'|'height'>,
+ before:Awaited<ReturnType<typeof readAssistTree>>,after:Awaited<ReturnType<typeof readAssistTree>>,
+ current:VoiceSurface,elapsed:number){
+ if(!(elapsed>=0&&elapsed<1350)||before.title!==after.title||
+    !before.entrySnapshot||!after.entrySnapshot||before.entrySnapshot===after.entrySnapshot||
+    before.bounds!=null&&!sameFrame(before.bounds,ref)||after.bounds!=null&&!sameFrame(after.bounds,ref))return false;
+ const prior=voiceSurface(ref.app,before.title,ref,before.nodes,Buffer.alloc(0),before.observations).surface;
+ return prior.identity===current.identity&&prior.axRevision===current.axRevision;
+}
+
 async function sample(ref:WindowRef,{client,images,treeText,command,version}:Connection,signal:AbortSignal,review?:Review,stream?:ControlStream){
  let png:Buffer|undefined;
  try{
@@ -569,12 +587,13 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
   // A bound, read-only observation never issues input. Inspect its entire
   // tree alongside the local OCR pass. Actions still compare both revisions.
   const observed=review&&'observe' in review;
-  const first=(prior||observed)&&boundTitle!==undefined?undefined:await guard();
+  const sink=review&&'observe' in review?review.video:undefined;
+  const first=!sink&&(prior||observed)&&boundTitle!==undefined?undefined:await guard();
+  if(sink&&boundTitle!==undefined&&first?.title!==boundTitle)fail('assist_changed');
   const title=first?.title??boundTitle??fail();
   const binding=review?'control':!!ref.document;
   if(!stream)await verify(ref,binding,signal);
   const capturedAt=performance.now();
-  const sink=review&&'observe' in review?review.video:undefined;
   const shot=await stream?.frame(title,signal,!!sink);
   let frame:AssistFrame|undefined=shot&&{png:shot.png,width:shot.width,height:shot.height};
   const native=!!frame;
@@ -613,8 +632,12 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      review.observe(surface);
      try{
       if(!shot?.video||revision===undefined)review.unavailable?.();
-      else if(revision===shot.revision)sink?.({...shot.video,stableHash:surface.image,
-       identity:surface.identity,axRevision:surface.axRevision,source:frame});
+      else if(sink&&shot.revision!==undefined){
+       const moving=revision!==shot.revision;
+       if(!moving||first&&checkedMotionFrame(ref,first,last,surface,performance.now()-capturedAt))
+        sink({...shot.video,stableHash:surface.image,identity:surface.identity,
+         axRevision:surface.axRevision,source:frame,...(moving?{moving:true}:{})});
+      }
      }catch{/* Optional transport failure keeps the verified PNG path. */}
     }
     else await review.inspect(surface,async action=>{
@@ -699,8 +722,8 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       };
       const primary=guardTools(client,signal,ack);
       let separate=false;
-      const ready=gate.then(()=>{
-       separate=!!wake&&(pending||!!path);
+      const ready=gate.then(reader=>{
+       separate=reader==='isolated'&&!!wake&&(pending||!!path);
        return separate?undefined:primary;
       });
       const binding=together(gate,redraw).then(bind);
