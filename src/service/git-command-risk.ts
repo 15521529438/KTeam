@@ -37,7 +37,7 @@ export function gitMetadataQuery(verb:string,args:string[]):boolean{
   return filterStart===-1||args.length===filterStart+2&&args[filterStart]==='--contains'&&/^[A-Za-z0-9][A-Za-z0-9._/@~^-]*$/.test(args[filterStart+1]!);
  }
  return verb==='for-each-ref'&&args.every(arg=>{
-  if(arg.startsWith('--format='))return !arg.slice('--format='.length).replace(/%%|%[0-9a-fA-F]{2}|%\((?:refname|objectname|objecttype|(?:author|committer|creator)date)(?::[\w-]+)?\)/g,'').includes('%');
+  if(arg.startsWith('--format='))return !arg.slice('--format='.length).replace(/%%|%[0-9a-fA-F]{2}|%\(subject\)|%\((?:refname|objectname|objecttype|(?:author|committer|creator)date)(?::[\w-]+)?\)/g,'').includes('%');
   return /^--sort=-?(?:refname|objectname|objecttype|(?:author|committer|creator)date)$/.test(arg)||/^--count=\d+$/.test(arg)||/^refs\/[A-Za-z0-9._/-]+$/.test(arg);
  });
 }

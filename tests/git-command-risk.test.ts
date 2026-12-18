@@ -7,6 +7,12 @@ import {readOnlyShell,routineShell} from '../src/service/read-only-shell.js';
 
 test('Git queries inspect the subcommand and display options independently of local write grants',async()=>{
  const core=await sharedRuntime();
+ const refs="git for-each-ref --format='%(refname:short) %(objectname:short) %(subject)' refs/heads";
+ assert.equal(readOnlyShell(refs+' | head -20 | cut -c1-140'),true);
+ for(const command of [refs.replace('subject','signature'),refs.replace('subject','subject:unknown'),
+  refs+' --shell',refs+' > other',refs+' | sh',refs+'; git branch -D old']){
+  assert.equal(readOnlyShell(command),false,command);
+ }
  for(const suffix of ['stash list','stash list -n 2 --date=iso --format="%gd %h %s"','stash list --oneline -3',
   'worktree list --porcelain -z','worktree list -v','branch -vv']){
   const command='git --no-pager -C /repo '+suffix;

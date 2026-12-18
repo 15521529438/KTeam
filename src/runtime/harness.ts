@@ -105,7 +105,7 @@ export async function createHarness(input:HarnessContext){
  const diagnosticAdmissions=new Map<string,{plan:NonNullable<TerminalAnalysis['diagnostic']>;command:string;ask:boolean}>();
  const spacePlanFor=(command:string,base:string)=>{
   if(!spaceActive(base)||input.unattended||input.recoveryReview||input.transientReadOnly)return;
-  const plan=spacePythonCandidate(command)?spacePythonFiles(command,base,workspaceRoot):
+  const plan=spacePythonCandidate(command)?spacePythonFiles(command,base,workspaceRoot,cwd):
    applicationDeclaration(command,base)??spaceFileOperations(command,base);
   if(!plan||'removals' in plan&&plan.removals.length&&!input.scope)return;
   return plan;

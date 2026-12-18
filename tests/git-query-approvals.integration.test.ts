@@ -52,6 +52,8 @@ test('Git list queries run in the selected repository without an approval or a g
    const execute=(command:string)=>registry.executeTool('bash',{command,workdir:workspace});
    assert.match(await execute(stash),/stash@\{0\}.*saved fixture/);
    assert.match(await execute(trees),/branch refs\/heads\/main/);
+   const branches=await execute(`cd "${repo}" && git branch -a --contains HEAD | head; git for-each-ref --format='%(refname:short) %(objectname:short) %(subject)' refs/heads | head -20 | cut -c1-140`);
+   assert.match(branches,/second [0-9a-f]+ initial fixture/);
    const result=await execute(history);
    assert.equal(result.match(/initial fixture/g)?.length,2,result);
    assert.match(result,/\[main\]/);

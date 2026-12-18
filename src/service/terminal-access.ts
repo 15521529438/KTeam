@@ -1,4 +1,4 @@
-import {isLiteralAwkFilter} from '../protocol/awk-filter.js';
+import {isAwkLineProjection,isLiteralAwkFilter} from '../protocol/awk-filter.js';
 import {isLiteralEcho,maskSedPrintScripts,sedPrintOperands} from '../protocol/terminal-literals.js';
 import {localGitWorkflow} from './git-local-workflow.js';
 import {gitMetadataQuery} from './git-command-risk.js';
@@ -288,7 +288,7 @@ export function terminalWorkingPaths(core:any,command:string,cwd:string):string[
   // Drive-rooted and UNC paths are absolute on Windows, including local
   // output redirections; they cannot inherit an unrelated working directory.
   const awk=/^awk[ \t]+(?:(-F'[|,:]')[ \t]+)?('[^'\r\n]*')(?=\s|$)/.exec(raw);
-  if(awk&&(awk[1]||/^'\{\s*gsub\(/.test(awk[2]!))){
+  if(awk&&(awk[1]||/^'\{\s*gsub\(/.test(awk[2]!)||isAwkLineProjection(awk[2]!))){
    if(!isLiteralAwkFilter(awk[2]!))return;
    paths.add(start);
    const tail=raw.slice(awk[0].length).trim();
