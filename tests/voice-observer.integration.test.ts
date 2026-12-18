@@ -97,11 +97,12 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   const {image}=await core.prepareConversationImage(key.bytes,key.media);
   const base:Parameters<typeof nativeTurn>[0]={modelId,fingerprint,signal:signal.signal,
    system:'观察',prompt:'摘要',images:[image],tools:[],disallowToolCalls:true,maxIterations:1,
-   requestKind:'routing',voiceObservation:true,onRequest:()=>assert.fail('invalid observer reached admission')};
+   requestKind:'routing',voiceVision:'summary',onRequest:()=>assert.fail('invalid observer reached admission')};
   const invalid:Partial<typeof base>[]=[{requestKind:'chat'},{fingerprint:''},{images:[]},{images:[image,image]},
    {images:[{type:'text',text:'test'}]},{tools:[{}]},{disallowToolCalls:false},{maxIterations:2},
    {requestAccountingMode:'shadow'},{takePendingInput:()=>'追加'},{finalAnswerOnLimit:true}];
-  for(const change of invalid)await assert.rejects(nativeTurn({...base,...change}),/assist_invalid/);
+  for(const voiceVision of ['summary','answer'] as const)for(const change of invalid)
+   await assert.rejects(nativeTurn({...base,...change,voiceVision}),/assist_invalid/);
   assert.equal(requests.length,0);
  });
 
@@ -127,6 +128,7 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   const body=JSON.parse(preview.serializedBody);
   assert.deepEqual(body.thinking,{type:'disabled'});
   assert.equal(body.reasoning_effort,undefined);
+  assert.equal(body.response_format,undefined);
   assert.ok(full.includes('data:image/jpeg;base64,'+key.bytes.toString('base64')));
   assert.match(full,/整帧_POSITION_01/);
   assert.deepEqual(rows()[0],{atMs:rows()[0]!.atMs,visionStartMs:start,visionCalls:1,visionReceived:1,
@@ -203,6 +205,34 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   assert.ok(rows().every(row=>Object.values(row).every(Number.isFinite)));
  });
 
+ await t.test('只读问答保留完整图和日历，兼容端点使用 JSON 输出，普通网关不收到专用参数',async()=>{
+  mode='text';
+  const {image}=await core.prepareConversationImage(key.bytes,key.media);
+  const count=requests.length;
+  let admitted=0;
+  const result=await nativeTurn({modelId,fingerprint,signal:AbortSignal.timeout(2500),
+   system:'返回 JSON 对象',prompt:'页面内容',images:[image],tools:[],disallowToolCalls:true,maxIterations:1,
+   requestKind:'routing',voiceVision:'answer',onRequest:()=>{admitted++;}});
+  assert.equal(admitted,1);
+  assert.equal(requests.length,count+1);
+  assert.equal(result.usageReported,true);
+  const raw=JSON.stringify(requests[count]);
+  assert.match(raw,/当前主机时间/);
+  assert.ok(raw.includes(key.bytes.toString('base64')));
+  assert.doesNotMatch(raw,/response_format|reasoning_effort/);
+  const options=lastOptions();
+  assert.equal(options.responseFormat,'json_object');
+  assert.equal(options.reasoningMode,'disabled');
+  const id='deepseek-v4-flash-vision-exp';
+  for(const baseUrl of ['https://api.deepseek.com/v1','https://api.deepseek.com/other','https://api.deepseek.com.invalid/v1']){
+   const preview=core.createAdapter({schemaVersion:2,defaultModelId:id,defaultProvider:'deepseek',
+    models:{[id]:{provider:'deepseek',model:id,capabilities:['image_in','thinking']}},
+    providers:{deepseek:{type:'custom',protocol:'openai_legacy',baseUrl,apiKey:'fictional-key'}}});
+   const body=JSON.parse(preview.getObservationRequestPreview([],[],'返回 JSON',options).serializedBody);
+   assert.deepEqual(body.response_format,baseUrl==='https://api.deepseek.com/v1'?{type:'json_object'}:undefined);
+  }
+ });
+
  await t.test('原生 SSE 仅接收同次响应的独立用量包，长连接不等待断开，估算值仅供兼容',async()=>{
   for(const reply of ['usageTail','openTail','badTail','wrongId','contentTail','noUsage','text'] as const){
    mode=reply;
@@ -212,6 +242,7 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
    assert.equal(requests.length,count+1,reply);
    assert.match(JSON.stringify(requests[count]),/当前主机时间/);
    assert.equal(lastOptions().reasoningMode,undefined);
+   assert.equal(lastOptions().responseFormat,undefined);
    assert.equal(result.text,'测试摘要_PRIVATE_42',reply);
    assert.equal(result.usageReported,reply==='usageTail'||reply==='text',reply);
    if(reply==='usageTail')assert.deepEqual(result.usage,{inputTokens:93,outputTokens:13});

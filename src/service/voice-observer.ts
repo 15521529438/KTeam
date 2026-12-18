@@ -70,7 +70,7 @@ export class VoiceObserver{
   try{
    const result=await nativeTurn({modelId,fingerprint,signal,system,
     prompt:position+(tile?'上次布局仅供参考，按本次局部的实际变化更新。'+JSON.stringify({prior:this.last}):''),
-    images:[image],tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',voiceObservation:true,
+    images:[image],tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',voiceVision:'summary',
     onRequest:async witness=>{
      signal.throwIfAborted();
      if(calls||this.ended)throw Error('assist_changed');

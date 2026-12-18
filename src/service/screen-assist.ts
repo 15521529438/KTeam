@@ -490,6 +490,7 @@ export class ScreenAssistHost{
      }
      const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,
       system:hint?instructions+'\n'+hint:instructions,prompt,images,
+      ...(step?.readOnly&&images?.length===1?{voiceVision:'answer' as const}:{}),
       tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',onRequest:async witness=>{
        await this.revalidate(l);signal.throwIfAborted();
        if(budget.calls!==priorCalls)throw step?new KTeamError('assist_control_provider',502):new KTeamError('assist_sent',409);

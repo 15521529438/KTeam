@@ -1025,6 +1025,12 @@ export class OpenAIAdapter implements ModelAdapter {
       && this.harnessContext.profile.id === 'generic-openai'
       && endpoint.protocol === 'https:' && endpoint.hostname === 'api.deepseek.com';
     if (memoryThinkingDisabled) Object.assign(request, { thinking: { type: 'disabled' } });
+    // A read-only answer still passes the host's strict schema and action
+    // checks. Do not advertise this optional wire feature to other gateways.
+    if (options?.responseFormat === 'json_object' && !openaiTools.length && memoryThinkingDisabled
+      && isOfficialDeepSeekEndpoint(this.client.baseURL)) {
+      request.response_format = { type: 'json_object' };
+    }
     const cacheKey = options?.cacheKey;
     if (
       this.harnessContext.flags.promptCacheKey
