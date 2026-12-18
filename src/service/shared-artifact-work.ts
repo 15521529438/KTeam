@@ -2,6 +2,7 @@ import {randomUUID,verify} from 'node:crypto';
 import {fields,KTeamError,record,text} from '../errors.js';
 import {artifactReviewExtension} from '../runtime/generated-file-policy.js';
 import {generatedFileBytes} from '../runtime/generated-files.js';
+import {SharedInspectionProject} from './shared-inspection-project.js';
 import type {Upstreams} from '../adapters/upstream.js';
 import type {ConversationService} from './conversation.js';
 import type {SharedDevices,SharedSession} from './shared-devices.js';
@@ -19,6 +20,7 @@ type Receipt={signature:string;at:number};
 type Project={projectId:string;taskId:string;runId:string};
 interface Transfer extends Source{
  id:string;revision:number;requestDigest:string;manifest:Manifest;authority:string;project:Project|null;
+ sourceScope?:string;projectSubmitted?:boolean;projectConfirmed?:boolean;
  sent?:number;claimedAt?:number;stored?:Receipt;verified?:Receipt;report?:Audit;retired?:string;cleaned?:Receipt;
 }
 function requireCurrent(value:unknown,code='shared_artifact_stale'):asserts value{
@@ -39,6 +41,7 @@ function view(row:Transfer){
  return {attempt:row.manifest.attempt,revision:row.revision,deviceId:row.manifest.target,
   expiresAt:row.manifest.expiresAt,claimedAt:row.claimedAt,storedAt:row.stored?.at,verifiedAt:row.verified?.at,
   cleanedAt:row.cleaned?.at,cleanupPending:pendingCleanup(row),retired:row.retired,active:active(row),
+  projectId:row.sourceScope?row.project?.projectId:undefined,projectSubmitted:row.projectSubmitted,projectConfirmed:row.projectConfirmed,
   inputDigest:row.expectedSha256,resultDigest:row.report?stamp(row.report):undefined};
 }
 function sourceInput(input:Record<string,unknown>):Source{
@@ -52,8 +55,10 @@ function projectInput(value:unknown){
 
 /** Host-owned transfer receipts. Room membership, task execution and final acceptance stay with their authorities. */
 export class SharedArtifactWork{
+ private inspection:SharedInspectionProject;
+ private claiming=new Set<string>();
  constructor(private store:TeamStore,private devices:SharedDevices,private conversations:ConversationService,
-             private upstream:Upstreams,private now=Date.now){}
+             private upstream:Upstreams,private now=Date.now){this.inspection=new SharedInspectionProject(store,upstream);}
  private records(){return this.store.operationsWithPrefix(prefix) as Transfer[];}
  private get(attempt:string):Transfer{
   const row=this.store.operation(prefix+attempt);
@@ -89,18 +94,64 @@ export class SharedArtifactWork{
    settings&&!settings.paused&&!this.store.workPaused()&&!this.store.state('deleted-conversation:'+roomId)&&
    binding&&!this.store.state('source-changing:'+botId)&&r.facts.file.sha256===expectedSha256&&
    artifactReviewExtension(r.facts.file.path),'shared_artifact_source_changed');
+  const link=this.store.state('collaboration-link:'+roomId);
+  const parent=project&&(this.inspection.child(project.projectId)?.parent??project.projectId);
+  if(project)requireCurrent(link?.projectId===parent,'shared_artifact_project_required');
   const projectId=job.projectId??job.task?.projectId;
-  requireCurrent(!projectId||projectId===project?.projectId,'shared_artifact_project_required');
+  requireCurrent(!projectId||projectId===parent,'shared_artifact_project_required');
   const {data}=generatedFileBytes(this.store,roomId,toolCallId);
   requireCurrent(sha256(data)===expectedSha256);
   auditText(data);
   const identity=stamp([roomId,toolCallId,expectedSha256,job.id,r.taskRef??null,result.messageId,settings.revision,
-   botId,binding.revision,binding.fingerprint,sha256(r.facts.file.path),project]);
+   botId,binding.revision,binding.fingerprint,sha256(r.facts.file.path),project,project?link?.revision??null:null]);
   return {identity,botId,bindingVersion:binding.revision,data};
+ }
+ private probeDigest(probe:Probe,agentId:string,source:Source){
+  const receipt=this.store.generatedFilesForTool(source.roomId,source.toolCallId)[0];
+  requireCurrent(receipt?.facts?.file?.sha256===source.expectedSha256,'shared_artifact_source_changed');
+  return stamp(['artifact-probe-v1',bindingStamp(probe),source.roomId,source.expectedSha256,
+   receipt.id,sha256(receipt.facts.file.path),agentId,this.store.binding(agentId)?.revision??null]);
+ }
+ async probeForClaim(source:Source,endpointId:string,agentId:string){
+  const membership=await this.conversations.scope(source.roomId);
+  const route=this.routes(undefined,this.reconcile()).find(r=>r.deviceId===endpointId);
+  const probe=this.store.state<Probe>(probeKey(endpointId));
+  const binding=this.store.binding(agentId);
+  requireCurrent(probe&&route&&!route.reason&&binding&&!this.store.state('source-changing:'+agentId)&&
+   (membership.members as any[]).some(m=>m.status==='active'&&m.subject?.kind==='agent'&&m.subject.logicalAgentId===agentId),
+   'shared_artifact_route_changed');
+  this.local(source,null);
+  return {digest:this.probeDigest(probe,agentId,source),endpointId,agentId,bindingVersion:binding.revision,observedAt:probe.at};
+ }
+ private authorizedClaim(c:any,source:Source,membership:Record<string,unknown>){
+  if(!c.active||c.inputDigest!==source.expectedSha256||c.leaseExpiresAt<=this.now()||
+     !Number.isSafeInteger(c.epoch)||!Number.isSafeInteger(c.leaseExpiresAt)||typeof c.agentId!=='string')return false;
+  const binding=this.store.binding(c.agentId);
+  const probe=this.store.state<Probe>(probeKey(c.endpointId));
+  if(!probe||!c.readOnly||c.readOnlyProbe?.digest!==this.probeDigest(probe,c.agentId,source))return false;
+  return !!binding&&binding.revision===c.bindingVersion&&!this.store.state('source-changing:'+c.agentId)&&
+   (membership.members as any[]).some(m=>m.status==='active'&&m.subject?.kind==='agent'&&m.subject.logicalAgentId===c.agentId);
+ }
+ private async projectChoices(source:Source){
+  const projectId=this.store.state('collaboration-link:'+source.roomId)?.projectId;
+  if(!projectId)return {claims:[]};
+  await this.upstream.collaborationReady();
+  const [membership,project]=await Promise.all([this.conversations.scope(source.roomId),this.upstream.projectCollaboration(projectId)]);
+  const c=project.collaboration as any;
+  requireCurrent(this.store.state('collaboration-link:'+source.roomId)?.projectId===projectId&&c?.schemaVersion===1);
+  const claims=c.claims.filter((row:any)=>this.authorizedClaim(row,source,membership)).map((row:any)=>{
+   const link={projectId,taskId:row.taskId,runId:row.runId};
+   this.local(source,link);
+   return {...link,endpointId:row.endpointId};
+  });
+  return {claims,parent:(await this.inspection.parent(source))?.stamp};
  }
  private async read(source:Source,project:Project|null){
   const checked=this.local(source,project);
-  if(project)await this.upstream.collaborationReady();
+  if(project){
+   await this.upstream.collaborationReady();
+   await this.inspection.assertParent(source,project.projectId);
+  }
   const [membership,projectStatus]=await Promise.all([this.conversations.scope(source.roomId),
    project?this.upstream.projectCollaboration(project.projectId):Promise.resolve(null)]);
   const current=this.local(source,project);
@@ -110,8 +161,7 @@ export class SharedArtifactWork{
    m.status==='active'&&m.subject?.kind==='agent'&&m.subject.logicalAgentId===current.botId),'shared_artifact_membership_changed');
   const collaboration=(projectStatus as any)?.collaboration;
   const claim=project&&collaboration?.schemaVersion===1&&collaboration.claims?.find((c:any)=>
-   c.taskId===project.taskId&&c.runId===project.runId&&c.active&&c.agentId===current.botId&&
-   c.bindingVersion===current.bindingVersion&&c.inputDigest===source.expectedSha256&&c.leaseExpiresAt>this.now());
+   c.taskId===project.taskId&&c.runId===project.runId&&this.authorizedClaim(c,source,membership));
   if(project)requireCurrent(claim&&!collaboration.stale&&!collaboration.stopped&&
    !collaboration.effects?.some((e:any)=>(!e.taskId||e.taskId===project.taskId)&&['pending','unknown'].includes(e.status)),
    'shared_artifact_project_lease_invalid');
@@ -131,7 +181,52 @@ export class SharedArtifactWork{
    return {deviceId,reason,probeAt:probe?.at,authority:probe?bindingStamp(probe):null};
   }).sort((a,b)=>Number(!!a.reason)-Number(!!b.reason)||a.deviceId.localeCompare(b.deviceId));
  }
- async admin(input:Record<string,unknown>){
+ private async attach(input:Record<string,unknown>){
+  fields(input,['action','roomId','toolCallId','expectedSha256','requestId','deviceId','expectedAuthority','expectedScope','expectedParent']);
+  const source=sourceInput(input),attempt=checkAttempt(input.requestId),deviceId=text(input.deviceId,'device_id');
+  const expectedAuthority=checkDigest(input.expectedAuthority),expectedScope=checkDigest(input.expectedScope);
+  const expectedParent=checkDigest(input.expectedParent);
+  const intent=stamp(input),key='artifact-inspection-intent:'+attempt;
+  requireCurrent(this.store.stateOnce(key,intent)===intent,'shared_artifact_request_conflict');
+  const existing=this.store.operation(prefix+attempt) as Transfer|null;
+  if(existing){requireCurrent(existing.sourceScope===expectedScope&&existing.manifest.target===deviceId);return view(existing);}
+  const guard=stamp(source);
+  requireCurrent(!this.claiming.has(guard),'shared_artifact_already_assigned');
+  this.claiming.add(guard);
+  try{
+   const current=await this.read(source,null);
+   requireCurrent(current.scope===expectedScope);
+   const probe=await this.probeForClaim(source,deviceId,current.botId);
+   const rows=this.reconcile(),route=this.routes(undefined,rows).find(r=>r.deviceId===deviceId);
+   requireCurrent(route&&!route.reason&&route.authority===expectedAuthority&&!rows.some(r=>r.roomId===source.roomId&&
+    r.toolCallId===source.toolCallId&&active(r)),'shared_artifact_route_changed');
+   const project=await this.inspection.create(source,attempt,expectedScope,expectedParent,probe,stamp(auditText(current.data)));
+   const assigned=await this.read(source,project);
+   return this.admin({action:'artifact-assign',...source,project,requestId:attempt,deviceId,expectedAuthority,expectedScope:assigned.scope});
+  }finally{this.claiming.delete(guard);}
+ }
+ private async settle(row:Transfer,confirm:boolean){
+  requireCurrent(row.project&&row.report&&row.verified&&row.sourceScope&&!row.retired);
+  const checked=await this.read(row,null);
+  requireCurrent(checked.scope===row.sourceScope&&stamp(auditText(checked.data))===stamp(row.report));
+  await this.inspection.submit(row,row.project,stamp(row.report),stamp([row.manifest,row.stored,row.verified]),confirm);
+  const current=this.get(row.manifest.attempt);
+  return this.store.saveOperation({...current,projectSubmitted:true,projectConfirmed:confirm||!!current.projectConfirmed},current.revision) as Transfer;
+ }
+ async admin(input:Record<string,unknown>):Promise<any>{
+  if(input.action==='artifact-claim')return this.attach(input);
+  if(input.action==='artifact-confirm'){
+   fields(input,['action','attempt','expectedRevision','expectedResult']);
+   const row=this.get(checkAttempt(input.attempt));
+   requireCurrent(row.report&&input.expectedResult===stamp(row.report));
+   if(row.projectConfirmed)return view(row);
+   requireCurrent(row.revision===input.expectedRevision);
+   return view(await this.settle(row,true));
+  }
+  if(input.action==='artifact-projects'){
+   fields(input,['action','roomId','toolCallId','expectedSha256']);
+   return this.projectChoices(sourceInput(input));
+  }
   if(input.action==='artifact-transfers'){
    fields(input,['action']);
    const rows=this.reconcile();
@@ -140,9 +235,10 @@ export class SharedArtifactWork{
   if(input.action==='artifact-revoke'){
    fields(input,['action','attempt','expectedRevision']);
    const row=this.get(checkAttempt(input.attempt));
-   if(row.retired)return view(row);
-   requireCurrent(row.revision===input.expectedRevision&&active(row));
-   return view(this.disconnect(row,'cancelled'));
+   if(!row.retired)requireCurrent(row.revision===input.expectedRevision&&active(row));
+   const result=this.disconnect(row,'cancelled');
+   if(result.project&&result.sourceScope)await this.inspection.stop(result.project.projectId);
+   return view(result);
   }
   const assign=input.action==='artifact-assign';
   if(!assign&&input.action!=='artifact-routes')throw new KTeamError('shared_admin_action_invalid');
@@ -153,7 +249,7 @@ export class SharedArtifactWork{
    const rows=this.reconcile(),routes=this.routes(current.endpoint,rows);
    const matches=rows.filter(r=>r.roomId===source.roomId&&r.toolCallId===source.toolCallId&&r.expectedSha256===source.expectedSha256);
    if(!assign)return {routes,scope:current.scope,capability,transfers:matches.map(row=>({...view(row),
-    report:row.manifest.scope===current.scope?row.report:undefined}))};
+    report:row.manifest.scope===current.scope||row.sourceScope===current.scope?row.report:undefined}))};
    const attempt=checkAttempt(input.requestId),requestDigest=stamp(input);
    const old=this.store.operation(prefix+attempt) as Transfer|null;
    if(old){requireCurrent(old.requestDigest===requestDigest,'shared_artifact_request_conflict');return view(old);}
@@ -168,7 +264,9 @@ export class SharedArtifactWork{
     inputDigest:source.expectedSha256,bytes:data.length,blocks:Array.from({length:Math.ceil(data.length/blockBytes)},
      (_,n)=>sha256(data.subarray(n*blockBytes,(n+1)*blockBytes))),expiresAt:Math.min(this.now()+600_000,current.expiresAt??Infinity),
     slot:'input.txt',mediaType:'text/plain'};
-   const row={...source,id:prefix+attempt,manifest,project,requestDigest,authority:route.authority};
+   const child=project&&this.inspection.child(project.projectId);
+   if(child)requireCurrent(child.attempt===attempt);
+   const row={...source,id:prefix+attempt,manifest,project,requestDigest,authority:route.authority,sourceScope:child?.sourceScope};
    return view(this.store.saveOperation(row,0));
   });
  }
@@ -193,7 +291,8 @@ export class SharedArtifactWork{
    this.store.setState(probeKey(session.deviceId),probe);
    const rows=this.reconcile().filter(r=>r.manifest.target===session.deviceId);
    const offer=rows.find(active);
-   return {schema:1,cleanup:rows.filter(r=>pendingCleanup(r)&&!active(r)).map(row=>row.manifest),
+   return {schema:1,cleanup:rows.filter(r=>pendingCleanup(r)&&!active(r)).map(row=>({manifest:row.manifest,
+     resultDigest:row.verified&&row.report?stamp(row.report):null})),
     offer:offer?{attempt:offer.manifest.attempt,bytes:offer.manifest.bytes,expiresAt:offer.manifest.expiresAt,
      manifestHash:stamp(offer.manifest)}:null};
   });
@@ -211,9 +310,19 @@ export class SharedArtifactWork{
     m.coordinatorGeneration===session.coordinatorGeneration&&m.source===session.coordinatorId&&stamp(m)===input.manifestHash);
   if(row.verified&&action==='verified'&&row.verified.signature===input.signature&&stamp(row.report)===stamp(input.report??null))return {confirmed:true};
   requireCurrent(active(row)&&m.expiresAt>this.now());
-  const current=await this.read(row,row.project);
+  const current=await this.read(row,row.project).catch(async error=>{
+   if(error instanceof KTeamError&&['shared_artifact_project_changed','shared_artifact_project_required',
+      'shared_artifact_project_lease_invalid','shared_artifact_membership_changed','shared_artifact_source_changed'].includes(error.code)){
+    const latest=this.get(m.attempt);
+    if(active(latest)){
+     this.disconnect(latest,error.code);
+     if(latest.sourceScope&&latest.project)await this.inspection.stop(latest.project.projectId).catch(()=>{});
+    }
+   }
+   throw error;
+  });
   this.devices.assert(session);
-  return this.store.transaction(()=>{
+  const response=this.store.transaction(()=>{
    const profile=this.store.state<Probe>(probeKey(m.target));
    requireCurrent(this.get(m.attempt).revision===row.revision&&profile&&profile.available&&bindingStamp(profile)===row.authority&&
     profile.programDigest===sha256(auditText.toString())&&
@@ -248,5 +357,10 @@ export class SharedArtifactWork{
    this.store.saveOperation({...row,verified,report},row.revision);
    return {confirmed:true};
   });
+  if(action==='verified'&&row.sourceScope){
+   // A failed submission stays visible as a verified local result with the project receipt outstanding.
+   await this.settle(this.get(m.attempt),false).catch(()=>{});
+  }
+  return response;
  }
 }

@@ -59,8 +59,9 @@ export class SharedArtifactWorker{
   if(identity&&belongs(staged,identity))this.discard(identity,staged);
   else this.store.setState(stageKey,null);
  }
- async flush(post:(trust:SharedTrust,body:string)=>Promise<any>){
+ async flush(post:(trust:SharedTrust,body:string)=>Promise<any>,coordinatorId:string){
   for(const item of this.queue()){
+   if(item.trust.coordinatorId!==coordinatorId)continue;
    const value=await post(item.trust,JSON.stringify({attempt:item.attempt,signature:item.signature}));
    same(value?.ok===true);
    this.store.setState(cleanupKey,this.queue().filter(entry=>entry.signature!==item.signature));
@@ -87,19 +88,25 @@ export class SharedArtifactWorker{
   const send=(action:string,extra:Record<string,unknown>={})=>call({action,schema:1,boot:this.boot,...extra});
   let key:Buffer|undefined;
   try{
-   await this.flush(purge);
+   await this.flush(purge,credential.coordinatorId);
    const available=freemem()>=4*capability.maxBytes&&!this.store.workPaused();
    const probe=await send('probe',{capability,available,programDigest:sha256(auditText.toString()),pathDigest:sha256(process.execPath)});
    same(probe.schema===1&&Array.isArray(probe.cleanup));
-   for(const m of probe.cleanup as Manifest[]){
+   const unfinished=this.stage();
+   let completed:{confirmed:true;attempt:string;resultDigest:string}|undefined;
+   for(const receipt of probe.cleanup){
+    const m:Manifest=receipt.manifest;
     validateManifest(m);
+    if(unfinished?.manifestHash===stamp(m)&&receipt.resultDigest)
+     completed={confirmed:true,attempt:m.attempt,resultDigest:checkDigest(receipt.resultDigest)};
     this.discard(identity,{attempt:m.attempt,target:m.target,source:m.source,manifestHash:stamp(m),boot:m.boot,
      expiresAt:m.expiresAt,blocks:{}});
    }
    const offer=probe.offer,stored=this.stage();
    if(stored&&(!belongs(stored,identity)||stored.boot!==this.boot||stored.expiresAt<=this.now()||stored.manifestHash!==offer?.manifestHash))
     this.clear(identity);
-   await this.flush(purge);
+   await this.flush(purge,credential.coordinatorId);
+   if(completed)return completed;
    if(!expectedManifestHash||!available)return {available,pending:!!offer,bytes:offer?.bytes,manifestHash:offer?.manifestHash};
    same(offer&&offer.manifestHash===expectedManifestHash);
    const attempt=checkAttempt(offer.attempt),manifestHash=checkDigest(offer.manifestHash);
@@ -141,13 +148,13 @@ export class SharedArtifactWorker{
    same(result.confirmed===true);
    key.fill(0);
    this.clear(identity);
-   await this.flush(purge);
+   await this.flush(purge,credential.coordinatorId);
    return {confirmed:true,attempt,resultDigest:stamp(report)};
   }catch(error){
    if(!(error instanceof KTeamError&&error.code==='shared_coordinator_unreachable')){
     key?.fill(0);
     this.clear(identity);
-    await this.flush(purge).catch(()=>{});
+    await this.flush(purge,credential.coordinatorId).catch(()=>{});
    }
    throw error;
   }finally{key?.fill(0);}

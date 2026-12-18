@@ -2,13 +2,16 @@ import {useEffect,useRef,useState} from 'react';
 import {api,explain} from './api';
 
 type Report={lines:number;conflicts:number[];whitespace:number[];controls:number[];placeholders:number[]};
-type Transfer={attempt:string;revision:number;deviceId:string;inputDigest:string;active:boolean;storedAt?:number;claimedAt?:number;verifiedAt?:number;
+type Transfer={projectId?:string;projectSubmitted?:boolean;projectConfirmed?:boolean;resultDigest?:string;attempt:string;revision:number;deviceId:string;inputDigest:string;active:boolean;storedAt?:number;claimedAt?:number;verifiedAt?:number;
  cleanupPending:boolean;cleanedAt?:number;retired?:string;expiresAt:number;report?:Report};
 type Route={deviceId:string;authority:string;reason:string|null};
+type Project={projectId:string;taskId:string;runId:string;endpointId:string};
 type Options={scope:string;routes:Route[];transfers:Transfer[]};
 const reasons:Record<string,string>={
  busy:'设备忙',unregistered:'待对方登记',probe_required:'待对方重新探测',cleanup_pending:'待清理确认',
  revoked:'设备已撤销',project_endpoint:'项目指定其他设备',expired:'资格已到期',cancelled:'已撤销',restarted:'执行端已重启',discarded:'已丢弃',
+ shared_artifact_project_changed:'关联项目的目标、状态或资格已变化，不能继续该检查。',
+ shared_artifact_registration_unknown:'登记结果未确认，已停止重复添加。请先在协调端核对。',
  shared_artifact_source_changed:'原交付物或成员授权已变化。',shared_artifact_stale:'资格或回执已变，请刷新核对。',
  shared_artifact_route_changed:'设备状态已变化，请重新选择。',shared_artifact_already_assigned:'这份产物已有检查在进行，请先刷新。',
  shared_artifact_project_lease_invalid:'没有匹配的项目领取资格。',shared_artifact_incompatible:'两端版本不兼容，请升级后重试。',
@@ -27,12 +30,20 @@ function TransferRow({row,reload}:{row:Transfer;reload:()=>void}){
   try{await admin('artifact-revoke',{attempt:row.attempt,expectedRevision:row.revision});reload();}
   catch(e){setError(problem(e));}finally{setBusy(false);}
  };
+ const confirm=async()=>{
+  if(!window.confirm('只确认此检查报告与产物对应，不代替原项目验收。继续？'))return;
+  setBusy(true);setError('');
+  try{await admin('artifact-confirm',{attempt:row.attempt,expectedRevision:row.revision,expectedResult:row.resultDigest});reload();}
+  catch(e){setError(problem(e));}finally{setBusy(false);}
+ };
  const r=row.report;
  const display=(items:number[])=>items.length?'第 '+items.slice(0,8).join('、')+' 行'+(items.length>8?'等 '+items.length+' 处':''):'无';
  return <div className="shared-device">
   <span><code title={row.deviceId}>{row.deviceId.slice(0,8)}</code> · {summary(row)}{row.cleanupPending?' · 清理待确认':row.cleanedAt?' · 已清理':''}</span>
   <small>产物 {row.inputDigest.slice(0,12)}{row.active?' · 有效至 '+new Date(row.expiresAt).toLocaleTimeString():''}</small>
   {r&&<p>共 {r.lines} 行，合并冲突标记 {display(r.conflicts)}，方向控制符 {display(r.controls)}，占位符 {display(r.placeholders)}，行尾空白 {display(r.whitespace)}。</p>}
+  {row.projectId&&<small>关联检查 · {row.projectConfirmed?'已确认报告':row.projectSubmitted?'已提交，待人工核对':row.verifiedAt?'提交待核对':'检查任务已登记'}</small>}
+  {r&&row.projectId&&!row.projectConfirmed&&<button type="button" className="secondary" disabled={busy} onClick={()=>void confirm()}>确认检查报告</button>}
   {row.active&&<button type="button" className="text-button" disabled={busy} onClick={()=>void revoke()}>撤销这次检查</button>}
   {error&&<span role="alert">{error}</span>}
  </div>;
@@ -42,23 +53,34 @@ export function ArtifactDispatch({roomId,toolCallId,expectedSha256}:{roomId:stri
  const [options,setOptions]=useState<Options>(),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const [open,setOpen]=useState(false);
  const pending=useRef(new Map<string,string>());
- const source={roomId,toolCallId,expectedSha256};
+ const [claims,setClaims]=useState<Project[]>([]),[project,setProject]=useState<Project>();
+ const [parent,setParent]=useState<string>(),[attach,setAttach]=useState(false);
+ const origin={roomId,toolCallId,expectedSha256};
+ const source=project?{...origin,project:{projectId:project.projectId,taskId:project.taskId,runId:project.runId}}:origin;
  const read=async()=>{
   try{setOptions(await admin('artifact-routes',source));setError('');}
   catch(e){setError(problem(e));setOptions(undefined);}
  };
  useEffect(()=>{
   if(!open)return;
+  let live=true;
+  void admin('artifact-projects',origin).then(value=>{
+   if(live){setClaims(value.claims);setParent(value.parent);}
+  }).catch(()=>{if(live){setClaims([]);setParent(undefined);}});
   void read();
- },[open,roomId,toolCallId,expectedSha256]);
+  return()=>{live=false;};
+ },[open,roomId,toolCallId,expectedSha256,project]);
  const assign=async(route:Route)=>{
-  if(!options||!window.confirm('将当前版本的完整文本发送给设备 '+route.deviceId+'，仅用于一次离线检查？'))return;
-  const key=route.authority+options.scope;
+  if(!options||attach&&!parent)return;
+  const purpose=attach?'并创建关联项目的独立只读检查任务':'仅用于一次离线检查';
+  if(!window.confirm('将当前版本的完整文本发送给设备 '+route.deviceId+'，'+purpose+'？'))return;
+  const key=route.authority+options.scope+(attach?parent:'');
   const requestId=pending.current.get(key)??crypto.randomUUID();
   pending.current.set(key,requestId);
   setBusy(true);
   try{
-   await admin('artifact-assign',{...source,deviceId:route.deviceId,requestId,expectedAuthority:route.authority,expectedScope:options.scope});
+   await admin(attach?'artifact-claim':'artifact-assign',{...source,deviceId:route.deviceId,requestId,
+    ...(attach?{expectedParent:parent}:{}),expectedAuthority:route.authority,expectedScope:options.scope});
    pending.current.delete(key);
    await read();
   }catch(e){setError(problem(e));}
@@ -67,12 +89,22 @@ export function ArtifactDispatch({roomId,toolCallId,expectedSha256}:{roomId:stri
  return <details onToggle={e=>setOpen(e.currentTarget.open)}>
   <summary>跨设备检查</summary>
   <p>仅发送当前文本副本，在指定电脑检查冲突标记、占位符和格式。不会修改原文件或代替人工验收。</p>
+  {parent&&!project&&<label><input type="checkbox" checked={attach} disabled={busy} onChange={e=>setAttach(e.target.checked)}/>关联当前项目，创建独立的只读检查任务</label>}
+  {attach&&!parent&&<p role="alert">关联项目状态已变化，请重新打开产物审阅。</p>}
+  {(claims.length>0||project)&&<label>关联执行资格
+   <select disabled={busy} value={project?.runId??''} onChange={e=>{
+    setOptions(undefined);setAttach(false);setProject(claims.find(c=>c.runId===e.target.value));
+   }}>
+    <option value="">仅检查副本，不关联项目</option>
+    {claims.map(c=><option value={c.runId} key={c.runId}>{c.taskId} · {c.endpointId.slice(0,8)}</option>)}
+   </select>
+  </label>}
   <button type="button" disabled={busy} className="text-button" onClick={()=>void read()}>刷新设备与回执</button>
   {options&&!options.routes.length&&<p>请先在「设置 → 跨机器共享群」配对电脑，再由对方登记检查能力。</p>}
   {options?.routes.map(route=><div className="shared-device" key={route.deviceId}>
    <code title={route.deviceId}>{route.deviceId.slice(0,8)}</code>
    {route.reason?<span>{reason(route.reason)}</span>:<button type="button" className="secondary"
-    disabled={busy||options.transfers.some(r=>r.active)} onClick={()=>void assign(route)}>交给此设备</button>}
+    disabled={busy||attach&&!parent||options.transfers.some(r=>r.active)} onClick={()=>void assign(route)}>交给此设备</button>}
   </div>)}
   {options?.transfers.map(row=><TransferRow row={row} key={row.attempt} reload={read}/>)}
   {error&&<p role="alert">{error}</p>}

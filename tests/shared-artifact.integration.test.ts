@@ -7,7 +7,13 @@ import {createServer} from 'node:net';
 import {networkInterfaces} from 'node:os';
 import {join,resolve} from 'node:path';
 import {realUpstreams} from './helpers/real-upstreams.js';
+import {mobileClient} from './helpers/mobile-client.js';
+import {mobilePairConfirmation} from '../src/protocol/mobile-pairing.js';
+import {KTeamError} from '../src/errors.js';
 import {TeamStore} from '../src/service/team-store.js';
+import {agentAddress,LOCAL_HUMAN} from '../src/service/collaboration.js';
+import {ProjectReview} from '../src/service/project-review.js';
+import {sharedRuntime,modelIdentity} from '../src/runtime/native.js';
 import {TeamCoordinator} from '../src/service/coordination.js';
 import {initConfig} from '../src/service/config.js';
 import {hostRequest} from '../src/service/client.js';
@@ -22,7 +28,28 @@ import {auditText,capability,workRoute,sha256,stamp,receiptStatement,validateBlo
 import {captureGeneratedFile} from '../src/runtime/generated-files.js';
 import {recordGeneratedFile} from '../src/runtime/generated-file-receipts.js';
 
-async function setup(){
+async function checkPhone(root:string,attempt:string){
+ const settings=(input?:Record<string,unknown>):Promise<any>=>hostRequest(root,'kteam-main','/v1/mobile/settings',input);
+ const {port}=await settings({action:'enable'});
+ const {payload}=await settings({action:'invite',confirmation:mobilePairConfirmation});
+ const url='ws://127.0.0.1:'+port+'/mobile/connect';
+ const pair=await mobileClient(url,{credentialId:payload.inviteId,secret:payload.secret,publicKey:payload.publicKey});
+ let phone:Awaited<ReturnType<typeof mobileClient>>|undefined;
+ try{
+  const input={name:'隔离验收移动端',confirmation:mobilePairConfirmation};
+  await pair.call('pair',input);
+  const {id,claimId}=(await settings()).requests[0];
+  await settings({action:'approve',id,claimId,allowApprovals:false});
+  const credential=await pair.call('pair',input);
+  await pair.call('pair',{action:'finish'});
+  phone=await mobileClient(url,{credentialId:credential.deviceId,secret:credential.secret,publicKey:credential.publicKey},pair.key);
+  await phone.call('hello');
+  for(const method of ['artifact-receive','sharedGroupClient','changeSharedGroupSettings'])
+   await assert.rejects(phone.call(method,{action:'artifact-revoke',attempt,expectedRevision:1}),/mobile_method_forbidden/);
+ }finally{phone?.close();pair.close();}
+}
+
+async function setup(group=false){
  const f=await realUpstreams();
  const root=join(f.root,'host'),remoteRoot=join(f.root,'remote');
  for(const dir of [root,remoteRoot])mkdirSync(dir,{mode:0o700});
@@ -31,8 +58,34 @@ async function setup(){
  process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');
  initConfig(root,{version:1,brokerUrl:f.upstream.options.brokerUrl,kswarmUrl:f.upstream.options.kswarmUrl});
  const store=new TeamStore(root),remoteStore=new TeamStore(remoteRoot);
- const owner=new TeamCoordinator(f.upstream,store,1,{catalog:async()=>({defaultModelId:'fixture'}),identity:async()=>({model:'fixture',fingerprint:'fixture'})});
- const {roomId,bot}=await owner.createMember({name:'材料检查员',modelId:'fixture',requestId:randomUUID()},{requestSource:'user'});
+ if(group){
+  const core=await sharedRuntime(),config=await core.loadConfig();
+  config.providers.fixture={protocol:'openai_legacy',apiKey:'fixture',baseUrl:'http://127.0.0.1:1/v1'};
+  config.models.fixture={provider:'fixture',model:'fixture'};
+  config.defaultModelId='fixture';
+  await core.saveConfig(config);
+ }
+ const owner=new TeamCoordinator(f.upstream,store,1,{catalog:async()=>({defaultModelId:'fixture'}),
+  identity:group?modelIdentity:async()=>({model:'fixture',fingerprint:'fixture'})});
+ const {roomId:direct,bot}=await owner.createMember({name:'材料检查员',modelId:'fixture',requestId:randomUUID()},{requestSource:'user'});
+ let roomId=direct,reviewerId='',messageId:string=randomUUID();
+ if(group){
+  reviewerId=(await owner.createMember({name:'复验员',modelId:'fixture',requestId:randomUUID()},{requestSource:'user'})).bot.id;
+  roomId=(await owner.createGroup({title:'交付与复验',memberAgentIds:[bot.id,reviewerId],requestId:randomUUID()},{requestSource:'user'})).room.roomId;
+  const msg=()=>'msg_'+randomUUID().replaceAll('-',''),logicalAgentId=bot.id;
+  let task=(await f.upstream.aimp(roomId,'event',{id:msg(),threadId:'audit',act:'request',body:'核对文本',
+   payload:{kind:'task.request@1',must_understand:true,description:'核对文本',deadline:new Date(Date.now()+3600000).toISOString(),
+    expires:new Date(Date.now()+300000).toISOString(),budget:'none',acceptance:{predicates:['artifact_hash']},
+    assignee:agentAddress(logicalAgentId),reviewer:LOCAL_HUMAN}})).task;
+  task=(await f.upstream.aimp(roomId,'agent-event',{logicalAgentId,id:msg(),threadId:task.threadId,taskRef:task.taskRef,
+   act:'accept',body:'接收',targetEvent:{id:task.headId,hash:task.headHash},
+   payload:{kind:'task.accept@1',must_understand:true,terms_hash:task.termsHash,caveats:[]}})).task;
+  task=(await f.upstream.aimp(roomId,'begin-execution',{logicalAgentId,taskRef:task.taskRef,requestId:msg(),
+   expectedRevision:task.revision,bindingRevision:1,hostFence:1})).task;
+  const {message}=await f.upstream.aimp(roomId,'chat',{logicalAgentId,taskRef:task.taskRef,epoch:task.epoch,
+   bindingRevision:1,hostFence:1,text:'请审阅测试文本。'});
+  messageId=message.messageId;
+ }
  // Generate actual bytes outside the host, persist the same successful tool receipt used by the review panel.
  const path=join(f.root,'input.md'),toolCallId=randomUUID();
  execFileSync(process.execPath,['-e','require("node:fs").writeFileSync(process.argv[1],"TODO  \\n"+"x".repeat(66000)+"\\n<<<<<<< head\\n")',path],
@@ -40,12 +93,12 @@ async function setup(){
  const file=captureGeneratedFile(path,root,roomId);
  const id=randomUUID();
  store.enqueue(id,roomId,randomUUID());
- const job={...store.job(id),activeBotId:bot.id,state:'delivered',results:[{botId:bot.id,messageId:randomUUID()}]};
+ const job={...store.job(id),activeBotId:bot.id,state:'delivered',results:[{botId:bot.id,messageId}]};
  store.save(job);
  recordGeneratedFile(store,job,{state:'completed',name:'write',id:toolCallId,file});
  const source={roomId,toolCallId,expectedSha256:file.sha256};
  store.setState('assistant-proactivity',{enabled:false});
- return {root,path,store,remoteStore,source,upstream:f.upstream,async close(){
+ return {root,path,store,remoteStore,source,reviewerId,jobId:id,upstream:f.upstream,kswarmRequest:f.kswarmRequest,botId:bot.id,async close(){
   store.close();remoteStore.close();
   if(before===undefined)delete process.env.KTEAM_MODEL_CONFIG_DIR;else process.env.KTEAM_MODEL_CONFIG_DIR=before;
   await f.close();
@@ -93,6 +146,7 @@ test('D01/D02/D03/D04 主端登记与 HTTPS 设备执行，真实分块、原件
   const assign={...f.source,deviceId,requestId:randomUUID(),expectedAuthority:routes.routes[0].authority,expectedScope:routes.scope};
   await assert.rejects(admin('artifact-assign',{...assign,expectedScope:'0'.repeat(64)}),/shared_artifact_route_changed/);
   const pending=await admin('artifact-assign',assign);
+  await checkPhone(f.root,pending.attempt);
   assert.deepEqual(await admin('artifact-assign',assign),pending);
   await assert.rejects(admin('artifact-assign',{...assign,requestId:randomUUID()}),/shared_artifact_route_changed/);
   const offer=await other('artifact-probe');
@@ -140,6 +194,7 @@ test('D02–D06 资格、设备重启、旧缓冲、过期、破损块、撤权�
    signature:sign(null,Buffer.from(sharedPairStatement(invite.inviteId,invite.challenge,identity.coordinatorId,publicKey)),key.privateKey).toString('base64url')};
   devices.pair(pair);devices.approve(invite.inviteId,publicKey);
   const credential=devices.pair(pair).credential!;
+  assert.throws(()=>new SharedDevices(f.store,()=>Date.now()+180_000).pair(pair),/shared_invite_unavailable/);
   let counter=0,boot=randomUUID();
   const headers={'x-kteam-shared-api':'1','x-kteam-shared-schema':'1'};
   const send=(action:string,value:Record<string,unknown>={}):Promise<any>=>{
@@ -207,4 +262,189 @@ test('D02–D06 资格、设备重启、旧缓冲、过期、破损块、撤权�
   writeFileSync(f.path,'changed');
   await assert.rejects(routes(),/generated_file_changed/);
  }finally{await f.close();}
+});
+
+test('D04/D05/D06 分块重连先重验，已回传响应丢失只查证，离线撤权只允许清理回执',{timeout:60_000},async()=>{
+ const f=await setup();
+ const devices=new SharedDevices(f.store),identity=devices.identity();
+ const trust=devices.configureTrust({endpoint:'https://10.0.0.1:8080',coordinatorId:identity.coordinatorId,publicKey:identity.publicKey,certificateSha256:'0'.repeat(64)});
+ const work=new SharedArtifactWork(f.store,devices,new ConversationService(f.root,f.upstream,f.store),f.upstream);
+ const gateway=new SharedGateway(devices,f.upstream,work);
+ let failure='block',reports=0;
+ const blockRequests:number[]=[];
+ const stage='artifact-worker-stage:v1';
+ // Run the real signed gateway and encrypted workspace. Drop exactly one selected response.
+ const remote=new SharedDesktopClient(f.remoteStore,Date.now,async(_trust,method,path,body,proof)=>{
+  const response=await gateway.call(method,path,body,{'x-kteam-shared-api':'1','x-kteam-shared-schema':'1','x-kteam-shared-proof':proof});
+  const sent=JSON.parse(body);
+  if(sent.action==='block'){
+   blockRequests.push(sent.index);
+   if(failure==='block'&&sent.index===1)throw new KTeamError('shared_coordinator_unreachable',503);
+  }
+  if(sent.action==='stored'&&failure==='storage')f.remoteStore.setState(stage,null);
+  if(sent.action==='verified'){
+   reports++;
+   if(failure==='reply')throw new KTeamError('shared_coordinator_unreachable',503);
+  }
+  return response;
+ });
+ try{
+  const {inviteId,secret,challenge}=devices.invite();
+  const {publicKey}=await remote.run({action:'pair',invite:{inviteId,secret,challenge},trust});
+  devices.approve(inviteId,publicKey);await remote.run({action:'pair-check'});
+  const deviceId=(await remote.run({action:'state'})).connection.deviceId;
+  const routes=()=>work.admin({action:'artifact-routes',...f.source}) as Promise<any>;
+  const probe=()=>remote.run({action:'artifact-probe'});
+  const assign=async()=>{
+   await probe();
+   const options=await routes();
+   await work.admin({action:'artifact-assign',requestId:randomUUID(),deviceId,expectedScope:options.scope,
+    expectedAuthority:options.routes[0].authority,...f.source});
+   const {manifestHash}=await probe();
+   return ()=>remote.run({action:'artifact-receive',expectedManifestHash:manifestHash});
+  };
+  const first=await assign();
+  await assert.rejects(first(),/shared_coordinator_unreachable/);
+  assert.deepEqual(blockRequests,[0,1]);
+  assert.doesNotMatch(JSON.stringify(f.remoteStore.state(stage)),/TODO|xxxxxxxxxxxx/);
+  assert.equal(Object.keys(f.remoteStore.state(stage).blocks).length,1);
+  failure='reply';
+  await assert.rejects(first(),/shared_coordinator_unreachable/);
+  assert.deepEqual(blockRequests,[0,1,1,2]);
+  assert.equal(reports,1);
+  assert.equal((await probe()).confirmed,true);
+  assert.equal(f.remoteStore.state(stage),null);
+  assert.equal((await routes()).transfers[0].cleanupPending,false);
+  assert.equal(reports,1);
+  failure='storage';
+  const second=await assign();
+  await assert.rejects(second(),/shared_artifact_workspace_changed/);
+  assert.equal(reports,1);
+  const interrupted=(await routes()).transfers[0];
+  assert.equal(interrupted.verifiedAt,undefined);
+  await work.admin({action:'artifact-revoke',attempt:interrupted.attempt,expectedRevision:interrupted.revision});
+  await probe();
+  assert.ok((await routes()).transfers[0].cleanedAt);
+  failure='block';
+  const third=await assign();
+  await assert.rejects(third(),/shared_coordinator_unreachable/);
+  assert.ok(f.remoteStore.state(stage));
+  devices.revoke(deviceId);
+  assert.equal((await routes()).transfers[0].cleanupPending,true);
+  await assert.rejects(third(),/shared_device_unauthorized/);
+  assert.equal(f.remoteStore.state(stage),null);
+  assert.equal((await routes()).transfers[0].cleanupPending,false);
+  assert.equal(reports,1);
+ }finally{remote.close();await f.close();}
+});
+
+test('D02/D05 关联项目真实领取单限定设备、输入、成员与运行代次，项目停止后不给下一块',{timeout:60_000},async()=>{
+ const f=await setup();
+ try{
+  const devices=new SharedDevices(f.store),identity=devices.identity();
+  devices.configureTrust({endpoint:'https://10.0.0.1:8080',coordinatorId:identity.coordinatorId,publicKey:identity.publicKey,certificateSha256:'0'.repeat(64)});
+  const work=new SharedArtifactWork(f.store,devices,new ConversationService(f.root,f.upstream,f.store),f.upstream);
+  const {privateKey,publicKey}=generateKeyPairSync('ed25519');
+  const {credential}=devices.enrollLocal(publicKey.export({format:'pem',type:'spki'}).toString());
+  const path='/shared/v1/status',signature=sign(null,Buffer.from(sharedRequestStatement(credential.token,1,'GET',path,'')),privateKey).toString('base64url');
+  const session=devices.authenticate({credential,counter:1,signature},'GET',path,'');
+  const boot=randomUUID(),probe=()=>work.call(session,{action:'probe',schema:1,boot,capability,available:true,
+   programDigest:sha256(auditText.toString()),pathDigest:sha256(process.execPath)}) as Promise<any>;
+  await probe();
+  const api=f.upstream;
+  await api.collaborationReady();
+  const created=await api.createCollaboration({requestId:randomUUID(),poAgent:'po',members:[f.botId],name:'检查任务',goal:'只读核对'});
+  const projectId=created.project.id;
+  const added=await f.kswarmRequest('/projects/'+projectId+'/tasks/human','POST',
+   {tasks:[{id:'audit',title:'Read text',assignedAgent:f.botId}]});
+  assert.equal(added.body.ok,true,added.body.error);
+  const taskId=added.body.taskIds[0];
+  const mutate=async(action:string,body:Record<string,unknown>)=>{
+   const {collaboration}=await api.projectCollaboration(projectId);
+   const result=await api.changeCollaboration(projectId,collaboration.revision,randomUUID(),action,{scopeDigest:collaboration.scopeDigest,...body});
+   assert.equal(result.ok,true,result.error);
+   return result;
+  };
+  const inputDigest=f.source.expectedSha256;
+  await mutate('configure',{mode:'division',producerId:f.botId,inputDigest,candidateDigest:stamp(auditText(readFileSync(f.path))),
+   budget:{limits:{calls:10},final:{calls:1},concurrency:2,deadlineAt:Date.now()+90_000}});
+  await mutate('activate',{});
+  const readOnlyProbe=await work.probeForClaim(f.source,credential.deviceId,f.botId);
+  const claim=await mutate('claim',{taskId,inputDigest,agentId:f.botId,endpointId:credential.deviceId,readOnlyProbe,
+   bindingVersion:f.store.binding(f.botId)!.revision,amount:{calls:1},reservationId:randomUUID()});
+  const project={projectId,taskId,runId:claim.receipt.claim.runId};
+  const options=()=>work.admin({action:'artifact-routes',...f.source,project}) as Promise<any>;
+  await assert.rejects(options(),/shared_artifact_project_required/);
+  f.store.setState('collaboration-link:'+f.source.roomId,{projectId});
+  assert.equal((await work.admin({action:'artifact-projects',...f.source}) as any).claims[0].runId,project.runId);
+  await assert.rejects(work.admin({action:'artifact-routes',...f.source,project:{...project,runId:randomUUID()}}),/shared_artifact_project_lease_invalid/);
+  const routes=await options();
+  await work.admin({action:'artifact-assign',...f.source,project,requestId:randomUUID(),expectedScope:routes.scope,
+   deviceId:credential.deviceId,expectedAuthority:routes.routes[0].authority});
+  const {offer:{attempt,manifestHash}}=await probe();
+  const ref={attempt,boot,schema:1,manifestHash};
+  await work.call(session,{...ref,action:'claim'});
+  await work.call(session,{...ref,action:'block',index:0});
+  await mutate('stop',{});
+  await assert.rejects(work.call(session,{...ref,action:'block',index:1}),/shared_artifact_project_lease_invalid/);
+ }finally{await f.close();}
+});
+
+test('显式创建关联检查项目，领取、报表提交、主端确认不误改原项目资格，停止后拒绝新传输',{timeout:60000},async()=>{
+ const f=await setup(true);
+ const devices=new SharedDevices(f.store),identity=devices.identity();
+ const trust=devices.configureTrust({endpoint:'https://10.0.0.1:8080',coordinatorId:identity.coordinatorId,publicKey:identity.publicKey,certificateSha256:'0'.repeat(64)});
+ const work=new SharedArtifactWork(f.store,devices,new ConversationService(f.root,f.upstream,f.store),f.upstream);
+ const gateway=new SharedGateway(devices,f.upstream,work);
+ const remote=new SharedDesktopClient(f.remoteStore,Date.now,(_trust,method,path,body,proof)=>
+  gateway.call(method,path,body,{'x-kteam-shared-api':'1','x-kteam-shared-schema':'1','x-kteam-shared-proof':proof}));
+ try{
+  const {inviteId,secret,challenge}=devices.invite();
+  const {publicKey}=await remote.run({action:'pair',invite:{inviteId,secret,challenge},trust});
+  devices.approve(inviteId,publicKey);await remote.run({action:'pair-check'});
+  const deviceId=(await remote.run({action:'state'})).connection.deviceId;
+  const {roomId}=f.source;
+  const owner=new ProjectReview(f.upstream,f.store);
+  const state=await owner.view(roomId);
+  const parent=await owner.change(roomId,{action:'configure',requestId:randomUUID(),roomRevision:state.roomRevision,
+   linkRevision:state.linkRevision,expectedRevision:state.revision,mode:'division',goal:'复核文本交付',
+   producerId:f.botId,reviewerIds:[f.reviewerId],jobId:f.jobId}) as any;
+  const routes=()=>work.admin({action:'artifact-routes',...f.source});
+  const probe=()=>remote.run({action:'artifact-probe'});
+  const assign=async()=>{
+   await probe();
+   const {parent:expectedParent}=await work.admin({action:'artifact-projects',...f.source});
+   assert.ok(expectedParent);
+   const options=await routes();
+   const command={action:'artifact-claim',...f.source,expectedParent,requestId:randomUUID(),expectedScope:options.scope,
+    deviceId,expectedAuthority:options.routes[0].authority};
+   const ticket=await work.admin(command);
+   assert.ok(ticket.projectId&&ticket.projectId!==parent.projectId);
+   assert.deepEqual(await work.admin(command),ticket);
+   const {manifestHash}=await probe();
+   return {ticket,receive:()=>remote.run({action:'artifact-receive',expectedManifestHash:manifestHash})};
+  };
+  const {ticket,receive}=await assign();
+  const child=async()=>(await f.upstream.projectCollaboration(ticket.projectId)).collaboration;
+  assert.equal((await child()).claims[0].active,true);
+  assert.equal((await receive()).confirmed,true);
+  const checked=(await routes()).transfers[0];
+  assert.equal((await child()).claims[0].status,'submitted');
+  assert.equal((await child()).accepted,false);
+  assert.equal(checked.projectSubmitted,true);
+  assert.equal((await child()).budget.spent.tools,1);
+  const confirm={action:'artifact-confirm',attempt:checked.attempt,expectedRevision:checked.revision,expectedResult:checked.resultDigest};
+  await assert.rejects(work.admin({...confirm,expectedResult:'0'.repeat(64)}),/shared_artifact_stale/);
+  await work.admin(confirm);
+  assert.equal((await work.admin(confirm)).projectConfirmed,true);
+  assert.equal((await child()).accepted,true);
+  assert.equal((await owner.view(roomId)).revision,parent.revision);
+  const later=await assign();
+  await owner.change(roomId,{action:'stop',requestId:randomUUID(),roomRevision:parent.roomRevision,
+   linkRevision:parent.linkRevision,expectedRevision:parent.revision});
+  await assert.rejects(later.receive(),/shared_artifact_project_changed/);
+  assert.equal((await routes()).transfers[0].retired,'shared_artifact_project_changed');
+  assert.equal((await f.upstream.projectCollaboration(later.ticket.projectId)).collaboration.stopped,true);
+  assert.equal((await routes()).transfers[0].verifiedAt,undefined);
+ }finally{remote.close();await f.close();}
 });

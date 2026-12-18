@@ -187,8 +187,9 @@ export class SharedDesktopClient{
    },this.purge);
   }
   if(action==='logout'){
-   this.artifacts.clear(this.connection());
-   await this.artifacts.flush(this.purge).catch(()=>{});
+   const active=this.connection();
+   this.artifacts.clear(active);
+   if(active)await this.artifacts.flush(this.purge,active.trust.coordinatorId).catch(()=>{});
    this.clearHistory();
    this.store.transaction(()=>{this.store.setState(stateKey,null);this.store.setState(stateKey+':pair',null);});
    return {ok:true};
