@@ -556,8 +556,10 @@ export async function verifiedToolbarObservation(response:Item,ref:ToolbarWindow
 // An older driver may not support observing a toolbar in the issuing
 // batch. Use its unfiltered primary read after ACK rather than treating a
 // press animation on an independent connection as a finished disclosure.
-export async function receiptReadStart(ack:Promise<unknown>,wake:Promise<boolean>,path?:ReturnType<typeof receiptPath>){
- if(path?.depth===2&&path.key===toolbarPath){
+export async function receiptReadStart(ack:Promise<unknown>,wake:Promise<boolean>,path?:ReturnType<typeof receiptPath>,frontmost?:boolean){
+ // In a background window the first redraw is often only a press. Read
+ // the complete tree on the issuing connection once the click is acknowledged.
+ if(frontmost===false||path?.depth===2&&path.key===toolbarPath){
   await ack;
   return 'primary';
  }
@@ -798,7 +800,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      // have their own window-specific result check instead of a generic delay.
      const entrySnapshot=review.receipt&&step.tool==='set_value'&&stream&&revision!==undefined&&
       (last.bounds==null||sameFrame(last.bounds,ref))&&canVerifyEntry(surface,action)?last.entrySnapshot:undefined;
-     if(call.fastClick&&stream&&step.tool==='click'&&canVerifyLocally(surface,action)||call.fastEntry&&entrySnapshot){
+     if(call.fastClick&&(stream||review.receipt)&&step.tool==='click'&&canVerifyLocally(surface,action)||call.fastEntry&&entrySnapshot){
       Object.assign(step.args,{post_action_wait:'none'});
      }
      const snapshot=sameFrame(last.bounds,ref)?last.snapshot:undefined;
@@ -880,7 +882,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       const redraw:Promise<unknown>=wake??measure(metric,'repaintWait',()=>stream.afterDispatch(signal,true));
       // Text is read only after a successful write and fresh permissions.
       // Its native repaint may overlap the read but must finish before proof.
-      const gate:Promise<unknown>=wake?receiptReadStart(ack,wake,path):entrySnapshot?ack:together(ack,redraw);
+      const gate:Promise<unknown>=wake?receiptReadStart(ack,wake,path,stream.frontmost):entrySnapshot?ack:together(ack,redraw);
       const bind=async()=>{
        const [window,current]=await measure(metric,'receiptCheck',()=>together(stream.check(signal,title),driver(signal)));
        if(current.command!==command||current.version!==version)fail('assist_changed');
@@ -889,7 +891,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       const primary=guardTools(client,signal,ack);
       let separate=false;
       const ready=gate.then(reader=>{
-       separate=reader==='isolated'&&!!wake&&(pending||!!path);
+       separate=reader==='isolated'&&!!wake&&pending;
        return separate?undefined:primary;
       });
       const binding=together(gate,redraw).then(bind);
@@ -1019,6 +1021,10 @@ export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,
  return fail('assist_changed');
 }
 
+export function keepPrefetchStream(prefetch:boolean,error:unknown){
+ return prefetch&&error instanceof Error&&error.message==='assist_capture';
+}
+
 export function createAssistCapture(){
  const lifetime=new AbortController();
  const refs=new Map<string,WindowRef>();
@@ -1034,7 +1040,7 @@ export function createAssistCapture(){
  let videoUnavailable:(()=>void)|undefined;
  function stopFeed(){overlay?.close();overlay=undefined;feed?.close();feed=undefined;}
  function withControl<T extends {frame:AssistFrame|undefined}>(id:string,ref:WindowRef,signal:AbortSignal,
-  run:(connection:Connection,active:AbortSignal,stream?:ControlStream)=>Promise<T>){
+  run:(connection:Connection,active:AbortSignal,stream?:ControlStream)=>Promise<T>,prefetch=false){
   if(ref!==controlled(id))return fail('assist_changed');
   // Resolve the pipe only when this read owns the queue. An interrupt
   // may retire the preceding turn's pipe while a correction is waiting.
@@ -1048,6 +1054,10 @@ export function createAssistCapture(){
    return binary;
   },(connection,active)=>run(connection,active,stream)).catch(error=>{
    if(stream&&stream===feed&&!(error instanceof Error&&error.message==='assist_held')){
+    // A speculative read can fail on a transient, incomplete tree. Keep
+    // the original binding (never rebind or retry input). The next read
+    // must validate that exact stream, window and driver again.
+    if(!signal.aborted&&keepPrefetchStream(prefetch,error))throw error;
     stopFeed();
     // A cancelled prefetch must retire the pipe without disabling native
     // capture on the next utterance for this same confirmed window.
@@ -1056,8 +1066,8 @@ export function createAssistCapture(){
    throw error;
   });
  }
- function readControl(id:string,ref:WindowRef,signal:AbortSignal,review:Review){
-  return withControl(id,ref,signal,(connection,active,stream)=>sample(ref,connection,active,review,stream));
+ function readControl(id:string,ref:WindowRef,signal:AbortSignal,review:Review,prefetch=false){
+  return withControl(id,ref,signal,(connection,active,stream)=>sample(ref,connection,active,review,stream),prefetch&&'observe' in review);
  }
  return {
   setVideoSink(sink?:VideoSink,unavailable?:()=>void){videoSink=sink;videoUnavailable=unavailable;},
@@ -1120,7 +1130,7 @@ export function createAssistCapture(){
    return result.current;
 
   },
-  async observe(id:string,signal:AbortSignal,settleDisclosure=false):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;native?:boolean;revision?:string}>{
+  async observe(id:string,signal:AbortSignal,settleDisclosure=false,prefetch=false):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;native?:boolean;revision?:string}>{
    const ref=controlled(id),active=signalFor(signal);
    let surface:VoiceSurface|undefined;
    const sink=videoSink;
@@ -1130,7 +1140,7 @@ export function createAssistCapture(){
      if(!active.aborted&&videoSink===sink&&refs.get(id)===ref&&feed===activeFeed)sink(video);
     }:undefined,
     unavailable:()=>{if(sink&&!active.aborted&&sink===videoSink&&feed===activeFeed)videoUnavailable?.();}
-   });
+   },prefetch);
    if(!surface||active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
    return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt,native,revision};
   },

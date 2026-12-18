@@ -15,6 +15,11 @@ enum AssistStream {
     // A read can start just after a callback. Permit a full interval and
     // one delayed update before switching to a different rasterizer.
     static var freshFrameBudget:TimeInterval { 2 * cadence.seconds + 0.010 }
+    // Occluded windows may not deliver a display tick for a pending
+    // action. Use the same filter's still capture immediately in that case.
+    static func frameWait(video:Bool,frontmost:Bool) -> TimeInterval {
+        video || frontmost ? freshFrameBudget : 0
+    }
     static func run(_ arguments:[String]) -> Never {
         guard #available(macOS 14.2,*), arguments.count == 2,
               let pid = pid_t(arguments[0]), pid > 0,
@@ -77,7 +82,8 @@ enum AssistStream {
                     if prewarm {
                         row["videoHardware"] = feed.prepareVideo()
                     } else {
-                        let capture = try await feed.read(since:requested)
+                        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                        let capture = try await feed.read(since:requested,wait:frameWait(video:video,frontmost:front))
                         bytes = capture.bytes
                         if let revision = capture.revision { row["revision"] = String(revision) }
                         row["pixelWidth"] = feed.config.width
@@ -597,9 +603,9 @@ private final class WindowFeed {
         try? await stream.stopCapture()
     }
 
-    func read(since requested:UInt64) async throws -> (bytes:Data,revision:UInt64?) {
+    func read(since requested:UInt64,wait:TimeInterval) async throws -> (bytes:Data,revision:UInt64?) {
         let buffer:CVPixelBuffer
-        if let updated = try frames.next(since:requested,until:Date(timeIntervalSinceNow:AssistStream.freshFrameBudget)) {
+        if let updated = try frames.next(since:requested,until:Date(timeIntervalSinceNow:wait)) {
             buffer = updated
         } else {
             // A static window need not send callbacks. Take a fresh sample

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {AssistTreeText,opensNamedPanel,checkedMotionFrame,dispatchVoiceStep,readAssistTree,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
+import {AssistTreeText,keepPrefetchStream,opensNamedPanel,checkedMotionFrame,dispatchVoiceStep,readAssistTree,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {matchesReceiptTarget,navigationReceiptTarget,voiceSurface} from '../desktop/voice-controls.js';
 
@@ -100,6 +100,29 @@ test('直属工具栏成功派发后直接完整回读，按下态重绘不能�
   else await read;
   assert.deepEqual(reads,mode==='failed'?[]:[toolbar?'primary':'isolated'],mode);
  }
+});
+
+test('后台窗口忽略提前重绘，派发成功后使用完整主连接，失败不做推断',async()=>{
+ for(const path of [undefined,{depth:3,key:'nested'}]){
+  let done!:()=>void;
+  const ack=new Promise<void>(resolve=>{done=resolve;});
+  const readers:string[]=[];
+  const read=receiptReadStart(ack,Promise.resolve(true),path,false).then(v=>readers.push(v));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(readers,[]);
+  done();
+  await read;
+  assert.deepEqual(readers,['primary']);
+  await assert.rejects(receiptReadStart(Promise.reject(Error('unknown')),Promise.resolve(true),path,false),/unknown/);
+ }
+});
+
+test('只有预取普通读取失败时保留原绑定，身份、权限、敏感信息和中断错误仍停用',()=>{
+ assert.equal(keepPrefetchStream(true,Error('assist_capture')),true);
+ assert.equal(keepPrefetchStream(false,Error('assist_capture')),false);
+ for(const reason of ['assist_changed','assist_capture_sensitive','assist_taken_over','assist_permission','assist_effect_unknown','assist_cancelled'])
+  assert.equal(keepPrefetchStream(true,Error(reason)),false);
+ assert.equal(keepPrefetchStream(true,'assist_capture'),false);
 });
 
 test('工具栏完整回读可与尚未完成的重绘并行，嵌套工具栏不借用直属路径',async()=>{

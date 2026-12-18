@@ -80,6 +80,12 @@ if #available(macOS 14.2,*) {
     CVPixelBufferUnlockBaseAddress(next,[])
     precondition(AssistStream.freshFrameBudget >= AssistStream.cadence.seconds * 2)
     precondition(AssistStream.freshFrameBudget < 0.15)
+    for video in [false,true] {
+        for front in [false,true] {
+            let expected = video || front ? AssistStream.freshFrameBudget : 0
+            precondition(AssistStream.frameWait(video:video,frontmost:front) == expected)
+        }
+    }
     let frames = WindowFrames()
     func image(since time:UInt64) -> CVPixelBuffer? {
         try! frames.next(since:time,until:.distantPast)

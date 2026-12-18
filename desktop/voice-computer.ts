@@ -92,7 +92,7 @@ export class VoiceComputer{
   const prior=videoSample?this.warm:undefined;
   if(!prior)this.discardWarm();
   const windowId=this.selected.windowId,controller=new AbortController();
-  const read=this.capture.observe(windowId,controller.signal).catch(()=>undefined);
+  const read=this.capture.observe(windowId,controller.signal,false,true).catch(()=>undefined);
   const warm:Warm={controller,read,reading:true};
   if(prior)this.refresh=warm;
   else this.warm=warm;
