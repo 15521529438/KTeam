@@ -26,7 +26,7 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
  const priorPilot=process.env.KTEAM_STAGED_DELIVERY_ROOMS;
  const priorConfig=process.env.KTEAM_MODEL_CONFIG_DIR,priorPlugins=process.env.KTEAM_DISABLE_GLOBAL_PLUGINS;process.env.KTEAM_MODEL_CONFIG_DIR=configRoot;process.env.KTEAM_DISABLE_GLOBAL_PLUGINS='1';
  const originalId='job-'+'a',workId=legacyRecovery?'job-recovery-'+createHash('sha256').update(originalId).digest('hex').slice(0,32):originalId;
- const ids:string[]=[],errors:string[]=[],publicRoles:string[]=[],workerRoles:string[]=[];let parallelStarts=0,releaseParallel!:()=>void;const parallelBarrier=new Promise<void>(resolve=>releaseParallel=resolve);let summaryCalls=0,closureCalls=0,researchBudgetReads=0,mentionPlannerCalls=0;let invalidPlannerCalls=0;let plannerCalls=0,sawEarlierReply=false,devHistory:any=[],busyStarted=false,releaseBusy!:()=>void;const busy=new Promise<void>(resolve=>releaseBusy=resolve);const artifact=join(workspace,'preview-proof.txt');let slowPublicStarted=false,releaseSlow!:()=>void;const slowPublic=new Promise<void>(resolve=>releaseSlow=resolve);
+ const ids:string[]=[],errors:string[]=[],publicRoles:string[]=[],workerRoles:string[]=[];let parallelStarts=0,releaseParallel!:()=>void;const parallelBarrier=new Promise<void>(resolve=>releaseParallel=resolve);let summaryCalls=0,closureCalls=0,researchBudgetReads=0,mentionPlannerCalls=0;let invalidPlannerCalls=0,firstEligible:string|undefined;let plannerCalls=0,sawEarlierReply=false,devHistory:any=[],busyStarted=false,releaseBusy!:()=>void;const busy=new Promise<void>(resolve=>releaseBusy=resolve);const artifact=join(workspace,'preview-proof.txt');let slowPublicStarted=false,releaseSlow!:()=>void;const slowPublic=new Promise<void>(resolve=>releaseSlow=resolve);
  const reviewedSources=new Set<string>();
  let readyCount=0,releaseFive!:()=>void;
  const fiveReady=new Promise<void>(resolve=>releaseFive=resolve);
@@ -69,7 +69,8 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
   }
   else if(p?.eligibleSpeakers&&p.message==='INVALID_PLAN_RECOVERY'){
    invalidPlannerCalls++;
-   assert.deepEqual(p.eligibleSpeakers,[ids[2]]);
+   assert.deepEqual([...p.eligibleSpeakers].sort(),[ids[2],ids[3]].sort());
+   firstEligible??=p.eligibleSpeakers[0];
    if(p.planValidation)assert.deepEqual({code:p.planValidation.code,field:p.planValidation.field},{code:'work_requires_eligible_coordinator',field:'members'});
    text=JSON.stringify(p.recovery
     ?{mode:'discussion',members:[ids[2]],reason:'Recovered response',stages:[]}
@@ -321,7 +322,7 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
   assert.ok(reviewedSources.has(expiredId),'the provider must receive the artifact from the current recovery');assert.equal(store.jobs().filter(j=>j.trigger==='peer').length,peersBefore,'expired and unknown stages must not be replayed');assert.equal(JSON.stringify(store.job(expired.id)),expiredSnapshot);assert.deepEqual(stageIds.map(id=>JSON.stringify(store.operation(id))),stageSnapshots);assert.equal(JSON.stringify(store.job(old.id)),oldSnapshot);assert.deepEqual(errors,[]);
   }
   if(!legacyRecovery){
-   const sent=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+createHash('sha256').update('invalid-plan-recovery').digest('hex').slice(0,32),room_id:roomId,thread_id:'natural',from:LOCAL_HUMAN,to:[],mentions:['agent://kteam.local/'+ids[2]],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:'INVALID_PLAN_RECOVERY'});
+   const sent=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+createHash('sha256').update('invalid-plan-recovery').digest('hex').slice(0,32),room_id:roomId,thread_id:'natural',from:LOCAL_HUMAN,to:[],mentions:['agent://kteam.local/'+ids[2],'agent://kteam.local/'+ids[3]],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:'INVALID_PLAN_RECOVERY'});
    const jobId='invalid-plan-recovery';
    store.enqueue(jobId,roomId,String(sent.messageId));
    const peersBefore=store.jobs(roomId).filter(j=>j.trigger==='peer').length;
@@ -334,7 +335,7 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
    assert.equal(blocked.failure.causeCode,'work_requires_eligible_coordinator');
    assert.equal(blocked.routingRepair.finalIssue.field,'members');
    assert.equal(invalidPlannerCalls,2);
-   assert.deepEqual(updates().map(job=>[job.groupResponse.botId,job.state]),[[ids[2],'delivered']]);
+   assert.deepEqual(updates().map(job=>[job.groupResponse.botId,job.state]),[[firstEligible,'delivered']]);
    assert.match((await f.upstream.conversationMessage(roomId,updates()[0].results[0].messageId)).message.text,/尚未派发执行任务/);
    assert.equal(store.jobs(roomId).filter(j=>j.trigger==='peer').length,peersBefore);
    const next=await recovery.continue(roomId,{jobId,requestId:'retry-invalid-plan'});
