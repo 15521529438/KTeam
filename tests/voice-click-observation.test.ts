@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {AssistTreeText,checkedMotionFrame,dispatchVoiceStep,readAssistTree,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
+import {AssistTreeText,opensNamedPanel,checkedMotionFrame,dispatchVoiceStep,readAssistTree,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {matchesReceiptTarget,navigationReceiptTarget,voiceSurface} from '../desktop/voice-controls.js';
 
@@ -14,6 +14,16 @@ const before=voiceSurface(ref.app,'单窗',ref,[root,show],Buffer.from('sample')
 const click={action:'click',id:1} as const;
 const full={pid:5,window_id:7,window_title:'单窗',snapshot_id:'fresh',elements:[root,hide],total_element_count:2,
  elements_complete:true,window_bounds:{x:0,y:0,width:640,height:480},truncated:false};
+
+test('补读只等具名面板展开，普通导航、收起和非按钮不额外等待',()=>{
+ for(const [label,expected] of [['展开详情',true],['显示更多',true],['显示边栏',false],['收起详情',false],['隐藏工具栏',false],['更多',false]] as const){
+  const surface=voiceSurface(ref.app,'单窗',ref,[root,{...show,label}],Buffer.from('sample')).surface;
+  assert.equal(opensNamedPanel(surface,click),expected,label);
+ }
+ const radio={...show,role:'AXRadioButton',value:'0',label:'展开详情'};
+ const surface=voiceSurface(ref.app,'单窗',ref,[root,radio],Buffer.from('sample')).surface;
+ assert.equal(opensNamedPanel(surface,click),false);
+});
 
 test('动态画面只用包围本帧的同窗双读，拒绝过期、复用或变化的控件',async()=>{
  const read=(id:string,extra:Record<string,unknown>={})=>readAssistTree(ref,async()=>({
@@ -231,10 +241,10 @@ test('末步消费即时回执，缺证、打断后恢复或审批切换都只�
 });
 
 test('中间步骤以正向变化核验一次，继续前仍要两次稳定复核，证据缺失、接管或画面不稳不重放',async()=>{
- for(const mode of ['immediate','read','missing','unstable','cancel','failed'] as const){
+ for(const mode of ['immediate','read','missing','unstable','settled','revoked','held','lost','cancel','failed'] as const){
   const id=randomUUID(),probes:boolean[]=[];
   let clicks=0,plans=0,receipts=0,verified=0;
-  const unstable=mode==='unstable';
+  const unstable=mode==='unstable'||mode==='settled'||mode==='revoked'||mode==='held'||mode==='lost';
   const computer=new VoiceComputer({
    async controlList(){return [{id,app:ref.app,label:ref.app,frontmost:true}];},
    async checkControl(){return true;},startControl(){},
@@ -244,7 +254,12 @@ test('中间步骤以正向变化核验一次，继续前仍要两次稳定复�
      assert.equal(verified,mode==='missing'?0:1);
     }
     const png=Buffer.from('frame'+clicks);
-    const reverse=unstable?{...hide,frame:{...hide.frame,x:20+probes.length}}:hide;
+    if(clicks===1&&probes.length===4){
+     if(mode==='revoked')throw Error('assist_permission');
+     if(mode==='held')computer.hold(1)();
+    }
+    const x=20+Math.min(probes.length,mode==='settled'?4:5);
+    const reverse=mode==='lost'&&probes.length===4?show:unstable?{...hide,frame:{...hide.frame,x}}:hide;
     const surface=voiceSurface(ref.app,'单窗',ref,[root,clicks===1?reverse:show],png).surface;
     return {app:ref.app,frame:{width:64,height:48,png},surface,native:true,revision:String(clicks),capturedAt:performance.now()};
    },
@@ -271,20 +286,24 @@ test('中间步骤以正向变化核验一次，继续前仍要两次稳定复�
     async request(payload,local){
      plans++;
      assert.equal(verified,plans-1);
-     if(payload.step===2)assert.equal(probes.length,2);
+     if(payload.step===2)assert.equal(probes.length,mode==='settled'?5:2);
      if(payload.step===3)return {action:'answer',text:'完成'};
      local!(payload.step===2);
      return click;
     }});
    const failed=mode==='cancel'||mode==='failed';
    if(mode==='cancel')await assert.rejects(run,/assist_cancelled/);
-   else if(unstable||failed)await assert.rejects(run,/assist_effect_unknown/);
+   else if(mode==='revoked')await assert.rejects(run,/assist_permission/);
+   else if(mode==='held'||failed)await assert.rejects(run,/assist_effect_unknown/);
+   else if(mode==='unstable'||mode==='lost')assert.deepEqual(await run,{partial:{verifiedSteps:1,issue:'capture'}});
    else await run;
-   assert.deepEqual(probes,failed?[]:unstable?[true,false,false]:[true,false]);
+   const stopped=unstable&&mode!=='settled';
+   const count=mode==='unstable'||mode==='settled'?5:unstable?4:2;
+   assert.deepEqual(probes,failed?[]:Array.from({length:count},(_,i)=>i===0),mode);
    assert.equal(receipts,unstable||mode==='immediate'?0:1);
-   assert.equal(verified,failed?0:unstable?1:2);
-   assert.equal(plans,unstable||failed?1:3);
-   assert.equal(clicks,unstable||failed?1:2);
+   assert.equal(verified,failed?0:stopped?1:2);
+   assert.equal(plans,stopped||failed?1:3);
+   assert.equal(clicks,stopped||failed?1:2);
   }finally{computer.close();}
  }
 });

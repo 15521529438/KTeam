@@ -390,10 +390,16 @@ export class VoiceComputer{
     let observation=step===1?await this.firstObservation(windowId,signal,input.metric):await read(!!settle);
     input.metric?.('observe',performance.now()-observed);
     let previousEffect:VoiceSurface|undefined;
+    let extraReads=false;
     let sample:Awaited<ReturnType<typeof disclosureSample>>;
     try{
      for(let attempt=0;pending&&observation.surface.identity===identity;attempt++){
       const current=observation.surface;
+      const confirmed=pending.verifiedByReceipt&&pending.dispatchGeneration===turn.generation;
+      if(extraReads&&!confirmed){
+       observation.frame.png.fill(0);
+       throw failure('assist_effect_unknown');
+      }
       const inverse=settle?verifiedLocalTarget(pending.before,pending.action,current):undefined;
       const changed=settle?inverse!==undefined:effect(current);
       if(changed&&!settle)break;
@@ -402,11 +408,15 @@ export class VoiceComputer{
          sameControlRegion(previousEffect,{action:'click',id:inverse},current)))break;
       if(stableTree&&attempt===2)sample=await disclosureSample(current,inverse,observation.frame,signal);
       if(stableTree&&attempt===3&&await sample?.stable(current,inverse,observation.frame))break;
-      // Only a verified, stationary tree with a moving image merits a fourth
-      // read. No extra dispatch or transfer of an existing approval.
-      if(attempt>=(stableTree?3:settle?2:1)){
+      // The OS may acknowledge a sidebar before the window completes its
+      // layout. Allow at most two extra reads of a unique inverse, never a
+      // second click. Require the same two stable observations to proceed.
+      if(attempt===2&&!stableTree&&previousEffect&&inverse!==undefined&&confirmed&&
+         quickNavigationTarget(pending.before,pending.action))extraReads=true;
+      const lastRead=extraReads?4:stableTree?3:settle?2:1;
+      if(attempt>=lastRead||extraReads&&inverse===undefined){
        observation.frame.png.fill(0);
-       throw failure('assist_effect_unknown');
+       throw failure(confirmed&&settle?'assist_capture':'assist_effect_unknown');
       }
       previousEffect=changed?current:undefined;
       observation.frame.png.fill(0);

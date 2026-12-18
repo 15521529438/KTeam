@@ -4,7 +4,7 @@ import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame} from './assist-stream.js';
 import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
-import {actionStep,canVerifyEntry,canVerifyLocally,verifiedEntryTarget,matchesReceiptTarget,navigationReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
@@ -580,6 +580,21 @@ export function verifiedEntryObservation(ref:Pick<WindowRef,'app'|'x'|'y'|'width
  return rows.length===1&&token===tree.entrySnapshot+':'+rows[0]!.element_index&&rows[0]!.value===action.text;
 }
 
+// A named disclosure can mount the group and its collapse button in
+// different paints. On the fallback read only, let one more paint occur
+// before taking the full tree. The wakeup itself is never a receipt.
+export function opensNamedPanel(before:VoiceSurface,action:VoiceAction){
+ return action.action==='click'&&canVerifyLocally(before,action)&&!quickNavigationTarget(before,action)&&
+  before.controls.some(c=>c.id===action.id&&c.role==='AXButton'&&/^(展开|显示)/u.test(c.label));
+}
+async function waitForPanel(stream:ControlStream,signal:AbortSignal){
+ check(signal);
+ const {revision}=await stream.check(signal);
+ check(signal);
+ if(revision!==undefined)await stream.receiptWindow(revision,signal);
+ check(signal);
+}
+
 async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:AbortSignal,
  before:VoiceSurface,action:VoiceAction,treeText:AssistTreeText,metric:ReceiptMetric|undefined,
  ready:Promise<Awaited<ReturnType<typeof guardTools>>|undefined>,
@@ -1081,10 +1096,14 @@ export function createAssistCapture(){
    const result=await withControl(id,ref,signalFor(signal),async({client,images,treeText},active,stream)=>{
     images.takeBaseline();
     if(!stream)return fail('assist_changed');
-    // A fresh, guarded AX read can overlap the native repaint wait. Join
-    // both before revalidating the window. A wakeup alone proves nothing.
+    const panel=opensNamedPanel(before,action);
+    const repaint=measure(metric,'repaintWait',async()=>{
+     await stream.afterDispatch(active,true);
+     if(panel)await waitForPanel(stream,active);
+    });
+    const ready=guardTools(client,active);
     const verified=await independentReceipt(ref,stream,active,before,action,treeText,metric,
-     guardTools(client,active),measure(metric,'repaintWait',()=>stream.afterDispatch(active,true)));
+     panel?together(ready,repaint).then(([call])=>call):ready,repaint);
     return {frame:undefined,verified};
    });
    return result.verified;
