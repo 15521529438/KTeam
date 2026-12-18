@@ -10,12 +10,7 @@ import VideoToolbox
 // One helper per authorized window. It has no window-switch command and
 // starts streaming only when the first frame is requested.
 enum AssistStream {
-    // Only fixed reason codes may cross the pipe on failure. Never include
-    // titles, accessibility values, pixels or the underlying OS error.
-    enum Change:String,Error {
-        case target, owner, title, geometry, document, access, destroyed, monitor
-        case blank, suspended, stopped, streamError, badSample
-    }
+    typealias Change = AssistCapture.StreamChange
     enum Failure:Error { case invalid }
 
     static func difference(_ owner:NSDictionary,_ row:[String:Any]) -> Change? {
@@ -73,7 +68,7 @@ enum AssistStream {
             if owner == nil && !CGPreflightScreenCaptureAccess() { throw Failure.invalid }
             func current() throws -> [String:Any] {
                 if let reason = source?.invalidation { throw reason }
-                guard let row = AssistCapture.streamTarget(pid:pid,id:id) else { throw Change.target }
+                let row = try AssistCapture.checkedTarget(pid:pid,id:id).get()
                 if let owner, let reason = difference(owner,row) { throw reason }
                 return row
             }
@@ -641,8 +636,10 @@ private final class WindowFeed {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let reason = self.invalidation ?? {
-                guard let row = AssistCapture.streamTarget(pid:pid,id:id) else { return AssistStream.Change.monitor }
-                return AssistStream.difference(original,row)
+                switch AssistCapture.checkedTarget(pid:pid,id:id) {
+                case .failure(let reason): return reason
+                case .success(let row): return AssistStream.difference(original,row)
+                }
             }()
             if let reason {
                 self.frames.invalidate(reason)

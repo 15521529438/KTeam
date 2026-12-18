@@ -39,7 +39,7 @@ async function scene(snapshot:string,edit:Edit,image:Image='normal',original?:Ed
  const painted=image==='unchanged'?tree(snapshot):nodes;
  if(image==='unchanged')original?.(painted);
  const {a,b,c}=painted;
- for(const {frame} of [a,b,c])for(let x=0;x<frame.w;x++)paint(frame.x+x,frame.y);
+ for(const {frame} of [a,b,c])if(frame)for(let x=0;x<frame.w;x++)paint(frame.x+x,frame.y);
  if(image==='target')paint(215,147);
  if(image==='border')paint(193,136);
  const png=await sharp(pixels,{raw:{width,height,channels:3}}).png().toBuffer();
@@ -189,4 +189,58 @@ test('连续字幕副本进出裁剪区时跟随后续节点及父索引，仅�
  ] satisfies Edit[])await check(false,t=>{pair(t);unsafe(t);},single);
  for(const image of ['unchanged','target','border'] as const)await check(false,pair,single,image);
  await check(false,pair,single,'normal',true);
+});
+
+const splitCaption:Edit=({b,c})=>{
+ b.frame={x:304,y:248,w:124,h:18};
+ c.frame={x:444,y:248,w:56,h:18};
+};
+const multiRoot:Edit=t=>{
+ marquee(2)(t);
+ splitCaption(t);
+ for(const node of t.rows){
+  node.element_index+=2;
+  if('parent_index' in node)node.parent_index+=2;
+ }
+ const rows:unknown[]=t.rows;
+ const tip={x:0,y:64,w:72,h:20};
+ rows.unshift({role:'AXHelpTag',element_index:0,depth:0,frame:tip},
+  {role:'AXStaticText',element_index:1,parent_index:0,depth:1,frame:tip,label:'查看提示',value:'查看提示'});
+ rows.push({role:'AXMenuBar',element_index:rows.length,depth:0,frame:{x:-64,y:16,w:640,h:24}});
+};
+function clippedCaption(hidden:'b'|'c'):Edit{
+ return t=>{
+  Reflect.deleteProperty(t[hidden],'frame');
+  t[hidden==='b'?'c':'b'].frame={x:304,y:248,w:t.a.frame.w+16,h:18};
+ };
+}
+
+test('提示、窗口、菜单栏分属独立根时允许远处同文字幕两侧对称裁切和单份框消失',async()=>{
+ for(const side of ['b','c'] as const){
+  const clip=clippedCaption(side);
+  await check(true,clip,multiRoot);
+  await check(true,splitCaption,t=>{multiRoot(t);clip(t);});
+  await check(false,t=>{clip(t);t[side].actions=['AXPress'];},multiRoot);
+  await check(false,t=>{clip(t);Object.assign(t[side],{focusable:true});},multiRoot);
+ }
+});
+
+test('整行字幕在单份完全裁掉时仍可沿两端移动，两份可见时保持对称',async()=>{
+ const clipped:Edit=t=>{multiRoot(t);clippedCaption('c')(t);};
+ await check(true,({b})=>{b.frame.w-=8;},clipped);
+ await check(true,({b})=>{b.frame.x+=6;b.frame.w-=6;},clipped);
+ await check(true,t=>{clippedCaption('c')(t);t.b.frame.w-=14;},multiRoot);
+ await check(false,({c})=>{c.frame.w-=6;},multiRoot);
+});
+
+test('单份过短、越过半字高、两边同时缺框、父链接或根变化均阻止导航',async()=>{
+ const clip=clippedCaption('c');
+ for(const change of [
+  ({b})=>{b.frame.w-=30;},
+  ({b})=>{b.frame.x-=2;b.frame.w+=4;},
+  ({b})=>{Reflect.deleteProperty(b,'frame');},
+  ({a})=>{a.value='https://example.test/other';},
+  ({rows})=>{rows[0]!.role='AXDialog';},
+  ({rows})=>{rows[rows.length-1]!.role='AXWindow';}
+ ] satisfies Edit[])await check(false,t=>{clip(t);change(t);},multiRoot);
 });

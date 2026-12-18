@@ -65,6 +65,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line',comman
  return (mode:Mode,patch:Record<string,unknown>={})=>{
   const log=join(dir,++index+'.log');
   writeFileSync(helper+'.json',JSON.stringify({mode,patch,log}));
+  // Check the newly created executable once with an empty input pipe.
+  // Keep first-launch validation of a temporary script out of the protocol
+  // tests. Each stream still starts its own process with the real timeout.
+  if(index===1){
+   assert.equal(execFileSync(helper,['--assist-stream','123','45'],{input:'',timeout:10000}).length,0);
+   assert.equal(existsSync(log),false);
+  }
   const stream=new WindowStream(helper,ref);
   t.after(()=>stream.close());
   return {stream,log};

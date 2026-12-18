@@ -130,7 +130,7 @@ if #available(macOS 14.2,*) {
     observer.receive(target,kAXTitleChangedNotification)
     precondition(streamFrames.active)
     observer.receive(target,kAXUIElementDestroyedNotification)
-    streamFrames.invalidate(.monitor)
+    streamFrames.invalidate(.target)
     precondition(!streamFrames.active && streamFrames.invalidation == .destroyed)
     let original:[String:Any] = ["title":"sample","x":1,"document":"doc","pid":1]
     precondition(AssistStream.difference(original as NSDictionary,original) == nil)
@@ -138,6 +138,15 @@ if #available(macOS 14.2,*) {
         var changed = original
         changed[field] = nil
         precondition(AssistStream.difference(original as NSDictionary,changed) == reason)
+    }
+    for failure in [AssistStream.Change.secureInput,.screenAccess,.target,.offscreen,.sharing,.appearance,.app,.processIdentity] {
+        let stopped = WindowFrames()
+        stopped.invalidate(failure)
+        stopped.offer(.complete,at:1,image:first)
+        stopped.invalidate(.stopped)
+        precondition(!stopped.active && stopped.invalidation == failure)
+        do { _ = try stopped.next(since:0,until:.distantPast); fatalError("unexpected recovery") }
+        catch let reason as AssistStream.Change { precondition(reason == failure) }
     }
     for status in [SCFrameStatus.blank,.suspended,.stopped] {
         let closed = WindowFrames()

@@ -41,7 +41,13 @@ export function recordPassiveText(surface:VoiceSurface,bounds:Rect,elements:unkn
   const local={x:x-bounds.x,y:y-bounds.y,w,h};
   if(clip&&(local.x<clip.x||local.y<clip.y||local.x+w>clip.x+clip.w||local.y+h>clip.y+clip.h))return link;
   motion.set(i,{...local,clip});
-  if(clip)return {...link,frame:{...n.frame,x:null,w:null}};
+  if(clip){
+   // A restored frame may be appended after the other AX attributes.
+   // Keep its position in the signature independent of key insertion order.
+   const fields:Row={...link};
+   delete fields.frame;
+   return {...fields,frame:{...n.frame,x:null,w:null}};
+  }
   return {...link,frame:{...n.frame,x:null,y:null}};
  });
  if(!motion.size)return;
@@ -60,6 +66,15 @@ function collapseCaptions(parts:unknown[],motion:Map<number,Motion>){
  const copies=new Set<number>();
  for(const [i,current] of motion){
   if(!current.clip)continue;
+  const visible=parts[i];
+  if(!row(visible))return;
+  // An entirely clipped copy can have no frame at all. Require every
+  // non-geometric attribute (including the parent) to match its sibling.
+  for(const j of [i-1,i+1]){
+   const hidden=parts[j];
+   if(row(hidden)&&hidden.frame===undefined&&hidden.element_index===j&&hidden.parent_index===visible.parent_index&&
+      JSON.stringify({...visible,element_index:j,frame:undefined})===JSON.stringify(hidden))copies.add(j);
+  }
   const previous=motion.get(i-1),a=parts[i-1],b=parts[i];
   if(!previous?.clip||!row(a)||!row(b)||a.parent_index!==b.parent_index||
      JSON.stringify({...a,element_index:i})!==JSON.stringify(b))continue;
@@ -72,10 +87,17 @@ function collapseCaptions(parts:unknown[],motion:Map<number,Motion>){
  for(const [i,n] of parts.entries()){
   if(!row(n)||n.element_index!==i)return;
   const parent=n.parent_index;
-  if(i&&(typeof parent!=='number'||!Number.isInteger(parent)||parent<0||parent>=i||copies.has(parent)))return;
+  // The window, a leading help tag and the trailing menu bar are
+  // independent roots. Keep their full records in the comparison.
+  if(parent==null&&n.depth===0&&(n.role==='AXWindow'||n.role==='AXMenuBar'||i===0&&n.role==='AXHelpTag')){
+   remap[i]=result.length;
+   result.push({...n,element_index:remap[i]});
+   continue;
+  }
+  if(typeof parent!=='number'||!Number.isInteger(parent)||parent<0||parent>=i||copies.has(parent))return;
   if(copies.has(i))continue;
   remap[i]=result.length;
-  result.push(i===0?n:{...n,element_index:remap[i],parent_index:remap[parent as number]});
+  result.push({...n,element_index:remap[i],parent_index:remap[parent]});
  }
  return result;
 }
@@ -96,7 +118,31 @@ function captionClip(elements:unknown[],children:Map<number,Row[]>,node:Row,i:nu
  if(typeof x!=='number'||typeof y!=='number'||typeof w!=='number'||typeof h!=='number'||
     ![x,y,w,h].every(Number.isFinite)||w<4||h<4||x<bounds.x||y<bounds.y||
     x+w>bounds.x+bounds.width||y+h>bounds.y+bounds.height)return;
- return {x:x-bounds.x,y:y-bounds.y,w,h};
+ // Browsers can expose the glyph clip outside the link's hit box.
+ // Two visible copies must bound the clip symmetrically. When the other
+ // copy is fully outside, a single long line can slide along either edge.
+ // Include the entire padded link in the distance check in both snapshots.
+ let margin=0;
+ if(pair.length===2){
+  const frames=pair.map(n=>n.frame).filter(row);
+  let left=x,right=x+w;
+  for(const f of frames){
+   if(typeof f.x!=='number'||typeof f.w!=='number'||!Number.isFinite(f.x+f.w)||f.w<0)return;
+   left=Math.min(left,f.x);
+   right=Math.max(right,f.x+f.w);
+  }
+  margin=Math.max(x-left,right-(x+w));
+  if(margin){
+   const line=frames[0];
+   if(!line||typeof line.h!=='number'||!Number.isFinite(line.h)||line.h<4||
+      margin>line.h/2||x-margin<bounds.x||x+w+margin>bounds.x+bounds.width||
+      frames.some(f=>f.y!==line.y||f.h!==line.h))return;
+   if(frames.length===2?x-left!==right-(x+w):typeof line.w!=='number'||line.w<w-line.h/2)return;
+   const signature=(n:Row)=>JSON.stringify({...n,element_index:null,element_token:!!n.element_token,frame:undefined});
+   if(signature(pair[0]!)!==signature(pair[1]!))return;
+  }
+ }
+ return {x:x-bounds.x-margin,y:y-bounds.y,w:w+2*margin,h};
 }
 
 // Never treat arbitrary text inside a button, field, link or tooltip as passive.
@@ -128,9 +174,8 @@ export function remoteTextMoved(before:VoiceSurface,after:VoiceSurface,box:Box){
   if(!moved&&!copyMoved)continue;
   changes+=Number(moved)+Number(copyMoved);
   if(changes>2||p.h!==q.h||!!p.clip!==!!q.clip)return false;
-  if(p.clip){
-   const c=p.clip;
-   if(c.x+c.w>left&&c.x<right&&c.y+c.h>top&&c.y<bottom)return false;
+  if(p.clip&&q.clip){
+   if([p.clip,q.clip].some(c=>c.x+c.w>left&&c.x<right&&c.y+c.h>top&&c.y<bottom))return false;
    continue;
   }
   if(p.w!==q.w)return false;
