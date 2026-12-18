@@ -124,3 +124,39 @@ test('网页按钮只有在中心不变、等比小幅缩放且出现新反向�
  for(const change of [{identifier:'other'},{label:'显示边栏'},{element_token:'old:2'},{enabled:false}])
   assert.equal(await observe(full,pressed,change),false);
 });
+
+test('网页按下动画只允许同位置补读一次，缺少新快照、原窗或唯一反向按钮均不成功',async()=>{
+ const area={...bar,role:'AXWebArea',depth:2,frame:{x:0,y:0,w:640,h:480}};
+ const target={...button,depth:3};
+ const rows=[root,area,target];
+ const surface=voiceSurface(ref.app,'单窗',ref,rows,Buffer.from('first')).surface;
+ const tree=await readAssistTree(ref,async()=>state(rows,'old'));
+ const prior=webButtonReceipt(ref,tree,target.element_token)!;
+ const frame=(id:string,label:string,patch:Record<string,unknown>={})=>
+  state([root,area,{...target,label,element_token:id+':2',...patch}],id);
+ const press=frame('press',target.label);
+ const after=frame('final','隐藏边栏');
+ let reads=0;
+ const verify=(first=press,next:Record<string,unknown>=after)=>verifiedNavigationObservation(
+  {ok:true,executed:1,total:1,observation:{ok:true,tool:'get_window_state',state:first}},
+  ref,surface,click,prior,async args=>{
+   assert.equal(args.pid,ref.pid);
+   assert.equal(args.window_id,ref.window);
+   assert.equal(args.include_screenshot,false);
+   assert.equal(args.query,undefined);
+   reads++;
+   return next;
+  });
+ assert.equal(await verify(after),true);
+ assert.equal(await verify(frame('press',target.label,{frame:{...target.frame,x:20}})),false);
+ assert.equal(await verify(frame('old',target.label)),false);
+ assert.equal(reads,0);
+ assert.equal(await verify(),true);
+ assert.equal(reads,1);
+ assert.equal(await verify(press,frame('final',target.label)),false);
+ assert.equal(reads,2);
+ for(const id of ['old','press'])assert.equal(await verify(press,frame(id,'隐藏边栏')),false);
+ assert.equal(await verify(press,{...after,window_title:'新窗口'}),false);
+ await assert.rejects(verify(press,{...after,pid:2048}),/assist_capture/);
+ await assert.rejects(verify(press,{...after,truncated:true}),/assist_capture/);
+});

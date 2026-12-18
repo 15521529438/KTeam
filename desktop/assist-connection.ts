@@ -247,6 +247,14 @@ export function bindAssistTools(client:Transport,assertCurrent:ToolClient['asser
     const args={timing:'fixed',glide_duration_ms:1,dwell_after_click_ms:0,
      ...(supported?{effects:{squish:'off',ripple:'off'}}:{})};
     await tools.callTool({name:'set_agent_cursor_motion',arguments:args},{signal:active,timeout:3000});
+    check(active);
+    const overlay=properties('set_agent_cursor_enabled');
+    if(record(overlay?.session)&&overlay.session.type==='string'&&record(overlay.enabled)&&overlay.enabled.type==='boolean'){
+     // KTeam draws the pointer itself. Only suppress the duplicate cursor
+     // on this private session. Older drivers retain the short glide.
+     await tools.callTool({name:'set_agent_cursor_enabled',arguments:{enabled:false}},{signal:active,timeout:3000});
+     check(active);
+    }
    };
   },
  };
@@ -294,7 +302,7 @@ async function connectTransport(command:string,signal:AbortSignal,version:string
 async function capabilities(client:ToolClient,signal:AbortSignal,afterDispatch?:Promise<unknown>){
  check(signal);
  const {tools}=await client.listTools(undefined,{signal,timeout:3000,cacheMode:'refresh'});
- const used=tools.filter(t=>t.name==='click'||t.name==='set_value'||sessionTools.includes(t.name))
+ const used=tools.filter(t=>t.name==='click'||t.name==='set_value'||t.name==='set_agent_cursor_enabled'||sessionTools.includes(t.name))
   .sort((a,b)=>a.name.localeCompare(b.name));
  if(new Set(used.map(t=>t.name)).size!==used.length)return fail();
  const prior=client.catalog;

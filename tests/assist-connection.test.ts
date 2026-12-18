@@ -494,3 +494,22 @@ test('文本写入的等待能力与点击独立，撤权、能力变更或不�
   }
  }
 });
+
+test('仅对本次具名连接关闭重复光标，能力缺失时保留短动画，能力变化后停止',async()=>{
+ for(const scoped of [true,false]){
+  const s=scopedClient();
+  const properties={session:{type:scoped?'string':'number'},enabled:{type:'boolean'}};
+  s.tools.push({name:'set_agent_cursor_enabled',inputSchema:{type:'object',properties}});
+  await guardTools(s.client,live());await guardTools(s.client,live());
+  const visibility=s.calls.filter(call=>call.name==='set_agent_cursor_enabled');
+  assert.equal(visibility.length,scoped?1:0);
+  assert.equal(s.calls.filter(call=>call.name==='set_agent_cursor_motion').length,1);
+  const session=s.calls[0]!.args.session;
+  assert.equal(typeof session,'string');
+  if(scoped)assert.deepEqual(visibility[0]!.args,{session,enabled:false});
+  properties.enabled.type='string';
+  await assert.rejects(guardTools(s.client,live()),/assist_changed/);
+  await s.close();
+  assert.deepEqual(s.calls.at(-1),{name:'end_session',args:{session}});
+ }
+});

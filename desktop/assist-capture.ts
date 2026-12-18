@@ -583,28 +583,44 @@ export function toolbarReceipt(ref:ToolbarWindow,tree:ToolbarTree,token:string|u
 }
 
 export async function verifiedNavigationObservation(response:Item,ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,
- prior:NonNullable<ReturnType<typeof toolbarReceipt>|ReturnType<typeof webButtonReceipt>>){
- const web='web' in prior&&prior.web;
+ prior:NonNullable<ReturnType<typeof toolbarReceipt>|ReturnType<typeof webButtonReceipt>>,
+ refresh?:(args:Item)=>Promise<Item>){
  const packet=response.observation;
  if(response.ok!==true||response.executed!==1||response.failed_step!=null||response.total!==undefined&&response.total!==1||
     response.observe!=null||response.window_state!=null||!record(packet)||packet.ok!==true||packet.tool!=='get_window_state'||
     packet.error||packet.isError||packet.screenshot_file_path||packet.elements!=null||!record(packet.state))return false;
- const raw=packet.state;
- if(raw.window_title!==prior.title||raw.window_bounds!=null&&!sameFrame(raw.window_bounds,ref)||
-    raw.max_depth!=null&&(web||raw.max_depth!==2)||!Array.isArray(raw.elements)||raw.elements.length>2000||
-    raw.elements.some(n=>!record(n)||typeof n.role!=='string'||!Number.isInteger(n.depth)||Number(n.depth)<0||!web&&Number(n.depth)>2))return false;
- const tree=await readAssistTree(ref,async()=>raw);
- const id=receiptSnapshot(raw,web?undefined:2);
- if(!id||id===prior.snapshot)return false;
- const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
- const target=verifiedLocalTarget(before,action,surface);
- const original=navigationReceiptTarget(before,action,ref);
- if(target===undefined||!original)return false;
- const inverse=navigationReceiptTarget(surface,{action:'click',id:target},ref);
- if(!inverse||inverse.label!==original.inverse||inverse.inverse!==original.label)return false;
- const token=tokens.get(target);
- return 'web' in prior?sameWebButton(prior.site,webButtonSite(tree.nodes,token,id,ref)):
-  toolbarSite(tree.nodes,token,id,ref)===prior.site;
+ return verifySnapshot(packet.state);
+ async function verifySnapshot(raw:Item,previous?:string):Promise<boolean>{
+  const web='web' in prior;
+  if(raw.window_title!==prior.title||raw.window_bounds!=null&&!sameFrame(raw.window_bounds,ref)||
+     raw.max_depth!=null&&(web||raw.max_depth!==2)||!Array.isArray(raw.elements)||raw.elements.length>2000||
+     raw.elements.some(n=>!record(n)||typeof n.role!=='string'||!Number.isInteger(n.depth)||Number(n.depth)<0||!web&&Number(n.depth)>2))return false;
+  const tree=await readAssistTree(ref,async()=>raw);
+  const id=receiptSnapshot(raw,web?undefined:2);
+  if(!id||id===prior.snapshot||id===previous)return false;
+  const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
+  const target=verifiedLocalTarget(before,action,surface);
+  const original=navigationReceiptTarget(before,action,ref);
+  if(!original)return false;
+  if(target===undefined){
+   // A web view can acknowledge the press before replacing its label. Only
+   // the same enabled button in a fresh snapshot permits one read-only
+   // follow-up. Neither unchanged state nor an animation proves success.
+   if(!refresh||previous||!('web' in prior)||surface.identity!==before.identity)return false;
+   const rows=surface.controls.filter(c=>c.role==='AXButton'&&c.label===original.label);
+   const current=rows[0];
+   if(rows.length!==1||!current||!navigationReceiptTarget(surface,{action:'click',id:current.id},ref)||
+      !sameWebButton(prior.site,webButtonSite(tree.nodes,tokens.get(current.id),id,ref)))return false;
+   const fresh=await refresh({pid:ref.pid,window_id:ref.window,tree_format:'elements',max_elements:2000,
+    include_screenshot:false,timeout_ms:treeBudget});
+   return verifySnapshot(fresh,id);
+  }
+  const inverse=navigationReceiptTarget(surface,{action:'click',id:target},ref);
+  if(!inverse||inverse.label!==original.inverse||inverse.inverse!==original.label)return false;
+  const token=tokens.get(target);
+  return 'web' in prior?sameWebButton(prior.site,webButtonSite(tree.nodes,token,id,ref)):
+   toolbarSite(tree.nodes,token,id,ref)===prior.site;
+ }
 }
 
 // An older driver may not support observing a toolbar in the issuing
@@ -889,15 +905,24 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      if(submitted&&site&&stream&&review.receipt){
       images.takeBaseline();
       const ack=dispatch.then(response=>({response,at:performance.now()}));
+      const permission=guardTools(client,signal,ack);
       const proof=ack.then(async({response,at})=>{
+       const currentDriver=driver(signal);
+       const refresh=async(args:Item)=>{
+        const [read,current]=await together(permission,currentDriver);
+        if(current.command!==command||current.version!==version)fail('assist_changed');
+        await review.watch?.check();
+        check(signal);
+        return (await read('get_window_state',args)).data;
+       };
        const [verified,current]=await together(measure(metric,'axRead',
-        ()=>verifiedNavigationObservation(response,ref,surface,action,site)),driver(signal));
+        ()=>verifiedNavigationObservation(response,ref,surface,action,site,refresh)),currentDriver);
        if(current.command!==command||current.version!==version)fail('assist_changed');
        if(!verified)return;
        const state=await measure(metric,'receiptCheck',()=>stream.check(signal,title));
        if(state.revision!==undefined)return at;
       });
-      const [at]=await together(proof,guardTools(client,signal,ack));
+      const [at]=await together(proof,permission);
       if(at!==undefined){
        await review.watch?.check();
        check(signal);
