@@ -32,6 +32,7 @@ test('动态画面只用包围本帧的同窗双读，拒绝过期、复用或�
  assert.equal(checkedMotionFrame(ref,first,await read('e',{query:'过滤'}),surface,300),false);
  await assert.rejects(read('f',{truncated:true}));
  await assert.rejects(read('g',{window_id:9}));
+ await assert.rejects(read('missing',{observations:{}}));
  await assert.rejects(read('h',{elements:[root,{...show,is_password:true}]}));
  assert.equal(checkedMotionFrame(ref,first,await read('recovered'),surface,300),true);
 });

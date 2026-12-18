@@ -188,7 +188,7 @@ export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(ar
   include_screenshot:false,timeout_ms:treeBudget});
  if(value.pid!==ref.pid||value.window_id!==ref.window||value.truncated!==false||value.degraded_reason||
     value.degraded===true||value.observations_truncated===true||
-    !Array.isArray(value.elements)||
+    !Array.isArray(value.elements)||value.observations!=null&&!Array.isArray(value.observations)||
     value.elements.length!==value.total_element_count)return fail();
  if(sensitiveText(value.window_title))return fail('assist_capture_sensitive');
  const nodes=[...value.elements,...(Array.isArray(value.observations)?value.observations:[])];
@@ -619,13 +619,17 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
    const last=await images.review(frame,signal,!!review&&'inspect' in review,async()=>{
     const tree=await guard();
     if(tree.title!==title)fail('assist_changed');
-    if(stream)revision=(await stream.check(signal,title)).revision;
-    else await verify(ref,binding,signal);
+    if(!stream)await verify(ref,binding,signal);
+    else if(!sink)revision=(await stream.check(signal,title)).revision;
     return tree;
    });
    if(review){
     const {surface,tokens}=voiceSurface(ref.app,title,ref,last.nodes,frame.png,last.observations);
     await recordControlRegions(surface,frame,ref,signal,prior);
+    // For live images, bind the PID, window number, title and geometry
+    // after OCR and region checks. Only the signed stream can supply this
+    // evidence. A driver's controls list alone cannot establish ownership.
+    if(sink&&stream)revision=(await stream.check(signal,title)).revision;
     check(signal);
     images.remember(surface,capturedAt);
     if('observe' in review){
