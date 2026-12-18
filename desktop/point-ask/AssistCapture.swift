@@ -115,7 +115,13 @@ enum AssistCapture {
         return results
     }
 
+    // The idle monitor and the command pipe can query the same app at
+    // the same instant. Serialize lookup only, never reuse a previous
+    // identity, title or permission result across the two checks.
+    private static let targetLock = NSLock()
     static func streamTarget(pid:pid_t, id:CGWindowID) -> [String:Any]? {
+        targetLock.lock()
+        defer { targetLock.unlock() }
         guard !IsSecureEventInputEnabled(), CGPreflightScreenCaptureAccess() else { return nil }
         let found = windows(target:id,pid:pid,bind:true,includeTitle:true)
         return found.count == 1 ? found.first : nil

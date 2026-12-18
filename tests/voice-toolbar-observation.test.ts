@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {readAssistTree,toolbarReceipt,verifiedToolbarObservation} from '../desktop/assist-capture.js';
+import {readAssistTree,toolbarReceipt,webButtonReceipt,verifiedNavigationObservation} from '../desktop/assist-capture.js';
 import {voiceSurface} from '../desktop/voice-controls.js';
 
 const ref={pid:5,window:7,app:'测试',x:0,y:0,width:640,height:480};
@@ -26,7 +26,7 @@ test('原窗直接工具栏的同批反向状态允许水平移动和按钮重�
  assert.equal(toolbarReceipt(ref,{...tree,bounds:{...ref,x:100}},button.element_token),undefined);
  assert.equal(toolbarReceipt(ref,{...tree,nodes:[...previous,bar]},button.element_token),undefined);
  const verify=(nodes:unknown[]=current,change:Record<string,unknown>={},outer:Record<string,unknown>={})=>
-  verifiedToolbarObservation({ok:true,executed:1,total:1,failed_step:null,
+  verifiedNavigationObservation({ok:true,executed:1,total:1,failed_step:null,
    observation:{ok:true,tool:'get_window_state',state:{...state(nodes,'fresh'),...change}},...outer},ref,before,click,prior);
  assert.equal(await verify(),true);
  assert.equal(await verify(current,{max_depth:2}),true);
@@ -52,4 +52,32 @@ test('原窗直接工具栏的同批反向状态允许水平移动和按钮重�
  }
  await assert.rejects(verify([...current,{role:'AXSecureTextField',depth:1,element_index:4,parent_index:0}]),/assist_capture/);
  assert.equal(await verify(),true);
+});
+
+test('整窗网页直属开关必须在同一位置出现唯一反向控件，不接受局部观察或嵌套网页',async()=>{
+ const area={...bar,role:'AXWebArea',depth:2,frame:{x:0,y:0,w:640,h:480}};
+ const target={...button,depth:3};
+ const inverse={...target,label:'隐藏边栏',element_token:'fresh:2'};
+ const rows=[root,area,target];
+ const surface=voiceSurface(ref.app,'单窗',ref,rows,Buffer.from('first')).surface;
+ const tree=await readAssistTree(ref,async()=>state(rows,'old'));
+ const prior=webButtonReceipt(ref,tree,target.element_token)!;
+ assert.ok(prior);
+ assert.equal(toolbarReceipt(ref,tree,target.element_token),undefined);
+ assert.equal(webButtonReceipt(ref,{...tree,nodes:[...rows,area]},target.element_token),undefined);
+ const verify=(nodes:unknown[],change:Record<string,unknown>={})=>verifiedNavigationObservation(
+  {ok:true,executed:1,total:1,observation:{ok:true,tool:'get_window_state',state:{...state(nodes,'fresh'),...change}}},
+  ref,surface,click,prior);
+ const now=[root,area,inverse];
+ assert.ok(await verify(now));
+ for(const change of [{query:'隐藏'},{max_depth:3},{snapshot_id:'old'},{window_title:'换窗'},
+    {returned_element_count:2},{window_bounds:{...ref,y:1}}])assert.equal(await verify(now,change),false);
+ for(const bad of [{role:'AXGroup'},{frame:{...area.frame,h:400}},{hidden:true},{identifier:'changed'}])
+  assert.equal(await verify([root,{...area,...bad},inverse]),false);
+ for(const bad of [{element_token:'old:2'},{parent_index:0},{enabled:false},{label:'显示边栏'},
+   {identifier:'new'},{frame:{...target.frame,x:17}}])assert.equal(await verify([root,area,{...inverse,...bad}]),false);
+ assert.equal(await verify([...now,{...inverse,element_index:3,element_token:'fresh:3'}]),false);
+ await assert.rejects(verify(now,{truncated:true}),/assist_capture/);
+ await assert.rejects(verify(now,{pid:61}),/assist_capture/);
+ assert.ok(await verify(now));
 });

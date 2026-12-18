@@ -525,24 +525,48 @@ function toolbarSite(nodes:unknown[],token:string|undefined,snapshot:string,ref:
   siblings.map(n=>n.role).sort()]);
 }
 
+// Embedded web views can expose a navigation button directly on the
+// window's only, full-size web area. Unlike a toolbar, it may not move,
+// and no depth limit, diff, nested view or missing button can prove it.
+function webButtonSite(nodes:unknown[],token:string|undefined,snapshot:string,ref:ToolbarWindow){
+ if(!token||receiptPath(nodes,token)?.key!==JSON.stringify(['3-AXButton','2-AXWebArea','0-AXWindow']))return;
+ const rows=nodes.filter(record);
+ const areas=rows.filter(n=>n.role==='AXWebArea');
+ const area=areas[0],button=rows.find(n=>n.element_token===token);
+ if(areas.length!==1||!area||!button||button.parent_index!==area.element_index||
+    token!==snapshot+':'+button.element_index||area.hidden===true||area.visible===false||
+    !record(area.frame)||!record(button.frame))return;
+ const {x,y,w,h}=button.frame;
+ if(area.frame.x!==ref.x||area.frame.y!==ref.y||area.frame.w!==ref.width||area.frame.h!==ref.height||
+    typeof x!=='number'||typeof y!=='number'||typeof w!=='number'||typeof h!=='number'||
+    ![x,y,w,h].every(Number.isFinite)||w<4||h<4||x<ref.x||y<ref.y||x+w>ref.x+ref.width||y+h>ref.y+ref.height)return;
+ return JSON.stringify([area.identifier,area.subrole,button.identifier,button.subrole,x,y,w,h]);
+}
+export function webButtonReceipt(ref:ToolbarWindow,tree:ToolbarTree,token:string|undefined){
+ if(!tree.entrySnapshot||tree.bounds!=null&&!sameFrame(tree.bounds,ref))return;
+ const site=webButtonSite(tree.nodes,token,tree.entrySnapshot,ref);
+ if(site)return {snapshot:tree.entrySnapshot,site,title:tree.title,web:true as const};
+}
+
 export function toolbarReceipt(ref:ToolbarWindow,tree:ToolbarTree,token:string|undefined){
  if(!tree.entrySnapshot||tree.bounds!=null&&!sameFrame(tree.bounds,ref))return;
  const site=toolbarSite(tree.nodes,token,tree.entrySnapshot,ref);
  if(site)return {snapshot:tree.entrySnapshot,site,title:tree.title};
 }
 
-export async function verifiedToolbarObservation(response:Item,ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,
- prior:NonNullable<ReturnType<typeof toolbarReceipt>>){
+export async function verifiedNavigationObservation(response:Item,ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,
+ prior:NonNullable<ReturnType<typeof toolbarReceipt>|ReturnType<typeof webButtonReceipt>>){
+ const web='web' in prior&&prior.web;
  const packet=response.observation;
  if(response.ok!==true||response.executed!==1||response.failed_step!=null||response.total!==undefined&&response.total!==1||
     response.observe!=null||response.window_state!=null||!record(packet)||packet.ok!==true||packet.tool!=='get_window_state'||
     packet.error||packet.isError||packet.screenshot_file_path||packet.elements!=null||!record(packet.state))return false;
  const raw=packet.state;
  if(raw.window_title!==prior.title||raw.window_bounds!=null&&!sameFrame(raw.window_bounds,ref)||
-    raw.max_depth!=null&&raw.max_depth!==2||!Array.isArray(raw.elements)||raw.elements.length>2000||
-    raw.elements.some(n=>!record(n)||typeof n.role!=='string'||!Number.isInteger(n.depth)||Number(n.depth)<0||Number(n.depth)>2))return false;
+    raw.max_depth!=null&&(web||raw.max_depth!==2)||!Array.isArray(raw.elements)||raw.elements.length>2000||
+    raw.elements.some(n=>!record(n)||typeof n.role!=='string'||!Number.isInteger(n.depth)||Number(n.depth)<0||!web&&Number(n.depth)>2))return false;
  const tree=await readAssistTree(ref,async()=>raw);
- const id=receiptSnapshot(raw,2);
+ const id=receiptSnapshot(raw,web?undefined:2);
  if(!id||id===prior.snapshot)return false;
  const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
  const target=verifiedLocalTarget(before,action,surface);
@@ -550,7 +574,7 @@ export async function verifiedToolbarObservation(response:Item,ref:ToolbarWindow
  if(target===undefined||!original)return false;
  const inverse=navigationReceiptTarget(surface,{action:'click',id:target},ref);
  return !!inverse&&inverse.label===original.inverse&&inverse.inverse===original.label&&
-  toolbarSite(tree.nodes,tokens.get(target),id,ref)===prior.site;
+  (web?webButtonSite:toolbarSite)(tree.nodes,tokens.get(target),id,ref)===prior.site;
 }
 
 // An older driver may not support observing a toolbar in the issuing
@@ -757,7 +781,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
    // Animation ticks alone neither invalidate a button nor authorize it.
    const candidate=review&&'inspect' in review&&review.receipt&&stream&&shot?.revision!==undefined?
     navigationReceiptTarget(review.before,review.intent,ref):undefined;
-   const bound=candidate&&stream&&await stream.pin(candidate,signal)?candidate:undefined;
+   const bound=candidate&&stream&&stream.frontmost===true&&await stream.pin(candidate,signal)?candidate:undefined;
    const last=await guard((get,active)=>images.review(checkedFrame,active,!!review&&'inspect' in review,async()=>{
     const tree=await get();
     if(tree.title!==title)fail('assist_changed');
@@ -805,10 +829,11 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      }
      const snapshot=sameFrame(last.bounds,ref)?last.snapshot:undefined;
      const pinned=bound!==undefined&&revision!==undefined&&matchesReceiptTarget(bound,surface,action,ref);
-     const toolbar=!pinned&&review.receipt&&stream&&revision!==undefined&&candidate&&call.toolbarObservation&&
-      step.tool==='click'&&matchesReceiptTarget(candidate,surface,action,ref)?
-       toolbarReceipt(ref,last,step.args.element_token):undefined;
-     const observe=toolbar||!pinned&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
+     const reversible=!pinned&&review.receipt&&stream&&revision!==undefined&&candidate&&call.fullObservation&&
+      step.tool==='click'&&matchesReceiptTarget(candidate,surface,action,ref);
+     const toolbar=reversible&&call.toolbarObservation?toolbarReceipt(ref,last,step.args.element_token):undefined;
+     const site=toolbar??(reversible?webButtonReceipt(ref,last,step.args.element_token):undefined);
+     const observe=site||!pinned&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
       {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget,...(toolbar?{max_depth:2}:{})}:undefined;
      const isolated=candidate&&!pinned&&!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
       client.receiptReader:undefined;
@@ -829,12 +854,12 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      // A successful driver reply is mandatory even when the native reader
      // has a reference to the control. Missing proof falls back to a guarded
      // read in VoiceComputer. Never resubmit a click to obtain its receipt.
-     if(submitted&&toolbar&&stream&&review.receipt){
+     if(submitted&&site&&stream&&review.receipt){
       images.takeBaseline();
       const ack=dispatch.then(response=>({response,at:performance.now()}));
       const proof=ack.then(async({response,at})=>{
        const [verified,current]=await together(measure(metric,'axRead',
-        ()=>verifiedToolbarObservation(response,ref,surface,action,toolbar)),driver(signal));
+        ()=>verifiedNavigationObservation(response,ref,surface,action,site)),driver(signal));
        if(current.command!==command||current.version!==version)fail('assist_changed');
        if(!verified)return;
        const state=await measure(metric,'receiptCheck',()=>stream.check(signal,title));
