@@ -21,6 +21,7 @@ import {MobileDevices} from '../mobile/devices.js';
 import {SharedDevices,privateSharedEndpoint} from './shared-devices.js';
 import {SharedDesktopClient} from './shared-client.js';
 import {assertSharedCertificate,certificateDigest,createSharedTLS,type SharedTLS} from './shared-tls.js';
+import {SharedArtifactWork} from './shared-artifact-work.js';
 import {SharedGateway} from './shared-gateway.js';
 import {MobileGateway} from '../mobile/gateway.js';
 import {MobileFacade} from '../mobile/facade.js';
@@ -210,7 +211,8 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
   });
   const mobileDevices=new MobileDevices(teamStore);
   const sharedDevices=new SharedDevices(teamStore);
-  const sharedGateway=new SharedGateway(sharedDevices,upstream);
+  const sharedArtifacts=new SharedArtifactWork(teamStore,sharedDevices,conversations,upstream);
+  const sharedGateway=new SharedGateway(sharedDevices,upstream,sharedArtifacts);
   let sharedListener:Awaited<ReturnType<SharedGateway['listen']>>|undefined;
   const sharedClient=new SharedDesktopClient(teamStore);
   const sharedTLSKey='shared-gateway-tls:v1';
@@ -315,7 +317,12 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
           ...sharedDevices.view(),listening:!!sharedListener,listenError:sharedListenError
         });
         if(req.method==='POST'&&url.pathname.endsWith('/settings')){
-          const input=record(await body(req));fields(input,['action','trust','endpoint','inviteId','publicKey','deviceId']);
+          const input=record(await body(req));
+          if(typeof input.action==='string'&&input.action.startsWith('artifact-')){
+            if(input.action==='artifact-assign'&&!sharedListener)throw new KTeamError('shared_listener_unavailable',503);
+            return send(res,200,await sharedArtifacts.admin(input));
+          }
+          fields(input,['action','trust','endpoint','inviteId','publicKey','deviceId']);
           if(input.action==='trust'){
             if(options.managedSharedListener&&!teamStore.state(sharedTLSKey))throw new KTeamError('shared_listener_setup_required',409);
             return send(res,200,sharedDevices.configureTrust(input.trust));

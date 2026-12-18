@@ -1,3 +1,5 @@
+import type {SharedArtifactWork} from './shared-artifact-work.js';
+import {workRoute} from './shared-artifact-contract.js';
 import https from 'node:https';
 import {X509Certificate} from 'node:crypto';
 import {isIP} from 'node:net';
@@ -17,7 +19,7 @@ const roomCommands = {
 
 /** Dedicated HTTPS surface. No desktop/mobile token or general-purpose upstream proxy is accepted. */
 export class SharedGateway{
- constructor(private devices:SharedDevices,private upstream:Upstreams){}
+ constructor(private devices:SharedDevices,private upstream:Upstreams,private artifacts?:SharedArtifactWork){}
  private mutationTail = Promise.resolve();
  serializeMutation<T>(work:()=>T|Promise<T>):Promise<T>{
   const result=this.mutationTail.then(work);
@@ -30,6 +32,8 @@ export class SharedGateway{
    const i=record(parseJson(rawBody));fields(i,['challenge']);return this.devices.signIdentity(text(i.challenge,'challenge'));
   }
   if(method==='POST'&&path==='/shared/v1/pair')return this.devices.pair(parseJson(rawBody));
+  if(method==='POST'&&path===workRoute+'/cleaned'&&this.artifacts)
+   return this.artifacts.cleaned(record(parseJson(rawBody)));
   let proof:SharedProof;try{proof=record(parseJson(headers['x-kteam-shared-proof']??'')) as SharedProof;if(!proof.credential)throw Error();}catch{throw new KTeamError('shared_device_unauthorized',401);}
   const session=this.devices.authenticate(proof,method,path,rawBody);
   const assertCurrent=()=>this.devices.assert(session);
@@ -37,6 +41,11 @@ export class SharedGateway{
    fields(record(parseJson(rawBody)),[]);return this.serializeMutation(()=>this.devices.rotate(session));
   }
   onSession?.(session);
+  if(method==='POST'&&path===workRoute&&this.artifacts){
+   const result=await this.artifacts.call(session,record(parseJson(rawBody)));
+   assertCurrent();
+   return result;
+  }
   if(method==='GET'&&path==='/shared/v1/status'){
    const status=await this.upstream.sharedGroupsStatus(session);assertCurrent();return {...status,requestSource:session.requestSource};
   }

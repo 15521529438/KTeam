@@ -1,0 +1,120 @@
+import {useEffect,useRef,useState} from 'react';
+import {api,explain} from './api';
+
+type Report={lines:number;conflicts:number[];whitespace:number[];controls:number[];placeholders:number[]};
+type Transfer={attempt:string;revision:number;deviceId:string;inputDigest:string;active:boolean;storedAt?:number;claimedAt?:number;verifiedAt?:number;
+ cleanupPending:boolean;cleanedAt?:number;retired?:string;expiresAt:number;report?:Report};
+type Route={deviceId:string;authority:string;reason:string|null};
+type Options={scope:string;routes:Route[];transfers:Transfer[]};
+const reasons:Record<string,string>={
+ busy:'设备忙',unregistered:'待对方登记',probe_required:'待对方重新探测',cleanup_pending:'待清理确认',
+ revoked:'设备已撤销',project_endpoint:'项目指定其他设备',expired:'资格已到期',cancelled:'已撤销',restarted:'执行端已重启',discarded:'已丢弃',
+ shared_artifact_source_changed:'原交付物或成员授权已变化。',shared_artifact_stale:'资格或回执已变，请刷新核对。',
+ shared_artifact_route_changed:'设备状态已变化，请重新选择。',shared_artifact_already_assigned:'这份产物已有检查在进行，请先刷新。',
+ shared_artifact_project_lease_invalid:'没有匹配的项目领取资格。',shared_artifact_incompatible:'两端版本不兼容，请升级后重试。',
+ shared_artifact_workspace_changed:'接收副本校验失败，无法继续。',shared_listener_unavailable:'请先在「跨机器共享群」启用协调端监听。',
+ shared_coordinator_unreachable:'协调端暂不可达。重连后先核对资格和回执。',shared_device_unauthorized:'本机配对已失效，请重新配对。',
+};
+const reason=(code:string)=>reasons[code]??code;
+const problem=(error:unknown)=>reason(error instanceof Error?error.message:explain(error));
+const admin=(action:string,value:Record<string,unknown>={})=>api.changeSharedGroupSettings({action,...value});
+const summary=(row:Transfer)=>row.verifiedAt?'结果已复核':row.retired?reason(row.retired):row.storedAt?'副本已核验，等待结果':row.claimedAt?'传输中':'待领取';
+function TransferRow({row,reload}:{row:Transfer;reload:()=>void}){
+ const [error,setError]=useState('');
+ const [busy,setBusy]=useState(false);
+ const revoke=async()=>{
+  setBusy(true);setError('');
+  try{await admin('artifact-revoke',{attempt:row.attempt,expectedRevision:row.revision});reload();}
+  catch(e){setError(problem(e));}finally{setBusy(false);}
+ };
+ const r=row.report;
+ const display=(items:number[])=>items.length?'第 '+items.slice(0,8).join('、')+' 行'+(items.length>8?'等 '+items.length+' 处':''):'无';
+ return <div className="shared-device">
+  <span><code title={row.deviceId}>{row.deviceId.slice(0,8)}</code> · {summary(row)}{row.cleanupPending?' · 清理待确认':row.cleanedAt?' · 已清理':''}</span>
+  <small>产物 {row.inputDigest.slice(0,12)}{row.active?' · 有效至 '+new Date(row.expiresAt).toLocaleTimeString():''}</small>
+  {r&&<p>共 {r.lines} 行，合并冲突标记 {display(r.conflicts)}，方向控制符 {display(r.controls)}，占位符 {display(r.placeholders)}，行尾空白 {display(r.whitespace)}。</p>}
+  {row.active&&<button type="button" className="text-button" disabled={busy} onClick={()=>void revoke()}>撤销这次检查</button>}
+  {error&&<span role="alert">{error}</span>}
+ </div>;
+}
+
+export function ArtifactDispatch({roomId,toolCallId,expectedSha256}:{roomId:string;toolCallId:string;expectedSha256:string}){
+ const [options,setOptions]=useState<Options>(),[busy,setBusy]=useState(false),[error,setError]=useState('');
+ const [open,setOpen]=useState(false);
+ const pending=useRef(new Map<string,string>());
+ const source={roomId,toolCallId,expectedSha256};
+ const read=async()=>{
+  try{setOptions(await admin('artifact-routes',source));setError('');}
+  catch(e){setError(problem(e));setOptions(undefined);}
+ };
+ useEffect(()=>{
+  if(!open)return;
+  void read();
+ },[open,roomId,toolCallId,expectedSha256]);
+ const assign=async(route:Route)=>{
+  if(!options||!window.confirm('将当前版本的完整文本发送给设备 '+route.deviceId+'，仅用于一次离线检查？'))return;
+  const key=route.authority+options.scope;
+  const requestId=pending.current.get(key)??crypto.randomUUID();
+  pending.current.set(key,requestId);
+  setBusy(true);
+  try{
+   await admin('artifact-assign',{...source,deviceId:route.deviceId,requestId,expectedAuthority:route.authority,expectedScope:options.scope});
+   pending.current.delete(key);
+   await read();
+  }catch(e){setError(problem(e));}
+  finally{setBusy(false);}
+ };
+ return <details onToggle={e=>setOpen(e.currentTarget.open)}>
+  <summary>跨设备检查</summary>
+  <p>仅发送当前文本副本，在指定电脑检查冲突标记、占位符和格式。不会修改原文件或代替人工验收。</p>
+  <button type="button" disabled={busy} className="text-button" onClick={()=>void read()}>刷新设备与回执</button>
+  {options&&!options.routes.length&&<p>请先在「设置 → 跨机器共享群」配对电脑，再由对方登记检查能力。</p>}
+  {options?.routes.map(route=><div className="shared-device" key={route.deviceId}>
+   <code title={route.deviceId}>{route.deviceId.slice(0,8)}</code>
+   {route.reason?<span>{reason(route.reason)}</span>:<button type="button" className="secondary"
+    disabled={busy||options.transfers.some(r=>r.active)} onClick={()=>void assign(route)}>交给此设备</button>}
+  </div>)}
+  {options?.transfers.map(row=><TransferRow row={row} key={row.attempt} reload={read}/>)}
+  {error&&<p role="alert">{error}</p>}
+ </details>;
+}
+
+export function ArtifactTransfers({connected,listening}:{connected:boolean;listening:boolean}){
+ const [rows,setRows]=useState<Transfer[]>([]),[status,setStatus]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
+ const [pending,setPending]=useState<string>();
+ const read=async()=>{
+  try{
+   const {recent,transfers}=await admin('artifact-transfers');
+   setRows([...transfers,...recent.filter((r:Transfer)=>!transfers.some((t:Transfer)=>t.attempt===r.attempt))]);
+   setError('');
+  }catch(e){setError(problem(e));}
+ };
+ useEffect(()=>{void read();},[]);
+ const run=async(receive:boolean)=>{
+  setBusy(true);setError('');setPending(undefined);setStatus('');
+  try{
+   const result=await api.sharedGroupClient(receive?{action:'artifact-receive',expectedManifestHash:pending}:{action:'artifact-probe'});
+   setStatus(result.confirmed?'检查结果已回传并复核。':!result.available?'此设备暂不可用。':result.pending?
+    '待检查文本副本，大小 '+result.bytes+' 字节。':'已登记两分钟。协调端可在产物审阅中分配检查，分配后请刷新。');
+   setPending(result.pending&&result.available?result.manifestHash:undefined);
+   await read();
+  }catch(e){setError(problem(e));}finally{setBusy(false);}
+ };
+ return <section className="settings-block">
+  <h2>跨设备产物检查</h2>
+  {connected&&<>
+   <p className="settings-description">登记后，协调端可分配一份文本副本。接收时将离线检查格式和冲突标记，回传行号及校验结果，然后清理副本。</p>
+   <div className="settings-actions">
+    <button type="button" className="secondary" disabled={busy} onClick={()=>void run(false)}>登记本机并刷新</button>
+    {pending&&<button type="button" className="secondary" disabled={busy} onClick={()=>void run(true)}>接收并检查一次</button>}
+   </div>
+   {status&&<p role="status">{status}</p>}
+  </>}
+  {(listening||rows.length>0)&&<>
+   <button type="button" className="text-button" onClick={()=>void read()}>刷新协调端回执</button>
+   {!rows.length&&<p>尚未分配检查。请在已交付文本的「产物审阅」中选择已登记的设备。</p>}
+   {rows.map(row=><TransferRow row={row} key={row.attempt} reload={read}/>)}
+  </>}
+  {error&&<p role="alert">{error}</p>}
+ </section>;
+}
