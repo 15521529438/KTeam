@@ -152,6 +152,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
   const groupMembers=new GroupMembers(upstream,teamStore);
   const teamRoles = new TeamRoles(upstream,teamStore,undefined,localAgents);
   const businessFollowups=new BusinessFollowups(conversations,upstream,teamStore);
+  let pendingOutcomeRecovery:Promise<void>|undefined;
   const automation = new TeamAutomation(upstream,teamStore,owner.epoch,undefined,coordinator,localAgents,conversations,approvals,{choose:systemOneChoice,judge:kimJudgment},teamRoles);
   const screenAssist:ScreenAssistHost=new ScreenAssistHost(upstream,teamStore,coordinator,id=>assistWrites.cancelAssist(id));
   const assistWrites:AssistWrites=new AssistWrites(businessFollowups,teamStore,(id,room)=>screenAssist.canAppend(id,room));
@@ -854,6 +855,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
     sharedClient.prune();
     sharedPendingCleanup=setInterval(()=>sharedClient.prune(),60*60_000).unref();
     automation.start();
+    pendingOutcomeRecovery=businessFollowups.reconcileOutcomes();
     dailyWork.start();
     void localDiscovery.catalog().catch(()=>{/* Onboarding can retry discovery independently. */});
   } catch (error) { clearInterval(sharedPendingCleanup);sharedClient.close();await sharedListener?.close();await mobileGateway.close();server.close();teamStore.close(); owner.release(); throw error; }
@@ -866,6 +868,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
         await mobileGateway.close();
         await sharedListener?.close();
         await dailyWork.close();
+        await pendingOutcomeRecovery;
         screenAssist.close();voiceDuplex.close();voiceStream.close();links.close();approvals.close();automation.githubReads.close();automation.obsidianReads.close();automation.macPersonal.close();automation.imessage.close();await enterpriseConnectors.close();await mailConnectors.close();await integrationSettings.close();
         await Promise.all([builtinAgent.close(),localAgents.close(),automation.close(),teamRoles.close()]);
         await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

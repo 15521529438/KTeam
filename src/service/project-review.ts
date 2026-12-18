@@ -76,7 +76,13 @@ export class ProjectReview {
    if(workspace.revision!==packet.workspaceRevision)fail('workspace_changed');
    if(!afterCommit)recheckTree(workspace.path,packet.tree);
   }
+  this.assertVersion(packet);
   return workspace;
+ }
+ private assertVersion(packet:Packet){
+  if(!packet.outcome)return;
+  if(!this.followups)return fail('evidence_missing');
+  this.followups.assertOutcomeVersion(packet.roomId,packet.outcome.messageId,packet.outcome.revision);
  }
  private packet(link:Link){
   const packet=this.store.state<Packet>(local(link.projectId,link.inputDigest));
@@ -115,6 +121,7 @@ export class ProjectReview {
   await this.upstream.collaborationReady();
   const {room,bots,workspace}=await this.owner(roomId);
   await this.recoverLink(roomId);
+  await this.followups?.reconcileOutcomes(roomId);
   const link=this.store.state<Link>(linkKey(roomId));
   const members=bots.map(b=>({id:b.id,name:b.name,canReview:this.store.binding(b.id)?.kind==='xiaok-hosted'}));
   const jobs=this.store.jobs(roomId).filter(j=>j.state==='delivered'&&j.results?.length).slice(0,12).map(j=>({id:j.id,producerId:j.results.at(-1).botId,at:j.finishedAt}));
@@ -318,7 +325,7 @@ export class ProjectReview {
       opinion=await ask(judge,{...topic,task:'按约定硬条件核对候选，逐项说明是否满足。',proposal:a.reason},true);
       if(a.verdict==='reject')opinion.verdict='reject';
       candidateDigest=hash(a.reason);
-      comparison={suiteDigest:hash(topic),quality:opinion.verdict==='pass'?1:0,costMicros:0,durationMs:a.durationMs};
+      comparison={suiteDigest:hash(topic),quality:opinion.verdict==='pass'?1:0,costMicros:null,durationMs:a.durationMs};
      }
      const proof={...opinion,...(comparison?{proposal:a.reason}:{}),agentId:seat.agentId};
      const evidenceDigest=keep(proof);
@@ -357,12 +364,31 @@ export class ProjectReview {
    return;
   }
   if(action==='accept'){
-   if(p.outcome&&!s.evidence.some((e:any)=>e.kind==='outcomes')){
-    await change('evidence',{kind:'outcomes',candidateDigest:s.candidateDigest,evidenceDigest:p.outcome.digest,
-     subjectDigest:hash([link.inputDigest,s.candidateDigest,p.outcome])});
+   const accept=()=>change('accept',{candidateDigest:s.candidateDigest,scopeDigest:s.scopeDigest});
+   if(!p.outcome){await accept();return;}
+   const {roomId,outcome}=p;
+   if(!this.followups)return fail('evidence_missing');
+   this.followups.pinOutcome({roomId,messageId:outcome.messageId,outcomeRevision:outcome.revision,
+    projectId:id,inputDigest:link.inputDigest,evidenceDigest:outcome.digest,authorityRevision:s.revision});
+   try{
+    if(!s.evidence.some((e:any)=>e.kind==='outcomes')){
+     this.assertVersion(p);
+     await change('evidence',{kind:'outcomes',candidateDigest:s.candidateDigest,evidenceDigest:outcome.digest,
+      subjectDigest:hash([link.inputDigest,s.candidateDigest,outcome])});
+    }
+    this.assertVersion(p);
+    if(!s.evidence.some((e:any)=>e.kind==='outcomes'&&e.evidenceDigest===outcome.digest))fail('evidence_changed');
     await this.verify(p);
+    this.assertVersion(p);
+    await accept();
+    this.assertVersion(p);
+   }finally{
+    // A response can be lost after either write. The correction's durable withdrawal
+    // wins even when the upstream had already accepted the old evidence.
+    await this.followups.reconcileOutcomes(roomId,outcome.messageId);
+    this.assertVersion(p);
    }
-   await change('accept',{candidateDigest:s.candidateDigest,scopeDigest:s.scopeDigest});return;
+   return;
   }
   if(!p.tree||!['commit','verify'].includes(action))return fail('unavailable');
   const planKey='commit-plan:'+id+':'+s.candidateDigest;

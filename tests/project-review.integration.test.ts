@@ -162,9 +162,63 @@ test('项目四种协作模式在真实服务重启读回、拒绝伪造及旧�
   assert.equal(v.businessCount,4);const before=(await facts.list()).items.find(x=>x.kind==='project');
   await change('expand',{limit:25});assert.equal(v.budget.limits.calls,25);
   await assert.rejects(facts.locate({roomId:room,id:before.id,version:before.version}),/work_fact_changed/);
+  const authority=async()=> (await f.upstream.projectCollaboration(store.state('collaboration-link:'+room).projectId)).collaboration;
+  const correct=()=>update({kind:'update',index:2,change:{kind:'correct',text:'实际为上期回执',obstacle:'changed'}});
+  const reopen=async()=>{
+   await update({kind:'update',index:2,change:{kind:'report',text:business.candidate+'｜指定财务确认收到'}});
+   await update({kind:'update',index:2,change:{kind:'accept',by:signers[2],text:business.candidate+'｜本期新回执',occurredAt:Date.now()}});
+   v=await service.view(room);
+   await change('configure',{...business,outcomeRevision:rev});await change('review');
+  };
+  const assertWithdrawn=async()=>{
+   const actual=await authority();
+   assert.equal(actual.accepted,false);
+   assert.equal(actual.acceptance,null);
+   assert(!actual.evidence.some((e:any)=>e.kind==='outcomes'));
+   v=await service.view(room);assert(v.stale);assert(!v.accepted);
+  };
   await change('review');await change('accept');assert(v.accepted);
-  await update({kind:'update',index:2,change:{kind:'correct',text:'实际为上期回执',obstacle:'changed'}});
-  v=await service.view(room);assert(v.stale);assert(!v.accepted);
+  await correct();await assertWithdrawn();
+  // Pause the real HTTP exchange on either side of the authority's write. A second
+  // caller corrects exactly one local criterion while the first call is outstanding.
+  const send=f.upstream.changeCollaboration.bind(f.upstream);
+  for(const boundary of ['before-evidence','before-accept','after-accept']){
+   await reopen();
+   let reached!:()=>void,resume!:()=>void;
+   const atBoundary=new Promise<void>(done=>{reached=done;});
+   const release=new Promise<void>(done=>{resume=done;});
+   f.upstream.changeCollaboration=async(...args:any[])=>{
+    if('before-'+args[3]===boundary){reached();await release;}
+    const response=await send(...args);
+    if('after-'+args[3]===boundary){reached();await release;}
+    return response;
+   };
+   const request=args('accept');
+   const accepting=service.change(room,request);
+   try{
+    await Promise.race([atBoundary,accepting.then(()=>assert.fail('accept bypassed the evidence boundary'))]);
+    assert.equal((await authority()).accepted,boundary==='after-accept');
+    await correct();
+   }finally{resume();f.upstream.changeCollaboration=send;}
+   await assert.rejects(accepting,/evidence_changed/);
+   await assertWithdrawn();
+   await assert.rejects(service.change(room,request),/stale|evidence_changed|evidence_missing/);
+  }
+  await reopen();await change('accept');
+  f.upstream.changeCollaboration=async(...args:any[])=>{
+   if(args[3]==='withdrawEvidence')throw Error('offline');
+   return send(...args);
+  };
+  await correct();
+  assert.equal((await authority()).accepted,true);
+  v=await service.view(room);assert(v.stale&&!v.accepted);
+  f.upstream.changeCollaboration=send;
+  const restored=new BusinessFollowups(new ConversationService(f.root,f.upstream,store),f.upstream,store);
+  await restored.reconcileOutcomes();
+  await assertWithdrawn();
+  const finalRevision=(await authority()).revision;
+  await restored.reconcileOutcomes();
+  assert.equal((await authority()).revision,finalRevision);
   await change('configure',{...packet,mode:'division'});await change('stop');
   await assert.rejects(change('review'),/unavailable/);
  }finally{
