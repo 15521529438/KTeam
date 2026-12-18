@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {AssistTreeText,dispatchVoiceStep,receiptPath,verifiedClickObservation} from '../desktop/assist-capture.js';
+import {AssistTreeText,dispatchVoiceStep,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {matchesReceiptTarget,navigationReceiptTarget,voiceSurface} from '../desktop/voice-controls.js';
 
@@ -30,6 +30,42 @@ test('快速回读沿用同窗按钮的祖先路径，不信任旧索引、循�
  assert.equal(receiptPath([root,page,old,old],old.element_token),undefined);
  assert.equal(receiptPath([{...root,subrole:'AXDialog'},page,old],old.element_token),undefined);
  assert.equal(receiptPath(shifted,old.element_token),undefined);
+});
+
+test('浏览器工具栏回读至少包含第二层的按钮，区分网页和嵌套容器',()=>{
+ const toolbar={role:'AXToolbar',depth:1,element_index:1,parent_index:0};
+ const field={...show,depth:2,element_index:2,parent_index:1};
+ const first=receiptPath([root,toolbar,field],field.element_token)!;
+ assert.equal(first.depth,2);
+ const reversed={...field,label:hide.label,element_token:hide.element_token};
+ assert.deepEqual(receiptPath([root,toolbar,reversed],reversed.element_token),first);
+ for(const replacement of [{...toolbar,role:'AXWebArea'},{...toolbar,role:'AXGroup'}]){
+  const other=receiptPath([root,replacement,field],field.element_token)!;
+  assert.equal(other.depth,2);
+  assert.notEqual(other.key,first.key);
+ }
+ assert.equal(receiptPath([root,{...toolbar,role:'AXGroup'},
+  {...toolbar,element_index:2,parent_index:1,depth:2},{...field,element_index:3,parent_index:2,depth:3}],
+  field.element_token)?.depth,2);
+});
+
+test('工具栏按下态重绘不能消耗单次投影，派发失败时不能读，网页保留提前只读复核',async()=>{
+ for(const mode of ['toolbar','page','timeout','failed']){
+  const parent={role:mode==='toolbar'||mode==='failed'?'AXToolbar':'AXWebArea',depth:1,element_index:1,parent_index:0};
+  const button={...show,depth:2,element_index:2,parent_index:1};
+  const path=receiptPath([root,parent,button],button.element_token)!;
+  let finish!:()=>void,reads=0;
+  const ack=new Promise<void>((resolve,reject)=>{
+   finish=()=>mode==='failed'?reject(Error('assist_effect_unknown')):resolve();
+  });
+  const read=receiptReadStart(ack,Promise.resolve(mode!=='timeout'),path).then(()=>{reads++;});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(reads,mode==='page'?1:0,mode);
+  finish();
+  if(mode==='failed')await assert.rejects(read,/assist_effect_unknown/);
+  else await read;
+  assert.equal(reads,mode==='failed'?0:1,mode);
+ }
 });
 
 test('原生复核只绑定唯一可见的可逆按钮，保留屏幕原点和逆操作间距',()=>{

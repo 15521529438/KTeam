@@ -110,3 +110,36 @@ test('性能文件不跟随软链接或写入多重硬链接', {skip:process.pla
  metrics.record({sequence:3});
  assert.equal(read()[0]!.sequence,3);
 });
+
+test('首次派发与生效之间的并行耗时单独累计，下一步和下一段不能覆盖',async t=>{
+ const {metrics,read}=fixture(t);
+ const {VoiceTiming}=await import('../desktop/voice-timing.js');
+ let now=500;
+ const timing=new VoiceTiming(()=>now,metrics);
+ timing.start();
+ timing.video('key',5200);
+ timing.video('same');
+ timing.video('tile',100);
+ timing.end(50);
+ const first=timing.turn(1);
+ first.metric('axRead',88);
+ now+=70;
+ first.metric('dispatch');
+ first.metric('nativePinned',1);
+ first.metric('axRead',25);first.metric('axRead',16);
+ first.metric('repaintWait',50);first.metric('driverAck',64);first.metric('receiptCheck',54);
+ now+=92;
+ first.metric('verified');
+ first.metric('dispatch');first.metric('driverAck',800);first.metric('nativeProven',1);
+ now+=810;first.metric('verified');
+ first.finish();
+ timing.start();timing.end(0);timing.turn(2).finish();timing.close();
+ const [a,b]=read();
+ assert.ok(a&&b);
+ assert.equal(a.stopToEffectMs!-a.stopToDispatchMs!,92);
+ assert.deepEqual([a.effect1Ms,a.effect2Ms,a.effect3Ms,b.effect1Ms],[92,810,undefined,undefined]);
+ assert.deepEqual([a.axReadMs,a.repaintWaitMs,a.driverAckMs,a.receiptCheckMs],[41,50,64,54]);
+ assert.equal(a.nativePinned,1);assert.equal(a.nativeProven,undefined);
+ assert.deepEqual([a.videoKeyFrames,a.videoDuplicates,a.videoTiles,a.videoKeyBytes,a.videoTileBytes],[1,1,1,5200,100]);
+ assert.equal(b.driverAckMs,undefined);assert.equal(b.videoKeyFrames,undefined);
+});

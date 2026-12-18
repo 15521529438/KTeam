@@ -884,7 +884,11 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     // The same WebSocket provider must only mint a control ID for its final packet.
     holdFinal=false;
     const control=authorize(),info=await call(route,{...voiceTarget,control:true});
-    await call(route,{...control,...target,action:'beginVoice',control:true,confirmed:true,stamp:info.stamp});
+    assert.equal(info.sampled,true);
+    const startedControl=await call(route,{...control,...target,action:'beginVoice',control:true,confirmed:true,stamp:info.stamp});
+    assert.equal(startedControl.realtime,undefined);
+    const frame={action:'voiceVideo',clip:randomUUID(),size:{width:100,height:100},frame:'rtc:'+randomUUID()+':'+'0'.repeat(64)};
+    await assert.rejects(call(route,{...control,...frame}),/assist_invalid/);
     const stream=(packet:object,sequence?:number)=>call(route,{...control,action:'voiceAudio',packet,sequence});
     try{
      await assert.rejects(stream({action:'start'}),/assist_invalid/);
@@ -913,6 +917,21 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      assert.match(message,/最终修改/);assert.doesNotMatch(message,/提早起草/);
      await assert.rejects(call(route,{...control,...step,sequence:3}),/assist_stale/);
     }finally{controlReply=undefined;await call(route,{...control,action:'stop'});}
+    await streams.test('逐帧看屏须单独确认，旧语音和停止后的帧不能交付',async()=>{
+     const auth=authorize();
+     const invoke=(body:object)=>call(route,{...auth,...body});
+     const args={...target,action:'beginVoice',confirmed:true,realtime:true,stamp:info.stamp};
+     await assert.rejects(invoke(args),/assist_invalid/);
+     assert.equal((await invoke({...args,control:true})).realtime,true);
+     try{
+      const first=await invoke({action:'voiceAudio',packet:{action:'start'},sequence:1});
+      assert.ok(Number.isSafeInteger(first.visionStartMs));
+      assert.equal((await invoke(frame)).skipped,true);
+      await invoke({action:'voiceAudio',packet:{action:'cancel',id:first.id}});
+      assert.equal((await invoke({...frame,clip:first.id})).skipped,true);
+     }finally{await invoke({action:'stop'});}
+     await assert.rejects(invoke(frame),/assist_expired/);
+    });
     await streams.test('打断尚未交付流编号的改口后，下一句可立即开始并完成识别',async()=>{
      const db=new TeamStore(root);
      const local=new ScreenAssistHost(f.upstream,db,new TeamCoordinator(f.upstream,db,host!.epoch),()=>{});

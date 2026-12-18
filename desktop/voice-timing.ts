@@ -3,7 +3,8 @@ import type {VoiceMedia} from '../src/service/voice-media.js';
 import type {VoicePerformance} from './voice-performance.js';
 
 type Stats=VoiceMedia['stats'];
-type Mark={start:number;hintAt?:number;stop?:number;quiet?:number;kind?:number;base:Stats};
+const videoFields={key:'videoKeyFrames',tile:'videoTiles',same:'videoDuplicates',near:'videoSimilar',skipped:'videoSkipped'} as const;
+type Mark={video?:Record<string,number>;start:number;hintAt?:number;stop?:number;quiet?:number;kind?:number;base:Stats};
 const empty=()=>({audioBytes:0,screenBytes:0,audioPackets:0,screenFrames:0,fallbacks:0});
 
 export class VoiceTiming{
@@ -12,6 +13,18 @@ export class VoiceTiming{
  constructor(private now:()=>number,private monitor?:VoicePerformance){monitor?.start();}
  close(){this.monitor?.stop();}
  start(media?:VoiceMedia){this.utterance={start:this.now(),base:{...(media?.stats??empty())}};}
+ visionStart(at:unknown){
+  if(!this.utterance||typeof at!=='number'||!Number.isSafeInteger(at)||at<=0)return;
+  (this.utterance.video??={}).visionStartMs=at;
+ }
+ video(event:keyof typeof videoFields,bytes=0){
+  const current=this.utterance;
+  if(!current)return;
+  const counters=current.video??={};
+  const increment=(key:string,n:number)=>{counters[key]=(counters[key]??0)+n;};
+  increment(videoFields[event],1);
+  if(event==='key'||event==='tile')increment(event==='key'?'videoKeyBytes':'videoTileBytes',bytes);
+ }
  hint(){
   const m=this.utterance;
   if(m&&m.stop===undefined)m.hintAt??=this.now();
@@ -23,14 +36,14 @@ export class VoiceTiming{
   if(kind)this.utterance.kind=['default','navigation','sequence','sentence','open'].indexOf(kind);
  }
  turn(sequence:number,media?:VoiceMedia){
-  const {start,stop,base,quiet,kind,hintAt}=this.utterance??{start:this.now(),base:this.previous};
+  const {start,stop,base,quiet,kind,hintAt,video}=this.utterance??{start:this.now(),base:this.previous};
   // A correction can finish ASR while the old action is suspended. Freeze
   // the current utterance's audio counters before accepting another onset.
   const audio=media?.stats??empty();
   const audioBytes=audio.audioBytes-base.audioBytes,audioPackets=audio.audioPackets-base.audioPackets;
   this.utterance=undefined;
   const since=()=>Math.max(0,this.now()-(stop??start));
-  const values:Record<string,number>={sequence,spokenMs:(stop??start)-start};
+  const values:Record<string,number>={...video,sequence,spokenMs:(stop??start)-start};
   if(stop!==undefined)values.stopToTurnMs=since();
   if(quiet!==undefined){
    values.quietMs=quiet;
@@ -39,16 +52,35 @@ export class VoiceTiming{
   if(kind!==undefined)values.boundaryKind=kind;
   const n={verified:0,observations:0,observeMs:0,approvalMs:0,prefetched:0,
    calls:0,inputTokens:0,outputTokens:0,modelMs:0,corrected:0,usageReported:1};
+  let dispatch:number|undefined;
   const metric=(event:StepEvent,ms=0)=>{
    switch(event){
     case 'plan':values.stopToPlanMs??=since();break;
-    case 'dispatch':values.stopToDispatchMs??=since();break;
-    case 'verified':values.stopToEffectMs??=since();n.verified++;break;
+    case 'dispatch':
+     dispatch=since();
+     values.stopToDispatchMs??=dispatch;
+     break;
+    case 'verified':{
+     const at=since();
+     values.stopToEffectMs??=at;
+     n.verified++;
+     if(dispatch!==undefined)values['effect'+n.verified+'Ms']=Math.max(0,at-dispatch);
+     dispatch=undefined;
+     break;
+    }
     case 'observe':n.observations++;n.observeMs+=ms;break;
     case 'approval':n.approvalMs+=ms;if(values.stopToDispatchMs===undefined)values.firstApprovalMs=n.approvalMs;break;
     case 'native':values.nativeObservations=(values.nativeObservations??0)+1;break;
     case 'localPlan':values.localPlans=(values.localPlans??0)+1;break;
-    case 'localReceipt':values.localReceiptMs=ms;break;
+    case 'localReceipt':values.localReceiptMs??=ms;break;
+    case 'driverAck':case 'repaintWait':case 'axRead':case 'receiptCheck':case 'nativePinned':case 'nativeProven':{
+     // Concurrent probes can overlap. Only count work for the first dispatch.
+     if(values.stopToDispatchMs===undefined||values.stopToEffectMs!==undefined)break;
+     const count=event==='nativePinned'||event==='nativeProven';
+     const key=count?event:event+'Ms';
+     values[key]=(values[key]??0)+(count?1:ms);
+     break;
+    }
     case 'prefetched':n.prefetched++;break;
    }
   };

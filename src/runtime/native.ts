@@ -56,9 +56,13 @@ async function nativeTurnOwned(input:{modelId:string;fingerprint?:string;system:
  // Empty registries must also omit the platform's automatically added tool_search.
  // Advertising it made tool-free routing consume its sole iteration on a rejected call.
  const registry=owner?.registry??new core.ToolRegistry({autoMode:true,...input.registryOptions,...(!tools.length?{nativeReadonlyOnly:true}:{})},tools);if(!owner)registry.setAllowedTools(tools.flatMap((tool:any)=>[tool.definition.name,...(tool.companionTools??[]).map((child:any)=>child.definition.name)]).concat(tools.length?['tool_search']:[]));
- let text='',usage={inputTokens:0,outputTokens:0},failure:Error|undefined,completed=false,usageReported=false,suspended:string|undefined;
+ let text='',usage={inputTokens:0,outputTokens:0},failure:Error|undefined,completed=false,usageReported:boolean|undefined,suspended:string|undefined;
  const invocationUsage=new Map<string,{inputTokens:number;outputTokens:number}>();
- const observeUsage=(event:any)=>{usageReported=true;if(event.providerUsage&&event.providerInvocationId){const prior=invocationUsage.get(event.providerInvocationId)??{inputTokens:0,outputTokens:0};invocationUsage.set(event.providerInvocationId,{inputTokens:Math.max(prior.inputTokens,event.providerUsage.inputTokens??0),outputTokens:Math.max(prior.outputTokens,event.providerUsage.outputTokens??0)});usage=[...invocationUsage.values()].reduce((sum,next)=>({inputTokens:sum.inputTokens+next.inputTokens,outputTokens:sum.outputTokens+next.outputTokens}),{inputTokens:0,outputTokens:0});}else if(!invocationUsage.size)usage={inputTokens:Math.max(0,event.usage.inputTokens??0),outputTokens:Math.max(0,event.usage.outputTokens??0)};};
+ const observeUsage=(event:any)=>{
+  // Keep estimates available to older callers, but never mark a mixed turn as fully reported.
+  // Context compaction updates session occupancy without a provider event.
+  if(event.providerUsage)usageReported=usageReported!==false&&event.providerUsage.estimated!==true;
+  if(event.providerUsage&&event.providerInvocationId){const prior=invocationUsage.get(event.providerInvocationId)??{inputTokens:0,outputTokens:0};invocationUsage.set(event.providerInvocationId,{inputTokens:Math.max(prior.inputTokens,event.providerUsage.inputTokens??0),outputTokens:Math.max(prior.outputTokens,event.providerUsage.outputTokens??0)});usage=[...invocationUsage.values()].reduce((sum,next)=>({inputTokens:sum.inputTokens+next.inputTokens,outputTokens:sum.outputTokens+next.outputTokens}),{inputTokens:0,outputTokens:0});}else if(!invocationUsage.size)usage={inputTokens:Math.max(0,event.usage.inputTokens??0),outputTokens:Math.max(0,event.usage.outputTokens??0)};};
  const budgetAbort=new AbortController();let budgetFailure:unknown;
  const admit=async(witness?:any)=>{
   budgetAbort.signal.throwIfAborted();
@@ -97,7 +101,7 @@ async function nativeTurnOwned(input:{modelId:string;fingerprint?:string;system:
   if(unexecutedModelToolOutput(text)){failure=new KTeamError('model_response_protocol_invalid',502);throw failure;}
   if(owner)await requestBudget.run({origin,mode:input.requestAccountingMode??'enforce',before:async witness=>{await input.onRequest?.(witness);}},()=>owner.distill(text));
   signal.throwIfAborted();
-  return {text,usage,usageReported,model,fingerprint};
+  return {text,usage,usageReported:usageReported===true,model,fingerprint};
  }catch(error){if(budgetFailure)throw budgetFailure;if(owner?.session.getToolBatch()&&!suspended)throw new KTeamError('tool_batch_execution_unknown',503);throw error;}
  finally{try{input.onInputClosed?.((!!suspended||completed)&&!failure&&!signal.aborted&&!budgetFailure);}finally{if(owner)await owner.close();else registry.dispose();}}
 }

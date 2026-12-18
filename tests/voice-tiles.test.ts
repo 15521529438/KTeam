@@ -1,0 +1,197 @@
+import assert from 'node:assert/strict';
+import {createHash,randomUUID} from 'node:crypto';
+import {test} from 'node:test';
+import {setTimeout as wait} from 'node:timers/promises';
+import sharp from 'sharp';
+import type {VideoSink} from '../desktop/assist-capture.js';
+import {VoiceBar} from '../desktop/voice-bar.js';
+import {VoiceComputer} from '../desktop/voice-computer.js';
+import {voiceSurface} from '../desktop/voice-controls.js';
+import {VoiceTiles} from '../desktop/voice-tiles.js';
+import {VoiceMedia} from '../src/service/voice-media.js';
+import {VoiceFrames} from '../src/service/voice-frames.js';
+
+type Upload=Parameters<VoiceTiles['offer']>[1];
+const width=385,height=319;
+async function frame(level=96,edit?:(rgb:Buffer)=>void,axRevision='stable'){
+ const rgb=Buffer.alloc(width*height*3,level);
+ edit?.(rgb);
+ const png=await sharp(rgb,{raw:{width,height,channels:3}}).png().toBuffer();
+ return {codec:'h264',format:'annexb',hardware:true,keyFrame:true,width:width+1,height:height+1,
+  data:Buffer.from('encoded key'),stableHash:createHash('sha256').update(png).digest('hex'),
+  identity:'window',axRevision,source:{width,height,png}} as const;
+}
+function recorder(){
+ const uploads:{area:Parameters<Upload>[1];data:Buffer;id:string}[]=[];
+ const send:Upload=async(bytes,area)=>{
+  const id=randomUUID();
+  uploads.push({area,data:Buffer.from(bytes),id});
+  return id;
+ };
+ return {uploads,send};
+}
+
+test('确认过的关键帧才可去重，轻微全屏色偏不累计，控件变化强制刷新',async t=>{
+ const tiles=new VoiceTiles(),{uploads,send}=recorder();
+ t.after(()=>tiles.close());
+ const first=await frame();
+ const offered=tiles.offer(first,send);
+ first.source.png.fill(0);first.data.fill(0);
+ assert.equal((await offered)?.event,'key');
+ assert.equal(uploads[0]!.data.toString(),'encoded key');
+ assert.deepEqual(uploads[0]!.area,{size:{width,height}});
+ assert.equal((await tiles.offer(await frame(),send))?.event,'same');
+ assert.equal((await tiles.offer(await frame(97),send))?.event,'near');
+ assert.equal((await tiles.offer(await frame(98),send))?.event,'key');
+ assert.equal((await tiles.offer(await frame(97,undefined,'updated'),send))?.event,'key');
+ assert.equal((await tiles.offer({...await frame(97,undefined,'updated'),identity:'other'},send))?.event,'key');
+ assert.equal(uploads.length,4);
+ assert.equal(JSON.stringify(tiles),'{}');
+});
+
+test('文字、单像素及贴边变化无损裁切，奇数尺寸不带补齐像素，局部帧有界',async t=>{
+ const tiles=new VoiceTiles(),{uploads,send}=recorder();
+ t.after(()=>tiles.close());
+ await tiles.offer(await frame(),send);
+ for(let i=1;i<=5;i++){
+  const next=await frame(96,rgb=>{rgb[rgb.length-1]=96+i;});
+  const result=await tiles.offer(next,send);
+  const {area,data}=uploads[i]!;
+  if(i===5){assert.equal(result?.event,'key');assert.ok('size' in area);break;}
+  assert.equal(result?.event,'tile');
+  assert.ok('tile' in area);
+  const tile=area.tile;
+  assert.equal(tile.base,uploads[i-1]!.id);
+  assert.equal(tile.left+tile.width,width);
+  assert.equal(tile.top+tile.height,height);
+  const {data:pixels,info}=await sharp(data).raw().toBuffer({resolveWithObject:true});
+  assert.equal(info.width,tile.width);assert.equal(info.height,tile.height);
+  assert.equal(pixels.at(-1),96+i);
+ }
+});
+
+test('整块状态提示和消失都需要提交，远距变化恢复关键帧',async t=>{
+ const tiles=new VoiceTiles(),{uploads,send}=recorder();
+ t.after(()=>tiles.close());
+ const start=await frame(),square=await frame(96,rgb=>{
+  for(let y=32;y<96;y++)rgb.fill(132,(y*width+32)*3,(y*width+96)*3);
+ });
+ await tiles.offer(start,send);
+ assert.equal((await tiles.offer(square,send))?.event,'tile');
+ assert.equal((await tiles.offer(start,send))?.event,'tile');
+ for(const {area} of uploads.slice(1)){
+  assert.ok('tile' in area);
+  assert.deepEqual(area.tile,{base:area.tile.base,left:0,top:0,width:128,height:128,fullWidth:width,fullHeight:height});
+ }
+ const distant=await frame(96,rgb=>{rgb[0]=97;rgb[rgb.length-1]=97;});
+ assert.equal((await tiles.offer(distant,send))?.event,'key');
+});
+
+test('回执缺失、旧回执、损坏输入和异常发送均撤销基线，后续可以重建',async t=>{
+ const tiles=new VoiceTiles(),{uploads,send}=recorder();
+ t.after(()=>tiles.close());
+ const start=await frame(),next=await frame(96,rgb=>{rgb[512]=196;});
+ for(const reject of [async()=>undefined,async()=>uploads.at(-1)!.id,async()=>{throw Error('offline');}]){
+  await tiles.offer(start,send);
+  assert.equal((await tiles.offer(next,reject))?.event,'skipped');
+  assert.equal((await tiles.offer(next,send))?.event,'key');
+ }
+ const invalid={...next,stableHash:'invalid',source:{...next.source,png:Buffer.from('invalid')}};
+ assert.equal((await tiles.offer(invalid,send))?.event,'skipped');
+ assert.equal((await tiles.offer(next,send))?.event,'key');
+ assert.equal((await tiles.offer({...invalid,width:9999},send))?.event,'skipped');
+ assert.equal((await tiles.offer(next,send))?.event,'key');
+});
+
+test('一帧在途，关闭后迟到回执不会恢复旧画面，传输缓存及时擦除',async()=>{
+ const tiles=new VoiceTiles(),first=await frame();
+ let resume!:(id:string)=>void,receive!:(data:Buffer)=>void;
+ const pending=new Promise<string>(resolve=>{resume=resolve;});
+ const received=new Promise<Buffer>(resolve=>{receive=resolve;});
+ const task=tiles.offer(first,bytes=>{receive(bytes);return pending;});
+ const bytes=await received;
+ assert.equal(await tiles.offer(first,async()=>assert.fail()),undefined);
+ tiles.close();
+ assert.deepEqual(bytes,Buffer.alloc(bytes.length));
+ resume(randomUUID());
+ assert.equal(await task,undefined);
+ assert.equal(await tiles.offer(first,async()=>assert.fail()),undefined);
+});
+
+test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不可复用旧局部帧',async t=>{
+ const host=new VoiceMedia(),first=await frame(),next=await frame(96,rgb=>{rgb[2000]=196;});
+ let sink:VideoSink|undefined,frames=new VoiceFrames();
+ const signal=new AbortController().signal;
+ let release!:()=>void;
+ const stalled=new Promise<void>(resolve=>{release=resolve;});
+ const uploads:{clip:string;bytes:Buffer;tile?:{base:string};base:string}[]=[];
+ const bar=new VoiceBar(async(_route,raw)=>{
+  const body=raw as any;
+  if(body.action==='inspectVoice')return {ok:true,stamp:'host',provider:'https://model.test',asr:'https://audio.test',
+   model:'vision',streaming:true,realtime:'visual'};
+  if(body.action==='beginVoice')return {ok:true,media:'rtc-v1',realtime:true,localNavigation:true};
+  if(body.action==='voiceMedia')return {ok:true,answer:await host.answer(body.offer)};
+  if(body.action==='voiceAudio'&&body.packet.action==='start'){
+   frames.close();frames=new VoiceFrames();
+   return {ok:true,id:randomUUID()};
+  }
+  if(body.action==='voiceVideo'){
+   const bytes=Buffer.from(host.take('screen',body.frame)!,'base64');
+   const base=await frames.deliver(body,bytes,signal,async picture=>picture.media===(body.tile?'image/png':'image/jpeg'),
+    ()=>sharp(first.source.png).extend({right:1,bottom:1}).jpeg().toBuffer());
+   if(!base)return {ok:true,skipped:true};
+   uploads.push({clip:body.clip,bytes,tile:body.tile,base});
+   if(uploads.length===3)await stalled;
+   return {ok:true,base};
+  }
+  return {ok:true};
+ },()=>0,()=>new VoiceComputer({
+  async controlList(){return [{id:randomUUID(),label:'窗口',app:'应用',frontmost:true}];},
+  async observe(){
+   const png=Buffer.from(first.source.png);
+   const {surface}=voiceSurface('应用','窗口',{x:0,y:0,width,height},[],png);
+   return {app:'应用',surface,frame:{png,width,height}};
+  },
+  setVideoSink(value){sink=value;},
+  async perform(){assert.fail('不能凭视频执行操作');},close(){}
+ }));
+ t.after(()=>{release();bar.close();host.close();frames.close();});
+ const call=async(input:unknown):Promise<any>=>bar.invoke({roomId:'r',botId:'b'},input);
+ const {stamp}=await call({action:'inspect',control:true});
+ const {id}=await call({action:'begin',control:true,confirmed:true,stamp,realtime:true});
+ async function until(test:()=>boolean){
+  for(let i=0;i<400&&!test();i++)await wait(10);
+  assert.ok(test());
+ }
+ const session=bar['current']!;
+ await until(()=>host.ready&&!!session.media?.ready);
+ assert.equal(sink,undefined);
+ const speech=async()=>{await call({action:'speechStart',id});return sink!;};
+ const old=await speech();
+ old(first);
+ const clip=(await call({action:'audio',id,packet:{action:'start'}})).id;
+ assert.equal(uploads.length,0);
+ old(first);await until(()=>uploads.length===1&&!session.video?.busy);
+ assert.equal(uploads[0]!.clip,clip);
+ assert.deepEqual(uploads[0]!.bytes,first.data);
+ old(next);await until(()=>uploads.length===2&&!session.video?.busy);
+ assert.equal(uploads[1]!.tile?.base,uploads[0]!.base);
+ assert.equal((await sharp(uploads[1]!.bytes).metadata()).format,'png');
+ old(first);await until(()=>uploads.length===3&&!!session.video?.busy);
+ await call({action:'speechCancel',id});
+ await call({action:'audio',id,packet:{action:'cancel',id:clip}});
+ assert.equal(sink,undefined);
+ const current=await speech();
+ const fresh=(await call({action:'audio',id,packet:{action:'start'}})).id;
+ old(first);current(next);
+ await until(()=>uploads.length===4&&!session.video?.busy);
+ assert.equal(uploads[3]!.clip,fresh);
+ assert.equal(uploads[3]!.tile,undefined);
+ release();
+ current(first);await until(()=>uploads.length===5&&!session.video?.busy);
+ assert.equal(uploads[4]!.tile?.base,uploads[3]!.base);
+ await call({action:'interrupt',id,sequence:1});
+ current(first);
+ assert.equal(sink,undefined);
+ assert.equal(uploads.length,5);
+});

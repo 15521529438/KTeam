@@ -293,6 +293,24 @@ export function canVerifyLocally(before:VoiceSurface,plan:VoiceAction){
  return (field.role==='AXRadioButton'&&field.checked===false)||(field.role==='AXButton'&&reversedButton.test(field.label));
 }
 
+// A text receipt is a terminal read after explicit approval. Keep this
+// separate from click eligibility, which also controls image rechecks.
+export function canVerifyEntry(before:VoiceSurface,plan:VoiceAction){
+ if(plan.action!=='setText')return false;
+ const {field}=find(before,plan);
+ return !!field.anchor&&!!localGuideTarget(before,plan)&&field.digest!==hash(plan.text)&&
+  before.fields.filter(f=>f.anchor===field.anchor).length===1;
+}
+
+export function verifiedEntryTarget(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
+ if(!canVerifyEntry(before,plan)||before.axRevision===after.axRevision||!verifyAction(before,plan,after))return;
+ const {field}=find(before,plan);
+ const matches=after.fields.filter(f=>f.anchor===field.anchor);
+ if(matches.length!==1)return;
+ const a=localGuideTarget(before,plan),b=localGuideTarget(after,matches[0]!);
+ if(a&&b&&a.x===b.x&&a.y===b.y&&a.w===b.w&&a.h===b.h)return matches[0]!.id;
+}
+
 // Session opt-in only covers reversible changes to the window's chrome.
 // A radio item can have arbitrary business meaning, even if unselected.
 const oppositeVerb:Record<string,string>={显示:'隐藏',隐藏:'显示',展开:'收起',收起:'展开'};

@@ -303,7 +303,7 @@ const oneClick=(s:ReturnType<typeof scopedClient>,window_id=7)=>s.client.callToo
  pid:5,window_id,steps:[{tool:'click'}]}});
 
 test('限定深度的只读快照一律标记为投影，旧驱动或越界深度保持完整回读',async()=>{
- for(const [supported,depth,expected] of [[true,2,2],[true,1,0],[true,9,0],[true,2.5,0],[false,3,0]] as const){
+ for(const [supported,depth,expected] of [[true,2,2],[true,1,0],[true,0,0],[true,9,0],[true,2.5,0],[false,3,0]] as const){
   const r=receiptFixture(),s=scopedClient(r.open);
   if(supported)for(const tools of [r.tools,s.tools])
    tools.find(t=>t.name==='get_window_state')!.inputSchema.properties.max_depth={type:'integer'};
@@ -324,6 +324,29 @@ test('限定深度的只读快照一律标记为投影，旧驱动或越界深�
    r.tree.pid=9;
    await assert.rejects(read(5,7,live(),depth),/assist_capture/);
   }
+  await s.close();
+ }
+});
+
+test('最浅的同窗回读尊重驱动声明的深度下限并在撤权后清除单次资格',async()=>{
+ for(const minimum of [2,3]){
+  const r=receiptFixture(),s=scopedClient(r.open);
+  for(const tools of [r.tools,s.tools])
+   tools.find(t=>t.name==='get_window_state')!.inputSchema.properties.max_depth=Object.assign({type:'integer'},{minimum});
+  r.state.depth=minimum===2?2:0;
+  Object.assign(r.tree,{tree_format:'elements',snapshot_id:'fresh',element_count:1,returned_element_count:1,
+   elements:[{role:'AXWindow',element_index:0}]});
+  const call=await guardTools(s.client,live());
+  await call('get_window_state',treeArgs);
+  const read=s.client.receiptReader!;
+  await oneClick(s);
+  r.permissions.accessibility=false;
+  await assert.rejects(read(5,7,live(),2),/assist_permission/);
+  r.permissions.accessibility=true;
+  await assert.rejects(read(5,7,live(),2),/assist_changed/);
+  assert.ok(!r.calls.includes('get_window_state'));
+  await oneClick(s);
+  assert.equal((await read(5,7,live(),2))?.elements_complete,minimum===3);
   await s.close();
  }
 });
@@ -445,4 +468,29 @@ test('真实协议连接每次重新发现能力，只使用对应工具定义�
   assert.equal(reads,3);
   assert.equal(checks,2);
  }finally{await Promise.all([bound.close(),server.close()]);}
+});
+
+test('文本写入的等待能力与点击独立，撤权、能力变更或不支持时不能借用快速点击',async()=>{
+ const old=session();
+ const call=await old.guard();
+ assert.equal(call.fastClick,true);
+ assert.equal(call.fastEntry,false);
+ for(const mode of ['ready','revoked','changed','duplicate']){
+  const s=session();
+  const wait={type:'string',enum:['default','none']};
+  const entry={name:'set_value',inputSchema:{type:'object' as const,properties:{post_action_wait:wait}}};
+  s.tools.push(entry);
+  s.wait.enum.pop();
+  const allowed=await s.guard();
+  assert.equal(allowed.fastClick,false);
+  assert.equal(allowed.fastEntry,true);
+  if(mode==='ready')assert.equal((await s.guard()).fastEntry,true);
+  else{
+   if(mode==='changed')wait.enum.pop();
+   if(mode==='duplicate')s.tools.push(entry);
+   if(mode==='revoked')s.permissions.accessibility=false;
+   await assert.rejects(allowed('get_recording_state',{}),
+    mode==='changed'?/assist_changed/:mode==='duplicate'?/assist_capture/:/assist_permission/);
+  }
+ }
 });

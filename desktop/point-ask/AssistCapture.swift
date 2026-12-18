@@ -78,8 +78,18 @@ enum AssistCapture {
     }
 
     private static func windows(target:CGWindowID?, pid:pid_t?, bind:Bool, includeTitle:Bool = false) -> [[String:Any]] {
-        // Never request an AX tree or read kCGWindowName during enumeration.
-        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+        // Avoid enumerating every other app during each selected-window check.
+        // Including a window by ID can also return off-screen windows. If the
+        // on-screen flag is unavailable, retain the original visibility filter.
+        let rows:[[String:Any]]
+        if let target, target > 0, pid != nil,
+           let subset = CGWindowListCopyWindowInfo([.optionIncludingWindow,.excludeDesktopElements],target) as? [[String:Any]],
+           subset.count == 1, let row = subset.first, let visible = row[kCGWindowIsOnscreen as String] as? Bool {
+            guard visible else { return [] }
+            rows = subset
+        } else {
+            rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+        }
         var identities = [pid_t:String]()
         var results = [[String:Any]]()
         for row in rows {

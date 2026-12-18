@@ -152,7 +152,8 @@ export function bindAssistTools(client:Transport,assertCurrent:ToolClient['asser
     const call=await guardTools(isolated,active);
     const limit=isolated.catalog?.find(t=>t.name==='get_window_state')?.inputSchema.properties?.max_depth;
     const bounded=depth!==undefined&&Number.isSafeInteger(depth)&&depth>=2&&depth<=8&&
-     record(limit)&&(limit.type==='number'||limit.type==='integer');
+     record(limit)&&(limit.type==='number'||limit.type==='integer')&&
+     (limit.minimum===undefined||typeof limit.minimum==='number'&&limit.minimum<=depth);
     const result=await call('get_window_state',{pid,window_id:windowId,tree_format:'elements',max_elements:2000,
      include_screenshot:false,timeout_ms:treeBudget,...(bounded?{max_depth:depth}:{})});
     check(active);
@@ -293,7 +294,7 @@ async function connectTransport(command:string,signal:AbortSignal,version:string
 async function capabilities(client:ToolClient,signal:AbortSignal,afterDispatch?:Promise<unknown>){
  check(signal);
  const {tools}=await client.listTools(undefined,{signal,timeout:3000,cacheMode:'refresh'});
- const used=tools.filter(t=>t.name==='click'||sessionTools.includes(t.name))
+ const used=tools.filter(t=>t.name==='click'||t.name==='set_value'||sessionTools.includes(t.name))
   .sort((a,b)=>a.name.localeCompare(b.name));
  if(new Set(used.map(t=>t.name)).size!==used.length)return fail();
  const prior=client.catalog;
@@ -303,8 +304,11 @@ async function capabilities(client:ToolClient,signal:AbortSignal,afterDispatch?:
  if(!window||!['display_only','pid','window_id','include_accessibility_tree','include_screenshot','max_dimension'].every(k=>Object.hasOwn(window,k)))return fail();
  const permission=properties('check_permissions');
  if(!record(permission?.prompt)||permission.prompt.type!=='boolean')return fail('assist_permission');
- const wait=properties('click')?.post_action_wait;
- const fastClick=record(wait)&&wait.type==='string'&&Array.isArray(wait.enum)&&wait.enum.includes('none');
+ const supportsNoWait=(name:'click'|'set_value')=>{
+  const wait=properties(name)?.post_action_wait;
+  return record(wait)&&wait.type==='string'&&Array.isArray(wait.enum)&&wait.enum.includes('none');
+ };
+ const fastClick=supportsNoWait('click'),fastEntry=supportsNoWait('set_value');
  if(!prior){
   client.catalog=structuredClone(used);
   await client.startSession?.(signal);
@@ -320,7 +324,7 @@ async function capabilities(client:ToolClient,signal:AbortSignal,afterDispatch?:
  const status=parseCuaPermissions(JSON.stringify(result.structuredContent));
  if(result.isError||!status.accessibility||!status.screenRecording)return fail('assist_permission');
  await client.assertCurrent(signal);
- return fastClick;
+ return {fastClick,fastEntry};
 }
 
 export async function guardTools(client:ToolClient,signal:AbortSignal,afterDispatch?:Promise<unknown>){
@@ -333,7 +337,7 @@ export async function guardTools(client:ToolClient,signal:AbortSignal,afterDispa
   if(response.isError||!record(data)||data.screenshot_file_path)return fail();
   return {data,content:response.content};
  };
- const fastClick=await capabilities(client,signal,afterDispatch);
+ const {fastClick,fastEntry}=await capabilities(client,signal,afterDispatch);
  const observe=client.catalog?.find(tool=>tool.name==='run_steps')?.inputSchema.properties?.observe;
  const tree=client.catalog?.find(tool=>tool.name==='get_window_state')?.inputSchema.properties;
  const fullObservation=fastClick&&record(observe)&&observe.type==='object'&&!!tree&&
@@ -347,5 +351,5 @@ export async function guardTools(client:ToolClient,signal:AbortSignal,afterDispa
   if(name==='get_recording_state')await capabilities(client,signal);
   return read(name,args);
  };
- return Object.assign(call,{fastClick,fullObservation});
+ return Object.assign(call,{fastClick,fastEntry,fullObservation});
 }

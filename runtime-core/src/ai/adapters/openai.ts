@@ -215,6 +215,12 @@ function collectReasoningText(blocks: Message['content']): string | undefined {
   return reasoning || undefined;
 }
 
+function providerStreamUsage(usage: OpenAI.CompletionUsage | null | undefined): UsageStats | undefined {
+  if (!usage || !Number.isSafeInteger(usage.prompt_tokens) || usage.prompt_tokens < 0
+    || !Number.isSafeInteger(usage.completion_tokens) || usage.completion_tokens < 0) return;
+  return { inputTokens: usage.prompt_tokens, outputTokens: usage.completion_tokens };
+}
+
 function estimateStreamUsage(
   messages: Message[],
   systemPrompt: string,
@@ -234,6 +240,7 @@ function estimateStreamUsage(
     })),
   ];
   return {
+    estimated: true,
     inputTokens: estimateTokens(allInputMessages as unknown as Message[]),
     outputTokens: Math.ceil(outputChars / 4),
   };
@@ -1126,16 +1133,12 @@ export class OpenAIAdapter implements ModelAdapter {
             attemptState.latestProviderUsage = usage;
           }
         } else if (chunk.usage) {
-          // Generic baseline keeps inline usage emission.
-          usageReceived = true;
-          yield {
-            type: 'usage',
-            usage: {
-              inputTokens: chunk.usage.prompt_tokens ?? 0,
-              outputTokens: chunk.usage.completion_tokens ?? 0,
-            },
-          };
-          throwIfCallerAborted(options?.signal);
+          const usage = providerStreamUsage(chunk.usage);
+          if (usage) {
+            usageReceived = true;
+            yield { type: 'usage', usage };
+            throwIfCallerAborted(options?.signal);
+          }
         }
 
         if ((attemptState || options?.requireCompleteResponse) && emittedDone) {
@@ -1315,12 +1318,21 @@ export class OpenAIAdapter implements ModelAdapter {
             continue;
           }
 
-          // If the API didn't return usage, estimate locally
           if (!usageReceived) {
-            yield {
-              type: 'usage',
-              usage: estimateStreamUsage(messages, systemPrompt, outputChars),
-            };
+            // include_usage may follow finish_reason in a single metadata-only
+            // chunk. Never process more content or wait for an open connection.
+            let tail: UsageStats | undefined;
+            const timer = setTimeout(() => stream.controller.abort(), 25);
+            try {
+              const next = await streamIterator.next();
+              if (!next.done && next.value.id === chunk.id
+                && Array.isArray(next.value.choices) && !next.value.choices.length) {
+                tail = providerStreamUsage(next.value.usage);
+              }
+            } catch { /* Late transport failure cannot invalidate a completed choice. */ }
+            finally { clearTimeout(timer); }
+            signal?.throwIfAborted();
+            yield { type: 'usage', usage: tail ?? estimateStreamUsage(messages, systemPrompt, outputChars) };
             throwIfCallerAborted(options?.signal);
           }
 

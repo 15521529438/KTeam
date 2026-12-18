@@ -7,14 +7,14 @@ import {controlPlan,controlStepLimit,verifiedControlResult,type PartialControlRe
 import type {AssistText} from '../src/protocol/screen-assist.js';
 import {createAssistCapture,VoiceSelectionChanged,type VideoSink} from './assist-capture.js';
 import type {PanelBounds,InputWatch} from './voice-takeover.js';
-import {canVerifyLocally,describeAction,quickNavigationTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyEntry,canVerifyLocally,describeAction,quickNavigationTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
  Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
 type Warm={reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
  probing?:boolean;invalid?:boolean;probe?:Promise<{error:unknown}|undefined>};
-export type StepEvent='plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan';
+export type StepEvent='plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan'|'driverAck'|'repaintWait'|'axRead'|'receiptCheck'|'nativePinned'|'nativeProven';
 export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
 type Turn={generation:number;held?:Promise<void>;controller:AbortController;progress:Progress;decide?:(allow:boolean)=>void};
 type Input={
@@ -351,7 +351,10 @@ export class VoiceComputer{
     if(pending?.checkReceipt&&this.capture.localReceipt){
      const generation=turn.generation;
      const local=pending.receipt?.generation===generation?pending.receipt:undefined;
-     const verified=!!local||await this.capture.localReceipt(windowId,pending.before,pending.action,signal);
+     // A write receipt must belong to this exact dispatch. Never reuse a
+     // detached read (or a pre-interruption result) as proof of a write.
+     const verified=!!local||pending.action.action!=='setText'&&
+      await this.capture.localReceipt(windowId,pending.before,pending.action,signal,input.metric);
      if(verified&&!local)await watch?.check();
      while(turn.held)await turn.held;
      guard();
@@ -507,7 +510,8 @@ export class VoiceComputer{
      if(generation!==turn.generation)continue;
      const held=new Error('assist_held');
      let passedDispatchCheck=false;
-     const checkReceipt=localStep&&!!this.capture.localReceipt&&canVerifyLocally(approved,action);
+     const checkReceipt=localStep&&!!this.capture.localReceipt&&(canVerifyLocally(approved,action)||
+      last&&confirm&&!quick&&canVerifyEntry(approved,action));
      pending={before:approved,action,label,app,last,checkReceipt};
      const current=pending;
      try{
@@ -530,7 +534,7 @@ export class VoiceComputer{
       checkReceipt?elapsed=>{
        if(passedDispatchCheck&&pending===current&&generation===turn.generation&&!signal.aborted)
         current.receipt={generation,elapsed};
-      }:undefined);
+      }:undefined,input.metric);
       guard();
       this.capture.guide?.(windowId);
       break;

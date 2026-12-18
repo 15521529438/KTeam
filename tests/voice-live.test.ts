@@ -51,6 +51,9 @@ async function fixture(){
    events.push(e);
    const send=(type:string,body:object)=>s.send(JSON.stringify({type,...body}));
    if(e.type==='session.update')send('session.updated',{session:e.session});
+   if(e.type==='conversation.item.create'&&e.item?.id){
+    send('conversation.item.added',{item:{id:fault==='foreign'?'other':e.item.id,role:'user'}});
+   }
    if(e.type!=='response.create'||fault==='hang')return;
    const r={id:'reply-'+events.length,metadata:fault==='replay'?{turn:'previous'}:e.response.metadata};
    send('response.created',{response:r});
@@ -76,7 +79,7 @@ test('本地 WebSocket 实际传输重采样音频、画面和带基准的控件
  assert.equal(events[0].session.audio.input.format.rate,24000);
  client.audio(Buffer.alloc(3200));client.endSpeech(true);
  client.audio(Buffer.alloc(3200));client.endSpeech(false);
- client.picture(Buffer.from('ffd8ffd9','hex'));
+ assert.equal(await client.observe({bytes:Buffer.from('ffd8ffd9','hex'),media:'image/jpeg',position:'完整画面'}),true);
  const controls=Array.from({length:20},(_,id)=>({id,label:'按钮'+id}));
  const ask=()=>client.generate(JSON.stringify({app:'demo',controls}),'eA==',ctrl.signal);
  assert.equal((await ask()).usage?.input_tokens,123);
@@ -86,12 +89,27 @@ test('本地 WebSocket 实际传输重采样音频、画面和带基准的控件
  assert.equal(events[2].type,'input_audio_buffer.commit');
  assert.equal(events[4].type,'input_audio_buffer.clear');
  assert.match(events[5].item.content[0].image_url,/^data:image\/jpeg/);
- const texts=events.filter(e=>e.item?.content?.[1]).map(e=>JSON.parse(e.item.content[1].text));
+ const texts=events.filter(e=>!e.item?.id&&e.item?.content?.[1]).map(e=>JSON.parse(e.item.content[1].text));
  assert.equal(texts[0].anchor,texts[1].base);
  assert.deepEqual(texts[1].removed,[19]);
  assert.deepEqual(texts[1].updates,[controls[2]]);
  ctrl.abort();
  assert.equal(client.failed,true);
+});
+
+test('实时画面仅接受对应服务端回执，拒绝重叠和取消后到达的帧',async t=>{
+ const f=await fixture();t.after(f.close);
+ await until(()=>f.client.ready);
+ const frame={bytes:Buffer.from('local'),media:'image/png' as const,position:'局部画面'};
+ f.fault('foreign');
+ const first=f.client.observe(frame);
+ assert.equal(await f.client.observe(frame),false);
+ await until(()=>f.events.some(e=>e.item?.id));
+ await delay(30);
+ f.ctrl.abort();
+ assert.equal(await first,false);
+ assert.equal(await f.client.observe(frame),false);
+ assert.equal(f.events.filter(e=>e.item?.id).length,1);
 });
 
 for(const fault of ['tool','replay','hang'])test('实时通道异常只关闭本次连接，拒绝旧结果与重复生成 '+fault,async t=>{
