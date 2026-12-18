@@ -1,3 +1,4 @@
+import { closingReceiptView } from './closing-receipts.js';
 import {isToolApprovalPause,toolBatchCompletedCount,type ToolApprovalPort} from './tool-batch-checkpoint.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {retainCommandResult} from '../tools/command-result.js';
@@ -79,6 +80,7 @@ export interface AgentRuntimeOptions {
   /** Validate a tool-free closing answer before publishing or checkpointing it. */
   finalAnswerRecovery?: {
     instruction: string;
+    progressReminder?: (remaining: number) => string;
     errorForText: (text: string) => Error | undefined;
   };
   contextLimit?: number;
@@ -309,6 +311,12 @@ export class AgentRuntime {
           finalAnswer = this.finalAnswerInstruction;
           onEvent({ type: 'final_answer_started', runId: run.runId });
         }
+        // Only one transient budget warning on long hosted runs. It is never
+        // appended to the session or sent to routing, approval or observation turns.
+        const reminder = !stageViewActive && !this.observationOwner && !strictK3Run &&
+          this.finalAnswerInstruction && maxIterations !== undefined && maxIterations >= 32 &&
+          iteration === Math.floor(maxIterations * 2 / 3)
+          ? this.finalAnswerRecovery?.progressReminder?.(maxIterations - iteration - 1) : undefined;
         if (this.pendingSubtaskBoundary && !stageViewActive && !k3PublicResume) {
           // The host completion event can arrive inside tool.execute. Capture the
           // candidate only after the complete result batch and queued input exist.
@@ -448,13 +456,21 @@ export class AgentRuntime {
                 const logicalInvocationId = `${run.runId}:${iteration}:recovery-${recoveryAttempt}${correcting ? ':format' : ''}`;
                 toolProviderInvocationId = logicalInvocationId;
                 const tools = finalAnswer ? [] : runtime.registry.getModelToolDefinitions();
-                const systemPrompt = finalAnswer ? `${runtime.systemPrompt}\n\n${finalAnswer}` : runtime.systemPrompt;
+                const instruction = finalAnswer ?? reminder;
+                const systemPrompt = instruction ? `${runtime.systemPrompt}\n\n${instruction}` : runtime.systemPrompt;
                 const view=prepareCompoundRootIntentStageView(runtime.session,logicalInvocationId);
                 try {
                 // The owned SessionStore stays canonical. Each durable K3 request uses a
                 // fresh public view, never a recursively synthesized history or raw private replay.
-                const messages=k3PublicResume&&view.messages.some(message=>message.role==='assistant')?k3PublicMessages():view.messages;
-                const invocationOptions = runtime.buildInvocationOptions(requestSignal, invocationContext, messages, tools, finalAnswer);
+                let messages=k3PublicResume&&view.messages.some(message=>message.role==='assistant')?k3PublicMessages():view.messages;
+                if (finalAnswer && !strictK3Run && !view.active && !runtime.observationOwner) {
+                  // A trailing tool result prompts some providers to imitate another call
+                  // even with no tools advertised. Close the conversation explicitly.
+                  messages = correcting ? closingReceiptView(messages) : [...messages, {
+                    role: 'user', content: [{ type: 'text', text: '工具阶段结束。请直接用普通文字汇报已核实的结果和缺口。' }],
+                  }];
+                }
+                const invocationOptions = runtime.buildInvocationOptions(requestSignal, invocationContext, messages, tools, instruction);
                 const options = finalAnswer ? { ...invocationOptions, requireCompleteResponse: true } : invocationOptions;
                 const prepared = runtime.observationOwner?.prepareRequest
                   ? await runtime.observationOwner.prepareRequest({ logicalInvocationId, messages, tools,

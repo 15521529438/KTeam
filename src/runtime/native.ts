@@ -26,6 +26,7 @@ let loaded:Promise<any>|undefined;
 export const sharedRuntime=()=>loaded??=import(pathToFileURL(entry).href);
 const finalAnswerInstruction='本轮工具执行已到轮次上限。现在直接向用户交付一份独立完整的答复，只依据已完成的工具结果和已核对的事实。列出已有报告或文件的实际位置，明确哪些部分已完成、哪些尚待核实。不要声称未执行的工作已完成，不要再请求或模拟工具调用。';
 const finalAnswerRecovery={
+ progressReminder:(remaining:number)=>`本轮最多还可用 ${remaining} 轮工具。核对原始交付条件和剩余工作。已有足够证据就停止探索，优先完成授权范围内的交付和验证。不要重做已完成或结果不明的操作。`,
  instruction:'上一份总结含有未执行的工具请求。请只用普通文字报告已有回执、未完成事项和验证缺口，省略工具标记和参数。',
  errorForText:(text:string)=>unexecutedModelToolOutput(text)
   ?new KTeamError('model_response_protocol_invalid',502,{causeCode:'final_answer_tool_markup'}):undefined,
