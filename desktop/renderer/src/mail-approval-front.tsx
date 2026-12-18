@@ -10,6 +10,12 @@ export function MailApprovalFront({toolName,display}:{toolName:string;display:un
  return <div className="approval-mail" aria-label="待发送邮件">
   <p className="approval-mail-label">{mailApprovalCopy.recipients}</p>
   <ul aria-label={mailApprovalCopy.recipients}>{mail.recipients.map((address,index)=><li key={index}><code>{address}</code></li>)}</ul>
+  {mail.recipientSource==='reply-to'&&mail.originalFrom?<>
+   <p className="approval-mail-label">{mailApprovalCopy.recipientSource}</p>
+   <p className="approval-mail-note">{mailApprovalCopy.replyTo}</p>
+   <p className="approval-mail-label">{mailApprovalCopy.originalFrom}</p>
+   <p className="approval-mail-note"><code>{mail.originalFrom}</code></p>
+  </>:null}
   <p className="approval-mail-label">{mailApprovalCopy.subject}</p>
   <p className="approval-mail-subject">{mail.subject}</p>
   <p className="approval-mail-label">{mailApprovalCopy.body}</p>

@@ -5,6 +5,9 @@ export interface MailApprovalFront {
  body: string;
  preview: string;
  expandable: boolean;
+ /** Present only when the selected recipient came from Reply-To and differs from From. */
+ recipientSource?: 'reply-to';
+ originalFrom?: string;
 }
 
 export const MAIL_BODY_PREVIEW_CHARS = 600;
@@ -19,11 +22,60 @@ const DISPLAY_BYTES = 64 * 1024;
 
 export const mailApprovalCopy = {
  recipients: '收件人',
+ recipientSource: '收件人来源',
+ replyTo: 'Reply-To',
+ originalFrom: '原发件人 From',
  subject: '主题',
  body: '正文',
  expand: '展开完整正文',
  collapse: '收起正文',
 } as const;
+
+export interface MailReplySourceNote {
+ recipientSource: 'reply-to';
+ originalFrom: string;
+}
+
+function mailbox(value: string): string {
+ const angled = value.match(/<([^<>\s]+@[^<>\s]+)>/);
+ return (angled?.[1] ?? value.match(/[^\s<>]+@[^\s<>]+/)?.[0] ?? value).trim().toLowerCase();
+}
+
+/** A Reply-To label is display-only. It never adds a recipient or grants a send. */
+export function mailReplySourceNote(value: unknown): MailReplySourceNote | undefined {
+ if (!value || typeof value !== 'object') return;
+ const note = value as {recipientSource?: unknown; originalFrom?: unknown};
+ if (note.recipientSource !== 'reply-to' || typeof note.originalFrom !== 'string') return;
+ const originalFrom = note.originalFrom.trim();
+ if (!originalFrom || originalFrom.length > 254 || /[\r\n\u0000]/.test(originalFrom) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(originalFrom)) return;
+ return {recipientSource: 'reply-to', originalFrom};
+}
+
+/** Same sentence as the approval card, for a draft summary that also names the recipient. */
+export function mailReplySourceHint(draft: {to?: readonly string[]; recipientSource?: unknown; originalFrom?: unknown}): string | undefined {
+ const note = mailReplySourceNote(draft);
+ const selected = draft.to?.[0];
+ if (!note || selected === undefined || mailbox(selected) === note.originalFrom.toLowerCase()) return;
+ return `收件人来自 ${mailApprovalCopy.replyTo}，${mailApprovalCopy.originalFrom}：${note.originalFrom}`;
+}
+
+/** Drop model-supplied source labels. Keep a host note only when Reply-To and From differ. */
+export function mailApprovalDisplayInput(input: Record<string, unknown>, note: unknown): Record<string, unknown> {
+ const trusted = mailReplySourceNote(note);
+ const selected = Array.isArray(input.to) ? input.to[0] : input.to;
+ const applicable = trusted && typeof selected === 'string' && mailbox(selected) !== trusted.originalFrom.toLowerCase() ? trusted : undefined;
+ if (!applicable && !Object.hasOwn(input, 'recipientSource') && !Object.hasOwn(input, 'originalFrom')) return input;
+ const next: Record<string, unknown> = {};
+ for (const [key, value] of Object.entries(input)) {
+  if (key === 'recipientSource' || key === 'originalFrom') continue;
+  next[key] = value;
+ }
+ if (applicable) {
+  next.recipientSource = applicable.recipientSource;
+  next.originalFrom = applicable.originalFrom;
+ }
+ return next;
+}
 
 export function mailApprovalVisibleBody(mail: MailApprovalFront, expanded: boolean): string {
  return expanded || !mail.expandable ? mail.body : mail.preview;
@@ -108,6 +160,9 @@ export function mailApprovalFront(toolName: string, display: unknown): MailAppro
  const subject = line(input.subject, SUBJECT);
  const body = breaks(connected ? input.text : input.body, connected ? CONNECTED_BODY : LEGACY_BODY);
  if (!recipients || subject === undefined || body === undefined) return;
+ const note = mailReplySourceNote(input);
+ const selected = recipients[0];
+ const source = note && selected !== undefined && mailbox(selected) !== note.originalFrom.toLowerCase() ? note : undefined;
  const viewed = previewBody(body);
- return { recipients, subject, body, preview: viewed.preview, expandable: viewed.expandable };
+ return { recipients, subject, body, preview: viewed.preview, expandable: viewed.expandable, ...source };
 }

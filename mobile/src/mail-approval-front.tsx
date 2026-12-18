@@ -15,6 +15,12 @@ export function MailApprovalFront({toolName, display, colors}: {
   return <View accessibilityLabel="待发送邮件">
     <Text style={{color: colors.muted, marginTop: 8}}>{mailApprovalCopy.recipients}</Text>
     {mail.recipients.map((address, index) => <Text key={index} selectable style={{color: colors.text}}>{address}</Text>)}
+    {mail.recipientSource === "reply-to" && mail.originalFrom ? <>
+      <Text style={{color: colors.muted, marginTop: 8}}>{mailApprovalCopy.recipientSource}</Text>
+      <Text selectable style={{color: colors.text}}>{mailApprovalCopy.replyTo}</Text>
+      <Text style={{color: colors.muted, marginTop: 8}}>{mailApprovalCopy.originalFrom}</Text>
+      <Text selectable style={{color: colors.text}}>{mail.originalFrom}</Text>
+    </> : null}
     <Text style={{color: colors.muted, marginTop: 8}}>{mailApprovalCopy.subject}</Text>
     <Text selectable style={{color: colors.text}}>{mail.subject}</Text>
     <Text style={{color: colors.muted, marginTop: 8}}>{mailApprovalCopy.body}</Text>

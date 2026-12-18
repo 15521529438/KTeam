@@ -4,6 +4,7 @@ import {readOnlyNetworkAllowed} from './read-only-shell.js';
 import {computerApplicationSigning,computerUseTool,computerWindowApplication,computerWindowTarget,invalidIndexedComputerTarget,verifiableApprovalQuery,type ApplicationSigningIdentity} from './tool-approval-policy.js';
 import {postWriteVerification} from './post-write-verification.js';
 import {analyzeTerminalCommand,applicationDiscovery,enterpriseApprovalTargets,terminalDevicePairing,terminalEnterpriseApproval,terminalEnterpriseReadRequest} from './terminal-diagnostics.js';
+import {mailApprovalDisplayInput} from '../protocol/mail-approval-front.js';
 import {inspectOperation,pythonDocumentDisplayFacts,type OperationFact} from '../protocol/operation-inspection.js';
 import {fileMutationTarget,sameFileMutation,type FileMutation} from './file-mutation-approval.js';
 import {managedFileCreation} from './managed-file-creation.js';
@@ -61,6 +62,14 @@ export class ToolApprovals{
  private assertApprovalDevice?:(device:ApprovalDevice)=>void;
  private mailAuthority?:(id:string)=>Promise<{revision:number;verifiedAt?:number;email:string}|undefined>;
  setMailAuthority(authority:NonNullable<ToolApprovals['mailAuthority']>){this.mailAuthority=authority;}
+ private mailReplyNote?:(input:Record<string,unknown>)=>Promise<unknown>|unknown;
+ setMailReplyNote(note:NonNullable<ToolApprovals['mailReplyNote']>){this.mailReplyNote=note;}
+ private async mailDisplay(core:{redactSecrets:(text:string)=>{text:string}},toolName:string,input:Record<string,unknown>,serialized:string){
+  let note:unknown;if(toolName==='send_connected_mail'||toolName==='send_mail'){try{note=await this.mailReplyNote?.(input);}catch{note=undefined;}}
+  const cleaned=JSON.stringify(mailApprovalDisplayInput(input,undefined),null,2),enriched=JSON.stringify(mailApprovalDisplayInput(input,note),null,2);
+  const text=Buffer.byteLength(enriched)<=64*1024?enriched:Buffer.byteLength(cleaned)<=64*1024?cleaned:serialized;
+  return core.redactSecrets(text).text;
+ }
  setApprovalDeviceGuard(guard:(device:ApprovalDevice)=>void){this.assertApprovalDevice=guard;}
  setDurableGuard(guard:(approval:any)=>Promise<void>){this.durableGuard=guard;}
  constructor(private store:TeamStore,private readonly windowApplication=computerWindowApplication,private readonly applicationSigning=computerApplicationSigning){this.permissions=new ToolPermissions(store);for(const old of store.operationsWithPrefix('tool-approval:').filter(v=>v.status==='pending'&&!v.durable))store.saveOperation({...old,status:'cancelled',reason:'host_restarted',cancelledAt:Date.now()},old.revision);}
@@ -263,7 +272,7 @@ export class ToolApprovals{
    const deadline=Date.parse(this.store.job(scope.jobId)?.task?.terms?.deadline);
    if(this.applicationGrant(scope.botId,this.windowApproval({...scope,deadline},input,scope)))return true;
   }
-  if(!scope.customAsk&&!access.highRisk&&!scope.requireFreshApproval&&typeof scope.cwd==='string'&&(this.permissions.findDirectory(scope as any,toolName,input,core)||toolName==='bash'&&this.permissions.findCommand(scope as any,input,core)))return true;const directoryGroupScope=await this.groupScope(scope,access);await assertCurrent();signal.throwIfAborted();const displayScope={...scope,...(directoryGroupScope?{displayRoomId:directoryGroupScope.roomId,directoryGroupScope}:{})};const change={...this.fileChange(toolName,input,directory),...await this.mailChange(toolName,input)};signal.throwIfAborted();const id='tool-approval:'+randomUUID(),hash=createHash('sha256').update(JSON.stringify([displayScope,toolName,input,id,...(access.removalBatch?[access.removalBatch]:[]),...(Object.keys(change).length?[change]:[])])).digest('hex'),record={id,...displayScope,...access,...change,toolName,input:structuredClone(input),display:core.redactSecrets(serialized).text,hash,status:'pending',createdAt:Date.now(),expiresAt:Date.now()+120000};this.store.saveOperation(record,0);return new Promise<boolean>(resolve=>{let done=false;const finish=(allowed:boolean,reason='cancelled')=>{if(done)return;done=true;clearTimeout(timer);signal.removeEventListener('abort',cancel);this.pending.delete(id);const actual=this.store.operation(id);if(actual?.status==='pending')this.store.saveOperation({...actual,status:'cancelled',reason,cancelledAt:Date.now()},actual.revision);resolve(allowed);},cancel=()=>finish(false,'aborted'),timer=setTimeout(()=>finish(false,'expired'),120000);this.pending.set(id,{record,resolve:finish,assertCurrent,directoryAccess:directory});signal.addEventListener('abort',cancel,{once:true});if(signal.aborted||this.closed)cancel();});}
+  if(!scope.customAsk&&!access.highRisk&&!scope.requireFreshApproval&&typeof scope.cwd==='string'&&(this.permissions.findDirectory(scope as any,toolName,input,core)||toolName==='bash'&&this.permissions.findCommand(scope as any,input,core)))return true;const directoryGroupScope=await this.groupScope(scope,access);await assertCurrent();signal.throwIfAborted();const displayScope={...scope,...(directoryGroupScope?{displayRoomId:directoryGroupScope.roomId,directoryGroupScope}:{})};const change={...this.fileChange(toolName,input,directory),...await this.mailChange(toolName,input)};signal.throwIfAborted();const display=await this.mailDisplay(core,toolName,input,serialized);const id='tool-approval:'+randomUUID(),hash=createHash('sha256').update(JSON.stringify([displayScope,toolName,input,id,...(access.removalBatch?[access.removalBatch]:[]),...(Object.keys(change).length?[change]:[])])).digest('hex'),record={id,...displayScope,...access,...change,toolName,input:structuredClone(input),display,hash,status:'pending',createdAt:Date.now(),expiresAt:Date.now()+120000};this.store.saveOperation(record,0);return new Promise<boolean>(resolve=>{let done=false;const finish=(allowed:boolean,reason='cancelled')=>{if(done)return;done=true;clearTimeout(timer);signal.removeEventListener('abort',cancel);this.pending.delete(id);const actual=this.store.operation(id);if(actual?.status==='pending')this.store.saveOperation({...actual,status:'cancelled',reason,cancelledAt:Date.now()},actual.revision);resolve(allowed);},cancel=()=>finish(false,'aborted'),timer=setTimeout(()=>finish(false,'expired'),120000);this.pending.set(id,{record,resolve:finish,assertCurrent,directoryAccess:directory});signal.addEventListener('abort',cancel,{once:true});if(signal.aborted||this.closed)cancel();});}
  /** A diagnostic summary. No target, raw tool input or device identity leaves the aggregation. */
  statistics(){
   const since=Date.now()-86400000;
@@ -457,7 +466,8 @@ export class ToolApprovals{
    ?this.windowApproval(scope,input,facts):undefined;
   if(target&&(this.windowApprovalGranted(target)||this.applicationGrant(scope.botId,target)))return true;
   const windowDetails=this.windowApprovalDetails(core,target);
-  const record={id,...scope,...facts,spaceReceipt:receipt,...access,...windowDetails,...this.fileChange(toolName,input,access.directoryAccess),...mail,...(directoryGroupScope?{displayRoomId:directoryGroupScope.roomId,directoryGroupScope}:{}),durable:true,intent,toolName,input:structuredClone(input),display:core.redactSecrets(serialized).text,status:'pending',createdAt:Date.now(),expiresAt};
+  const display=await this.mailDisplay(core,toolName,input,serialized);
+  const record={id,...scope,...facts,spaceReceipt:receipt,...access,...windowDetails,...this.fileChange(toolName,input,access.directoryAccess),...mail,...(directoryGroupScope?{displayRoomId:directoryGroupScope.roomId,directoryGroupScope}:{}),durable:true,intent,toolName,input:structuredClone(input),display,status:'pending',createdAt:Date.now(),expiresAt};
   record.hash=createHash('sha256').update(JSON.stringify(record)).digest('hex');
   const run=this.approvalRun(scope);
   const budgetId='tool-approval-budget:'+run.id;
