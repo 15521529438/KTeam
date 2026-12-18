@@ -255,6 +255,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
 
   approvals.setApprovalDeviceGuard(device=>mobileDevices.assert({kind:'device',...device},true));
   approvals.setMailAuthority(id=>mailConnectors.sendAuthority(id));
+  approvals.setMailReplyNote(input=>mailConnectors.replyApprovalNote(input));
   const mobileFacade=new MobileFacade({coordinator,collaboration,sidebar,upstream,conversations,conversationUpdates,peerExchanges,workRecovery,automation,approvals,composerAttachments,artifactReview,mailConnectors,inboxSource,inboxState,statusBoard,sendHumanMessage,epoch:owner.epoch},teamStore,mobileDevices);
   const mobileGateway=new MobileGateway(mobileDevices,(p,method,input)=>mobileFacade.call(p,method,input));
   automation.setMobileListener(()=>mobileGateway.port);

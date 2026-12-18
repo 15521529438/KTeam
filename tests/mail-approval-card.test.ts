@@ -127,6 +127,18 @@ test('desktop approval cards list both send paths, keep technical details, and e
    assert.doesNotMatch(legacyFront,new RegExp(secret));
    assert.match(legacyCard,/技术详情/);
    assert.doesNotMatch(legacyCard,/长期允许/);
+
+   const reply=renderToStaticMarkup(createElement(MailApprovalFront,{toolName:'send_connected_mail',display:JSON.stringify({to:['ada@example.test'],subject:'Re: Hello',text:'Thanks',recipientSource:'reply-to',originalFrom:'noreply@example.test'})}));
+   assert.match(reply,/ada@example.test/);
+   assert.match(reply,/收件人来源/);
+   assert.match(reply,/Reply-To/);
+   assert.match(reply,/原发件人 From/);
+   assert.match(reply,/noreply@example.test/);
+   const same=renderToStaticMarkup(createElement(MailApprovalFront,{toolName:'send_connected_mail',display:JSON.stringify({to:['Ada@example.test'],subject:'Re: Hello',text:'Thanks',recipientSource:'reply-to',originalFrom:'ada@example.test'})}));
+   assert.match(same,/Ada@example.test/);
+   assert.doesNotMatch(same,/收件人来源|Reply-To|原发件人 From/);
+   const plain=renderToStaticMarkup(createElement(MailApprovalFront,{toolName:'send_mail',display:JSON.stringify({to:'sender@example.test',subject:'Re: Hello',body:'Thanks'})}));
+   assert.doesNotMatch(plain,/收件人来源|Reply-To|原发件人 From/);
   }finally{rmSync(loaded.directory,{recursive:true,force:true});}
  });
 });
@@ -195,6 +207,18 @@ test('mobile approval cards list both send paths and expand a long body the same
    assert.doesNotMatch(legacy,/<script>alert/);
    assert.doesNotMatch(legacy,new RegExp(secret));
    assert.doesNotMatch(legacy,new RegExp(mailApprovalCopy.expand));
+
+   const reply=renderToStaticMarkup(createElement(MailApprovalFront,{toolName:'send_connected_mail',display:JSON.stringify({to:['ada@example.test'],subject:'Re: Hello',text:'Thanks',recipientSource:'reply-to',originalFrom:'noreply@example.test'}),colors}));
+   assert.match(reply,/ada@example.test/);
+   assert.match(reply,/收件人来源/);
+   assert.match(reply,/Reply-To/);
+   assert.match(reply,/原发件人 From/);
+   assert.match(reply,/noreply@example.test/);
+   const same=renderToStaticMarkup(createElement(MailApprovalFront,{toolName:'send_connected_mail',display:JSON.stringify({to:['Ada@example.test'],subject:'Re: Hello',text:'Thanks',recipientSource:'reply-to',originalFrom:'ada@example.test'}),colors}));
+   assert.match(same,/Ada@example.test/);
+   assert.doesNotMatch(same,/收件人来源|Reply-To|原发件人 From/);
+   const plain=renderToStaticMarkup(createElement(MailApprovalFront,{toolName:'send_mail',display:JSON.stringify({to:'sender@example.test',subject:'Re: Hello',body:'Thanks'}),colors}));
+   assert.doesNotMatch(plain,/收件人来源|Reply-To|原发件人 From/);
   }finally{rmSync(loaded.directory,{recursive:true,force:true});}
  });
 });

@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {redactSecrets} from '../runtime-core/src/shared/stream-safety/redact.js';
-import {MAIL_BODY_PREVIEW_CHARS,MAIL_BODY_PREVIEW_LINES,mailApprovalFront,mailApprovalVisibleBody} from '../src/protocol/mail-approval-front.js';
+import {MAIL_BODY_PREVIEW_CHARS,MAIL_BODY_PREVIEW_LINES,mailApprovalDisplayInput,mailApprovalFront,mailApprovalVisibleBody,mailReplySourceHint} from '../src/protocol/mail-approval-front.js';
 
 const accountId='a'.repeat(32);
 const requestId='00000000-0000-4000-8000-000000000001';
@@ -95,4 +95,37 @@ test('mail front refuses the wrong tool, a partial recipient list, and parameter
  assert.equal(mailApprovalFront('send_mail',JSON.stringify({to:'a@example.test',subject:'S',text:'只有错误字段'})),undefined);
  for(const display of ['', 'not json', 'null', '[]', '"正文"'])assert.equal(mailApprovalFront('send_mail',display),undefined);
  assert.equal(mailApprovalFront('bash',JSON.stringify({to:['a@example.test'],subject:'S',text:'正文'})),undefined);
+});
+
+test('Reply-To source is shown only when the selected mailbox differs from From',()=>{
+ const different=mailApprovalFront('send_connected_mail',JSON.stringify({to:['ada@example.test'],subject:'Re: Hello',text:'Thanks',recipientSource:'reply-to',originalFrom:'noreply@example.test'}));
+ assert.deepEqual(different?.recipients,['ada@example.test']);
+ assert.equal(different?.recipientSource,'reply-to');
+ assert.equal(different?.originalFrom,'noreply@example.test');
+ assert.equal(mailReplySourceHint({to:['ada@example.test'],recipientSource:'reply-to',originalFrom:'noreply@example.test'}),'收件人来自 Reply-To，原发件人 From：noreply@example.test');
+ for(const originalFrom of ['ada@example.test','ADA@example.test']){
+  const same=mailApprovalFront('send_connected_mail',JSON.stringify({to:['"Ada" <Ada@example.test>'],subject:'S',text:'正文',recipientSource:'reply-to',originalFrom}));
+  assert.deepEqual(same?.recipients,['"Ada" <Ada@example.test>']);
+  assert.equal(same?.recipientSource,undefined);
+  assert.equal(JSON.stringify(same).includes('reply-to'),false);
+ }
+ assert.equal(mailApprovalFront('send_connected_mail',JSON.stringify({to:['ada@example.test'],subject:'S',text:'正文'}))?.recipientSource,undefined);
+ assert.equal(mailApprovalFront('send_mail',JSON.stringify({to:'ada@example.test',subject:'S',body:'正文'}))?.recipientSource,undefined);
+ for(const originalFrom of ['bad\r\nBcc: x@example.test','x'.repeat(255),'not-an-email']){
+  const front=mailApprovalFront('send_connected_mail',JSON.stringify({to:['ada@example.test'],subject:'S',text:'正文',recipientSource:'reply-to',originalFrom}));
+  assert.equal(front?.recipients?.[0],'ada@example.test');
+  assert.equal(front?.recipientSource,undefined);
+  assert.equal(JSON.stringify(front).includes('Bcc'),false);
+ }
+ const injected=mailApprovalFront('send_connected_mail',JSON.stringify({to:['ada@example.test'],subject:'S',text:'正文',recipientSource:'reply-to\r\nBcc: x@example.test',originalFrom:'noreply@example.test'}));
+ assert.equal(injected?.recipientSource,undefined);
+ assert.equal(JSON.stringify(injected).includes('Bcc'),false);
+ const hostile={to:['ada@example.test'],subject:'S',text:'正文',recipientSource:'reply-to',originalFrom:'bad\r\nBcc: x@example.test'};
+ assert.equal('recipientSource' in mailApprovalDisplayInput(hostile,undefined),false);
+ assert.equal(JSON.stringify(mailApprovalDisplayInput(hostile,undefined)).includes('Bcc'),false);
+ const trusted=mailApprovalDisplayInput(hostile,{recipientSource:'reply-to',originalFrom:'noreply@example.test'});
+ assert.equal(trusted.originalFrom,'noreply@example.test');
+ assert.equal(JSON.stringify(trusted).includes('Bcc'),false);
+ assert.equal(mailApprovalDisplayInput({to:['Ada@example.test']},{recipientSource:'reply-to',originalFrom:'ada@example.test'}).recipientSource,undefined);
+ assert.equal(mailApprovalDisplayInput({to:['ada@example.test']},{recipientSource:'reply-to',originalFrom:'bad\r\nBcc: x@example.test'}).recipientSource,undefined);
 });

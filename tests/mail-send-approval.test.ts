@@ -118,3 +118,37 @@ test('legacy send_mail still needs a fresh approval and its card reads the redac
   assert.equal(f.approvals.permissions.list().length,0);
  }finally{f.close();}
 });
+
+test('a saved Reply-To note is shown on the approval front and a model-supplied label is not',async()=>{
+ const f=await fixture();
+ try{
+  const text='Thanks';
+  const payload={accountId,requestId:'00000000-0000-4000-8000-000000000020',to:['ada@example.test'],subject:'Re: Hello',text,recipientSource:'reply-to',originalFrom:'evil\r\nBcc: x@example.test'};
+  f.approvals.setMailReplyNote(()=>({recipientSource:'reply-to',originalFrom:'noreply@example.test'}));
+  let settled=false;
+  const pending=f.approvals.ask({roomId:'room',botId:'bot',jobId:'reply-note',cwd:f.root},'send_connected_mail',payload,f.controller.signal,async()=>{}).then(value=>{settled=true;return value;});
+  const row=await listed(f.approvals,'reply-note');
+  assert.equal(settled,false);
+  const front=mailApprovalFront(row.toolName,row.display);
+  assert.deepEqual(front?.recipients,['ada@example.test']);
+  assert.equal(front?.recipientSource,'reply-to');
+  assert.equal(front?.originalFrom,'noreply@example.test');
+  assert.equal(row.display.includes('evil'),false);
+  assert.equal(row.display.includes('Bcc'),false);
+  assert.equal(f.store.operation(row.id).input.text,text);
+  assert.deepEqual(f.store.operation(row.id).input.to,payload.to);
+  assert.equal((await f.approvals.decide({id:row.id,expectedHash:row.hash,decision:'allow_once'})).status,'allowed');
+  assert.equal(await pending,true);
+  await f.approvals.assertMailExecution('reply-note',{accountId,requestId:payload.requestId,to:payload.to,subject:payload.subject,text});
+
+  f.approvals.setMailReplyNote(()=>undefined);
+  const forged={accountId,requestId:'00000000-0000-4000-8000-000000000021',to:['ada@example.test'],subject:'Re: Hello',text,recipientSource:'reply-to',originalFrom:'noreply@example.test'};
+  const again=f.approvals.ask({roomId:'room',botId:'bot',jobId:'forged-note',cwd:f.root},'send_connected_mail',forged,f.controller.signal,async()=>{});
+  const hidden=await listed(f.approvals,'forged-note');
+  assert.equal(mailApprovalFront(hidden.toolName,hidden.display)?.recipientSource,undefined);
+  assert.equal(hidden.display.includes('reply-to'),false);
+  assert.equal(hidden.display.includes('noreply@example.test'),false);
+  await f.approvals.decide({id:hidden.id,expectedHash:hidden.hash,decision:'deny'});
+  assert.equal(await again,false);
+ }finally{f.close();}
+});

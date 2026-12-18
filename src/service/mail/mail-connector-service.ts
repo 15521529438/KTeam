@@ -2,6 +2,7 @@ import {MailNotSubmitted} from './mail-send-errors.js';
 import { MailSubmissionRejected } from './mail-send-errors.js';
 import { createHash } from 'node:crypto';
 import {randomUUID} from 'node:crypto';
+import {mailReplySourceHint} from '../../protocol/mail-approval-front.js';
 import {mailReplyDraft} from '../../protocol/mail-draft.js';
 import { MAIL_SEND_SCHEMA,MAIL_SEND_RESULT_SCHEMA,MAIL_ACCESS_SCHEMA,MAIL_CONNECT_SCHEMA,MAIL_ACCOUNT_REQUEST_SCHEMA,MAIL_OAUTH_INPUT_SCHEMA,MAIL_SEARCH_SCHEMA,MAIL_READ_SCHEMA,MAIL_DRAFT_SCHEMA,MAIL_SEARCH_RESULT_SCHEMA,MAIL_READ_RESULT_SCHEMA,MAIL_ERROR_CODES,type MailAccountDto,type MailConnectInput,type MailOAuthInput,type MailRequestSource,type MailSearchInput,type MailReadInput,type MailSearchResult,type MailReadResult,type MailSendInput,type MailSendResult } from '../shared/mail-connectors-ipc-contract.js';
 import { requireMailUser,type MailAccountRecord,type MailStore } from './mail-account-store.js';
@@ -16,6 +17,11 @@ export function mailError(error:unknown):Error {
  if((MAIL_ERROR_CODES as readonly string[]).includes(message))return Error(message);
  if(/authenticationfailed|authfailed|invalid.login|invalid.credentials/i.test(message))return Error('mail_auth_failed');
  if(/timeout|timed.out/i.test(message))return Error('mail_timeout');return Error('mail_network_error');
+}
+function sendPayload(raw:unknown):unknown{
+ if(!raw||typeof raw!=='object'||Array.isArray(raw))return raw;
+ if(!Object.hasOwn(raw,'recipientSource')&&!Object.hasOwn(raw,'originalFrom'))return raw;
+ const value={...raw as Record<string,unknown>};delete value.recipientSource;delete value.originalFrom;return value;
 }
 const accountId=(provider:string,email:string,host:string,port:number)=>createHash('sha256').update(JSON.stringify([provider,email.toLowerCase(),host.toLowerCase(),port])).digest('hex').slice(0,32);
 interface Dependencies {store:MailStore;reader?:MailReader;sender?:MailSender;openExternal(url:string):Promise<void>;fetch?:typeof fetch;oauthApps?:MailOAuthApps}
@@ -77,13 +83,15 @@ export class MailConnectorService {
   let input;try{input=MAIL_DRAFT_SCHEMA.parse(raw);}catch{throw Error('mail_invalid_input');}
   const message=await this.read({accountId:input.accountId,messageId:input.messageId},source),draft=mailReplyDraft(message,input.text),save=this.deps.store.saveDraft;
   if(!save)throw Error('mail_store_unavailable');
-  const saved=save.call(this.deps.store,{id:randomUUID(),accountId:input.accountId,threadId:draft.threadId,messageId:draft.messageId,to:draft.to,subject:draft.subject,text:draft.text,createdAt:Date.now()},source);
-  return {id:saved.id,accountId:saved.accountId,threadId:saved.threadId,messageId:saved.messageId,to:saved.to,subject:saved.subject,text:saved.text,sent:false as const,outbound:'approval_required' as const};
+  const saved=save.call(this.deps.store,{id:randomUUID(),accountId:input.accountId,threadId:draft.threadId,messageId:draft.messageId,to:draft.to,subject:draft.subject,text:draft.text,createdAt:Date.now(),...(draft.recipientSource&&draft.originalFrom?{recipientSource:draft.recipientSource,originalFrom:draft.originalFrom}:{})},source);
+  const summary=mailReplySourceHint(saved);
+  return {id:saved.id,accountId:saved.accountId,threadId:saved.threadId,messageId:saved.messageId,to:saved.to,subject:saved.subject,text:saved.text,...(saved.recipientSource&&saved.originalFrom?{recipientSource:saved.recipientSource,originalFrom:saved.originalFrom}:{}),...(summary?{summary}:{}),sent:false as const,outbound:'approval_required' as const};
  }
+ replyApprovalNote(input:Record<string,unknown>){return this.deps.store.replyApprovalNote?.(input);}
  async setAccess(raw:{id:string;expectedRevision:number;allowSend:boolean;smtpHost?:string;smtpPort?:number},source:MailRequestSource):Promise<MailAccountDto>{requireMailUser(source);const input=MAIL_ACCESS_SCHEMA.parse(raw),a=this.account(input.id,'user');if(a.revision!==input.expectedRevision)throw Error('mail_stale_account');if(input.allowSend&&a.auth.kind==='oauth'&&!a.auth.sendAuthorized)throw Error('mail_send_reauthorize');if(input.allowSend&&a.provider==='imap'&&!(input.smtpHost??a.smtpHost))throw Error('mail_invalid_input');this.deps.store.put({...a,allowSend:input.allowSend,...(input.smtpHost?{smtpHost:input.smtpHost,smtpPort:input.smtpPort??465}:{}),revision:a.revision+1},a.revision,'user');this.invalidate(a.id);return this.list().find(row=>row.id===a.id)!;}
  async send(raw:MailSendInput,source:MailRequestSource):Promise<MailSendResult>{
   if(source!=='user')throw new MailNotSubmitted('mail_send_denied');
-  let input:MailSendInput;try{input=MAIL_SEND_SCHEMA.parse(raw);}catch{throw new MailNotSubmitted('mail_invalid_input');}
+  let input:MailSendInput;try{input=MAIL_SEND_SCHEMA.parse(sendPayload(raw));}catch{throw new MailNotSubmitted('mail_invalid_input');}
   let account:MailAccountRecord;try{account=this.account(input.accountId,source);if(!account.allowSend)throw Error('mail_send_denied');if(account.auth.kind==='oauth'&&!account.auth.sendAuthorized)throw Error('mail_send_reauthorize');}catch(error){throw new MailNotSubmitted(error instanceof Error?error.message:'mail_invalid_input');}
   const begin=this.deps.store.beginSend,finish=this.deps.store.finishSend;if(!begin||!finish)throw Error('mail_store_unavailable');
   const payloadHash=createHash('sha256').update(JSON.stringify([account.id,input.to,input.subject,input.text])).digest('hex');
