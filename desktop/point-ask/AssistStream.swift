@@ -10,7 +10,23 @@ import VideoToolbox
 // One helper per authorized window. It has no window-switch command and
 // starts streaming only when the first frame is requested.
 enum AssistStream {
-    enum Failure:Error { case invalid, changed }
+    // Only fixed reason codes may cross the pipe on failure. Never include
+    // titles, accessibility values, pixels or the underlying OS error.
+    enum Change:String,Error {
+        case target, owner, title, geometry, document, access, destroyed, monitor
+        case blank, suspended, stopped, streamError, badSample
+    }
+    enum Failure:Error { case invalid }
+
+    static func difference(_ owner:NSDictionary,_ row:[String:Any]) -> Change? {
+        guard !owner.isEqual(to:row) else { return nil }
+        if owner["title"] as? String != row["title"] as? String { return .title }
+        if owner["document"] as? String != row["document"] as? String { return .document }
+        if ["x","y","width","height"].contains(where:{ owner[$0] as? NSNumber != row[$0] as? NSNumber }) {
+            return .geometry
+        }
+        return .owner
+    }
     static let cadence = CMTime(value:1,timescale:20)
     // A read can start just after a callback. Permit a full interval and
     // one delayed update before switching to a different rasterizer.
@@ -28,14 +44,14 @@ enum AssistStream {
             do {
                 try await serve(pid:pid,id:id)
                 exit(0)
-            } catch Failure.changed { fail(changed:true) }
+            } catch let reason as Change { fail(reason) }
             catch { fail() }
         }
         dispatchMain()
     }
 
-    private static func fail(changed:Bool = false) -> Never {
-        let reply = changed ? "{\"failed\":true,\"changed\":true}\n" : "{\"failed\":true}\n"
+    private static func fail(_ reason:Change? = nil) -> Never {
+        let reply = reason.map { "{\"failed\":true,\"changed\":true,\"reason\":\"\($0.rawValue)\"}\n" } ?? "{\"failed\":true}\n"
         try? FileHandle.standardOutput.write(contentsOf:Data(reply.utf8))
         exit(1)
     }
@@ -55,10 +71,14 @@ enum AssistStream {
             // Missing permission before binding means this transport is
             // unavailable. Losing it after binding invalidates the session.
             if owner == nil && !CGPreflightScreenCaptureAccess() { throw Failure.invalid }
-            guard source?.active != false,
-                  var row = AssistCapture.streamTarget(pid:pid,id:id) else { throw Failure.changed }
+            func current() throws -> [String:Any] {
+                if let reason = source?.invalidation { throw reason }
+                guard let row = AssistCapture.streamTarget(pid:pid,id:id) else { throw Change.target }
+                if let owner, let reason = difference(owner,row) { throw reason }
+                return row
+            }
+            var row = try current()
             if owner == nil { owner = row as NSDictionary }
-            guard let original = owner, original.isEqual(to:row) else { throw Failure.changed }
             var bytes = Data(), videoBytes = Data()
             defer {
                 bytes.resetBytes(in:bytes.indices)
@@ -99,8 +119,7 @@ enum AssistStream {
                         }
                     }
                 } catch {
-                    guard source?.active != false, let after = AssistCapture.streamTarget(pid:pid,id:id),
-                          original.isEqual(to:after) else { throw Failure.changed }
+                    _ = try current()
                     throw error
                 }
             } else if let wait, let feed = source {
@@ -110,10 +129,9 @@ enum AssistStream {
                 // A notification is just a wakeup. Check the original
                 // target again after a blocking read or wait.
                 if command != "check\n" {
-                    guard let after = AssistCapture.streamTarget(pid:pid,id:id),
-                          original.isEqual(to:after) else { throw Failure.changed }
+                    _ = try current()
                 }
-                guard feed.active else { throw Failure.changed }
+                if let reason = feed.invalidation { throw reason }
                 if command != "frame\n" && !video { row["revision"] = String(feed.frames.revision) }
             }
             // A display hint only. Keep foreground outside the immutable
@@ -354,7 +372,13 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
     private let lock = NSCondition()
     private var image:CVPixelBuffer?
     private var observed:UInt64 = 0
-    private var closed = false
+    private var stopped:AssistStream.Change?
+    private var closed:Bool { stopped != nil }
+    var invalidation:AssistStream.Change? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
     private var generation = UInt64.random(in:0...UInt64.max)
     private var dirty = false
     private var digest:SHA256.Digest?
@@ -378,7 +402,7 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
     func sampled(_ buffer:CVPixelBuffer,since requested:UInt64) throws -> UInt64? {
         lock.lock()
         defer { lock.unlock() }
-        guard !closed else { throw AssistStream.Failure.changed }
+        if let stopped { throw stopped }
         if buffer !== image {
             // A fresh stream frame may have raced a still capture. Don't
             // stamp the older image with a newer event's generation.
@@ -405,13 +429,26 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
             if dirty { compare(image) }
             if generation != revision || !lock.wait(until:deadline) { break }
         }
-        guard !closed else { throw AssistStream.Failure.changed }
+        if let stopped { throw stopped }
     }
 
     var active:Bool {
         lock.lock()
         defer { lock.unlock() }
         return !closed
+    }
+
+    func invalidate(_ reason:AssistStream.Change) {
+        lock.lock()
+        defer { lock.broadcast(); lock.unlock() }
+        if !closed { discard(reason) }
+    }
+
+    private func discard(_ reason:AssistStream.Change) {
+        image = nil
+        dirty = false
+        digest = nil
+        stopped = reason
     }
 
     func offer(_ status:SCFrameStatus, at time:UInt64, image buffer:CVPixelBuffer?) {
@@ -426,11 +463,9 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
             observed = time
         case .idle:
             if time > observed { observed = time }
-        default:
-            image = nil
-            dirty = false
-            digest = nil
-            closed = true
+        case .blank: discard(.blank)
+        case .suspended: discard(.suspended)
+        default: discard(.stopped)
         }
     }
 
@@ -440,18 +475,18 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
         while !closed && (image == nil || observed < time) {
             if !lock.wait(until:deadline) { break }
         }
-        guard !closed else { throw AssistStream.Failure.changed }
+        if let stopped { throw stopped }
         return observed >= time ? image : nil
     }
 
     func stream(_ stream:SCStream,didStopWithError error:Error) {
-        offer(.stopped,at:0,image:nil)
+        invalidate(.streamError)
     }
     func stream(_ stream:SCStream,didOutputSampleBuffer sample:CMSampleBuffer,of type:SCStreamOutputType) {
         guard type == .screen, !IsSecureEventInputEnabled(), sample.isValid,
               let entries = CMSampleBufferGetSampleAttachmentsArray(sample,createIfNecessary:false) as? [[SCStreamFrameInfo:Any]],
               let info = entries.first, let raw = info[.status] as? Int, let status = SCFrameStatus(rawValue:raw) else {
-            offer(.stopped,at:0,image:nil)
+            invalidate(.badSample)
             return
         }
         let timestamp = (info[.displayTime] as? NSNumber)?.uint64Value ?? 0
@@ -459,11 +494,31 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
     }
 }
 
+// A notification arriving via a window subscription may identify a
+// descendant. Only destruction of the bound window invalidates this feed.
+// A descendant change still retires the revision used for prefetch.
+@available(macOS 14.2,*)
+final class WindowObservation {
+    let frames:WindowFrames
+    let window:AXUIElement
+    init(_ window:AXUIElement,_ frames:WindowFrames) {
+        self.window = window
+        self.frames = frames
+    }
+    func receive(_ element:AXUIElement,_ event:String) {
+        if event == kAXUIElementDestroyedNotification && CFEqual(element,window) {
+            frames.invalidate(.destroyed)
+        } else { frames.notifyChange() }
+    }
+}
+
 @available(macOS 14.2,*)
 private final class WindowFeed {
     let frames = WindowFrames()
     private let hadAccessibility = AXIsProcessTrusted()
-    var active:Bool { frames.active && (!hadAccessibility || AXIsProcessTrusted()) }
+    var invalidation:AssistStream.Change? {
+        frames.invalidation ?? (hadAccessibility && !AXIsProcessTrusted() ? .access : nil)
+    }
     let config = SCStreamConfiguration()
     private let filter:SCContentFilter
     private let stream:SCStream
@@ -498,7 +553,7 @@ private final class WindowFeed {
               let bundle = row["bundle"] as? String, window.owningApplication?.bundleIdentifier == bundle,
               let x = row["x"] as? CGFloat, let y = row["y"] as? CGFloat,
               let width = row["width"] as? CGFloat, let height = row["height"] as? CGFloat,
-              window.frame == CGRect(x:x,y:y,width:width,height:height) else { throw AssistStream.Failure.changed }
+              window.frame == CGRect(x:x,y:y,width:width,height:height) else { throw AssistStream.Change.owner }
         let feed = try WindowFeed(window)
         try await feed.stream.startCapture()
         feed.monitor(pid:pid,id:id,original:row as NSDictionary)
@@ -550,14 +605,13 @@ private final class WindowFeed {
               AXValueGetValue(position as! AXValue,.cgPoint,&point), AXValueGetValue(extent as! AXValue,.cgSize,&size),
               CGRect(origin:point,size:size) == bounds else { return }
         var observer:AXObserver?
-        guard AXObserverCreate(pid,{ _,_,event,context in
+        let observation = WindowObservation(window,frames)
+        guard AXObserverCreate(pid,{ _,element,event,context in
             guard let context else { return }
-            let frames = Unmanaged<WindowFrames>.fromOpaque(context).takeUnretainedValue()
-            if event as String == kAXUIElementDestroyedNotification {
-                frames.offer(.stopped,at:0,image:nil)
-            } else { frames.notifyChange() }
+            let target = Unmanaged<WindowObservation>.fromOpaque(context).takeUnretainedValue()
+            target.receive(element,event as String)
         },&observer) == .success, let observer else { return }
-        let context = Unmanaged.passUnretained(frames).toOpaque()
+        let context = Unmanaged.passUnretained(observation).toOpaque()
         let events = [kAXValueChangedNotification,kAXSelectedChildrenChangedNotification,
                       kAXSelectedRowsChangedNotification,kAXLayoutChangedNotification,
                       kAXUIElementDestroyedNotification,kAXTitleChangedNotification]
@@ -569,8 +623,8 @@ private final class WindowFeed {
         guard registered else { return }
         let source = AXObserverGetRunLoopSource(observer)
         CFRunLoopAddSource(CFRunLoopGetCurrent(),source,.defaultMode)
-        defer { CFRunLoopRemoveSource(CFRunLoopGetCurrent(),source,.defaultMode) }
-        withExtendedLifetime(observer) {
+        withExtendedLifetime((observer,observation)) {
+            defer { CFRunLoopRemoveSource(CFRunLoopGetCurrent(),source,.defaultMode) }
             while frames.active {
                 if CFRunLoopRunInMode(.defaultMode,0.5,false) == .finished { break }
             }
@@ -586,9 +640,12 @@ private final class WindowFeed {
         timer.schedule(deadline:.now() + .milliseconds(500),repeating:.milliseconds(500),leeway:.milliseconds(40))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            guard self.active, let row = AssistCapture.streamTarget(pid:pid,id:id),
-                  original.isEqual(to:row) else {
-                self.frames.offer(.stopped,at:0,image:nil)
+            let reason = self.invalidation ?? {
+                guard let row = AssistCapture.streamTarget(pid:pid,id:id) else { return AssistStream.Change.monitor }
+                return AssistStream.difference(original,row)
+            }()
+            if let reason {
+                self.frames.invalidate(reason)
                 self.watch?.cancel()
                 self.stream.stopCapture(completionHandler:nil)
                 return

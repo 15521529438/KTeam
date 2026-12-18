@@ -120,6 +120,25 @@ if #available(macOS 14.2,*) {
     precondition(image(since:9) == nil)
     frames.offer(.complete,at:10,image:first)
     precondition(image(since:10) === first)
+    let target = AXUIElementCreateApplication(getpid())
+    let other = AXUIElementCreateSystemWide()
+    let streamFrames = WindowFrames()
+    let observer = WindowObservation(target,streamFrames)
+    let prior = streamFrames.revision
+    observer.receive(other,kAXUIElementDestroyedNotification)
+    precondition(streamFrames.active && streamFrames.revision != prior)
+    observer.receive(target,kAXTitleChangedNotification)
+    precondition(streamFrames.active)
+    observer.receive(target,kAXUIElementDestroyedNotification)
+    streamFrames.invalidate(.monitor)
+    precondition(!streamFrames.active && streamFrames.invalidation == .destroyed)
+    let original:[String:Any] = ["title":"sample","x":1,"document":"doc","pid":1]
+    precondition(AssistStream.difference(original as NSDictionary,original) == nil)
+    for (field,reason) in [("title",AssistStream.Change.title),("document",.document),("x",.geometry),("pid",.owner)] {
+        var changed = original
+        changed[field] = nil
+        precondition(AssistStream.difference(original as NSDictionary,changed) == reason)
+    }
     for status in [SCFrameStatus.blank,.suspended,.stopped] {
         let closed = WindowFrames()
         closed.offer(.started,at:14,image:first)
@@ -127,9 +146,9 @@ if #available(macOS 14.2,*) {
         closed.offer(.complete,at:16,image:next)
         precondition(!closed.active)
         do { _ = try closed.next(since:10,until:.distantPast); fatalError("unexpected recovery") }
-        catch AssistStream.Failure.changed {}
+        catch let reason as AssistStream.Change { precondition(reason == closed.invalidation) }
         do { try closed.waitForChange(since:0); fatalError("unexpected change") }
-        catch AssistStream.Failure.changed {}
+        catch let reason as AssistStream.Change { precondition(reason == closed.invalidation) }
     }
 }
 print("passed")
