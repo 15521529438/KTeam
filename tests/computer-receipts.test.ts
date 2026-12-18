@@ -1,3 +1,4 @@
+import {checkBlockCodeTable,invalidBlockCodes} from './helpers/block-code-contract.js';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {blockCodes,blockReason,type BlockCode} from '../src/protocol/block-codes.js';
@@ -88,16 +89,9 @@ test('the same observed checkbox and a coherent scroll displacement can establis
  }
 });
 
-test('block codes include existing causes and reject prototype keys and unknown values',()=>{
- for(const code of ['space_unavailable','member_workspace_unavailable','tool_approval_expired','tool_approval_changed',
-  'tool_permission_once_required','tool_command_changed','tool_directory_changed','handoff_wait_expired','stale_harness_owner',
-  'runtime_changed_before_execution','tool_approval_result_unknown','bot_private_scope_denied','not_primary_answer','duplicate_answer',
-  'cursor_expired','ax_target_unresolved'] as const){
-  const reason=blockReason(code);
-  assert.equal(typeof reason.retryable,'boolean');assert.ok(reason.nextStep.length);assert.equal(reason.code,code);
-  assert.deepEqual(blockCodes.find(entry=>entry.code===code),reason);
- }
- for(const code of ['constructor','__proto__','future_code'])assert.throws(()=>blockReason(code as BlockCode),/invalid_block_code/);
+test('AC-17 checks all 19 block codes, retry policy and guidance and rejects invalid keys',()=>{
+ for(const row of checkBlockCodeTable(blockCodes))assert.deepEqual(blockReason(row.code),row);
+ for(const code of invalidBlockCodes)assert.throws(()=>blockReason(code as BlockCode),/invalid_block_code/);
 });
 
 test('a slow old capture cannot replace a newer cursor, and cancellation never turns into a receipt',async()=>{

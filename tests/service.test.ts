@@ -1,3 +1,4 @@
+import {checkBlockCodeTable, invalidBlockCodes} from './helpers/block-code-contract.js';
 import {privateTempDir as mkdtempSync} from './helpers/private-temp.js';
 import {localRequest} from '../src/service/windows-transport.js';
 import {join} from 'node:path';
@@ -38,12 +39,29 @@ test('single durable host, two independently authenticated clients, incompatible
     assert.equal((await raw(root, { ...auth, ...versionHeaders() }, { from: 'agent://x/fake' }, '/v1/messages')).status, 400);
     assert.equal((await raw(root, { ...auth, ...versionHeaders() }, undefined, '/v1/teams/x/messages?limit=100000')).body.code, 'invalid_pagination');
     await assert.rejects(hostRequest(root,'kteam-companion','/v1/host/stop',{}),/host_stop_forbidden/);
-    const table=await hostRequest(root,'kteam-main','/v1/block-codes');
-    const item=await hostRequest(root,'kteam-companion','/v1/block-codes?code=cursor_expired');
-    assert.equal((table.codes as unknown[]).length>=16,true);
-    assert.deepEqual(item.codes,(table.codes as {code:string}[]).filter(x=>x.code==='cursor_expired'));
-    assert.equal((await raw(root,{},undefined,'/v1/block-codes')).status,401);
-    await assert.rejects(hostRequest(root,'kteam-main','/v1/block-codes?code=unknown'),/invalid_input/);
+    const route = '/v1/block-codes';
+    for (const path of [route, route + '?code=cursor_expired', route + '?code=unknown']) {
+      assert.equal((await raw(root, versionHeaders(), undefined, path)).status, 401);
+    }
+    let mainCodes;
+    for (const client of ['kteam-main', 'kteam-companion'] as const) {
+      const table = await hostRequest(root, client, route);
+      assert.equal(table.ok, true);
+      const rows = checkBlockCodeTable(table.codes);
+      if (client === 'kteam-main') mainCodes = rows;
+      else assert.deepEqual(rows, mainCodes);
+      for (const row of rows) {
+        const item = await hostRequest(root, client, route + '?code=' + row.code);
+        assert.equal(item.ok, true);
+        assert.deepEqual(item.codes, [row], client + ' ' + row.code);
+      }
+      const invalid = invalidBlockCodes.map(code => 'code=' + encodeURIComponent(code));
+      invalid.push('code=cursor_expired&code=cursor_expired', 'code=cursor_expired&code=space_unavailable',
+        'code=unknown&code=cursor_expired', 'code=cursor_expired&code=unknown');
+      for (const query of invalid) {
+        await assert.rejects(hostRequest(root, client, route + '?' + query), {code: 'invalid_input', status: 400}, client + ' ' + query);
+      }
+    }
     const status = await hostRequest(root, 'kteam-main', '/v1/status');
     assert.equal((status.upstream as { ready: boolean }).ready, false);
     const oldEpoch = host.epoch;
