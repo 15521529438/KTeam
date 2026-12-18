@@ -44,9 +44,9 @@ export class WorkFacts{
    const stale=s.stale||scope.scope!==link.roomRevision||!await this.currentEvidence?.(roomId,link);
    const unknown=s.effects.some((e:any)=>['pending','unknown'].includes(e.status))||s.budget?.frozen.calls>0;
    const issues=s.issues?.some((i:any)=>i.critical&&!i.resolution);
-   const status=unknown?'存在待核实操作':s.stopped?'评审已停止':stale?'验收依据已变化':absent?'本轮未写入本地分支':plan?.verified?'本地提交已复核':plan?'需核对本地提交':
+   const status=s.budget?.overrun?'已超出预留额度':unknown?'存在待核实操作':s.stopped?'评审已停止':stale?'验收依据已变化':absent?'本轮未写入本地分支':plan?.verified?'本地提交已复核':plan?'需核对本地提交':
     s.accepted?(this.store.state('review-material:'+link.projectId+':'+link.inputDigest)?.outcome?'人工验收记录已复核':'本轮已验收'):issues?'存在关键反例':s.revealed?'待整体验收':'评审进行中';
-   const next=unknown?'只核对原操作，禁止重放':stale||absent?'按最新目标重验':issues?'补充反证或修正候选':plan&&!plan.verified?'回到项目核对提交':
+   const next=s.budget?.overrun?'新的请求已暂停，请核对实际用量和超额记录':unknown?'只核对原操作，禁止重放':stale||absent?'按最新目标重验':issues?'补充反证或修正候选':plan&&!plan.verified?'回到项目核对提交':
     s.revealed&&!s.accepted&&!s.stopped?'查看评审依据后决定是否验收':'无需操作';
    rows.push({...scope,kind:'project',id:link.projectId,status,next,owner:s.producerId,
     confirmed:s.submittedCount,required:s.reviewers?.length,deadline:s.budget?.deadlineAt,

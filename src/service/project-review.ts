@@ -397,7 +397,11 @@ export class ProjectReview {
   if(action==='commit'){
    if(!s.accepted||s.stopped||!s.acceptance?.id||s.effects.some((e:any)=>e.effectKey===effectKey)||
     previous&&previous.acceptanceId!==s.acceptance.id)fail('acceptance_required');
-   const plan=previous?{id:previous.id,content:previous.content}:prepareCommit(workspace.path,p.tree,Date.now());
+   // The Git object survives a crash before update-ref. Reuse its bytes across
+   // re-approval, never its authorization, even after a new project is opened.
+   const objectKey='review-commit-object:'+hash([p.roomId,p.tree.workspaceId,p.tree.ref,p.tree.base,p.tree.tree,p.tree.patchDigest]);
+   const plan=this.store.stateOnce(objectKey,previous?{id:previous.id,content:previous.content}:prepareCommit(workspace.path,p.tree,Date.now()));
+   if(previous&&(previous.id!==plan.id||previous.content!==plan.content))fail('commit_unconfirmed');
    if(inspectCommit(workspace.path,p.tree,plan.id)!=='missing')fail('target_changed');
    this.store.stateOnce(planKey,{id:plan.id,content:plan.content,acceptanceId:s.acceptance.id,verified:false,phase:'prepared'});
    const receipt=await change('beginEffect',{acceptanceId:s.acceptance.id,effectKey,payloadDigest:hash(plan),candidateDigest:s.candidateDigest});

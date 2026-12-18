@@ -4,7 +4,7 @@
     {
       "name": "kswarm",
       "repository": "https://github.com/kaisersong/kswarm",
-      "revision": "681a7494e6737bd3fc745275377a27a0b13dd2b0",
+      "revision": "bc0e0744713adbf8cdfbfa5f66ec500e197f34a5",
       "usage": "authoritative service; exact pinned source bundled for standalone startup and isolated integration tests"
     },
     {

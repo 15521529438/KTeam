@@ -18,13 +18,13 @@ import {realUpstreams} from './helpers/real-upstreams.js';
 test('项目四种协作模式在真实服务重启读回、拒绝伪造及旧版本、按实际请求计费、质量门禁绑定提交',{timeout:90000},async()=>{
  const f=await realUpstreams(),root=join(f.root,'config'),old=process.env.KTEAM_MODEL_CONFIG_DIR;
  mkdirSync(root);process.env.KTEAM_MODEL_CONFIG_DIR=root;
- const observed:string[][]=[[],[]];let failNext=false;
+ const observed:string[][]=[[],[]],markers=[randomUUID(),randomUUID()];let failNext=false;
  const servers=observed.map((calls,i)=>createServer(async(req,res)=>{
   let raw='';for await(const chunk of req)raw+=chunk;
   const body=JSON.parse(raw);
   assert.equal(body.tools?.length??0,0);calls.push(raw);
   const verdict=failNext?'reject':'pass';failNext=false;
-  const reply=JSON.stringify({verdict,reason:'evidence-'+i});
+  const reply=JSON.stringify({verdict,reason:markers[i]});
   res.writeHead(200,{'content-type':'text/event-stream'});
   res.end('data: '+JSON.stringify({id:randomUUID(),choices:[{index:0,delta:{role:'assistant',content:reply},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');
  }));
@@ -85,7 +85,8 @@ test('项目四种协作模式在真实服务重启读回、拒绝伪造及旧�
    assert.equal(v.budget.spent.calls,['competition','adversarial'].includes(mode)?4:2);
    if(mode==='adversarial'){
     assert.equal(v.challenges.length,2);
-    assert(!observed[0]![0]!.includes('evidence-1')&&!observed[1]![0]!.includes('evidence-0'));
+    assert(!observed[0]![0]!.includes(markers[1]!)&&!observed[1]![0]!.includes(markers[0]!));
+    assert(observed[0]![1]!.includes(markers[1]!)&&observed[1]![1]!.includes(markers[0]!));
    }
    if(mode==='competition')assert(ids.includes(v.winner));
    await assert.rejects(service.change(room,stale),/stale/);
@@ -95,7 +96,11 @@ test('项目四种协作模式在真实服务重启读回、拒绝伪造及旧�
   await change('configure',{...packet,mode:'independent'});failNext=true;
   await change('review');assert.equal(v.issues.length,1);
   await assert.rejects(change('accept'),/review_rejected|issue_pending/);
-  await change('resolve',{issueId:v.issues[0].id,evidence:'复验资料'});await change('accept');
+  failNext=true;
+  await assert.rejects(change('resolve',{issueId:v.issues[0].id,evidence:'尚未重现，未提供证据'}),/issue_pending/);
+  v=await service.view(room);assert.equal(v.issues.length,1);
+  await assert.rejects(change('accept'),/review_rejected|issue_pending/);
+  await change('resolve',{issueId:v.issues[0].id,evidence:'按冻结输入重新核对初始条件并提供反证'});await change('accept');
   if(process.platform==='darwin'){
    const path=join(f.root,'repo');mkdirSync(path);
    const git=(...a:string[])=>execFileSync('/usr/bin/git',['-c','core.hooksPath=/dev/null','-c','user.name=Test','-c','user.email=test@example.invalid',...a],{cwd:path,env:{HOME:f.root,PATH:'/usr/bin:/bin',GIT_CONFIG_NOSYSTEM:'1'}}).toString().trim();
@@ -118,6 +123,7 @@ test('项目四种协作模式在真实服务重启读回、拒绝伪造及旧�
    };
    await assert.rejects(change('commit'),/lost_registration/);
    service=new ProjectReview(f.upstream,store);v=await service.view(room);
+   const registeredId=v.commit.id;
    assert(!v.commit.notRegistered);await change('verify');assert(v.commit.absent&&!v.commit.verified);
    await assert.rejects(change('commit'),/acceptance_required/);
    assert(!git('branch','--list','codex/local-only'));
@@ -130,7 +136,7 @@ test('项目四种协作模式在真实服务重启读回、拒绝伪造及旧�
    };
    await assert.rejects(change('commit'),/interrupted_before_gateway/);
    service=new ProjectReview(f.upstream,store);v=await service.view(room);
-   const expected=v.commit.id;assert(v.commit.notRegistered);
+   const expected=v.commit.id;assert(v.commit.notRegistered);assert.equal(expected,registeredId);
    await change('commit');const id=v.commit.id;assert.equal(id,expected);
    await assert.rejects(change('commit'),/acceptance_required/);
    git('add','extra');await change('verify');assert(v.commit.verified);assert.equal(git('rev-parse','codex/local-only'),id);

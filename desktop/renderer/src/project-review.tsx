@@ -53,7 +53,10 @@ export function ProjectReviewPanel({roomId}:{roomId:string}){
    <h4>{modes.find(([m])=>m===view.mode)?.[1]} · {view.stopped?'已停止':view.stale?'需重新核对':view.accepted?(view.businessCount?'人工验收记录已复核':'已验收'):view.revealed?'已揭示':'待复验'}</h4>
    <p>{view.goal}</p>{view.businessCount>0&&<p>已绑定 {view.businessCount} 项人工验收记录。实际送达、收款和独立操作仍需向指定人员核实。记录变化后须复验。</p>}<small>负责人 {name(view.producerId)} · 已交 {view.submitted}/{view.required} {view.revealed?'· 独立来源 '+view.independentCount:''}</small>
    <p className="muted">剩余普通请求 {view.budget.available.calls} · 终审保留 {view.budget.held.calls} · 在途 {view.budget.pending.calls} · 冻结 {view.budget.frozen.calls}</p>
-   {!view.accepted&&!view.stopped&&<details><summary>增加本轮请求上限</summary>
+   {view.budget.overrun&&<p className="flow-error" role="alert">实际用量超过预留额度，已暂停新的请求。请核对超额记录。
+    {Object.entries(view.budget.excess??{}).filter(([,n])=>Number(n)>0).map(([key,n])=><span key={key}> {{calls:'请求次数',inputTokens:'输入 token',outputTokens:'输出 token',tools:'工具次数',costMicros:'费用（百万分之一计价单位）',recoveries:'恢复次数'}[key]??key} +{String(n)}</span>)}</p>}
+   {view.mode==='competition'&&<small>按同一目标复核文字方案。费用未知时不参与排序，等分时优先选择耗时较短的方案。</small>}
+   {!view.accepted&&!view.stopped&&!view.budget.overrun&&<details><summary>增加本轮请求上限</summary>
    <label>新上限（最多 256 次）<input type="number" value={limit} onChange={e=>setLimit(Number(e.target.value))}/></label>
    <button type="button" disabled={!!busy||limit<=view.budget.limits.calls||limit>256} onClick={()=>void change('expand',{limit})}>确认增加至 {limit} 次</button></details>}
    {view.tree&&<details><summary>暂存候选 · {view.tree.paths.length} 项改动</summary><p>基线 {view.tree.base} · 候选树 {view.tree.tree}</p><p>{view.tree.paths.join('、')}</p>
@@ -64,13 +67,13 @@ export function ProjectReviewPanel({roomId}:{roomId:string}){
    {view.challenges?.map((c:any)=><p key={c.target}>对 {name(c.target)} 的质疑 · {c.reason}</p>)}
    {view.issues?.some((i:any)=>!i.resolved)&&<label>修正或反证的可核对依据<textarea value={evidence} onChange={e=>setEvidence(e.target.value)}/></label>}
    {view.issues?.filter((i:any)=>!i.resolved).map((i:any)=><div key={i.id}><p>{i.reason}</p><button className="secondary" disabled={!!busy||!evidence.trim()||!!view.tree&&!share} onClick={()=>void change('resolve',{issueId:i.id,evidence})}>交独立成员复核</button></div>)}
-   {!view.stopped&&!view.stale&&<div className="workspace-inline">
+   {!view.stopped&&!view.stale&&!view.budget.overrun&&<div className="workspace-inline">
     {!view.accepted&&view.tree&&view.tests.length<2&&button('隔离自测与复验','test')}
     {!view.accepted&&(!view.revealed||view.mode==='adversarial'&&view.challenges.length<view.required)&&button('开始或继续评审','review',!!view.tree&&(!share||view.tests.length<2))}
     {view.revealed&&!view.accepted&&button('按当前版本验收','accept')}
     {(!view.accepted||busy==='review')&&<button type="button" className="text-button" onClick={()=>void change('stop')}>停止评审</button>}
    </div>}
-   {view.accepted&&view.tree&&(!view.commit||view.commit.notRegistered)&&<div>
+   {view.accepted&&!view.budget.overrun&&view.tree&&(!view.commit||view.commit.notRegistered)&&<div>
     <label><input type="checkbox" checked={confirm} onChange={e=>setConfirm(e.target.checked)}/>仅允许提交已验树到本地 {view.tree.ref}</label>
     {button('提交已验候选','commit',!confirm)}</div>}
    {view.commit&&!view.commit.notRegistered&&<p>预期提交 {view.commit.id} · {view.commit.absent?'已核实未写入分支，需新建项目重新验收后提交':view.commit.verified?'本地提交已复核':button('核对提交并复测','verify')}</p>}
