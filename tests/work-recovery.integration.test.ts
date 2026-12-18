@@ -308,3 +308,37 @@ test('expired model admission recovers once after terminal old execution; unknow
   await recovery.wakeSafe();await recovery.wakeSafe();const next=store.jobs(roomId)[0];assert.equal(store.jobs(roomId).length,2);assert.equal(next.recoveryOf,job.id);assert.equal(next.recoveryAutomatic,true);assert.equal(next.recoveryContext.draft,undefined);assert.equal((await readRecoveryContext(f.upstream,store,next)).draftAvailable,true);assert.equal(next.task,undefined);assert.equal(next.toolTrace,undefined);
  }finally{store.close();await f.close();}
 });
+
+test('automatic recovery limit survives a manual continuation and a host restart, with no orphan operation',async()=>{
+ const f=await realUpstreams();let store=new TeamStore(f.root);
+ try{
+  let coordinator=new TeamCoordinator(f.upstream,store,1,models),recovery=new WorkRecovery(f.upstream,store,coordinator);
+  const member=await coordinator.createMember({name:'恢复次数验证员',modelId:'fixture',requestId:'count-member'},user);
+  const roomId=member.roomId,botId=member.bot.id;
+  const sent=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+randomBytes(16).toString('hex'),room_id:roomId,
+   thread_id:'thread-'+roomId,from:LOCAL_HUMAN,to:[],mentions:[],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:'核对合成记录'});
+  store.enqueue('original',roomId,String(sent.messageId));
+  const stop=(id:string)=>store.save({...store.job(id),state:'blocked',reason:'harness_session_busy',activeBotId:botId,members:[botId]});
+  stop('original');
+  const original=store.job('original');
+  store.save({...original,stopCause:'manual'});
+  await assert.rejects(recovery.continue(roomId,{jobId:'original',requestId:'while-stopped'},'retry-test:stopped'),/recovery_unavailable/);
+  assert.ok(!store.operation('automatic-recovery-count:original'));
+  store.save(original);
+  const process=store.saveOperation({id:'harness-process:original:probe',state:'stopped',pid:123456},0);
+  await assert.rejects(recovery.continue(roomId,{jobId:'original',requestId:'stale-pid'}),/recovery_waiting_stop/);
+  store.saveOperation({...process,stopConfirmed:true},process.revision);
+  const first=await recovery.continue(roomId,{jobId:'original',requestId:'auto-one'},'retry-test:first');
+  stop(first.jobId);
+  const explicit=await recovery.continue(roomId,{jobId:first.jobId,requestId:'manual'});
+  stop(explicit.jobId);
+  store.close();store=new TeamStore(f.root);
+  coordinator=new TeamCoordinator(f.upstream,store,1,models);recovery=new WorkRecovery(f.upstream,store,coordinator);
+  const second=await recovery.continue(roomId,{jobId:explicit.jobId,requestId:'auto-two'},'retry-test:second');
+  stop(second.jobId);
+  await assert.rejects(recovery.continue(roomId,{jobId:second.jobId,requestId:'auto-three'},'retry-test:third'),/handoff_budget_exhausted/);
+  assert.ok(!store.operation('retry-test:third'));
+  assert.equal(store.operation('automatic-recovery-count:original').count,2);
+  assert.equal(store.jobs(roomId).length,4);
+ } finally {store.close();await f.close();}
+});

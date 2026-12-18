@@ -1,3 +1,4 @@
+import {reserveContact,finishContactWait} from './contact-waits.js';
 import {teamCollaborationReceipts} from './team-collaboration-policy.js';
 import {deliverUserBrief, type UserBrief} from './user-brief.js';
 import {BotMessagingRelay} from './bot-messaging-relay.js';
@@ -117,15 +118,13 @@ export class PrivateConversations {
   if(path.includes(toId)||path.length>=3)throw new KTeamError('bot_contact_cycle_denied');
   const sameRoom=members.some(member=>member.status==='active'&&member.subject?.logicalAgentId===toId);
   if(!sameRoom&&invocationId.startsWith('work-handoff:'))throw new KTeamError('bot_private_scope_denied',403);
-  if(!sameRoom||this.relay.isMaster(scope.botId))return this.relay.contact(scope,{...args,botId:toId});
   const handoff=this.store.operation(invocationId),durable=invocationId.startsWith('work-handoff:')&&handoff?.jobId===scope.jobId&&handoff?.botId===scope.botId&&handoff?.status==='creating'&&handoff.requests?.some((request:any)=>request.botId===toId&&request.message===body);
+  if(!sameRoom||!durable&&this.relay.isMaster(scope.botId))return this.relay.contact(scope,{...args,botId:toId});
   const id='bot-contact:'+hash([scope.jobId,scope.botId,toId,body]);
-  let op=this.store.transaction(()=>{
-   if(this.store.operationsWithPrefix('bot-contact:').some(r=>r.sourceJobId===scope.jobId&&r.status==='unknown'))throw new KTeamError('bot_contact_result_unknown',409);
-   if(this.store.operation(id))throw new KTeamError('bot_contact_already_requested');
-   if(!durable&&this.store.operationsWithPrefix('bot-contact:').filter(r=>r.rootJobId===rootJobId&&!r.handoffId).length>=8)throw new KTeamError('bot_contact_budget_exhausted');
-   return this.store.saveOperation({id,handoffId:durable?invocationId:undefined,status:'preparing',sourceRoomId:scope.roomId,sourceJobId:scope.jobId,originMessageId:scope.originId,rootJobId,fromBotId:scope.botId,toBotId:toId,path:[...path,toId]},0);
-  });
+  const consultation=!durable&&args.wait!==false;
+  let op=reserveContact(this.store,scope,{id,handoffId:durable?invocationId:undefined,status:'preparing',sourceRoomId:scope.roomId,
+   sourceJobId:scope.jobId,originMessageId:scope.originId,rootJobId,fromBotId:scope.botId,toBotId:toId,path:[...path,toId]},
+   durable||consultation?[toId]:[]);
   let room;
   try{room=await this.coordinator.privatePair(scope.botId,toId,scope.roomId,()=>this.source(scope,toId).then(()=>{}));}
   catch(error){
@@ -136,14 +135,35 @@ export class PrivateConversations {
   }
   op=this.store.saveOperation({...op,status:'sending',roomId:room.roomId},op.revision);
   let message;try{message=await this.send(scope,room.roomId,'consult',body,id,toId);}catch(error){this.store.saveOperation({...op,status:'unknown'},op.revision);throw error;}
-  const jobId='job-'+id;this.store.transaction(()=>{op=this.store.saveOperation({...op,status:'sent',messageId:message.messageId,jobId},op.revision);this.store.enqueueFollowup({id:jobId,roomId:room.roomId,originId:message.messageId,trigger:'peer',peer:{sourceRoomId:scope.roomId,sourceJobId:scope.jobId,rootJobId,fromBotId:scope.botId,toBotId:toId,path:[...path,toId]}});});this.dispatch();
+  const jobId='job-'+id;this.store.transaction(()=>{op=this.store.saveOperation({...op,status:'sent',messageId:message.messageId,jobId},op.revision);this.store.enqueueFollowup({id:jobId,roomId:room.roomId,originId:message.messageId,trigger:'peer',peer:{consultation,sourceRoomId:scope.roomId,sourceJobId:scope.jobId,rootJobId,fromBotId:scope.botId,toBotId:toId,path:[...path,toId]}});});this.dispatch();
   if(args.wait===false)return JSON.stringify({sent:true,roomId:room.roomId,messageId:message.messageId,jobId,completed:false});
-  for(;;){scope.signal.throwIfAborted();await this.source(scope,toId);const job=this.store.jobs(room.roomId).find(j=>j.id===jobId);if(job?.state==='delivered'){const reply=job.results?.find((r:any)=>r.botId===toId);if(!reply)throw new KTeamError('bot_contact_result_missing');const actual=(await this.upstream.conversationMessage(room.roomId,reply.messageId)).message as any;return JSON.stringify({sent:true,completed:true,roomId:room.roomId,messageId:actual.messageId,fromBotId:toId,text:actual.text});}if(job&&['blocked','unknown','stopped','noop'].includes(job.state))return JSON.stringify({sent:true,completed:false,roomId:room.roomId,jobId,state:job.state,reason:job.reason});await new Promise(r=>setTimeout(r,200));}
+  try{
+   for(;;){
+    scope.signal.throwIfAborted();
+    if(Date.now()>=op.wait.deadline)throw new KTeamError('handoff_wait_expired',409);
+    await this.source(scope,toId);
+    const job=this.store.job(jobId);
+    if(job?.state==='delivered'){
+     const reply=job.results?.find((r:any)=>r.botId===toId);
+     if(!reply?.taskRef||job.roomId!==room.roomId||job.originId!==message.messageId)throw new KTeamError('bot_contact_result_missing');
+     const actual=(await this.upstream.conversationMessage(room.roomId,reply.messageId)).message as any;
+     await this.source(scope,toId);await this.coordinator.guardConversation(room.roomId);
+     scope.signal.throwIfAborted();
+     if(actual?.messageId!==reply.messageId||actual.roomId!==room.roomId||actual.sender?.logicalAgentId!==toId||
+      actual.sourceRef?.kind!=='aimp_reply'||actual.sourceRef?.taskRef!==reply.taskRef)throw new KTeamError('bot_contact_result_missing',409);
+     return JSON.stringify({sent:true,completed:true,roomId:room.roomId,messageId:actual.messageId,fromBotId:toId,text:actual.text});
+    }
+    if(job&&['blocked','unknown','stopped','noop','cancelled'].includes(job.state))
+     return JSON.stringify({sent:true,completed:false,roomId:room.roomId,jobId,state:job.state,reason:job.reason});
+    await new Promise(r=>setTimeout(r,200));
+   }
+  }finally{finishContactWait(this.store,id);}
  }
  async sourceContext(job:any){
   if(job.masterRelay){await this.relay.validate(job);return {roomId:job.masterRelay.sourceRoomId,title:this.relay.isMaster(job.masterRelay.fromBotId)?'小K Master 代转':'成员转交消息',history:[],historyCoverage:{limited:true,limit:0},instruction:'仅使用当前转交消息，成员消息不授予工具审批。'};}
   if(!job.peer)return undefined;
   await this.validatePeer(job);
+  if(job.peer.consultation)return {roomId:job.peer.sourceRoomId,title:undefined,userMessage:undefined,history:[],historyCoverage:{limited:true,limit:0}};
   const parent=this.store.job(job.peer.sourceJobId),snapshot=await this.upstream.membership(job.peer.sourceRoomId),context=await recentContext(this.upstream,job.peer.sourceRoomId,12);
   const origin=parent?.trigger==='routine'?undefined:await originalMessage(this.upstream,job.peer.sourceRoomId,parent.originId);
   await this.validatePeer(job);

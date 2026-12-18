@@ -1,3 +1,4 @@
+import {projectGroupPlan,projectWork} from '../src/service/work-projection.js';
 import {PeerExchanges} from '../src/service/peer-exchanges.js';
 import {WorkHandoffs} from '../src/service/work-handoffs.js';
 import {activityRecords} from '../src/protocol/activity-records.js';
@@ -79,7 +80,8 @@ test('a read-only handoff identifies only a confirmed tool request in the final 
     assert.equal(results.length,2);
     const summary=results.find((result:any)=>result.botId===source!.id);
     assert.match(summary.explanation,/总结.*工具请求文本.*未执行/);
-    assert.deepEqual(summary,{botId:source!.id,state:'blocked',reason,explanation:summary.explanation});
+    assert.deepEqual(summary,{botId:source!.id,state:'blocked',reason,explanation:summary.explanation,
+     progress:{completedCommands:1,failedCommands:0,savedFiles:1,limited:false}});
     assert.deepEqual(results.find((result:any)=>result.botId===review!.id),{botId:review!.id,state:'blocked',reason});
     assert.doesNotMatch(input.prompt,/PRIVATE_ARGUMENT/);
     return {text:'成员均未交付，先核对原工作记录。',model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};
@@ -91,6 +93,14 @@ test('a read-only handoff identifies only a confirmed tool request in the final 
   },f.coordinator);
   await automation.tick();
   await until(()=>f.store.jobs().filter(job=>job.trigger==='peer'&&job.state==='blocked').length===2);
+  const child=f.store.jobs().find(j=>j.peer?.toBotId===source!.id);
+  f.store.save({...child,workEvidence:[
+   {kind:'command',botId:source!.id,exitCode:0,command:'PRIVATE_ARGUMENT'},
+   {kind:'command',botId:source!.id,exitCode:null},
+   {kind:'command',botId:review!.id,exitCode:1},
+  ]});
+  f.store.saveOperation({id:'generated-file:receipt',roomId:child.roomId,botId:source!.id,toolCallId:'saved',
+   facts:{jobId:child.id,file:{path:'PRIVATE_ARGUMENT',name:'PRIVATE_ARGUMENT',hostId:'host',bytes:7}}},0);
   await automation.tick();
   const parent=f.store.job('handoff-root');
   assert.equal(parent.state,'delivered',JSON.stringify(parent));
@@ -295,4 +305,124 @@ test('pausing a conversation wins while a running handoff is about to park',asyn
   await automation?.close();
   await f.end();
  }
+});
+
+for(const mode of ['timely','late','contract-ended','missing-time','changed-bytes','stopped-while-checking','lost-resume','missing-local-write','lost-park'])test('member reconciliation keeps authority after a delayed wake · '+mode,async()=>{
+ const f=await setup();
+ let automation:TeamAutomation|undefined;
+ // Only the parent's clock moves. Real broker sequencing and the child host use real time.
+ let clock=Date.now()-(mode==='late'?60000:0),childCalls=0,continuations=0,resumes=0;
+ const answer=(text:string)=>({text,model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}});
+ try{
+  automation=new TeamAutomation(f.upstream,f.store,1,async input=>{
+   await input.onRequest?.();
+   const prompt=JSON.parse(input.prompt);
+   if(prompt.sourceConversation){childCalls++;return answer('原始交付资料');}
+   if(prompt.handoff){
+    continuations++;
+    assert.equal(prompt.handoff.results[0].text,'原始交付资料');
+    return answer('本次交付经过核对');
+   }
+   await input.tools!.find(tool=>tool.definition.name==='delegate_work')!.execute({
+    requests:[{botId:f.bots[1]!.id,message:'核对单据。'}],doneWhen:'核对完成。',timeoutMinutes:1,
+   },{});
+   await input.onRequest?.();throw Error('expected to park');
+  },f.coordinator,undefined,undefined,undefined,undefined,undefined,()=>clock);
+  if(mode==='lost-park'){
+   let lost=false;
+   const aimp=f.upstream.aimp.bind(f.upstream);
+   f.upstream.aimp=async(roomId:string,command:string,input?:any)=>{
+    if(roomId===f.store.job('handoff-root').roomId&&lost&&command==='tasks'){
+     lost=false;throw new KTeamError('broker_unavailable',503);
+    }
+    const result=await aimp(roomId,command,input);
+    if(command==='agent-event'&&input?.act==='escalate'){lost=true;throw new KTeamError('upstream_operation_unknown',503);}
+    return result;
+   };
+  }
+  await automation.tick();
+  const root=f.store.job('handoff-root'),op=f.store.operation(root.currentHandoffId),child=op.children[0];
+  if(mode==='lost-park')assert.equal(op.status,'parking');
+  await until(()=>f.store.job(child.jobId)?.state==='delivered');
+  const actual=f.store.job(child.jobId).results[0];
+  const aimp=f.upstream.aimp.bind(f.upstream);
+  const read=f.upstream.conversationMessage.bind(f.upstream);
+  const task=(await aimp(child.roomId,'tasks')).tasks.find((t:any)=>t.taskRef===actual.taskRef);
+  if(mode==='missing-local-write')f.store.save({...f.store.job(child.jobId),task,state:'unknown',reason:'host_restarted_result_unknown',results:[]});
+  const received=Date.parse(task.deliveryRecordedAt);
+  assert.equal(received<=op.deadline,mode!=='late');
+  clock=mode==='contract-ended'?Date.parse(root.task.terms.deadline)+1:op.deadline+120000;
+  let lost=false;
+  f.upstream.aimp=async(roomId:string,command:string,input?:any)=>{
+   if(lost&&roomId===root.roomId&&command==='tasks'){lost=false;throw new KTeamError('broker_unavailable',503);}
+   const result=await aimp(roomId,command,input);
+   if(mode==='missing-time'&&roomId===child.roomId&&command==='tasks'){
+    for(const task of result.tasks)delete task.deliveryRecordedAt;
+   }
+   if(roomId===root.roomId&&command==='event'&&input?.act==='resume'){
+    resumes++;
+    if(mode==='lost-resume'){lost=true;throw new KTeamError('upstream_operation_unknown',503);}
+   }
+   return result;
+  };
+  f.upstream.conversationMessage=async(roomId:string,messageId:string)=>{
+   const response=await read(roomId,messageId);
+   if(roomId===child.roomId&&messageId===actual.messageId){
+    if(mode==='changed-bytes')return {...response,message:{...response.message,text:'伪造内容'}};
+    if(mode==='stopped-while-checking')await automation!.pause(root.roomId);
+   }
+   return response;
+  };
+  const wake=()=>automation!.handoffs!.wake();
+  await Promise.all([wake(),wake(),wake()]);
+  if(mode==='missing-time'||mode==='lost-resume'){
+   const first=f.store.operation(op.id);
+   assert.equal(first.reconciliation.attempts,1);
+   assert.equal(first.reconciliation.nextCheckAt,clock+5000);
+   await wake();assert.equal(f.store.operation(op.id).revision,first.revision);
+   for(let i=1;i<(mode==='lost-resume'?2:first.reconciliation.maxChecks);i++){
+    clock=f.store.operation(op.id).retryAt;
+    await wake();
+   }
+  }
+  const latest=f.store.operation(op.id),parent=f.store.job(root.id);
+  assert.ok(f.store.operation(child.jobId.slice(4)).wait.closedAt);
+  assert.equal(childCalls,1);
+  if(['timely','lost-resume','missing-local-write','lost-park'].includes(mode)){
+   assert.equal(latest.status,'returned',JSON.stringify(latest.reconciliation));
+   assert.equal(resumes,1);
+   assert.equal(parent.state,'queued');
+   assert.equal(parent.handoffResume.results[0].receivedAt,received);
+   if(mode==='missing-local-write'){
+    assert.equal(f.store.job(child.jobId).state,'unknown');
+    const report=projectGroupPlan(f.store,{...parent,groupPlan:{mode:'work',ownerId:op.botId,
+     stageOperations:[op.id],stages:[{requests:op.requests,doneWhen:op.doneWhen}]}})!;
+    assert.equal(report.stages[0]!.requests[0]!.state,'unknown');
+    assert.equal(report.stages[0]!.requests[0]!.evidence?.messageId,actual.messageId);
+    assert.ok(report.stages[0]!.witness);
+   }
+   await automation.tick();
+   assert.equal(f.store.job(root.id).state,'delivered');
+   assert.equal(continuations,1);
+  }else if(mode==='stopped-while-checking'){
+   assert.equal(parent.state,'stopped');assert.equal(latest.status,'cancelled');assert.equal(resumes,0);
+  }else{
+   assert.equal(resumes,0);assert.equal(continuations,0);
+   assert.equal(latest.status,'failed',JSON.stringify(latest.reconciliation));
+   assert.equal(parent.state,'blocked');
+   assert.equal(parent.needsReview,true);
+   assert.doesNotMatch(JSON.stringify(parent.handoffWait),/原始交付资料|伪造内容/);
+   const check=parent.handoffWait.reconciliation;
+   assert.deepEqual(projectWork(parent).handoffWait.reconciliation,check);
+   if(mode==='missing-time'){
+    assert.equal(check.state,'unknown');assert.equal(check.attempts,check.maxChecks);
+    assert.equal(check.nextCheckAt,undefined);assert.equal(parent.reason,'handoff_result_unknown');
+   }
+   if(mode==='late'){assert.equal(check.state,'late');assert.equal(check.receipts[0].receivedAt,received);}
+   if(mode==='contract-ended'){assert.equal(check.state,'expired');assert.equal(check.receipts[0].state,'verified');}
+   if(mode==='changed-bytes')assert.equal(parent.reason,'handoff_result_invalid');
+  }
+  await wake();assert.equal(f.store.operation(op.id).revision,latest.revision);
+  assert.equal(f.store.jobs().filter(job=>job.trigger==='peer').length,1);
+ }finally{await automation?.close();await f.end();}
 });

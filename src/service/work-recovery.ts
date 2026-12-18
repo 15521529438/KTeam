@@ -1,3 +1,4 @@
+import {reserveAutomaticRecovery,unresolvedLocalExecution,verifyRecoveryEffects} from './recovery-admission.js';
 import {routineSessionScope} from '../protocol/routine-execution.js';
 import {unexecutedModelToolOutput} from '../protocol/model-tool-output.js';
 import {processBirth,sameProcessBirth} from '../runtime/platform-process.js';
@@ -250,6 +251,7 @@ export class WorkRecovery {
       this.store.operation(operationId)||this.store.hasGeneratedFiles(roomId,prior.id)||
       this.store.operationsWithPrefix('tool-approval:').some(row=>row.jobId===prior.id)||
       this.store.operationsWithPrefix('harness-process:'+prior.id+':').length)return;
+     reserveAutomaticRecovery(this.store,source);
      const id='job-'+operationId;
      this.store.enqueueFollowup({id,roomId,originId:source.originId,trigger:'group-response',
       groupResponse:structuredClone(prior.groupResponse),groupReplyFormatRetry:true,
@@ -358,7 +360,7 @@ export class WorkRecovery {
   const continuation = this.store.operation('work-recovery:' + job.id);
   const failure = executionFailure(job);
   const priorTask = tasks.find(task => task.taskRef === job.task?.taskRef);
-  const needsStop = priorTask && ['proposed','committed','working','blocked'].includes(priorTask.state);
+  const needsStop = unresolvedLocalExecution(this.store,job) || priorTask && ['proposed','committed','working','blocked','result_unknown'].includes(priorTask.state);
   return {jobId: job.id, state: job.state, hostInterrupted: failure?.code === 'host_restarted_result_unknown',
    canContinue: job.handoffRecovery!=='interrupted' && !job.artifactPeerReview && !this.store.workPaused() && !this.store.settings(roomId)?.paused && !jobs.some(active) && !needsStop && !continuation,
    reason: this.store.workPaused() || this.store.settings(roomId)?.paused ? 'team_paused' : needsStop ? 'recovery_waiting_stop' : undefined,
@@ -400,6 +402,7 @@ export class WorkRecovery {
    if (!this.store.binding(botId) || !(members.members as any[]).some(member => member.status === 'active' && member.subject?.logicalAgentId === botId)) throw new KTeamError('recovery_member_changed', 409);
    if (!await this.reconcileCheckpointFence(roomId,botId)) throw new KTeamError('native_stop_unconfirmed', 409);
   }
+  await verifyRecoveryEffects(this.upstream,this.store,prior,tasks);
   // Scheduled runs have an owner receipt rather than a Room message.
   const routine=routineWork(prior)?await new Routines(this.upstream,this.store).recoverySource(prior):undefined;
   if(!routine)await this.upstream.conversationMessage(roomId, prior.originId);
@@ -413,6 +416,8 @@ export class WorkRecovery {
    if (latestWork(this.store.jobs(roomId))?.id !== jobId || this.store.jobs(roomId).some(active)) throw new KTeamError('recovery_in_progress', 409);
    if (this.store.workPaused() || this.store.settings(roomId)?.paused) throw new KTeamError('team_paused', 409);
    if(routine)new Routines(this.upstream,this.store).assertJob({...prior,trigger:'recovery',routine});
+   if(unresolvedLocalExecution(this.store,this.store.job(jobId)))throw new KTeamError('recovery_waiting_stop',409);
+   if(autoId)reserveAutomaticRecovery(this.store,prior);
    const nextId = 'job-recovery-' + digest(jobId).slice(0, 32);
    if(autoId)this.store.saveOperation({id:autoId,sourceJobId:jobId,status:'queued'},0);
    this.store.saveOperation({id: operationId, jobId: nextId, sourceJobId: jobId, requestId, status: 'queued'}, 0);

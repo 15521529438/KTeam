@@ -22,3 +22,9 @@ export function memberHandoffDeadline(task:any,minutes:number|undefined,now=Date
  if(minutes!==undefined&&(!Number.isSafeInteger(minutes)||minutes<1||minutes>60))throw new KTeamError('handoff_input_invalid');
  return minutes===undefined?deadline:Math.min(deadline,now+minutes*60_000);
 }
+
+/** The broker controls the receipt time. Local observation time is never a substitute. */
+export function deliveryTiming(receivedAt:number,...deadlines:number[]){
+ if(!deadlines.length||![receivedAt,...deadlines].every(Number.isFinite))return 'unknown';
+ return receivedAt<=Math.min(...deadlines)?'verified':'late';
+}

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {newWorkDeadline,executionWindowMs,memberHandoffDeadline} from '../src/service/work-deadlines.js';
+import {deliveryTiming,newWorkDeadline,executionWindowMs,memberHandoffDeadline} from '../src/service/work-deadlines.js';
 const now=Date.parse('2026-11-17T00:00:00Z'),hour=3600000;
 const task=(hours:number)=>({terms:{deadline:new Date(now+hours*hour).toISOString()}});
 test('a five-stage group contract includes member windows and final review while independent executions remain bounded',()=>{
@@ -23,4 +23,14 @@ test('implicit member waits use the captured contract without extending it; expl
  for(const minutes of [0,-1,61,1.5,NaN])assert.throws(()=>memberHandoffDeadline(captured,minutes,now));
  assert.throws(()=>memberHandoffDeadline({},undefined,now));
  assert.throws(()=>executionWindowMs({},now));
+});
+
+test('delivery cutoff includes the boundary, uses the tightest contract, and never guesses missing time',()=>{
+ const due=Date.parse('2026-12-18T12:00:00+08:00');
+ assert.equal(deliveryTiming(due-1000,due,due+60000),'verified');
+ assert.equal(deliveryTiming(due,due,due+60000),'verified');
+ assert.equal(deliveryTiming(due+1000,due,due+60000),'late');
+ assert.equal(deliveryTiming(due,due,due-1),'late');
+ assert.equal(deliveryTiming(NaN,due),'unknown');
+ assert.equal(deliveryTiming(due,NaN),'unknown');
 });
