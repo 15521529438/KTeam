@@ -3,7 +3,7 @@ import {pythonJsonQuery} from '../protocol/python-json-query.js';
 import {scanShell} from './shell-words.js';
 import {localTerminalObservation} from './local-terminal-observation.js';
 import {analyzeTerminalCommand,type TerminalAnalysis,terminalDevicePairing,terminalEnterpriseApproval} from './terminal-diagnostics.js';
-export const HARNESS_PERMISSION_POLICY_VERSION='tool-actions-34';
+export const HARNESS_PERMISSION_POLICY_VERSION='tool-actions-35';
 import {readOnlyShell,routineShell} from './read-only-shell.js';
 import {readOnlyWindowsShell} from './windows-shell.js';
 import {gitCommandRisk} from './git-command-risk.js';
@@ -64,6 +64,7 @@ export function terminalConfirmation(core:any,command:string,analysis=analyzeTer
   {pattern:/\biphone-control\s+(?:wifi\s+(?:on|off)|select|setup)(?:\s|$)/,reason:'更改设备配对、连接目标或控制设置',source:inspected},
   {pattern:/(?:^|[\s/;&|=])(?:rm|rmdir|rd|unlink|shred|truncate|del|erase|Remove-Item|sudo|chmod|chown)(?:\s|$)/i,reason:'删除文件、修改权限或请求系统提权',source:inspected},
   {pattern:/\bgit\b[^;|&\n]*\b(?:push|reset|clean|restore|rebase|filter-branch)\b/,reason:'推送或改写 Git 历史',source:opaqueGit},
+  {pattern:/\bgit\b[^;|&\n]*\bstash\b/,reason:'无法核对 Git 暂存操作',source:opaqueGit},
   {pattern:/\bgit\b[^;|&\n]*(?:\s(?:-c|--config-env|--exec-path)(?:[=\s]|$)|\b(?:config|remote|gc)\b)/,reason:'修改 Git 配置或维护仓库',source:opaqueGit},
   {pattern:/\bgit\b[^;|&\n]*\b(?:checkout|switch)\b[^;|&\n]*(?:\s(?:-[fBC]|--force|--discard-changes|--force-create)(?:\s|=|$)|\s--\s)/,reason:'强制切换分支或替换工作区文件',source:opaqueGit},
   {pattern:/\bgit\b[^;|&\n]*\bmerge\b[^;|&\n]*(?:--abort|--strategy|\s-s(?:\s|$))/,reason:'更改 Git 合并行为',source:opaqueGit},

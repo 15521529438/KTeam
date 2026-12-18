@@ -1,7 +1,7 @@
 import {scanShell,type Token,type Word} from './shell-words.js';
 import {readOnlyGh} from './gh-query.js';
 import {localGitWorkflow} from './git-local-workflow.js';
-import {gitMetadataQuery} from './git-command-risk.js';
+import {gitMetadataQuery,gitReadOptionRisk} from './git-command-risk.js';
 import {bindProbeAddress,networkProbe,probeWithinRequest,type NetworkProbe} from './network-probe-shell.js';
 import {existsSync,readdirSync,realpathSync,statSync} from 'node:fs';
 import {homedir} from 'node:os';
@@ -72,7 +72,8 @@ function inspectShell(command:string,literalAllowed:(word:string)=>boolean,onCom
     onCommand(words.map(word=>word.raw).join(' '));
     return;
    }
-   if(!head||!['find','ls','pwd','echo','head','grep','cd','cat','printf','tail','stat','du','date','true','false','which','gh','git','cut','wc','sed',...(allowLocalChanges?['mkdir','cp','mv','ln','touch','tee','npm','pnpm','yarn','make','cmake','swift','xcodebuild','cargo','go']:[])].includes(head)){good=false;return;}
+   if(!head||!['find','ls','pwd','echo','head','grep','cd','cat','printf','tail','stat','du','date','true','false','which','gh','git','cut','wc','sed','tr',...(allowLocalChanges?['mkdir','cp','mv','ln','touch','tee','npm','pnpm','yarn','make','cmake','swift','xcodebuild','cargo','go']:[])].includes(head)){good=false;return;}
+   if(head==='tr'&&(words.length!==3||fixed(words[1])!=='-d'||!/^([ \t]+|\[:(space|blank):\])$/.test(fixed(words[2])??''))){good=false;return;}
    if(head==='date'){
     // A numeric operand can set the clock on BSD. Only accept the clock display and its literal format.
     const args=words.slice(fixed(words[1])==='-u'?2:1);
@@ -100,12 +101,15 @@ function inspectShell(command:string,literalAllowed:(word:string)=>boolean,onCom
     if(!stripMarkup&&!printRange){good=false;return;}
    }
    if(head==='git'){
-    let args=words.slice(1);while(fixed(args[0])==='--no-pager'||fixed(args[0])==='-C'){if(fixed(args[0])==='-C'){if(!args[1]||args[1].subs.length||args[1].refs.some(name=>!safeGitVariables.has(name))||args[1].value.startsWith('-')){good=false;return;}args=args.slice(2);}else args=args.slice(1);}
-    const verb=fixed(args.shift());if(!verb||!['show','log','status','diff','rev-parse','ls-files','ls-tree','cat-file','--version','version','branch','remote','config','for-each-ref',...(allowLocalChanges?['add','commit','worktree','checkout','switch','merge']:[])].includes(verb)){good=false;return;}
-    if(['branch','remote','config','for-each-ref'].includes(verb)&&(args.some(word=>fixed(word)===undefined)||!gitMetadataQuery(verb,args.map(word=>word.value)))){good=false;return;}
-    if(['checkout','switch','merge'].includes(verb)&&(!allowLocalChanges||args.some(word=>fixed(word)===undefined)||!localGitWorkflow(verb,args.map(word=>word.value)))){good=false;return;}
-    if(verb==='worktree'&&(fixed(args[0])!=='add'||!args.some(word=>fixed(word)==='--detach'))){good=false;return;}
-    if(args.some(word=>word.subs.length||word.refs.some(name=>!safeGitVariables.has(name))||/[*?\[]/.test(word.value)||word.value==='-o'||['--output','--ext-diff','--textconv','--filters','--open-files-in-pager','--exec','--upload-pack','--receive-pack'].some(option=>{const name=word.value.split('=')[0]!;return name.startsWith('--')&&name!=='--'&&option.startsWith(name);}))){good=false;return;}
+    let args=words.slice(1);while(fixed(args[0])==='--no-pager'||fixed(args[0])==='-C'){if(fixed(args[0])==='-C'){if(!args[1]?.value||args[1].unquotedGlob||args[1].statusRef||args[1].subs.length||args[1].refs.some(name=>!safeGitVariables.has(name))||args[1].value.startsWith('-')){good=false;return;}args=args.slice(2);}else args=args.slice(1);}
+    const verb=fixed(args.shift());if(!verb){good=false;return;}
+    const values=args.map(word=>word.value);
+    const query=['show','log','status','diff','rev-parse','ls-files','ls-tree','cat-file','--version','version'].includes(verb)||
+     args.every(literalWord)&&gitMetadataQuery(verb,values);
+    const local=allowLocalChanges&&(['add','commit'].includes(verb)||
+     verb==='worktree'&&fixed(args[0])==='add'&&args.some(word=>fixed(word)==='--detach')||
+     args.every(literalWord)&&localGitWorkflow(verb,values));
+    if(!query&&!local||args.some(word=>word.subs.length||word.refs.some(name=>!safeGitVariables.has(name))||/[*?\[]/.test(word.value)||gitReadOptionRisk(word.value))){good=false;return;}
    }
    onLocal?.(head,words);
    onCommand(words.map(word=>word.raw).join(' '));
@@ -206,7 +210,8 @@ export function readOnlyShell(command:string,literalAllowed:(word:string)=>boole
  return true;
 }
 const metadataCommands:Record<string,string>={
- date:'/bin/date',ls:'/bin/ls',head:'/usr/bin/head',sed:'/usr/bin/sed',...digestExecutors,
+ git:'/usr/bin/env -i PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 /usr/bin/git --no-pager -c protocol.allow=never -c core.fsmonitor=false -c log.showSignature=false',
+ date:'/bin/date',ls:'/bin/ls',head:'/usr/bin/head',sed:'/usr/bin/sed',tr:'/usr/bin/tr',...digestExecutors,
  // The system shasum entry point is a Perl script. Do not load modules or
  // startup options from the agent environment for a read-only command.
  ...(digestExecutors.shasum?{shasum:'/usr/bin/env -i /usr/bin/shasum'}:{}),
@@ -214,7 +219,7 @@ const metadataCommands:Record<string,string>={
 function readOnlyExecutors(command:string){
  const probes:{word:Word;probe:NetworkProbe}[]=[];
  const metadata:{word:Word;executable:string}[]=[];
- if(process.platform==='win32'||!/curl|dscacheutil|nslookup|\b(?:date|ls|head|sed|shasum|sha256sum)\b/.test(command))return;
+ if(process.platform==='win32'||!/['"]|curl|dscacheutil|nslookup|\b(?:git|date|ls|head|sed|tr|shasum|sha256sum)\b/.test(command))return;
  if(inspectShell(command,()=>true,()=>{},false,(word,probe)=>probes.push({word,probe}),(name,words)=>{
   if(Object.hasOwn(metadataCommands,name))metadata.push({word:words[0]!,executable:metadataCommands[name]!});
  }))return {probes,metadata};
@@ -233,7 +238,8 @@ export function readOnlyNetworkAllowed(command:string,urls:readonly string[]){
  if(!/curl|dscacheutil|nslookup/.test(command))return true;
  return readOnlyExecutors(command)?.probes.every(({probe})=>probeWithinRequest(probe,urls))??true;
 }
-export function readOnlyDirectoryListingsAllowed(command:string,cwd:string,permits:(target:string)=>boolean=()=>true,workspace?:string){
+export function readOnlyDirectoryListingsAllowed(command:string,cwd:string,permits:(target:string)=>boolean=()=>true,workspace?:string,
+ routineDirectory?:(target:string)=>boolean){
  const listings:Word[][]=[],directories:Word[][]=[],checksums:Word[][]=[];
  if(process.platform==='win32'||!/\b(?:ls|shasum|sha256sum)\b/.test(command)||!inspectShell(command,()=>true,()=>{},false,undefined,(name,words)=>{
   if(name==='ls')listings.push(words.slice(1));
@@ -243,7 +249,7 @@ export function readOnlyDirectoryListingsAllowed(command:string,cwd:string,permi
  const root=workspace&&insideDirectory(workspace,cwd)?workspace:cwd;
  const scoped=(path:string)=>{
   const target=canonicalFile(path);
-  return target&&insideDirectory(root,target)&&permits(target)?target:undefined;
+  return target&&permits(target)&&(insideDirectory(root,target)||target===path&&routineDirectory?.(target))?target:undefined;
  };
  const bases=new Set([cwd]);
  for(const [word] of directories){

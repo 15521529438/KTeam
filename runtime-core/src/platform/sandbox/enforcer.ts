@@ -8,10 +8,13 @@ export function isReadonlySandboxEnforcer(enforcer:unknown):boolean{
  if(!enforcer||typeof enforcer!=='object')return false;
  const proof=readonlyEnforcerProofs.get(enforcer);return proof?.()===true;
 }
-export function createSandboxEnforcer(policy: SandboxPolicy) {
+export function createSandboxEnforcer(policy: SandboxPolicy, restrictFile?: (path: string) => boolean) {
   const enforcer = {
     enforceFile(path: string) {
       const decision = policy.checkPath(path);
+      if (decision.allowed && restrictFile && !restrictFile(path)) {
+        return { allowed: false as const, reason: 'file outside current read scope' };
+      }
       return decision.allowed
         ? { allowed: true as const }
         : { allowed: false as const, reason: decision.reason ?? 'path denied' };
