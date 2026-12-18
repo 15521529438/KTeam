@@ -539,7 +539,7 @@ function toolbarSite(nodes:unknown[],token:string|undefined,snapshot:string,ref:
 }
 
 // Embedded web views can expose a navigation button directly on the
-// window's only, full-size web area. Unlike a toolbar, it may not move,
+// window's only, full-size web area. Unlike a toolbar, its center cannot move,
 // and no depth limit, diff, nested view or missing button can prove it.
 function webButtonSite(nodes:unknown[],token:string|undefined,snapshot:string,ref:ToolbarWindow){
  if(!token||receiptPath(nodes,token)?.key!==JSON.stringify(['3-AXButton','2-AXWebArea','0-AXWindow']))return;
@@ -553,7 +553,22 @@ function webButtonSite(nodes:unknown[],token:string|undefined,snapshot:string,re
  if(area.frame.x!==ref.x||area.frame.y!==ref.y||area.frame.w!==ref.width||area.frame.h!==ref.height||
     typeof x!=='number'||typeof y!=='number'||typeof w!=='number'||typeof h!=='number'||
     ![x,y,w,h].every(Number.isFinite)||w<4||h<4||x<ref.x||y<ref.y||x+w>ref.x+ref.width||y+h>ref.y+ref.height)return;
- return JSON.stringify([area.identifier,area.subrole,button.identifier,button.subrole,x,y,w,h]);
+ return {key:JSON.stringify([area.identifier,area.subrole,button.identifier,button.subrole]),x,y,w,h};
+}
+
+type WebButtonSite=NonNullable<ReturnType<typeof webButtonSite>>;
+// A pressed web button can scale around its fixed center. This comparison
+// is only for the inverse in a fresh post-click snapshot. It never binds a
+// target before input or treats an animation as proof of navigation.
+function sameWebButton(prior:WebButtonSite,current:WebButtonSite|undefined){
+ if(!current||current.key!==prior.key||
+    2*prior.x+prior.w!==2*current.x+current.w||2*prior.y+prior.h!==2*current.y+current.h)return false;
+ if(prior.w===current.w&&prior.h===current.h)return true;
+ // Require uniform scaling, at most two points per edge and one eighth
+ // of the larger size. Translation and single-axis layout changes fail.
+ return prior.w*current.h===prior.h*current.w&&
+  Math.max(Math.abs(prior.w-current.w),Math.abs(prior.h-current.h))<=4&&
+  Math.min(prior.w,current.w)*8>=Math.max(prior.w,current.w)*7;
 }
 export function webButtonReceipt(ref:ToolbarWindow,tree:ToolbarTree,token:string|undefined){
  if(!tree.entrySnapshot||tree.bounds!=null&&!sameFrame(tree.bounds,ref))return;
@@ -586,8 +601,10 @@ export async function verifiedNavigationObservation(response:Item,ref:ToolbarWin
  const original=navigationReceiptTarget(before,action,ref);
  if(target===undefined||!original)return false;
  const inverse=navigationReceiptTarget(surface,{action:'click',id:target},ref);
- return !!inverse&&inverse.label===original.inverse&&inverse.inverse===original.label&&
-  (web?webButtonSite:toolbarSite)(tree.nodes,tokens.get(target),id,ref)===prior.site;
+ if(!inverse||inverse.label!==original.inverse||inverse.inverse!==original.label)return false;
+ const token=tokens.get(target);
+ return 'web' in prior?sameWebButton(prior.site,webButtonSite(tree.nodes,token,id,ref)):
+  toolbarSite(tree.nodes,token,id,ref)===prior.site;
 }
 
 // An older driver may not support observing a toolbar in the issuing

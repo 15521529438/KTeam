@@ -102,3 +102,25 @@ test('整窗网页直属开关必须在同一位置出现唯一反向控件，�
  await assert.rejects(verify(now,{pid:61}),/assist_capture/);
  assert.ok(await verify(now));
 });
+
+test('网页按钮只有在中心不变、等比小幅缩放且出现新反向状态时才采纳同批回执',async()=>{
+ const area={...bar,role:'AXWebArea',depth:2,frame:{x:0,y:0,w:640,h:480}};
+ const full={x:80,y:24,w:32,h:32},pressed={x:82,y:26,w:28,h:28};
+ async function observe(a:typeof full,b:typeof full,patch:Record<string,unknown>={}){
+  const target={...button,depth:3,frame:a};
+  const rows=[root,area,target];
+  const surface=voiceSurface(ref.app,'单窗',ref,rows,Buffer.from('first')).surface;
+  const tree=await readAssistTree(ref,async()=>state(rows,'old'));
+  const prior=webButtonReceipt(ref,tree,target.element_token)!;
+  const inverse={...target,frame:b,label:'隐藏边栏',element_token:'fresh:2',...patch};
+  return verifiedNavigationObservation({ok:true,executed:1,total:1,
+   observation:{ok:true,tool:'get_window_state',state:state([root,area,inverse],'fresh')}},ref,surface,click,prior);
+ }
+ assert.ok(await observe(full,pressed));
+ assert.ok(await observe(pressed,full));
+ for(const box of [{...pressed,x:83},{...pressed,y:26.5},{...pressed,x:80,w:32},
+   {x:83,y:27,w:26,h:26}])assert.equal(await observe(full,box),false);
+ assert.equal(await observe({x:0,y:0,w:12,h:12},{x:1,y:1,w:10,h:10}),false);
+ for(const change of [{identifier:'other'},{label:'显示边栏'},{element_token:'old:2'},{enabled:false}])
+  assert.equal(await observe(full,pressed,change),false);
+});
