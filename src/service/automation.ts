@@ -648,7 +648,8 @@ export class TeamAutomation {
     const directReview=team.kind==='direct'&&origin.sender?.kind==='user'&&origin.sender.userId==='user.local'&&!job.trigger
      ? parseConversationReviewCommand(String(origin.text)):undefined;
     const crossConversationReview=directReview!==undefined||routineWork(job)&&job.routine?.conversationReview===true&&!readonlyRoutine;
-    const useHarness=!crossConversationReview&&!attachmentFallback&&!readonlyRoutine&&!peerReview&&binding.kind==='xiaok-hosted'&&(!job.groupResponse||research)&&!continuation?.readonly&&!['followup','regenerate','assistant-notice'].includes(job.trigger);
+    const consultation=job.peer?.consultation===true;
+    const useHarness=!consultation&&!crossConversationReview&&!attachmentFallback&&!readonlyRoutine&&!peerReview&&binding.kind==='xiaok-hosted'&&(!job.groupResponse||research)&&!continuation?.readonly&&!['followup','regenerate','assistant-notice'].includes(job.trigger);
     const workspace=useHarness?resumeWorkspace(this.store,botId,job.roomId,profile(bot).workspace,priorCwd):undefined;
     const spaceRoot=defaultWorkspaceRoot(this.store,workspace);
     const assertWorkspaceCurrent=async()=>{
@@ -744,8 +745,8 @@ export class TeamAutomation {
     const imessageTools=harness&&(team.kind==='direct'||team.kind==='assistant')&&origin.sender?.kind==='user'&&!job.trigger&&
      !sourceConversation&&!continuation?.readonly&&!silenceRequested
      ?this.imessage.tools({botId,roomId:job.roomId},childSignal,assertBotCurrent):[];
-    const tools=attachmentFallback?materialTools:research?readTools:job.groupResponse||continuation?.readonly?[]:[...(harness?[mailIntent.statusTool()]:[]),...(harness?harness.wrapTools(handoffTools):handoffTools),...readTools,...assistantTools,...dailyTools,...scopedPrivateTools,...(harness?harness.wrapTools([...(githubRead?[githubRead]:[]),...(obsidianRead?[obsidianRead]:[]),...macTools,...imessageTools,...evidenceTools,...backupTools,...stateTools,...learningTools,...materialTools,...teamTools,...followupTools,...sharedTools]):[...stateTools,...teamTools,...followupTools,...sharedTools])];
-    const canShowCard=!attachmentFallback&&!readonlyRoutine&&!peerReview&&!silenceRequested&&!continuation?.readonly&&!researchSummary&&!closure&&
+    const tools=consultation?[]:attachmentFallback?materialTools:research?readTools:job.groupResponse||continuation?.readonly?[]:[...(harness?[mailIntent.statusTool()]:[]),...(harness?harness.wrapTools(handoffTools):handoffTools),...readTools,...assistantTools,...dailyTools,...scopedPrivateTools,...(harness?harness.wrapTools([...(githubRead?[githubRead]:[]),...(obsidianRead?[obsidianRead]:[]),...macTools,...imessageTools,...evidenceTools,...backupTools,...stateTools,...learningTools,...materialTools,...teamTools,...followupTools,...sharedTools]):[...stateTools,...teamTools,...followupTools,...sharedTools])];
+    const canShowCard=!consultation&&!attachmentFallback&&!readonlyRoutine&&!peerReview&&!silenceRequested&&!continuation?.readonly&&!researchSummary&&!closure&&
      !['followup','regenerate','assistant-notice','recovery'].includes(job.trigger)&&!job.groupResponse?.planningBlocked;
     const inlineCardTask=job.id+'-'+botId;
     let inlineCard:ReturnType<typeof compileInlineCard>|undefined;
@@ -761,7 +762,7 @@ export class TeamAutomation {
       return JSON.stringify({ok:true,title:inlineCard.title});
      },
     });
-    const liveInput=!readonlyRoutine&&!job.groupResponse?this.inputs?.context(job,botId,childSignal,assertBotCurrent):undefined;
+    const liveInput=!consultation&&!readonlyRoutine&&!job.groupResponse?this.inputs?.context(job,botId,childSignal,assertBotCurrent):undefined;
     const routineGuidance=routineWork(job)
      ?'本轮由 KTeam 例行任务触发。按已保存的要求完成本次并把结果交回当前会话。有证据支持且可复用的改进，用 propose_skill 提出候选，并在回复里指出对应建议供用户审阅。工具返回候选后直接报告候选，技能安装由用户审阅保存。需要查公开资料时优先用可用的只读网络工具。公开 GitHub API 用单条匿名 GET 读取，按已有返回结果整理，避免把多个网络请求塞进 shell 脚本或命令替换。收到 automation_action_unverified 时，改用范围明确的专用工具，不要复提交同一操作。先完成无需该操作的交付，只在确有高风险且目标明确时申请一次确认。单个来源受限时继续已有证据的交付并说明缺口。只执行这一期，周期触发由 KTeam 管理。'
      :routineExecutionMode(binding)
@@ -796,7 +797,13 @@ export class TeamAutomation {
     if(job.groupResponse?.routingTimeoutFollowup)
      turnInput.system+='\n上一轮成员分派已超时，本轮只在群里回应用户并说明可核对的进展。不要宣称任务已派发，不执行工具或重放旧操作。';
     let response:any;
-    if(readonlyRoutine){
+    if(consultation){
+     if(binding.kind!=='xiaok-hosted')throw new KTeamError('bot_tool_scope_external_unverified',409);
+     await assertBotCurrent();
+     response=await this.turn({modelId:binding.modelId,fingerprint:binding.fingerprint,signal:childSignal,maxIterations:1,tools:[],disallowToolCalls:true,
+      onRequest:turnInput.onRequest,onRequestWitness:turnInput.onRequestWitness,onText:turnInput.onText,
+      system:'这是成员间的一次咨询，仅根据问题作答。无法核实的事实请标明，不执行操作，不转发。',prompt:JSON.stringify({question:origin.text})});
+    }else if(readonlyRoutine){
      await assertBotCurrent();
      const states=new Map<string,number>();
      for(const previous of this.store.jobs(job.roomId)){
