@@ -27,10 +27,15 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
  const priorConfig=process.env.KTEAM_MODEL_CONFIG_DIR,priorPlugins=process.env.KTEAM_DISABLE_GLOBAL_PLUGINS;process.env.KTEAM_MODEL_CONFIG_DIR=configRoot;process.env.KTEAM_DISABLE_GLOBAL_PLUGINS='1';
  const originalId='job-'+'a',workId=legacyRecovery?'job-recovery-'+createHash('sha256').update(originalId).digest('hex').slice(0,32):originalId;
  const ids:string[]=[],errors:string[]=[],publicRoles:string[]=[],workerRoles:string[]=[];let parallelStarts=0,releaseParallel!:()=>void;const parallelBarrier=new Promise<void>(resolve=>releaseParallel=resolve);let summaryCalls=0,closureCalls=0,researchBudgetReads=0,mentionPlannerCalls=0;let invalidPlannerCalls=0;let plannerCalls=0,sawEarlierReply=false,devHistory:any=[],busyStarted=false,releaseBusy!:()=>void;const busy=new Promise<void>(resolve=>releaseBusy=resolve);const artifact=join(workspace,'preview-proof.txt');let slowPublicStarted=false,releaseSlow!:()=>void;const slowPublic=new Promise<void>(resolve=>releaseSlow=resolve);
+ const reviewedSources=new Set<string>();
  let readyCount=0,releaseFive!:()=>void;
  const fiveReady=new Promise<void>(resolve=>releaseFive=resolve);
  const stages=()=>['Scope and acceptance criteria','Implement using the actual PM result','Independently verify the actual developer artifact'].map((message,index)=>({requests:[{botId:ids[index+1],message}],doneWhen:'Return verified stage '+index}));
  const server=createServer(async(req,res)=>{try{let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw),last=body.messages?.filter((m:any)=>m.role==='user').at(-1)?.content;let p:any;try{p=JSON.parse(typeof last==='string'?last:'');}catch{}
+  // A restored capture wraps the active input. A tool receipt in retained history
+  // only belongs to that input if it answers this source's own tool call.
+  if(p?.kind==='context_capture_restored')p=p.content;
+  let recoveryReadId:string|undefined;
   const role=p?.botProfile?.description,tools=body.tools?.map((t:any)=>t.function.name)??[],toolReply=body.messages?.some((m:any)=>m.role==='tool'&&m.name!=='delegate_work');let text='Synthetic bookkeeping response',call:any;
   if(p?.eligibleSpeakers&&p.message==='STAGED_DELAYED_GROUP_PLAN'){
    res.writeHead(200,{'content-type':'text/event-stream'});res.flushHeaders();
@@ -99,7 +104,19 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
     assert.equal(p.recovery.draft,undefined);
    }
    plannerCalls++;text=JSON.stringify(String(p.message).includes('RECEIPT_FEEDBACK')?{mode:'discussion',members:p.feedbackReview?[ids[1],ids[3]]:[],reason:p.feedbackReview?'Receipt belongs to product and quality':'No new execution needed',stages:[]}:{mode:p.message==='BUSY_ORIGINAL'?'direct':String(p.message).includes('DISCUSSION_ONLY')?'discussion':'work',members:p.message==='BUSY_ORIGINAL'?[ids[0]]:ids,reason:'Complementary product, implementation and verification perspectives',stages:stages()});}
-  else if(p?.currentMessage==='EXPIRED_STAGE_RECOVERY'){assert(p.recovery.instruction.includes('只是旧阶段的证据引用'));const requestIndex=body.messages.findLastIndex((message:any)=>message.role==='user'&&typeof message.content==='string'&&message.content.includes('EXPIRED_STAGE_RECOVERY'));if(!body.messages.slice(requestIndex+1).some((message:any)=>message.role==='tool'))call={name:'read',input:{file_path:artifact}};else text='RECOVERED_FROM_REAL_RECEIPTS_WITHOUT_REPLAY';}
+  else if(p?.currentMessage==='EXPIRED_STAGE_RECOVERY'){
+   assert(p.recovery.instruction.includes('只是旧阶段的证据引用'));
+   const source=p.recovery.sourceJobId;
+   assert.match(source,/^expired-stage-source-(true|false)$/);
+   recoveryReadId='fixture-read-'+source;
+   const read=body.messages.find((message:any)=>message.role==='tool'&&message.tool_call_id===recoveryReadId);
+   if(!read)call={name:'read',input:{file_path:artifact}};
+   else{
+    assert(String(read.content).includes(readFileSync(artifact,'utf8')));
+    reviewedSources.add(source);
+    text='RECOVERED_FROM_REAL_RECEIPTS_WITHOUT_REPLAY';
+   }
+  }
   else if(p?.groupDiscussion&&p.currentMessage==='DISCUSSION_ONLY_FIVE'){
    if(++readyCount===5)releaseFive();
    await Promise.race([fiveReady,new Promise((_,reject)=>setTimeout(()=>reject(Error('five members did not run in parallel')),10000).unref())]);
@@ -110,7 +127,7 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
   else if(['LANEFREE_READ','LANEFREE_SAME'].includes(p?.currentMessage)){if(!toolReply)call={name:'read',input:{file_path:artifact}};else text='INDEPENDENT_SOURCE_READ';}
   else if(p?.currentMessage==='BUSY_ORIGINAL'){busyStarted=true;await busy;text='Original work finished';}
   else if(p?.groupPlan?.mode==='work'){assert(!tools.includes('write'),'the coordinator cannot bypass members and implement everything');assert.equal(p.memberWorkReceipts.length,3);if(!toolReply)call={name:'read',input:{file_path:artifact}};else text='FINAL_COORDINATOR: checked all actual member results and artifact.';}
-  const delta=call?{role:'assistant',tool_calls:[{index:0,id:'fixture-'+role,type:'function',function:{name:call.name,arguments:JSON.stringify(call.input)}}]}:{role:'assistant',content:text};res.writeHead(200,{'content-type':'text/event-stream'});res.write('data: '+JSON.stringify({id:'fixture',choices:[{index:0,delta,finish_reason:null}]})+'\n\n');res.write('data: '+JSON.stringify({id:'fixture',choices:[{index:0,delta:{},finish_reason:call?'tool_calls':'stop'}],usage:{prompt_tokens:10,completion_tokens:5}})+'\n\n');res.end('data: [DONE]\n\n');
+  const delta=call?{role:'assistant',tool_calls:[{index:0,id:recoveryReadId??'fixture-'+role,type:'function',function:{name:call.name,arguments:JSON.stringify(call.input)}}]}:{role:'assistant',content:text};res.writeHead(200,{'content-type':'text/event-stream'});res.write('data: '+JSON.stringify({id:'fixture',choices:[{index:0,delta,finish_reason:null}]})+'\n\n');res.write('data: '+JSON.stringify({id:'fixture',choices:[{index:0,delta:{},finish_reason:call?'tool_calls':'stop'}],usage:{prompt_tokens:10,completion_tokens:5}})+'\n\n');res.end('data: [DONE]\n\n');
  }catch(error){errors.push(String(error));res.writeHead(200,{'content-type':'text/event-stream'});res.end('data: '+JSON.stringify({id:'error',choices:[{index:0,delta:{role:'assistant',content:'Fixture failure'},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');}});
  await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));const store=new TeamStore(hostRoot),approvals=new ToolApprovals(store);let automation:TeamAutomation|undefined,roles:TeamRoles|undefined;
  try{const core=await sharedRuntime(),config=await core.loadConfig();config.providers.openai={...(config.providers.openai??{}),protocol:'openai_legacy',apiKey:'fixture',baseUrl:'http://127.0.0.1:'+(server.address() as any).port+'/v1'};config.models['group-test']={provider:'openai',model:'fixture'};config.defaultModelId='group-test';writeFileSync(join(configRoot,'config.json'),JSON.stringify(config));
@@ -299,7 +316,9 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
   Object.assign(expired,{state:'blocked',reason:'handoff_wait_expired',activeBotId:ids[0],members:[ids[0]],groupPlan:{...structuredClone(recoveredMention.groupPlan),stageOperations:referencesSaved?stageIds:[]}});store.save(expired);const expiredSnapshot=JSON.stringify(expired),stageSnapshots=stageIds.map(id=>JSON.stringify(store.operation(id))),peersBefore=store.jobs().filter(j=>j.trigger==='peer').length;
   const resumed=await new WorkRecovery(f.upstream,store,coordinator).continue(roomId,{jobId:expired.id,requestId:'recover-expired-stages'}),resumeEnd=Date.now()+30000*(process.platform==='win32'?3:1);
   while(Date.now()<resumeEnd&&store.job(resumed.jobId).state!=='delivered'){await automation.tick();await new Promise(r=>setTimeout(r,20));}
-  const restoredWork=store.job(resumed.jobId);assert.equal(restoredWork.recoveryContext.reviewGroupStages,true);assert.equal(restoredWork.state,'delivered',JSON.stringify({reason:restoredWork.reason,failure:restoredWork.failure}));assert(restoredWork.toolTrace.some((event:any)=>event.name==='read'&&event.state==='completed'));assert.equal(store.jobs().filter(j=>j.trigger==='peer').length,peersBefore,'expired and unknown stages must not be replayed');assert.equal(JSON.stringify(store.job(expired.id)),expiredSnapshot);assert.deepEqual(stageIds.map(id=>JSON.stringify(store.operation(id))),stageSnapshots);assert.equal(JSON.stringify(store.job(old.id)),oldSnapshot);assert.deepEqual(errors,[]);
+  const restoredWork=store.job(resumed.jobId);assert.equal(restoredWork.recoveryContext.reviewGroupStages,true);assert.equal(restoredWork.state,'delivered',JSON.stringify({reason:restoredWork.reason,failure:restoredWork.failure}));assert(restoredWork.toolTrace.some((event:any)=>event.name==='read'&&event.state==='completed'),
+   JSON.stringify({source:expiredId,events:restoredWork.toolTrace.map((e:any)=>[e.type,e.name,e.state,e.code]),errors}));
+  assert.ok(reviewedSources.has(expiredId),'the provider must receive the artifact from the current recovery');assert.equal(store.jobs().filter(j=>j.trigger==='peer').length,peersBefore,'expired and unknown stages must not be replayed');assert.equal(JSON.stringify(store.job(expired.id)),expiredSnapshot);assert.deepEqual(stageIds.map(id=>JSON.stringify(store.operation(id))),stageSnapshots);assert.equal(JSON.stringify(store.job(old.id)),oldSnapshot);assert.deepEqual(errors,[]);
   }
   if(!legacyRecovery){
    const sent=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+createHash('sha256').update('invalid-plan-recovery').digest('hex').slice(0,32),room_id:roomId,thread_id:'natural',from:LOCAL_HUMAN,to:[],mentions:['agent://kteam.local/'+ids[2]],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:'INVALID_PLAN_RECOVERY'});
