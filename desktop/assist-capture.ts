@@ -228,15 +228,21 @@ export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(ar
   // A direct, unfiltered AX read can still be a projection of controls.
   // Its positive field evidence needs a new snapshot and all rows, and
   // cannot stand in for a complete tree in an inline observation.
-  entrySnapshot:value.since==null&&value.query==null&&value.diff==null&&value.since_status==null&&value.tree_diff==null&&
-   value.max_depth==null&&!value.truncation_reason&&value.ax_host_window_id==null&&typeof value.elements_complete==='boolean'&&
-   value.ok!==false&&!value.error&&!value.isError&&!value.screenshot_file_path&&value.tree_format==='elements'&&
-   value.elements.length<=2000&&value.elements.every((n,i)=>n.element_index===i)&&
-   value.element_count===value.elements.length&&value.returned_element_count===value.elements.length?
-    snapshotId(value.snapshot_id):undefined,
+  entrySnapshot:receiptSnapshot(value),
   // Only explicitly complete, window-bound snapshots qualify for the
   // optional one-call receipt. Other drivers need an independent read.
   bounds:value.window_bounds,snapshot:value.elements_complete===true?snapshotId(value.snapshot_id):undefined};
+}
+
+// A projected snapshot is only eligible for its specific toolbar proof.
+// Keep it separate from the unfiltered snapshot used in entry receipts.
+function receiptSnapshot(value:Item,depth?:2){
+ return value.since==null&&value.query==null&&value.diff==null&&value.since_status==null&&value.tree_diff==null&&
+   (value.max_depth==null||depth===2&&value.max_depth===2)&&!value.truncation_reason&&value.ax_host_window_id==null&&typeof value.elements_complete==='boolean'&&
+   value.ok!==false&&!value.error&&!value.isError&&!value.screenshot_file_path&&value.tree_format==='elements'&&
+   Array.isArray(value.elements)&&value.elements.length<=2000&&value.elements.every((n,i)=>n.element_index===i)&&
+   value.element_count===value.elements.length&&value.returned_element_count===value.elements.length?
+    snapshotId(value.snapshot_id):undefined;
 }
 
 function snapshotId(value:unknown){
@@ -368,7 +374,7 @@ async function connectDriver(...args:Parameters<typeof connectTools>){
  const ocr=new WindowOCR(pointProgram());
  const images=new AssistImageGuard(async(frame,signal)=>{
   const text=await ocr.recognize(frame.png,signal);
-  if(sensitiveText(text))return fail();
+  if(sensitiveText(text))return fail('assist_capture_sensitive');
   return text;
  });
  return {...driver,images,treeText:new AssistTreeText(),command:args[0],version:args[2],close(){ocr.close();return driver.close();}};
@@ -491,11 +497,65 @@ export function receiptPath(nodes:unknown[],token:string|undefined){
  }
 }
 
-// Toolbar buttons can move during disclosure. A bounded projection can
-// only prove a transition at the original site. Go straight to the guarded
-// unfiltered read after ACK and overlap it with the native redraw check.
-// Page controls still benefit from an isolated read on early repaint.
+// A disclosure may move its button horizontally. For an in-batch read,
+// bind the direct native toolbar, its bounds and the full set of child
+// roles. Only a new, positive inverse button is evidence. This projection
+// supplies no action token and can never establish absence or text entry.
 const toolbarPath=JSON.stringify(['2-AXButton','1-AXToolbar','0-AXWindow']);
+type ToolbarTree=Awaited<ReturnType<typeof readAssistTree>>;
+type ToolbarWindow=Pick<WindowRef,'pid'|'window'|'app'|'x'|'y'|'width'|'height'>;
+function toolbarSite(nodes:unknown[],token:string|undefined,snapshot:string,ref:ToolbarWindow){
+ if(!token||receiptPath(nodes,token)?.key!==toolbarPath)return;
+ const rows=nodes.filter(record);
+ const target=rows.find(n=>n.element_token===token);
+ const bars=rows.filter(n=>n.role==='AXToolbar');
+ const bar=bars[0];
+ if(!target||bars.length!==1||!bar||target.parent_index!==bar.element_index||
+    token!==snapshot+':'+target.element_index||bar.hidden===true||bar.visible===false||
+    !record(bar.frame)||!record(target.frame))return;
+ const {x,y,w,h}=bar.frame,b=target.frame;
+ if(typeof x!=='number'||typeof y!=='number'||typeof w!=='number'||typeof h!=='number'||
+    typeof b.x!=='number'||typeof b.y!=='number'||typeof b.w!=='number'||typeof b.h!=='number'||
+    ![x,y,w,h,b.x,b.y,b.w,b.h].every(Number.isFinite)||w<=0||h<=0||b.w<4||b.h<4||
+    x<ref.x||y<ref.y||x+w>ref.x+ref.width||y+h>ref.y+ref.height||
+    b.x<x||b.y<y||b.x+b.w>x+w||b.y+b.h>y+h)return;
+ const siblings=rows.filter(n=>n.parent_index===bar.element_index);
+ if(siblings.some(n=>n.depth!==2||typeof n.role!=='string'))return;
+ return JSON.stringify([x,y,w,h,bar.identifier,bar.subrole,target.identifier,target.subrole,b.y,b.w,b.h,
+  siblings.map(n=>n.role).sort()]);
+}
+
+export function toolbarReceipt(ref:ToolbarWindow,tree:ToolbarTree,token:string|undefined){
+ if(!tree.entrySnapshot||tree.bounds!=null&&!sameFrame(tree.bounds,ref))return;
+ const site=toolbarSite(tree.nodes,token,tree.entrySnapshot,ref);
+ if(site)return {snapshot:tree.entrySnapshot,site,title:tree.title};
+}
+
+export async function verifiedToolbarObservation(response:Item,ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,
+ prior:NonNullable<ReturnType<typeof toolbarReceipt>>){
+ const packet=response.observation;
+ if(response.ok!==true||response.executed!==1||response.failed_step!=null||response.total!==undefined&&response.total!==1||
+    response.observe!=null||response.window_state!=null||!record(packet)||packet.ok!==true||packet.tool!=='get_window_state'||
+    packet.error||packet.isError||packet.screenshot_file_path||packet.elements!=null||!record(packet.state))return false;
+ const raw=packet.state;
+ if(raw.window_title!==prior.title||raw.window_bounds!=null&&!sameFrame(raw.window_bounds,ref)||
+    raw.max_depth!=null&&raw.max_depth!==2||!Array.isArray(raw.elements)||raw.elements.length>2000||
+    raw.elements.some(n=>!record(n)||typeof n.role!=='string'||!Number.isInteger(n.depth)||Number(n.depth)<0||Number(n.depth)>2))return false;
+ const tree=await readAssistTree(ref,async()=>raw);
+ const id=receiptSnapshot(raw,2);
+ if(!id||id===prior.snapshot)return false;
+ const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
+ const target=verifiedLocalTarget(before,action,surface);
+ const original=navigationReceiptTarget(before,action,ref);
+ if(target===undefined||!original)return false;
+ const inverse=navigationReceiptTarget(surface,{action:'click',id:target},ref);
+ return !!inverse&&inverse.label===original.inverse&&inverse.inverse===original.label&&
+  toolbarSite(tree.nodes,tokens.get(target),id,ref)===prior.site;
+}
+
+// An older driver may not support observing a toolbar in the issuing
+// batch. Use its unfiltered primary read after ACK rather than treating a
+// press animation on an independent connection as a finished disclosure.
 export async function receiptReadStart(ack:Promise<unknown>,wake:Promise<boolean>,path?:ReturnType<typeof receiptPath>){
  if(path?.depth===2&&path.key===toolbarPath){
   await ack;
@@ -571,19 +631,84 @@ export function checkedMotionFrame(ref:Pick<WindowRef,'app'|'x'|'y'|'width'|'hei
  return prior.identity===current.identity&&prior.axRevision===current.axRevision;
 }
 
+type TreeWindow=Pick<WindowRef,'pid'|'window'|'x'|'y'|'width'|'height'>;
+type ReadTreeData=(args:Item)=>Promise<Item>;
+type ReviewTree=(get:()=>ReturnType<typeof readAssistTree>,active:AbortSignal)=>ReturnType<typeof readAssistTree>;
+
+// Only the selected window's explicit, temporary AX failure qualifies.
+// Never retry a generic transport error or treat the partial rows as proof.
+function interruptedTree(data:Item,ref:TreeWindow,title:string){
+ const timeout=(reason:unknown)=>reason==='timeout'||reason==='ax_timeout'||reason==='time_budget'||reason==='over_budget';
+ const cut=data.truncated===true&&(data.truncation_reason==null||timeout(data.truncation_reason))&&
+  data.degraded!==true&&data.degraded_reason==null;
+ const missing=timeout(data.degraded_reason)&&data.truncation_reason==null&&
+  (data.elements==null||Array.isArray(data.elements)&&data.elements.length===0);
+ if(!cut&&!missing||data.pid!==ref.pid||data.window_id!==ref.window||data.window_title!==title||
+    data.window_bounds!=null&&!sameFrame(data.window_bounds,ref)||data.ax_host_window_id!=null||
+    data.ok===false||data.error||data.isError||data.observations_truncated===true||data.screenshot_file_path||
+    data.query!=null||data.since!=null||data.diff!=null||data.tree_diff!=null||data.max_depth!=null||
+    data.elements!=null&&!Array.isArray(data.elements)||data.observations!=null&&!Array.isArray(data.observations))return false;
+ const nodes=[...(Array.isArray(data.elements)?data.elements:[]),...(Array.isArray(data.observations)?data.observations:[])];
+ if(nodes.some(n=>!record(n)||n.is_password===true||/AX(?:SecureTextField|Sheet|Dialog|SystemDialog|Popover|Drawer)/.test(String(n.role)+' '+String(n.subrole))))return false;
+ if(nodes.length&&(nodes[0].role!=='AXWindow'||nodes[0].subrole!=='AXStandardWindow'||
+    nodes.some((n,i)=>i>0&&n.role==='AXWindow')))return false;
+ if(sensitiveText(title))fail('assist_capture_sensitive');
+ new AssistTreeText().check(nodes);
+ return true;
+}
+
+// One extra read across BOTH sides of an intermediate observation. Wait for
+// the image check to finish: an OCR failure must outrank an incomplete tree.
+export function disclosureTreeReader(ref:TreeWindow,signal:AbortSignal,text:AssistTreeText,read:ReadTreeData,
+ recovery?:{title:string;renew:(active:AbortSignal)=>Promise<ReadTreeData>}){
+ return async (review:ReviewTree=get=>get())=>{
+  if(!recovery)return review(()=>readAssistTree(ref,read,text),signal);
+  const interrupted=Error('assist_capture');
+  try{
+   return await review(()=>readAssistTree(ref,async args=>{
+    const data=await read(args);
+    if(recovery&&interruptedTree(data,ref,recovery.title))throw interrupted;
+    return data;
+   },text),signal);
+  }catch(error){
+   if(error!==interrupted||!recovery)throw error;
+   const {title,renew}=recovery;
+   recovery=undefined;
+   check(signal);
+   const active=AbortSignal.any([signal,AbortSignal.timeout(1200)]);
+   const fresh=await renew(active);
+   check(active);
+   return review(()=>readAssistTree(ref,async args=>{
+    check(active);
+    const data=await fresh({...args,timeout_ms:900});
+    check(active);
+    if(data.window_title!==title||data.window_bounds!=null&&!sameFrame(data.window_bounds,ref))fail('assist_changed');
+    if(data.ok===false||data.error||data.isError||data.ax_host_window_id!=null||data.truncation_reason||
+       data.query!=null||data.since!=null||data.diff!=null||data.tree_diff!=null||data.max_depth!=null)fail();
+    return data;
+   },text),active);
+  }
+ };
+}
+
 async function sample(ref:WindowRef,{client,images,treeText,command,version}:Connection,signal:AbortSignal,review?:Review,stream?:ControlStream){
  let png:Buffer|undefined;
  try{
   const settle=review&&'observe' in review&&review.settleDisclosure;
   const [call]=await together(guardTools(client,signal),Promise.resolve(stream?.afterDispatch(signal,false,settle)));
   const target={pid:ref.pid,window_id:ref.window};
-  const guard=()=>readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
+  const boundTitle=stream?.boundTitle;
+  const guard=disclosureTreeReader(ref,signal,treeText,async args=>(await call('get_window_state',args)).data,
+   settle&&stream&&boundTitle!==undefined?{title:boundTitle,async renew(active){
+    const fresh=await guardTools(client,active);
+    if((await stream.check(active,boundTitle)).title!==boundTitle)fail('assist_changed');
+    return async args=>(await fresh('get_window_state',args)).data;
+   }}:undefined);
   // A recent, fully checked observation can be the first tree. It only
   // supplies a comparison digest. The token always comes from a fresh tree
   // taken after the latest image and OCR, never from this earlier observation.
   if(review&&'inspect' in review)images.rechecking(review.before);
   const prior=images.takeBaseline(review&&'inspect' in review?review.before:undefined);
-  const boundTitle=stream?.boundTitle;
   // A bound, read-only observation never issues input. Inspect its entire
   // tree alongside the local OCR pass. Actions still compare both revisions.
   const observed=review&&'observe' in review;
@@ -607,7 +732,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
    png=Buffer.from(image.data,'base64');
    frame=await redactAssistFrame({png,width:Number(data.screenshot_width),height:Number(data.screenshot_height)},{},signal);
   }
-  const normalized=frame.png;
+  const checkedFrame=frame,normalized=frame.png;
   let revision:string|undefined;
   try{
    // Pinning is read-only. Do it before the authoritative post-image tree,
@@ -616,13 +741,13 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
    const candidate=review&&'inspect' in review&&review.receipt&&stream&&shot?.revision!==undefined?
     navigationReceiptTarget(review.before,review.intent,ref):undefined;
    const bound=candidate&&stream&&await stream.pin(candidate,signal)?candidate:undefined;
-   const last=await images.review(frame,signal,!!review&&'inspect' in review,async()=>{
-    const tree=await guard();
+   const last=await guard((get,active)=>images.review(checkedFrame,active,!!review&&'inspect' in review,async()=>{
+    const tree=await get();
     if(tree.title!==title)fail('assist_changed');
-    if(!stream)await verify(ref,binding,signal);
-    else if(!sink)revision=(await stream.check(signal,title)).revision;
+    if(!stream)await verify(ref,binding,active);
+    else if(!sink)revision=(await stream.check(active,title)).revision;
     return tree;
-   });
+   }));
    if(review){
     const {surface,tokens}=voiceSurface(ref.app,title,ref,last.nodes,frame.png,last.observations);
     await recordControlRegions(surface,frame,ref,signal,prior);
@@ -663,8 +788,11 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      }
      const snapshot=sameFrame(last.bounds,ref)?last.snapshot:undefined;
      const pinned=bound!==undefined&&revision!==undefined&&matchesReceiptTarget(bound,surface,action,ref);
-     const observe=!pinned&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
-      {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget}:undefined;
+     const toolbar=!pinned&&review.receipt&&stream&&revision!==undefined&&candidate&&call.toolbarObservation&&
+      step.tool==='click'&&matchesReceiptTarget(candidate,surface,action,ref)?
+       toolbarReceipt(ref,last,step.args.element_token):undefined;
+     const observe=toolbar||!pinned&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
+      {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget,...(toolbar?{max_depth:2}:{})}:undefined;
      const isolated=candidate&&!pinned&&!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
       client.receiptReader:undefined;
      const path=isolated&&candidate&&matchesReceiptTarget(candidate,surface,action,ref)?
@@ -684,6 +812,25 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      // A successful driver reply is mandatory even when the native reader
      // has a reference to the control. Missing proof falls back to a guarded
      // read in VoiceComputer. Never resubmit a click to obtain its receipt.
+     if(submitted&&toolbar&&stream&&review.receipt){
+      images.takeBaseline();
+      const ack=dispatch.then(response=>({response,at:performance.now()}));
+      const proof=ack.then(async({response,at})=>{
+       const [verified,current]=await together(measure(metric,'axRead',
+        ()=>verifiedToolbarObservation(response,ref,surface,action,toolbar)),driver(signal));
+       if(current.command!==command||current.version!==version)fail('assist_changed');
+       if(!verified)return;
+       const state=await measure(metric,'receiptCheck',()=>stream.check(signal,title));
+       if(state.revision!==undefined)return at;
+      });
+      const [at]=await together(proof,guardTools(client,signal,ack));
+      if(at!==undefined){
+       await review.watch?.check();
+       check(signal);
+       review.receipt(performance.now()-at);
+      }
+      return;
+     }
      if(submitted&&pinned&&stream&&review.receipt){
       metric?.('nativePinned',1);
       images.takeBaseline();

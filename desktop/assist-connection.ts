@@ -351,5 +351,9 @@ export async function guardTools(client:ToolClient,signal:AbortSignal,afterDispa
   if(name==='get_recording_state')await capabilities(client,signal);
   return read(name,args);
  };
- return Object.assign(call,{fastClick,fastEntry,fullObservation});
+ const limit=tree?.max_depth;
+ const toolbarObservation=fullObservation&&record(limit)&&(limit.type==='integer'||limit.type==='number')&&
+  (limit.minimum===undefined||typeof limit.minimum==='number'&&limit.minimum<=2)&&
+  (limit.maximum===undefined||typeof limit.maximum==='number'&&limit.maximum>=2);
+ return Object.assign(call,{fastClick,fastEntry,fullObservation,toolbarObservation});
 }

@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {readAssistTree,toolbarReceipt,verifiedToolbarObservation} from '../desktop/assist-capture.js';
+import {voiceSurface} from '../desktop/voice-controls.js';
+
+const ref={pid:5,window:7,app:'测试',x:0,y:0,width:640,height:480};
+const root={role:'AXWindow',subrole:'AXStandardWindow',depth:0,element_index:0};
+const bar={role:'AXToolbar',parent_index:0,depth:1,element_index:1,frame:{x:0,y:0,w:640,h:48}};
+const button={role:'AXButton',label:'显示边栏',enabled:true,actions:['AXPress'],frame:{x:10,y:10,w:28,h:28},
+ depth:2,parent_index:1,element_index:2,element_token:'old:2'};
+const menu={role:'AXMenuButton',depth:2,parent_index:1,element_index:3,frame:{x:48,y:10,w:28,h:28}};
+const hide={...button,label:'隐藏边栏',element_index:3,element_token:'fresh:3',frame:{...button.frame,x:197.5}};
+const previous=[root,bar,button,menu],current=[root,bar,{...menu,element_index:2},hide];
+const click={action:'click',id:1} as const;
+const before=voiceSurface(ref.app,'单窗',ref,previous,Buffer.from('sample')).surface;
+function state(elements:unknown[],snapshot_id:string){
+ return {pid:5,window_id:7,window_title:'单窗',snapshot_id,elements,total_element_count:elements.length,
+  tree_format:'elements',elements_complete:false,element_count:elements.length,returned_element_count:elements.length,truncated:false};
+}
+
+test('原窗直接工具栏的同批反向状态允许水平移动和按钮重排，禁止旧快照、越权和歧义',async()=>{
+ const tree=await readAssistTree(ref,async()=>state(previous,'old'));
+ const prior=toolbarReceipt(ref,tree,button.element_token)!;
+ assert.ok(prior);
+ assert.equal(toolbarReceipt(ref,tree,'another:2'),undefined);
+ assert.equal(toolbarReceipt(ref,{...tree,bounds:{...ref,x:100}},button.element_token),undefined);
+ assert.equal(toolbarReceipt(ref,{...tree,nodes:[...previous,bar]},button.element_token),undefined);
+ const verify=(nodes:unknown[]=current,change:Record<string,unknown>={},outer:Record<string,unknown>={})=>
+  verifiedToolbarObservation({ok:true,executed:1,total:1,failed_step:null,
+   observation:{ok:true,tool:'get_window_state',state:{...state(nodes,'fresh'),...change}},...outer},ref,before,click,prior);
+ assert.equal(await verify(),true);
+ assert.equal(await verify(current,{max_depth:2}),true);
+ for(const outer of [{ok:false},{executed:0},{executed:2},{failed_step:0},{total:2},{observation:{}},{observe:{}}]){
+  assert.equal(await verify(current,{},outer),false);
+ }
+ for(const change of [{window_title:'新窗'},{window_bounds:{...ref,x:20}},{query:'隐藏'},{since:'old'},{snapshot_id:'old'},
+  {diff:true},{returned_element_count:3},{max_depth:4},{tree_format:'text'},{error:'failed'},{ax_host_window_id:7}]){
+  assert.equal(await verify(current,change),false);
+ }
+ for(const change of [{label:'显示边栏'},{label:'隐藏标签栏'},{enabled:false},{hidden:true},{visible:false},{identifier:'x'},
+  {frame:{...hide.frame,y:11}},{frame:{...hide.frame,x:631}},{frame:{...hide.frame,h:26}},{parent_index:0},
+  {role:'AXMenuButton'},{actions:[]},{element_token:'old:3'}]){
+  assert.equal(await verify([...current.slice(0,3),{...hide,...change}]),false);
+ }
+ for(const change of [{role:'AXGroup'},{frame:{...bar.frame,w:600}},{identifier:'other'},{hidden:true}]){
+  assert.equal(await verify([root,{...bar,...change},...current.slice(2)]),false);
+ }
+ assert.equal(await verify([...current,{...hide,element_index:4,element_token:'fresh:4'}]),false);
+ assert.equal(await verify([...current.slice(0,2),{...menu,element_index:2,role:'AXTextField'},hide]),false);
+ for(const bad of [{truncated:true},{pid:9},{window_id:8},{degraded:true},{observations_truncated:true}]){
+  await assert.rejects(verify(current,bad),/assist_capture/);
+ }
+ await assert.rejects(verify([...current,{role:'AXSecureTextField',depth:1,element_index:4,parent_index:0}]),/assist_capture/);
+ assert.equal(await verify(),true);
+});

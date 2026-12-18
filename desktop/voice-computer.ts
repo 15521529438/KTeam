@@ -317,7 +317,7 @@ export class VoiceComputer{
   };
   const results:string[]=[],used=new Set<string>();
   let pending:{before:VoiceSurface;action:VoiceAction;label:string;app:string;last:boolean;checkReceipt:boolean;
-   receipt?:{generation:number;elapsed:number}}|undefined;
+   dispatchGeneration?:number;verifiedByReceipt?:boolean;receipt?:{generation:number;elapsed:number}}|undefined;
   let navigating=false,completed=false;
   let ahead:Promise<Observation|{error:unknown}|undefined>|undefined;
   let reusable:Observation|undefined;
@@ -347,7 +347,6 @@ export class VoiceComputer{
     // sequence. Only a final step can finish on that evidence alone: an
     // intermediate step still needs the settled frame before continuing.
     const receiptOnly=pending?.last;
-    let verifiedByReceipt=false;
     if(pending?.checkReceipt&&this.capture.localReceipt){
      const generation=turn.generation;
      const local=pending.receipt?.generation===generation?pending.receipt:undefined;
@@ -359,7 +358,7 @@ export class VoiceComputer{
      while(turn.held)await turn.held;
      guard();
      if(verified&&generation===turn.generation){
-      verifiedByReceipt=true;
+      pending.verifiedByReceipt=true;
       input.metric?.('localReceipt',local?.elapsed??performance.now()-observed);
       input.metric?.('verified');
       if(pending.last){
@@ -430,7 +429,7 @@ export class VoiceComputer{
      if(pending){
       if(!effect(surface))throw failure('assist_effect_unknown');
       unverified=false;
-      if(!verifiedByReceipt)input.metric?.('verified');
+      if(!pending.verifiedByReceipt)input.metric?.('verified');
       results.push(verifiedControlResult(pending.label));
       pending=undefined;
      }
@@ -519,6 +518,7 @@ export class VoiceComputer{
        guard();
        if(generation!==turn.generation)throw held;
        passedDispatchCheck=true;
+       current.dispatchGeneration=generation;
        unverified=true;
        input.metric?.('dispatch');
        // The production capture serializes reads behind the running action.
@@ -574,6 +574,12 @@ export class VoiceComputer{
    while(turn.held)await turn.held;
    guard();
    if(error instanceof Error&&error.message==='assist_changed')throw failure('assist_changed');
+   // A receipt can prove the preceding effect even if the next read fails.
+   // It cannot replace a stable target, survive an interruption or start a new step.
+   if(pending?.verifiedByReceipt&&!pending.last&&pending.dispatchGeneration===turn.generation&&error instanceof Error){
+    if(error.message==='assist_capture')return {partial:{verifiedSteps:results.length+1,issue:'capture'}};
+    if(error.message==='assist_capture_sensitive'||error.message==='assist_permission')throw error;
+   }
    if(pending)throw failure('assist_effect_unknown');
    if(error instanceof Error&&error.message==='assist_control_blocked')return answer('无法唯一、安全地定位这个控件，请手动选择。');
    throw error;
