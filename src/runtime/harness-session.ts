@@ -4,7 +4,7 @@ import {MailConnectors} from '../service/mail-connectors.js';
 import {runtimeOutputPage} from './runtime-output.js';
 import {harnessLocation,harnessMemoryDirectory,acquireHarnessStorage} from './harness-storage.js';
 import {createHash} from 'node:crypto';
-import {join} from 'node:path';
+import {join,sep} from 'node:path';
 import {mailTools} from './mail-connector.js';
 import {KTeamError} from '../errors.js';
 import {canonicalFile,directoryAccessCurrent,insideDirectory,sensitiveFileInvocation,type DirectoryAccess} from '../service/directory-access.js';
@@ -97,8 +97,11 @@ export async function openHarnessSession(input:{core:any;attachmentFirst?:boolea
     if(platform.sandboxPolicy.checkPath(path).allowed)return true;
     // The worker asks about each file, including results of recursive searches.
     // Check the original physical root even if a symlink was swapped during startup.
-    const target=canonicalFile(path);
-    return !!target&&target===path&&!isSensitiveFilePath(target)&&
+    // Glob traversal and absolute results use '/' even on Windows. Match
+    // only the separator spelling, keeping the physical path check exact.
+    const nativePath=sep==='\\'?path.replaceAll('/',sep):path;
+    const target=canonicalFile(nativePath);
+    return !!target&&target===nativePath&&!isSensitiveFilePath(target)&&
      !sensitiveFileInvocation(core,'read',{file_path:target},cwd)&&
      directories.some(access=>insideDirectory(access.directory,target)&&directoryAccessCurrent(access));
    });

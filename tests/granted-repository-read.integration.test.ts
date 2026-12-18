@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {existsSync,mkdirSync,renameSync,writeFileSync} from 'node:fs';
-import {dirname,join} from 'node:path';
+import {dirname,join,sep} from 'node:path';
 import {test,type TestContext} from 'node:test';
 import {createHarness} from '../src/runtime/harness.js';
 import {sharedRuntime} from '../src/runtime/native.js';
@@ -64,6 +64,9 @@ test('the member directory grant admits project reads and listings in the prepar
    assert.match(await session.read(f.repo),/ALLOWED_41/);
    assert.match(await session.glob(f.repo),/sample\.ts/);
    assert.match(await session.grep(f.repo),/ALLOWED_41/);
+   const portable=join(f.repo,'tests').split(sep).join('/');
+   assert.match(await session.glob(portable),/second\.ts/);
+   assert.match(await session.grep(portable),/ALLOWED_41/);
    if(process.platform!=='win32')assert.equal((await session.list(f.repo)).trim(),'2');
    assert.deepEqual(f.prompts,[]);
    const sensitive=join(f.repo,'credentials.json');
@@ -75,6 +78,7 @@ test('the member directory grant admits project reads and listings in the prepar
    fixtureLink(f.sibling,join(f.repo,'escape'));
    await inaccessible(session,f.sibling);
    await inaccessible(session,join(f.repo,'escape'));
+   assert.doesNotMatch(await session.glob(join(f.repo,'escape','tests').split(sep).join('/')),/sample\.ts|second\.ts/);
    assert.doesNotMatch(await session.grep(f.repo),/EXCLUDED_94/);
    assert.doesNotMatch(await session.run('read',{file_path:join(f.state,'private.txt')}),/PRIVATE_DATA_50/);
    const file=join(f.sibling,'not-approved.txt');
