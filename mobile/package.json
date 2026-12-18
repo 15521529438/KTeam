@@ -1,6 +1,6 @@
 {
   "name": "@kteam/mobile",
-  "version": "0.14.1",
+  "version": "0.14.2",
   "main": "index.ts",
   "dependencies": {
     "buffer": "6.0.3",
