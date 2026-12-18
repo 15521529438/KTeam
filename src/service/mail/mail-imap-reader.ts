@@ -11,9 +11,14 @@ export interface MailReader {
 }
 const cursorSchema=z.object({accountId:z.string(),validity:z.string().regex(/^\d+$/),before:z.number().int().positive(),since:z.string().datetime({offset:true})}).strict();
 const cap=(s:unknown,n=1000)=>typeof s==='string'?s.slice(0,n):'';
-function message(row:{uid:number;envelope?:{subject?:string;messageId?:string;inReplyTo?:string;from?:Array<{name?:string;address?:string}>};internalDate?:Date|string;flags?:Set<string>},validity:string):MailMessageDto{
+type EnvelopeAddress={name?:string;address?:string};
+function formatAddresses(addresses?:EnvelopeAddress[]){
+ return cap(addresses?.map(a=>a.name?`${a.name} <${a.address??''}>`:a.address??'').filter(value=>value.trim()).join(', ')).trim();
+}
+function message(row:{uid:number;envelope?:{subject?:string;messageId?:string;inReplyTo?:string;from?:EnvelopeAddress[];replyTo?:EnvelopeAddress[]};internalDate?:Date|string;flags?:Set<string>},validity:string):MailMessageDto{
  const date=new Date(row.internalDate??0),threadId=row.envelope?.inReplyTo||row.envelope?.messageId;
- return {id:`${validity}:${row.uid}`,...(typeof threadId==='string'&&threadId.length<=1024?{threadId}:{}),subject:cap(row.envelope?.subject),from:cap(row.envelope?.from?.map(a=>a.name?`${a.name} <${a.address??''}>`:a.address??'').join(', ')),receivedAt:Number.isFinite(date.getTime())?date.toISOString():'',unread:!row.flags?.has('\\Seen')};
+ const replyTo=formatAddresses(row.envelope?.replyTo);
+ return {id:`${validity}:${row.uid}`,...(typeof threadId==='string'&&threadId.length<=1024?{threadId}:{}),subject:cap(row.envelope?.subject),from:formatAddresses(row.envelope?.from),...(replyTo?{replyTo}:{}),receivedAt:Number.isFinite(date.getTime())?date.toISOString():'',unread:!row.flags?.has('\\Seen')};
 }
 export class ImapMailReader implements MailReader {
  private readonly active=new Map<string,Set<ImapFlow>>();
@@ -42,6 +47,8 @@ export class ImapMailReader implements MailReader {
   const match=/^(\d+):([1-9]\d*)$/.exec(input.messageId);if(!match||match[1]!==validity)throw Error('mail_message_changed');const uid=Number(match[2]);if(!Number.isSafeInteger(uid))throw Error('mail_invalid_input');
   const row=await client.fetchOne(uid,{uid:true,envelope:true,internalDate:true,flags:true,size:true,source:{start:0,maxLength:131072}},{uid:true});if(!row||!row.source)throw Error('mail_message_not_found');
   const parsed=await simpleParser(row.source,{skipHtmlToText:false,skipTextToHtml:true,skipImageLinks:true,maxHtmlLengthToParse:131072});const text=parsed.text??'';
-  return {...message(row,validity),body:text.slice(0,12000),truncated:(row.size??0)>row.source.length||text.length>12000};
+  const metadata=message(row,validity);
+  const replyTo=metadata.replyTo??cap(parsed.replyTo?.text).trim();
+  return {...metadata,...(replyTo?{replyTo}:{}),body:text.slice(0,12000),truncated:(row.size??0)>row.source.length||text.length>12000};
  });}
 }

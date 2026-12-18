@@ -7,6 +7,10 @@ import type { MailMessageDto,MailSearchInput,MailSearchResult,MailReadInput,Mail
 import type { MailReader } from './mail-imap-reader.js';
 const GMAIL='https://gmail.googleapis.com/gmail/v1/users/me',GRAPH='https://graph.microsoft.com/v1.0';
 const cap=(s:unknown,n=1000)=>typeof s==='string'?s.slice(0,n):'';
+function graphAddress(email?:{name?:string;address?:string}){
+ const address=cap(email?.address).trim();
+ return email?.name&&address?cap(`${email.name} <${address}>`):address;
+}
 type Json=Record<string,any>;
 /** Only fixed provider endpoints, no renderer-supplied URLs. */
 export class OAuthMailReader implements MailReader {
@@ -57,22 +61,26 @@ export class OAuthMailReader implements MailReader {
  test(a:MailAccountRecord):Promise<unknown>{return this.api(a,a.provider==='gmail'?'/profile':'/me/mailFolders/inbox?$select=id,displayName');}
  private gmailMessage(data:Json):MailMessageDto{
   const headers=Array.isArray(data.payload?.headers)?data.payload.headers:[];const header=(name:string)=>headers.find((h:Json)=>typeof h.name==='string'&&h.name.toLowerCase()===name)?.value;const stamp=new Date(Number(data.internalDate));
-  if(typeof data.id!=='string'||data.id.length>1024)throw Error('mail_network_error');return {id:data.id,...(typeof data.threadId==='string'&&data.threadId.length<=1024?{threadId:data.threadId}:{}),subject:cap(header('subject')),from:cap(header('from')),receivedAt:Number.isFinite(stamp.getTime())?stamp.toISOString():'',unread:Array.isArray(data.labelIds)&&data.labelIds.includes('UNREAD'),preview:cap(data.snippet,2000)};}
- private graphMessage(data:Json):MailMessageDto{if(typeof data.id!=='string'||data.id.length>1024)throw Error('mail_network_error');return {id:data.id,...(typeof data.conversationId==='string'&&data.conversationId.length<=1024?{threadId:data.conversationId}:{}),subject:cap(data.subject),from:cap(data.from?.emailAddress?.name?`${data.from.emailAddress.name} <${data.from.emailAddress.address??''}>`:data.from?.emailAddress?.address),receivedAt:cap(data.receivedDateTime,64),unread:data.isRead===false,preview:cap(data.bodyPreview,2000)};}
+  const replyTo=cap(header('reply-to')).trim();
+  if(typeof data.id!=='string'||data.id.length>1024)throw Error('mail_network_error');return {id:data.id,...(typeof data.threadId==='string'&&data.threadId.length<=1024?{threadId:data.threadId}:{}),subject:cap(header('subject')),from:cap(header('from')),...(replyTo?{replyTo}:{}),receivedAt:Number.isFinite(stamp.getTime())?stamp.toISOString():'',unread:Array.isArray(data.labelIds)&&data.labelIds.includes('UNREAD'),preview:cap(data.snippet,2000)};}
+ private graphMessage(data:Json):MailMessageDto{
+  const recipients=Array.isArray(data.replyTo)?data.replyTo:[];
+  const replyTo=cap(recipients.map(recipient=>graphAddress(recipient?.emailAddress)).filter(Boolean).join(', '));
+  if(typeof data.id!=='string'||data.id.length>1024)throw Error('mail_network_error');return {id:data.id,...(typeof data.conversationId==='string'&&data.conversationId.length<=1024?{threadId:data.conversationId}:{}),subject:cap(data.subject),from:graphAddress(data.from?.emailAddress),...(replyTo?{replyTo}:{}),receivedAt:cap(data.receivedDateTime,64),unread:data.isRead===false,preview:cap(data.bodyPreview,2000)};}
  async search(a:MailAccountRecord,input:Omit<MailSearchInput,'accountId'>):Promise<MailSearchResult>{
   let since=input.since??new Date(Date.now()-86400000).toISOString(),page='';if(input.cursor){try{const c=JSON.parse(Buffer.from(input.cursor,'base64url').toString());if(c.accountId!==a.id||typeof c.since!=='string'||typeof c.page!=='string'||(input.since&&input.since!==c.since))throw Error();since=c.since;page=c.page;}catch{throw Error('mail_invalid_input');}}
   const time=Date.parse(since);if(!Number.isFinite(time)||time<Date.now()-31*86400000||time>Date.now())throw Error('mail_invalid_input');const limit=input.limit??20;let messages:MailMessageDto[],next='';
   if(a.provider==='gmail'){
    const params=new URLSearchParams({q:`in:inbox after:${Math.floor(time/1000)}`,maxResults:String(limit),...(page?{pageToken:page}:{})});const list=await this.api(a,`/messages?${params}`);if((list.messages===undefined&&list.resultSizeEstimate!==0)||(list.messages!==undefined&&!Array.isArray(list.messages)))throw Error('mail_network_error');const ids=(list.messages??[]).slice(0,limit);
-   messages=[];for(const row of ids){if(typeof row.id!=='string')throw Error('mail_network_error');const msg=await this.api(a,`/messages/${encodeURIComponent(row.id)}?format=metadata&metadataHeaders=Subject&metadataHeaders=From`);messages.push(this.gmailMessage(msg));}next=typeof list.nextPageToken==='string'?list.nextPageToken:'';
+   messages=[];for(const row of ids){if(typeof row.id!=='string')throw Error('mail_network_error');const msg=await this.api(a,`/messages/${encodeURIComponent(row.id)}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Reply-To`);messages.push(this.gmailMessage(msg));}next=typeof list.nextPageToken==='string'?list.nextPageToken:'';
   }else{
-   const params=new URLSearchParams({'$filter':`receivedDateTime ge ${new Date(time).toISOString()}`,'$orderby':'receivedDateTime desc','$select':'id,conversationId,subject,from,receivedDateTime,isRead,bodyPreview','$top':String(limit),...(page?{'$skiptoken':page}:{})});const list=await this.api(a,`/me/mailFolders/inbox/messages?${params}`);if(!Array.isArray(list.value))throw Error('mail_network_error');messages=list.value.slice(0,limit).map((v:Json)=>this.graphMessage(v));
+   const params=new URLSearchParams({'$filter':`receivedDateTime ge ${new Date(time).toISOString()}`,'$orderby':'receivedDateTime desc','$select':'id,conversationId,subject,from,replyTo,receivedDateTime,isRead,bodyPreview','$top':String(limit),...(page?{'$skiptoken':page}:{})});const list=await this.api(a,`/me/mailFolders/inbox/messages?${params}`);if(!Array.isArray(list.value))throw Error('mail_network_error');messages=list.value.slice(0,limit).map((v:Json)=>this.graphMessage(v));
    if(list['@odata.nextLink']){const url=new URL(list['@odata.nextLink']);if(url.origin!=='https://graph.microsoft.com'||url.pathname!=='/v1.0/me/mailFolders/inbox/messages')throw Error('mail_network_error');next=url.searchParams.get('$skiptoken')??'';if(!next)throw Error('mail_network_error');}
   }
   const cursor=next?Buffer.from(JSON.stringify({accountId:a.id,since,page:next})).toString('base64url'):undefined;if(cursor&&cursor.length>2048)throw Error('mail_read_limit');return {messages,hasMore:Boolean(next),coverage:next?'partial':'complete',...(cursor?{cursor}:{})};
  }
  async read(a:MailAccountRecord,input:Omit<MailReadInput,'accountId'>):Promise<MailReadResult>{
-  const data=await this.api(a,a.provider==='gmail'?`/messages/${encodeURIComponent(input.messageId)}?format=full`:`/me/messages/${encodeURIComponent(input.messageId)}?$select=id,conversationId,subject,from,receivedDateTime,isRead,body,bodyPreview`);let text='',partial=false;
+  const data=await this.api(a,a.provider==='gmail'?`/messages/${encodeURIComponent(input.messageId)}?format=full`:`/me/messages/${encodeURIComponent(input.messageId)}?$select=id,conversationId,subject,from,replyTo,receivedDateTime,isRead,body,bodyPreview`);let text='',partial=false;
   if(a.provider==='gmail'){
    const walk=(part:Json,depth:number):void=>{if(depth>20){partial=true;return;}if(part.mimeType==='text/plain'&&typeof part.body?.data==='string')text+=Buffer.from(part.body.data,'base64url').toString('utf8')+'\n';for(const child of Array.isArray(part.parts)?part.parts:[])walk(child,depth+1);};walk(data.payload??{},0);
    if(!text){const html:Json[]=[];const scan=(p:Json,d:number):void=>{if(d>20)return;if(p.mimeType==='text/html'&&typeof p.body?.data==='string')html.push(p);for(const c of Array.isArray(p.parts)?p.parts:[])scan(c,d+1);};scan(data.payload??{},0);if(html.length){const raw=Buffer.from(html[0]!.body.data,'base64url');text=(await simpleParser(Buffer.concat([Buffer.from('Content-Type: text/html; charset=utf-8\r\n\r\n'),raw]),{skipTextToHtml:true,skipImageLinks:true})).text??'';}else {text=cap(data.snippet,12000);partial=true;}}
