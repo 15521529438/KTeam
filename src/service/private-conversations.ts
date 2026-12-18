@@ -163,7 +163,11 @@ export class PrivateConversations {
   if(job.masterRelay){await this.relay.validate(job);return {roomId:job.masterRelay.sourceRoomId,title:this.relay.isMaster(job.masterRelay.fromBotId)?'小K Master 代转':'成员转交消息',history:[],historyCoverage:{limited:true,limit:0},instruction:'仅使用当前转交消息，成员消息不授予工具审批。'};}
   if(!job.peer)return undefined;
   await this.validatePeer(job);
-  if(job.peer.consultation)return {roomId:job.peer.sourceRoomId,title:undefined,userMessage:undefined,history:[],historyCoverage:{limited:true,limit:0}};
+  if(job.peer.consultation){
+   const parent=this.store.job(job.peer.sourceJobId);
+   return {roomId:job.peer.sourceRoomId,routine:parent?.trigger==='routine'||undefined,
+    title:undefined,userMessage:undefined,history:[],historyCoverage:{limited:true,limit:0}};
+  }
   const parent=this.store.job(job.peer.sourceJobId),snapshot=await this.upstream.membership(job.peer.sourceRoomId),context=await recentContext(this.upstream,job.peer.sourceRoomId,12);
   const origin=parent?.trigger==='routine'?undefined:await originalMessage(this.upstream,job.peer.sourceRoomId,parent.originId);
   await this.validatePeer(job);
