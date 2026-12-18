@@ -1,3 +1,5 @@
+import {blockCodes} from '../protocol/block-codes.js';
+import {toolLifecycle} from './tool-lifecycle.js';
 import {BusinessAdvice} from './business-advice.js';
 import {businessDue} from './business-due.js';
 import {ScreenAssistHost} from './screen-assist.js';
@@ -453,6 +455,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
         if(url.pathname==='/v1/app/voice/duplex'&&req.method==='POST')return send(res,200,await voiceDuplex.handle(await body(req,16000)));
         if(url.pathname==='/v1/app/voice/stream'&&req.method==='POST')return send(res,200,await voiceStream.handle(await body(req,16000)));
         if(url.pathname==='/v1/app/voice/transcribe'&&req.method==='POST')return send(res,200,await transcribeAudio(await body(req,12*1024*1024)));
+        if(url.pathname==='/v1/app/tool-lifecycle'&&req.method==='POST')return send(res,200,toolLifecycle(teamStore,await body(req)));
         if(url.pathname==='/v1/app/tool-permissions'&&req.method==='GET')return send(res,200,{ok:true,permissions:approvals.permissions.list()});
         if(url.pathname==='/v1/app/tool-permissions/revoke'&&req.method==='POST')return send(res,200,approvals.permissions.revoke(await body(req)));
         if(url.pathname==='/v1/app/integrations'&&req.method==='GET')return send(res,200,await integrationSettings.view());
@@ -502,6 +505,12 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
       if(url.pathname==='/v1/work/pause-all'||url.pathname==='/v1/work/resume-all'){
         if(client.id!=='kteam-main')throw new KTeamError('app_settings_forbidden',403);
         if(req.method==='POST')return send(res,200,await (url.pathname.endsWith('/pause-all')?automation.pauseAll():automation.resumeAll()));
+      }
+      if(url.pathname==='/v1/block-codes'&&req.method==='GET'){
+        const code=url.searchParams.get('code');
+        const codes=code===null?blockCodes:blockCodes.filter(row=>row.code===code);
+        if(!codes.length||url.searchParams.getAll('code').length>1)throw new KTeamError('invalid_input');
+        return send(res,200,{ok:true,codes});
       }
       if (url.pathname === '/v1/status' && req.method === 'GET') return send(res, 200, { ok: true, ownerEpoch: owner.epoch, instanceId, workPaused:teamStore.workPaused(), upstream: await upstream.probe() });
       if(url.pathname==='/v1/builtin-agent'&&req.method==='GET')return send(res,200,{ok:true,agent:await builtinAgent.status(url.searchParams.get('modelId')??undefined)});

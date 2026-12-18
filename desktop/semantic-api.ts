@@ -119,6 +119,7 @@ export function createDesktopAPI(call:Call,options:{agentLauncher?:string[];agen
  controlGitHubConnector:(input:unknown)=>options.nativeActions?.controlGitHubConnector?.(input)??Promise.reject(Error('desktop_action_unavailable')),
  mailConnectors:()=>call('/v1/app/mail-connectors'),controlMailConnector:(input:unknown)=>call('/v1/app/mail-connectors',input),
  enterpriseConnectors:()=>call('/v1/app/enterprise-connectors'),controlEnterpriseConnector:(input:unknown)=>call('/v1/app/enterprise-connectors',input),
+ toolLifecycle:(input:unknown)=>call('/v1/app/tool-lifecycle',input),
  toolPermissions:()=>call('/v1/app/tool-permissions'),revokeToolPermission:(input:unknown)=>call('/v1/app/tool-permissions/revoke',input),
  discoverModels:(input:unknown)=>call('/v1/model-settings/discover',input),removeModel:(input:unknown)=>call('/v1/model-settings/remove',input),importMcpServers:(input:unknown)=>call('/v1/app/integrations/import-mcp',input),
  integrationSettings:()=>call('/v1/app/integrations'),saveIntegrationSettings:(input:unknown)=>call('/v1/app/integrations',input),testIntegration:(input:unknown)=>call('/v1/app/integrations/test',input),importProviderModels:(input:unknown)=>call('/v1/model-settings/import-provider',input),voiceDuplex:(input:unknown)=>call('/v1/app/voice/duplex',input),voiceStream:(input:unknown)=>call('/v1/app/voice/stream',input),transcribeAudio:(input:unknown)=>call('/v1/app/voice/transcribe',input),

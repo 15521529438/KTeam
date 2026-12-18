@@ -1,3 +1,4 @@
+import {publishGroupAnswer} from './group-answer.js';
 import {reconcileDeliveryStatus} from '../protocol/delivery-status.js';
 import {parseConversationReviewCommand} from '../protocol/skill-command.js';
 import {conversationReview} from './conversation-review.js';
@@ -958,6 +959,8 @@ export class TeamAutomation {
     artifactsOwner.assertPublishable();mailIntent.assertPublishable();const effectSnapshot=await this.upstream.aimpEffects(job.roomId,task.taskRef);if((effectSnapshot.effects as any[]).some(effect=>['registered','executing','unknown'].includes(effect.state)))throw new KTeamError('delivery_effect_unresolved',409);
     if(job.trigger!=='assistant-notice'){job.answerDraft=response.text;this.store.save(job);}
     if(this.coordinator)await this.upstream.requireReady();
+    const repair=job.groupResponse&&engagementSource?.recoveryContext?.unexecutedReply
+     ?await readRecoveryContext(this.upstream,this.store,engagementSource):recoveryContext;
     const expectedRoomRevision=await this.coordinator?.guardConversation(job.roomId);await assertBotCurrent();this.current(team,signal);
     const noticeSource=job.trigger==='assistant-notice'?await this.assistant.team(job.notice.sourceRoomId):undefined;
     if(noticeSource&&!await this.assistant.reviewNotice(job,botId,noticeSource)){
@@ -970,13 +973,30 @@ export class TeamAutomation {
      this.current(team,signal);this.assertBinding(botId,binding);
      attemptNotice(this.store,job,botId,task.taskRef,response.text);
     }
-    let sent;
-    try{sent=await this.upstream.aimp(job.roomId,'chat',{...admission,expectedRoomRevision,text:response.text,model:response.model,usage:response.usage});}
-    catch(error){
-     if(noticeSource&&error instanceof KTeamError&&error.status<500&&error.code!=='upstream_operation_unknown')noticeRejected=true;
-     if(!(error instanceof KTeamError)||error.code!=='upstream_operation_unknown')throw error;
-     try{const message=await findOwnerMessage(this.upstream,job.roomId,m=>m.sourceRef?.kind==='aimp_reply'&&m.sourceRef.taskRef===task.taskRef&&m.sender?.logicalAgentId===botId&&digest(String(m.text))===digest(response.text.trim()));if(!message)throw error;sent={message};}catch{throw error;}
-    }
+    const publish=async(text:string)=>{
+     if(text!==response.text){response.text=text;job.answerDraft=text;this.store.save(job);}
+     try{return await this.upstream.aimp(job.roomId,'chat',{...admission,expectedRoomRevision,text,model:response.model,usage:response.usage});}
+     catch(error){
+      if(noticeSource&&error instanceof KTeamError&&error.status<500&&error.code!=='upstream_operation_unknown')noticeRejected=true;
+      if(!(error instanceof KTeamError)||error.code!=='upstream_operation_unknown')throw error;
+      try{const message=await findOwnerMessage(this.upstream,job.roomId,m=>m.sourceRef?.kind==='aimp_reply'&&m.sourceRef.taskRef===task.taskRef&&m.sender?.logicalAgentId===botId&&digest(String(m.text))===digest(text.trim()));if(!message)throw error;return {message};}catch{throw error;}
+     }
+    };
+    // A routing-failure notice is a host diagnostic, not the answer to a recovered request.
+    const publicTurn=team.kind==='group'&&!peerReview&&!job.groupResponse?.planningBlocked&&
+     (!job.trigger||['group-response','group-discussion','recovery'].includes(job.trigger));
+    let sent,groupAnswer;
+    if(publicTurn){
+     const result=await publishGroupAnswer(this.store,job,botId,response.text,!!closure,async()=>{
+      await assertBotCurrent();await this.upstream.aimp(job.roomId,'execution-check',admission);this.current(team,signal);
+     },publish,repair);
+     if('denied' in result){
+      await this.stopTask(job.roomId,task,'本条消息已有主答，本次没有可独立发布的新增内容。');
+      if(!job.results?.length){job.delivery='suppressed';job.deliveryReason=result.denied;}
+      delete job.partialText;delete job.answerDraft;delete job.task;this.store.save(job);continue;
+     }
+     sent=result.sent;groupAnswer=result.answer;
+    }else sent=await publish(response.text);
     if(noticeSource)confirmNotice(this.store,job,sent.message);
     await this.coordinator?.guardConversation(job.roomId);this.current(team,signal);
     const message=sent.message as any;
@@ -1033,7 +1053,7 @@ export class TeamAutomation {
     }
     this.inputs?.delivered(job,botId,String(message.messageId),task.taskRef);
     if(research)rememberResearchFinding(this.store,job,botId,String(message.messageId),task.taskRef);
-    job.results=[...(job.results??[]),{botId,messageId:message.messageId,taskRef:task.taskRef,model:response.model,usage:response.usage,usageReported:(response as any).usageReported,profileRevision:profile(bot).revision,fingerprint:binding.fingerprint,...(binding.kind==='local-native'&&response.fingerprint?{installationFingerprint:response.fingerprint}:{}),source:binding.kind,regenerationOf:job.regenerationOf}];delete job.partialText;delete job.answerDraft;delete job.task;this.store.save(job);
+    job.results=[...(job.results??[]),{botId,messageId:message.messageId,taskRef:task.taskRef,groupAnswer,model:response.model,usage:response.usage,usageReported:(response as any).usageReported,profileRevision:profile(bot).revision,fingerprint:binding.fingerprint,...(binding.kind==='local-native'&&response.fingerprint?{installationFingerprint:response.fingerprint}:{}),source:binding.kind,regenerationOf:job.regenerationOf}];delete job.partialText;delete job.answerDraft;delete job.task;this.store.save(job);
     history.push({messageId:message.messageId,replyToMessageId:origin.messageId,from:bot.name,text:response.text});
    }
    if(job.delivery==='suppressed'&&!job.results?.length){job.state='noop';job.reason=job.deliveryReason;job.finishedAt=new Date().toISOString();this.store.save(job);return;}

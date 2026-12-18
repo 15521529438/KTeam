@@ -21,12 +21,14 @@ import {projectMessage} from '../src/service/conversation-pages.js';
 import {saveBotProfile} from '../src/service/bot-profile.js';
 import {CollaborationService,LOCAL_HUMAN} from '../src/service/collaboration.js';
 
-for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coordinator work recovery restores public group turns and private member stages without replacing old evidence':'a user question receives independent group contributions before private PM, developer and QA work and actual coordinator review',async()=>{
+for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coordinator work recovery restores public group turns and private member stages without replacing old evidence':'a user question runs parallel group reviews with one public work owner and private PM, developer and QA work and actual coordinator review',async()=>{
  process.env.KTEAM_RUNTIME_ENTRY=resolve('build/shared/kteam-runtime.mjs');const f=await realUpstreams(),configRoot=join(f.root,'models'),hostRoot=join(f.root,'host'),workspace=join(f.root,'workspace');for(const path of [configRoot,hostRoot,workspace])mkdirSync(path);
  const priorPilot=process.env.KTEAM_STAGED_DELIVERY_ROOMS;
  const priorConfig=process.env.KTEAM_MODEL_CONFIG_DIR,priorPlugins=process.env.KTEAM_DISABLE_GLOBAL_PLUGINS;process.env.KTEAM_MODEL_CONFIG_DIR=configRoot;process.env.KTEAM_DISABLE_GLOBAL_PLUGINS='1';
  const originalId='job-'+'a',workId=legacyRecovery?'job-recovery-'+createHash('sha256').update(originalId).digest('hex').slice(0,32):originalId;
  const ids:string[]=[],errors:string[]=[],publicRoles:string[]=[],workerRoles:string[]=[];let parallelStarts=0,releaseParallel!:()=>void;const parallelBarrier=new Promise<void>(resolve=>releaseParallel=resolve);let summaryCalls=0,closureCalls=0,researchBudgetReads=0,mentionPlannerCalls=0;let invalidPlannerCalls=0;let plannerCalls=0,sawEarlierReply=false,devHistory:any=[],busyStarted=false,releaseBusy!:()=>void;const busy=new Promise<void>(resolve=>releaseBusy=resolve);const artifact=join(workspace,'preview-proof.txt');let slowPublicStarted=false,releaseSlow!:()=>void;const slowPublic=new Promise<void>(resolve=>releaseSlow=resolve);
+ let readyCount=0,releaseFive!:()=>void;
+ const fiveReady=new Promise<void>(resolve=>releaseFive=resolve);
  const stages=()=>['Scope and acceptance criteria','Implement using the actual PM result','Independently verify the actual developer artifact'].map((message,index)=>({requests:[{botId:ids[index+1],message}],doneWhen:'Return verified stage '+index}));
  const server=createServer(async(req,res)=>{try{let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw),last=body.messages?.filter((m:any)=>m.role==='user').at(-1)?.content;let p:any;try{p=JSON.parse(typeof last==='string'?last:'');}catch{}
   const role=p?.botProfile?.description,tools=body.tools?.map((t:any)=>t.function.name)??[],toolReply=body.messages?.some((m:any)=>m.role==='tool'&&m.name!=='delegate_work');let text='Synthetic bookkeeping response',call:any;
@@ -55,7 +57,7 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
     assert.equal(stage.messageId,p.researchClosure.replies[0].messageId);
    }
    closureCalls++;
-   text='COORDINATOR_CLOSURE: preserved the verified source and marked the missing coverage.';
+   text='COORDINATOR_CLOSURE: preserved the verified source and marked the missing coverage.。建议在复核缺失资料后再验收。';
   }
   else if(p?.eligibleSpeakers&&p.message==='PARTIAL_RESEARCH: review from available evidence'){
    text=JSON.stringify({mode:'research',members:[ids[1],ids[2]],reason:'Review available sources',stages:[]});
@@ -98,7 +100,12 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
    }
    plannerCalls++;text=JSON.stringify(String(p.message).includes('RECEIPT_FEEDBACK')?{mode:'discussion',members:p.feedbackReview?[ids[1],ids[3]]:[],reason:p.feedbackReview?'Receipt belongs to product and quality':'No new execution needed',stages:[]}:{mode:p.message==='BUSY_ORIGINAL'?'direct':String(p.message).includes('DISCUSSION_ONLY')?'discussion':'work',members:p.message==='BUSY_ORIGINAL'?[ids[0]]:ids,reason:'Complementary product, implementation and verification perspectives',stages:stages()});}
   else if(p?.currentMessage==='EXPIRED_STAGE_RECOVERY'){assert(p.recovery.instruction.includes('只是旧阶段的证据引用'));const requestIndex=body.messages.findLastIndex((message:any)=>message.role==='user'&&typeof message.content==='string'&&message.content.includes('EXPIRED_STAGE_RECOVERY'));if(!body.messages.slice(requestIndex+1).some((message:any)=>message.role==='tool'))call={name:'read',input:{file_path:artifact}};else text='RECOVERED_FROM_REAL_RECEIPTS_WITHOUT_REPLAY';}
-  else if(p?.groupDiscussion){if(p.currentMessage==='DISCUSSION_ONLY_SLOW'){slowPublicStarted=true;await slowPublic;}if(p.currentMessage.startsWith('Please discuss')){parallelStarts++;if(parallelStarts===4)releaseParallel();await Promise.race([parallelBarrier,new Promise((_,reject)=>setTimeout(()=>reject(Error('independent replies were serialized')),5000))]);}publicRoles.push(role);if(role==='dev'){devHistory=p.history;sawEarlierReply=p.history.some((m:any)=>m.text.includes('PUBLIC_pm'));}assert.equal(tools.length,0,'public replies must not expose followup or execution tools');text=(p.currentMessage.includes('DISCUSSION_ONLY')&&role==='qa'||p.currentMessage.includes('SUPPLEMENT')&&role==='cto')?JSON.stringify({respond:false}):'PUBLIC_'+role+': I can contribute my own evidence and perspective.';}
+  else if(p?.groupDiscussion&&p.currentMessage==='DISCUSSION_ONLY_FIVE'){
+   if(++readyCount===5)releaseFive();
+   await Promise.race([fiveReady,new Promise((_,reject)=>setTimeout(()=>reject(Error('five members did not run in parallel')),10000).unref())]);
+   text='The same release conclusion from five independently scheduled members.';
+  }
+  else if(p?.groupDiscussion){if(p.currentMessage==='DISCUSSION_ONLY_SLOW'){slowPublicStarted=true;await slowPublic;}if(p.currentMessage.startsWith('Please discuss')){parallelStarts++;if(parallelStarts===4)releaseParallel();await Promise.race([parallelBarrier,new Promise((_,reject)=>setTimeout(()=>reject(Error('independent replies were serialized')),5000))]);}publicRoles.push(role);if(role==='dev'){devHistory=p.history;sawEarlierReply=p.history.some((m:any)=>m.text.includes('PUBLIC_pm'));}assert.equal(tools.length,0,'public replies must not expose followup or execution tools');text=(p.currentMessage.includes('DISCUSSION_ONLY')&&role==='qa'||p.currentMessage.includes('SUPPLEMENT')&&role==='cto')?JSON.stringify({respond:false}):'PUBLIC_'+role+': I can contribute my own evidence and perspective.';if(/^(?:RECEIPT_FEEDBACK|SUPPLEMENT)/.test(p.currentMessage)&&role!=='cto')text+=' See src/'+role+'.ts:11';}
   else if(p?.sourceConversation){if(!workerRoles.includes(role))workerRoles.push(role);if(role==='dev'&&!toolReply)call={name:'write',input:{file_path:artifact,content:'VERIFIED_PREVIEW_ARTIFACT'}};else if(role==='qa'&&!toolReply)call={name:'read',input:{file_path:artifact}};else {if(role==='dev')assert(p.sourceConversation.memberWorkReceipts.length>=1,'implementation must receive the actual PM result');if(role==='qa')assert(p.sourceConversation.memberWorkReceipts.length>=2,'quality must receive earlier actual results');text='WORK_'+role+': '+(role==='qa'?'Verified the actual artifact.':'Returned the requested stage evidence.');}}
   else if(['LANEFREE_READ','LANEFREE_SAME'].includes(p?.currentMessage)){if(!toolReply)call={name:'read',input:{file_path:artifact}};else text='INDEPENDENT_SOURCE_READ';}
   else if(p?.currentMessage==='BUSY_ORIGINAL'){busyStarted=true;await busy;text='Original work finished';}
@@ -109,7 +116,7 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
  try{const core=await sharedRuntime(),config=await core.loadConfig();config.providers.openai={...(config.providers.openai??{}),protocol:'openai_legacy',apiKey:'fixture',baseUrl:'http://127.0.0.1:'+(server.address() as any).port+'/v1'};config.models['group-test']={provider:'openai',model:'fixture'};config.defaultModelId='group-test';writeFileSync(join(configRoot,'config.json'),JSON.stringify(config));
   const coordinator=new TeamCoordinator(f.upstream,store,1,{catalog:async()=>({defaultModelId:'group-test'}),identity:modelIdentity});for(const name of ['cto','pm','dev','qa']){const bot=(await coordinator.createMember({name,modelId:'group-test',requestId:'group-'+name},{requestSource:'user'})).bot;ids.push(bot.id);await saveBotProfile(f.upstream,store,{botId:bot.id,expectedRevision:0,description:name,instructions:'Use only the synthetic workspace and state actual results.',participation:'auto',workspace,followup:name==='cto'});}
   const roomId=(await coordinator.createGroup({title:'Synthetic natural teamwork',memberAgentIds:ids,requestId:'group-test'},{requestSource:'user'})).room.roomId;
-  roles=new TeamRoles(f.upstream,store,async input=>{await input.onRequest?.();return {text:JSON.stringify({coordinatorBotId:ids[0],spokespersonBotId:ids[0],ambiguous:false,duties:Object.fromEntries(ids.map((id,i)=>[id,['Coordinate','Product scope','Implementation','Independent quality'][i]])),reason:'Synthetic duties'}),model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};});await roles.ready(roomId);
+  roles=new TeamRoles(f.upstream,store,async input=>{await input.onRequest?.();return {text:JSON.stringify({coordinatorBotId:ids[0],spokespersonBotId:ids[0],ambiguous:false,duties:Object.fromEntries(ids.map((id,i)=>[id,['Coordinate','Product scope','Implementation','Independent quality','Support'][i]])),reason:'Synthetic duties'}),model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};});await roles.ready(roomId);
   const make=()=>new TeamAutomation(f.upstream,store,1,undefined,coordinator,undefined,new ConversationService(hostRoot,f.upstream,store),approvals,undefined,roles);
   const send=async(text:string,id:string)=>{const sent=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+id.repeat(32),room_id:roomId,thread_id:'natural',from:LOCAL_HUMAN,to:[],mentions:[],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:text});store.enqueue('job-'+id,roomId,String(sent.messageId));return String(sent.messageId);};
   for(let n=0;n<8;n++)store.saveOperation({id:'bot-contact:prior-consult-'+n,rootJobId:workId,sourceJobId:workId,status:'sent'},0);
@@ -154,19 +161,31 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
   assert.equal(parallelStarts,4);assert.deepEqual([...publicRoles].sort(),['cto','pm','dev','qa'].sort());
   assert.deepEqual(workerRoles,['pm','dev','qa'],stageEvidence());
   assert.equal(readFileSync(artifact,'utf8'),'VERIFIED_PREVIEW_ARTIFACT');assert.equal(devHistory.some((m:any)=>m.text.includes('PUBLIC_')),false,'independent turns use the pre-response history rather than waiting for a sibling');assert(restarted);assert.deepEqual(errors,[]);
-  const messages=(await f.upstream.messages(roomId,0,100)).messages as any[];assert.equal(messages.filter(m=>m.sender.kind==='agent'&&(m.text.startsWith('PUBLIC_')||m.text.startsWith('FINAL_COORDINATOR'))).length,5,JSON.stringify(messages.map(m=>({text:m.text,sourceRef:m.sourceRef}))));assert.equal(new Set(messages.filter(m=>m.sender.kind==='agent').map(m=>m.sender.logicalAgentId)).size,4);assert.equal(messages.at(-1).sender.logicalAgentId,ids[0]);assert(messages.at(-1).text.includes('FINAL_COORDINATOR'));assert.equal(messages.filter(m=>m.sender.kind==='user').length,1);assert.equal(messages[0].messageId,origin);
+  const messages=(await f.upstream.messages(roomId,0,100)).messages as any[];assert.equal(messages.filter(m=>m.sender.kind==='agent'&&(m.text.startsWith('PUBLIC_')||m.text.startsWith('FINAL_COORDINATOR'))).length,1,JSON.stringify(messages.map(m=>({text:m.text,sourceRef:m.sourceRef}))));assert.equal(new Set(messages.filter(m=>m.sender.kind==='agent').map(m=>m.sender.logicalAgentId)).size,1);assert.equal(messages.at(-1).sender.logicalAgentId,ids[0]);assert(messages.at(-1).text.includes('FINAL_COORDINATOR'));assert.equal(messages.filter(m=>m.sender.kind==='user'&&m.sourceRef?.kind!=='aimp_event').length,1);assert.equal(messages[0].messageId,origin);
+  assert.equal(store.job(workId).results[0].groupAnswer.primaryBotId,ids[0]);
+  assert.equal(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId===workId&&j.reason==='not_primary_answer').length,4);
   const projected=projectGroupPlan(store,store.job(workId))!;
   assert.equal(projected.ownerId,ids[0]);
   assert.deepEqual(projected.stages.map(stage=>stage.dependsOn),[undefined,1,2]);
   assert.deepEqual(projected.stages.map(stage=>stage.requests[0]?.state),['delivered','delivered','delivered']);
   assert.ok(store.jobs().find(j=>j.trigger==='peer'&&j.peer.toBotId===ids[2])?.workEvidence?.some((entry:any)=>entry.kind==='file'&&entry.path==='preview-proof.txt'));
   await send('DISCUSSION_ONLY: what does each role think?','b');const end=Date.now()+(15000*(process.platform==='win32'?3:1));while((store.jobs(roomId).some(j=>['queued','routing','running'].includes(j.state)))&&Date.now()<end){await automation.tick();await new Promise(r=>setTimeout(r,20));}
-  assert.equal(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='job-b'&&j.state==='delivered').length,3);assert.equal(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='job-b'&&j.reason==='no_new_contribution').length,1);assert.deepEqual(errors,[]);
+  assert.equal(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='job-b'&&j.state==='delivered').length,1);
+  assert.equal(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='job-b'&&j.reason==='not_primary_answer').length,2);
+  assert.equal(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='job-b'&&j.reason==='no_new_contribution').length,1);assert.deepEqual(errors,[]);
   await send('BUSY_ORIGINAL','c');const originalWork=automation.tick();const startDeadline=Date.now()+(10000*(process.platform==='win32'?3:1));while(!busyStarted&&Date.now()<startDeadline)await new Promise(r=>setTimeout(r,10));assert(busyStarted);
   const supplementary=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+ 'd'.repeat(32),room_id:roomId,thread_id:'natural',from:LOCAL_HUMAN,to:[],mentions:[],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:'SUPPLEMENT: what do the other roles think while the original work continues?'});
   store.enqueueFollowup({id:'supplementary-discussion',roomId,originId:String(supplementary.messageId),trigger:'group-discussion',groupInput:{sourceJobId:'job-c'}});
-  let discussionTick:Promise<void>|undefined;const replyDeadline=Date.now()+(15000*(process.platform==='win32'?3:1));while(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='supplementary-discussion'&&j.state==='delivered').length<3&&Date.now()<replyDeadline){if(!discussionTick)discussionTick=automation.tick().finally(()=>discussionTick=undefined);await new Promise(r=>setTimeout(r,20));}
-  assert.equal(store.job('job-c').state,'running');assert.equal(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='supplementary-discussion'&&j.state==='delivered').length,3);assert.equal(store.jobs(roomId).find(j=>j.groupResponse?.sourceJobId==='supplementary-discussion'&&j.groupResponse.botId===ids[0]).state,'queued');assert.equal(store.jobs().filter(j=>j.trigger==='peer').length,3,'a supplementary discussion cannot duplicate execution work');
+  let discussionTick:Promise<void>|undefined;const replyDeadline=Date.now()+(15000*(process.platform==='win32'?3:1));while(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='supplementary-discussion'&&['delivered','noop'].includes(j.state)).length<3&&Date.now()<replyDeadline){if(!discussionTick)discussionTick=automation.tick().finally(()=>discussionTick=undefined);await new Promise(r=>setTimeout(r,20));}
+  assert.equal(store.job('job-c').state,'running');assert.equal(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='supplementary-discussion'&&j.state==='delivered').length,2);
+  const additions=store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='supplementary-discussion');
+  assert.equal(additions.filter(j=>j.reason==='duplicate_answer').length,1);
+  assert.equal(additions.filter(j=>j.results?.[0].groupAnswer?.role==='primary').length,1);
+  const delta=additions.find(j=>j.results?.[0].groupAnswer?.role==='supplement').results[0];
+  assert.equal(delta.groupAnswer.basis,'evidence');
+  assert.match((await f.upstream.conversationMessage(roomId,delta.messageId)).message.text,/^【差异补充】/);
+  assert.equal(store.workPage(roomId).jobs.find(j=>j.id===additions.find(item=>item.results?.[0]===delta).id)?.results[0].groupAnswer.role,'supplement');
+  assert.equal(store.jobs(roomId).find(j=>j.groupResponse?.sourceJobId==='supplementary-discussion'&&j.groupResponse.botId===ids[0]).state,'queued');assert.equal(store.jobs().filter(j=>j.trigger==='peer').length,3,'a supplementary discussion cannot duplicate execution work');
   releaseBusy();await originalWork;if(discussionTick)await discussionTick;await automation.tick();assert.equal(store.job('job-c').state,'delivered');assert.deepEqual(errors,[]);
  const peerCount=store.jobs(roomId).filter(j=>j.trigger==='peer').length;await send('RECEIPT_FEEDBACK: 确实可以了','e');
   await automation.tick();assert.equal(store.job('job-e').state,'noop');assert.equal(store.job('job-e').groupPlan.members.length,0);
@@ -185,9 +204,9 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
   const quoted=(await f.upstream.messages(roomId,0,100)).messages.find((m:any)=>m.sender.logicalAgentId===ids[0]);assert(quoted);
   const researchSend=async(id:string,text:string)=>{const sent=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+id.repeat(32),room_id:roomId,thread_id:'natural',from:LOCAL_HUMAN,to:[],mentions:[],reply_to:String(quoted.messageId),ts:new Date().toISOString(),act:'chat',source_level:'principal',body:text});if(text.startsWith('RESEARCH_EXHAUST')){store.enqueue('summary-origin',roomId,String(sent.messageId));const queued=store.job('summary-origin');queued.afterJobId=old.id;store.save(queued);}store.enqueueFollowup({id:'research-'+id,roomId,originId:String(sent.messageId),trigger:'group-discussion',groupInput:{sourceJobId:old.id}});};
   await researchSend('2','RESEARCH_SOURCE: read the original source and give me the result');
-  const researchEnd=Date.now()+20000*(process.platform==='win32'?3:1);while(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='research-2'&&j.state==='delivered').length<2&&Date.now()<researchEnd){await automation.tick();await new Promise(r=>setTimeout(r,20));}
-  const checks=store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='research-2');assert.deepEqual(checks.map(j=>j.groupResponse.botId).sort(),[ids[0],ids[2]].sort());assert(checks.every(j=>j.state==='delivered'&&j.toolTrace.some((t:any)=>t.name==='read'&&t.state==='completed')));assert.equal(JSON.stringify(store.job(old.id)),oldSnapshot);assert.equal(store.jobs(roomId).filter(j=>j.trigger==='peer').length,peerCount);assert.deepEqual(errors,[]);
-  for(const check of checks){
+  const researchEnd=Date.now()+20000*(process.platform==='win32'?3:1);while(store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='research-2'&&['delivered','noop'].includes(j.state)).length<2&&Date.now()<researchEnd){await automation.tick();await new Promise(r=>setTimeout(r,20));}
+  const checks=store.jobs(roomId).filter(j=>j.groupResponse?.sourceJobId==='research-2');assert.deepEqual(checks.map(j=>j.groupResponse.botId).sort(),[ids[0],ids[2]].sort());assert.equal(checks.filter(j=>j.state==='delivered').length,1);assert.equal(checks.filter(j=>j.reason==='duplicate_answer').length,1);assert(checks.every(j=>j.toolTrace.some((t:any)=>t.name==='read'&&t.state==='completed')));assert.equal(JSON.stringify(store.job(old.id)),oldSnapshot);assert.equal(store.jobs(roomId).filter(j=>j.trigger==='peer').length,peerCount);assert.deepEqual(errors,[]);
+  for(const check of checks.filter(j=>j.state==='delivered')){
    const raw=(await f.upstream.conversationMessage(roomId,check.results[0].messageId)).message;
    const reply=projectMessage(raw,store);
    assert.equal(reply.inlineCard?.title,'Verified findings');
@@ -202,11 +221,11 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
   const fresh=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+'7'.repeat(32),room_id:roomId,thread_id:'natural',from:LOCAL_HUMAN,to:[],mentions:[],reply_to:String(quoted.messageId),ts:new Date().toISOString(),act:'chat',source_level:'principal',body:'RESEARCH_SOURCE: inspect current source after a planning format failure'});
   store.enqueue('format-source',roomId,String(fresh.messageId));const queued=store.job('format-source');queued.afterJobId=old.id;store.save(queued);
   store.enqueueFollowup({id:'format-failed',roomId,originId:String(fresh.messageId),trigger:'group-discussion',groupInput:{sourceJobId:old.id}});const formatFailed=store.job('format-failed');Object.assign(formatFailed,{state:'blocked',reason:'group_plan_invalid',failure:{code:'group_plan_invalid',phase:'routing',evidence:'captured'}});store.save(formatFailed);const formatSnapshot=JSON.stringify(formatFailed);
-  const retryEnd=Date.now()+20000*(process.platform==='win32'?3:1);while(store.jobs(roomId).filter(j=>j.groupResponse&&store.job(j.groupResponse.sourceJobId)?.routingRetryOf==='format-failed'&&j.state==='delivered').length<2&&Date.now()<retryEnd){await automation.tick();await new Promise(r=>setTimeout(r,20));}
-  const recovered=store.jobs(roomId).filter(j=>j.groupResponse&&store.job(j.groupResponse.sourceJobId)?.routingRetryOf==='format-failed');assert.equal(recovered.length,2);assert(recovered.every(j=>j.state==='delivered'&&j.toolTrace.some((t:any)=>t.name==='read'&&t.state==='completed')));assert.equal(JSON.stringify(store.job(old.id)),oldSnapshot);assert.equal(JSON.stringify(store.job('format-failed')),formatSnapshot);assert.equal(store.jobs(roomId).filter(j=>j.routingRetryOf==='format-failed').length,1);assert.deepEqual(errors,[]);
+  const retryEnd=Date.now()+20000*(process.platform==='win32'?3:1);while(store.jobs(roomId).filter(j=>j.groupResponse&&store.job(j.groupResponse.sourceJobId)?.routingRetryOf==='format-failed'&&['delivered','noop'].includes(j.state)).length<2&&Date.now()<retryEnd){await automation.tick();await new Promise(r=>setTimeout(r,20));}
+  const recovered=store.jobs(roomId).filter(j=>j.groupResponse&&store.job(j.groupResponse.sourceJobId)?.routingRetryOf==='format-failed');assert.equal(recovered.length,2);assert.equal(recovered.filter(j=>j.state==='delivered').length,1);assert.equal(recovered.filter(j=>j.reason==='duplicate_answer').length,1);assert(recovered.every(j=>j.toolTrace.some((t:any)=>t.name==='read'&&t.state==='completed')));assert.equal(JSON.stringify(store.job(old.id)),oldSnapshot);assert.equal(JSON.stringify(store.job('format-failed')),formatSnapshot);assert.equal(store.jobs(roomId).filter(j=>j.routingRetryOf==='format-failed').length,1);assert.deepEqual(errors,[]);
   await researchSend('8','RESEARCH_EXHAUST: deliver findings from the actual source even when observation steps are exhausted');
-  const summaryEnd=Date.now()+60000*(process.platform==='win32'?3:1);while(store.jobs(roomId).filter(j=>j.groupResponse?.researchSummaryOf&&j.state==='delivered').length<2&&Date.now()<summaryEnd){await automation.tick();await new Promise(r=>setTimeout(r,20));}
-  const summarized=store.jobs(roomId).filter(j=>j.groupResponse?.researchSummaryOf);assert.equal(summarized.length,2);assert(summarized.every(j=>j.state==='delivered'&&!j.toolTrace?.some((t:any)=>t.name==='read')));assert.equal(summaryCalls,2);const reads=researchBudgetReads;assert(reads>0);assert.equal(JSON.stringify(store.job(old.id)),oldSnapshot);await automation.tick();assert.equal(researchBudgetReads,reads);assert.equal(summaryCalls,2);assert.deepEqual(errors,[]);
+  const summaryEnd=Date.now()+60000*(process.platform==='win32'?3:1);while(store.jobs(roomId).filter(j=>j.groupResponse?.researchSummaryOf&&['delivered','noop'].includes(j.state)).length<2&&Date.now()<summaryEnd){await automation.tick();await new Promise(r=>setTimeout(r,20));}
+  const summarized=store.jobs(roomId).filter(j=>j.groupResponse?.researchSummaryOf);assert.equal(summarized.length,2);assert.equal(summarized.filter(j=>j.state==='delivered').length,1);assert.equal(summarized.filter(j=>j.reason==='duplicate_answer').length,1);assert(summarized.every(j=>!j.toolTrace?.some((t:any)=>t.name==='read')));assert.equal(summaryCalls,2);const reads=researchBudgetReads;assert(reads>0);assert.equal(JSON.stringify(store.job(old.id)),oldSnapshot);await automation.tick();assert.equal(researchBudgetReads,reads);assert.equal(summaryCalls,2);assert.deepEqual(errors,[]);
   if(!legacyRecovery){
    writeFileSync(join(f.root,'outside-workspace.txt'),'OUT_OF_SCOPE');
    process.env.KTEAM_STAGED_DELIVERY_ROOMS=roomId;
@@ -221,6 +240,7 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
    }
    assert.equal(closure?.state,'delivered',JSON.stringify({closure,errors}));
    assert.equal(closure.activeBotId,ids[0]);
+   assert.equal(closure.results[0].groupAnswer.basis,'conclusion');
    const replies=store.jobs(roomId).filter(job=>job.originId===partialOrigin&&job.groupResponse&&!job.groupResponse.researchClosure);
    assert.equal(replies.length,2);
    const blocked=replies.find(job=>job.activeBotId===ids[1]);
@@ -232,7 +252,7 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
    assert.equal(closureCalls,1);
    assert.equal(JSON.stringify(store.job(blocked.id)),originalBlocked);
    const answer=(await f.upstream.conversationMessage(roomId,closure.results[0].messageId)).message as any;
-   assert.match(answer.text,/^COORDINATOR_CLOSURE/);
+   assert.match(answer.text,/^【差异补充】COORDINATOR_CLOSURE/);
    assert.equal(store.jobs(roomId).filter(job=>job.originId===partialOrigin&&job.groupResponse?.researchClosure).length,1);
    const rootView=store.workPage(roomId).jobs.find(j=>j.originId===partialOrigin&&j.stagedDelivery);
    assert.equal(rootView?.firstFinding?.kind,'public_research');
@@ -340,6 +360,28 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
    assert.equal(store.job(lateJob).state,'blocked');
    assert(!store.job(lateJob).task);
    assert(!store.jobs(roomId).some(j=>j.groupResponse?.sourceJobId===lateJob||j.groupInput?.sourceJobId===lateJob));
+   assert.deepEqual(errors,[]);
+
+   // A real five-member fan-out still runs in parallel, but commits exactly one room reply.
+   const fifth=(await coordinator.createMember({name:'support',modelId:'group-test',requestId:'group-support'},{requestSource:'user'})).bot;
+   ids.push(fifth.id);
+   await saveBotProfile(f.upstream,store,{botId:fifth.id,expectedRevision:0,description:'support',instructions:'Use the synthetic workspace.',participation:'auto',workspace,followup:false});
+   const second=(await coordinator.createGroup({title:'Five speakers',memberAgentIds:ids,requestId:'group-five'},{requestSource:'user'})).room.roomId;
+   await roles.ready(second);
+   const same=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+createHash('sha256').update('five').digest('hex').slice(0,32),
+    room_id:second,thread_id:'natural',from:LOCAL_HUMAN,to:[],mentions:[],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:'DISCUSSION_ONLY_FIVE'});
+   store.enqueue('five',second,String(same.messageId));
+   const finish=Date.now()+20000*(process.platform==='win32'?3:1);
+   while(Date.now()<finish&&store.jobs(second).filter(j=>j.groupResponse&&['delivered','noop'].includes(j.state)).length<5)await automation.tick();
+   const five=store.jobs(second).filter(j=>j.groupResponse);
+   assert.equal(readyCount,5,JSON.stringify(five.map(row=>[row.state,row.reason])));
+   assert.equal(store.job('five').reason,'group_discussion_dispatched');
+   assert.equal(five.filter(j=>j.state==='delivered'&&j.results[0].groupAnswer.role==='primary').length,1);
+   assert.equal(five.filter(j=>j.state==='noop'&&j.reason==='duplicate_answer').length,4);
+   const published=()=>f.upstream.messages(second,0,100).then((page:any)=>page.messages.filter((m:any)=>m.sourceRef?.kind==='aimp_reply'));
+   assert.equal((await published()).length,1);
+   await automation.close();automation=make();await automation.tick();
+   assert.equal((await published()).length,1);
    assert.deepEqual(errors,[]);
   }
  }finally{if(priorPilot===undefined)delete process.env.KTEAM_STAGED_DELIVERY_ROOMS;else process.env.KTEAM_STAGED_DELIVERY_ROOMS=priorPilot;releaseBusy();releaseSlow();approvals.close();await automation?.close();await roles?.close();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));store.close();if(priorConfig===undefined)delete process.env.KTEAM_MODEL_CONFIG_DIR;else process.env.KTEAM_MODEL_CONFIG_DIR=priorConfig;if(priorPlugins===undefined)delete process.env.KTEAM_DISABLE_GLOBAL_PLUGINS;else process.env.KTEAM_DISABLE_GLOBAL_PLUGINS=priorPlugins;await f.close();}

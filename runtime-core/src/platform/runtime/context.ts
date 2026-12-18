@@ -428,6 +428,8 @@ async function connectWorkspaceMcpServers(
           const profile = selectMacosCuaAbiProfile(catalog);
           const resumable = (profile === MACOS_TOKEN_CUA_ABI_PROFILE || profile === MACOS_041_CUA_ABI_PROFILE)
             && catalog.some(op => op.name === 'get_session') && catalog.some(op => op.name === 'check_permissions');
+          const format = catalog.find(op => op.name === 'get_window_state')?.properties.tree_format;
+          const structuredTree = format?.type === 'string' && format.enum?.includes('both') === true;
           return createMacosCuaConnection(catalog, taskWindowConnection({
             callToolResult: async (name, input, options) => {
               const result = await callMcpToolWithSignal(conn.client,
@@ -438,13 +440,14 @@ async function connectWorkspaceMcpServers(
               return normalizeMcpRuntimeToolResult(result);
             },
             dispose: () => conn.dispose(),
-          }, frozenSnapshot, resumable ? cuaSession : undefined, callToolTimeoutMs, assertCurrent));
+          }, frozenSnapshot, resumable ? cuaSession : undefined, callToolTimeoutMs, assertCurrent, structuredTree));
         } catch (error) {
           await conn.close();
           throw error;
         }
       });
       tools.push(createComputerUseTool({
+        taskScope: cuaSession,
         callToolResult: (name, input, options) => cuaManager.callToolResult(name, input, options),
       }));
       registerDisposable({ dispose: () => cuaManager.dispose() });
