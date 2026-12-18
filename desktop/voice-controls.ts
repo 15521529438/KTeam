@@ -1,3 +1,4 @@
+import {recordPassiveText} from './voice-passive-text.js';
 import {createHash} from 'node:crypto';
 import {clickLabel,entryLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
 
@@ -236,6 +237,9 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
    const signature=hash(JSON.stringify([identity,parent,child,masked,controls,fields]));
    return {signature,text:hash(name),width,link};
   }));
+ }
+ if(png.length&&controls.some(c=>c.role==='AXButton'&&navigationInverse(c.label))){
+  recordPassiveText(surface,bounds,elements,observations);
  }
  guides.set(surface,guide);
  return {surface,tokens};
