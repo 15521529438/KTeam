@@ -289,6 +289,18 @@ struct HostDisclosure:Decodable {
         return (owner as NSDictionary).isEqual(to:row)
     }
 
+    // ScreenCaptureKit may attach a small nonmodal sharing indicator
+    // to the selected window. It is outside the document tree. Never
+    // accept the indicator as a target or allow it to overlap one.
+    static func clearIndicator(_ badge:CGRect,button:CGRect,title:String,area:CGRect,target:CGRect) -> Bool {
+        let content = badge.insetBy(dx:-2,dy:-2)
+        return title == "WindowSharingSessionButton" && badge.width > 0 && badge.height > 0 &&
+            badge.width <= 160 && badge.height <= 44 && area.contains(badge) &&
+            badge.minY <= area.minY + 32 && badge.minX <= area.minX + 32 &&
+            button.width > 0 && button.height > 0 && content.contains(button) &&
+            !content.intersects(target)
+    }
+
     func matchesButton(_ labels:[String],frame:CGRect) -> Bool {
         // Account only for the normalized-coordinate round trip.
         abs(frame.origin.x - target.x) < 1e-6 && abs(frame.origin.y - target.y) < 1e-6 &&
@@ -520,6 +532,31 @@ private struct PinnedButton {
         }
         guard let window = match, AXUIElementGetPid(window,&owner) == .success, owner == pid else { return false }
         #if KTEAM_HOST_DISCLOSURE
+        func supportedWindows(_ list:[AXUIElement],_ until:TimeInterval) -> Bool {
+            guard list.count == 1 || list.count == 2,
+                  list.filter({ CFEqual($0,window) }).count == 1 else { return false }
+            if list.count == 1 { return true }
+            var appID:pid_t = 0
+            guard let badge = list.first(where:{ !CFEqual($0,window) }),
+                  AXUIElementGetPid(badge,&appID) == .success, appID == pid,
+                  let panel = fields(badge,position + [kAXRoleAttribute,kAXSubroleAttribute,kAXModalAttribute,
+                      kAXMinimizedAttribute,kAXMainAttribute,kAXFocusedAttribute,kAXChildrenAttribute],until),
+                  panel[kAXRoleAttribute] as? String == kAXWindowRole,
+                  panel[kAXSubroleAttribute] as? String == kAXDialogSubrole,
+                  panel[kAXModalAttribute] as? Bool == false, panel[kAXMinimizedAttribute] as? Bool == false,
+                  panel[kAXMainAttribute] as? Bool == false, panel[kAXFocusedAttribute] as? Bool == false,
+                  let frame = bounds(panel),
+                  let items = panel[kAXChildrenAttribute] as? [AXUIElement], items.count == 1,
+                  AXUIElementGetPid(items[0],&appID) == .success, appID == pid,
+                  let child = fields(items[0],position + [kAXRoleAttribute,kAXParentAttribute,kAXTitleAttribute,
+                      kAXFocusedAttribute,kAXChildrenAttribute],until),
+                  let parent = child[kAXParentAttribute], CFEqual(parent as CFTypeRef,badge),
+                  child[kAXRoleAttribute] as? String == kAXButtonRole,
+                  child[kAXFocusedAttribute] as? Bool == false,
+                  child[kAXChildrenAttribute] == nil || (child[kAXChildrenAttribute] as? [AXUIElement])?.isEmpty == true,
+                  let name = child[kAXTitleAttribute] as? String, let button = bounds(child) else { return false }
+            return HostDisclosure.clearIndicator(frame,button:button,title:name,area:area,target:target.frame)
+        }
         func soleBackgroundWindow(_ until:TimeInterval) -> Bool {
             // An app-local AXFrontmost can be true for both windows after
             // background navigation. Check the system focus independently.
@@ -534,8 +571,7 @@ private struct PinnedButton {
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == focusedPID,
                   NSRunningApplication(processIdentifier:pid)?.isActive == false,
                   let current = fields(app,[kAXWindowsAttribute],until),
-                  let windows = current[kAXWindowsAttribute] as? [AXUIElement], windows.count == 1,
-                  CFEqual(windows[0],window),
+                  let windows = current[kAXWindowsAttribute] as? [AXUIElement], supportedWindows(windows,until),
                   let state = fields(window,position + [kAXRoleAttribute,kAXSubroleAttribute,kAXTitleAttribute,
                                                          kAXModalAttribute,kAXMinimizedAttribute],until),
                   state[kAXModalAttribute] as? Bool == false, state[kAXMinimizedAttribute] as? Bool == false,
@@ -545,7 +581,7 @@ private struct PinnedButton {
             return true
         }
         if case .sidebar = operation {
-            guard windows.count == 1, soleBackgroundWindow(deadline) else { return false }
+            guard supportedWindows(windows,deadline), soleBackgroundWindow(deadline) else { return false }
         }
         #endif
         let old = target.label.filter { !$0.isWhitespace }, new = target.inverse.filter { !$0.isWhitespace }

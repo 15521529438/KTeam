@@ -38,6 +38,18 @@ do {
     for patch in denied { precondition(HostDisclosure.decode(payload([:],patch)) == nil) }
     let duplicate = Data("{\"pid\":7,".utf8) + payload().dropFirst()
     precondition(HostDisclosure.decode(duplicate) == nil)
+    let badge = CGRect(x:6,y:6,width:66,height:20)
+    let area = CGRect(x:0,y:0,width:840,height:600)
+    func clear(_ target:CGRect,_ title:String = "WindowSharingSessionButton",_ shift:CGFloat = 0) -> Bool {
+        HostDisclosure.clearIndicator(badge,button:badge.insetBy(dx:-1,dy:-1).offsetBy(dx:shift,dy:0),
+                                      title:title,area:area,target:target)
+    }
+    let separate = CGRect(x:88,y:7,width:32,height:32)
+    precondition(clear(separate))
+    precondition(!clear(separate,"显示侧边栏"))
+    precondition(!clear(separate,"WindowSharingSessionButton",30))
+    precondition(!clear(badge))
+    precondition(!clear(separate.offsetBy(dx:-16,dy:0)))
     precondition(KTeamCheckDisclosure(nil) == 0)
     precondition("{}".withCString(KTeamCheckDisclosure) == 0)
     precondition(KTeamPressDisclosure(nil) == 0)
