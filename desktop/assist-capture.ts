@@ -591,6 +591,13 @@ export function toolbarReceipt(ref:ToolbarWindow,tree:ToolbarTree,token:string|u
 
 type NavigationSite=NonNullable<ReturnType<typeof toolbarReceipt>|ReturnType<typeof webButtonReceipt>>;
 
+// The stream may have opened while the selected window was still in
+// front. A focus hint does not establish or invalidate the inverse. The
+// reader rechecks the bound window and the full control path after input.
+export function canReadWebInverse(site:NavigationSite|undefined,reader:{webReader:boolean;frontmost?:boolean}|undefined){
+ return !!site&&'web' in site&&site.site.anonymous&&reader?.webReader===true;
+}
+
 // Embedded web views can publish the pressed button before opening the
 // sidebar. Choose the read by control structure, never by the foreground
 // app hint (which can lag a window switch).
@@ -951,7 +958,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       step.tool==='click'&&matchesReceiptTarget(candidate,surface,action,ref);
      const toolbar=reversible&&call.toolbarObservation?toolbarReceipt(ref,last,step.args.element_token):undefined;
      const site=toolbar??(reversible?webButtonReceipt(ref,last,step.args.element_token):undefined);
-     const direct=site&&'web' in site&&site.site.anonymous&&stream?.webReader&&stream.frontmost===false?candidate:undefined;
+     const direct=canReadWebInverse(site,stream)?candidate:undefined;
      const afterAck=!!direct||webExpansionAfterAck(site,candidate?.label);
      const observe=(site?!afterAck:!pinned&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action))?
       {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget,...(toolbar?{max_depth:2}:{})}:undefined;

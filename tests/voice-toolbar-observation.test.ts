@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {AssistImageGuard,readAssistTree,toolbarReceipt,webButtonReceipt,webExpansionAfterAck,webExpansionDelay,verifiedNavigationObservation} from '../desktop/assist-capture.js';
+import {AssistImageGuard,canReadWebInverse,readAssistTree,toolbarReceipt,webButtonReceipt,webExpansionAfterAck,webExpansionDelay,verifiedNavigationObservation} from '../desktop/assist-capture.js';
 import {voiceSurface} from '../desktop/voice-controls.js';
 
 const ref={pid:5,window:7,app:'测试',x:0,y:0,width:640,height:480};
@@ -159,6 +159,32 @@ test('网页按下动画只允许同位置补读一次，缺少新快照、原�
  assert.equal(await verify(press,{...after,window_title:'新窗口'}),false);
  await assert.rejects(verify(press,{...after,pid:2048}),/assist_capture/);
  await assert.rejects(verify(press,{...after,truncated:true}),/assist_capture/);
+});
+
+test('整窗网页反向读取只依赖已授权读取器和匿名控件，不依赖前后台提示',async()=>{
+ const area={...bar,role:'AXWebArea',depth:2,frame:{x:0,y:0,w:640,h:480}};
+ const target={...button,depth:3};
+ const tree=await readAssistTree(ref,async()=>state([root,area,target],'old'));
+ const site=webButtonReceipt(ref,tree,target.element_token);
+ assert.ok(site);
+ const toolbar=toolbarReceipt(ref,await readAssistTree(ref,async()=>state(previous,'old')),button.element_token);
+ assert.ok(toolbar);
+ for(const hint of [{frontmost:true},{frontmost:false},{}]){
+  const reader={...hint,webReader:true};
+  assert.equal(canReadWebInverse(site,reader),true);
+  assert.equal(canReadWebInverse(site,{...hint,webReader:false}),false);
+  assert.equal(canReadWebInverse(toolbar,reader),false);
+  assert.equal(canReadWebInverse(undefined,reader),false);
+ }
+ assert.equal(canReadWebInverse(site,undefined),false);
+ for(const change of [{identifier:'id'},{subrole:'AXSpecial'}]){
+  for(const nodes of [[root,{...area,...change},target],[root,area,{...target,...change}]]){
+   const named=webButtonReceipt(ref,{...tree,nodes},target.element_token);
+   assert.ok(named);
+   assert.equal(canReadWebInverse(named,{webReader:true,frontmost:false}),false);
+  }
+ }
+ assert.equal(canReadWebInverse(site,{webReader:true}),true);
 });
 
 test('后台整窗按钮仅在一次有效投递后采信原生反向状态，否则只读复核，取消不得接纳晚到结果',async()=>{
