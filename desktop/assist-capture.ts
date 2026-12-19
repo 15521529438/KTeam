@@ -1,5 +1,6 @@
 import {setTimeout as delay} from 'node:timers/promises';
 import {canWaitForRepaint,recordControlRegions,sameControlRegion} from './voice-region.js';
+import {prepareDisclosure} from './voice-disclosure.js';
 import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame,type VideoEncodingCache} from './assist-stream.js';
@@ -301,7 +302,7 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
 }
 
 type ReceiptStage='driverAck'|'repaintWait'|'axRead'|'receiptCheck';
-type ReceiptMetric=(event:ReceiptStage|'nativePinned'|'nativeProven'|'webInverse'|'earlyReceipt',value:number)=>void;
+type ReceiptMetric=(event:ReceiptStage|'nativePinned'|'nativeProven'|'webInverse'|'earlyReceipt'|'nativeDispatch',value:number)=>void;
 
 // Concurrent waits overlap. Each span belongs to one action and records no
 // text, control identity, coordinates or pixels. Never shift a dispatch mark.
@@ -313,7 +314,7 @@ async function measure<T>(report:ReceiptMetric|undefined,event:ReceiptStage,star
 
 type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>)=>Promise<void>;
 type Review={observe:(surface:VoiceSurface)=>void;video?:VideoSink;unavailable?:()=>void;settleDisclosure?:boolean}|
- {inspect:Inspect;before:VoiceSurface;intent:VoiceAction;beforeDispatch?:()=>void;watch?:InputWatch;receipt?:(elapsed:number)=>void;metric?:ReceiptMetric};
+ {inspect:Inspect;before:VoiceSurface;intent:VoiceAction;quick?:boolean;beforeDispatch?:()=>void;watch?:InputWatch;receipt?:(elapsed:number)=>void;metric?:ReceiptMetric};
 
 // Keep a failed read serialized until both local tasks are finished. In
 // particular, the image cannot be discarded while OCR is using its bytes.
@@ -1055,11 +1056,41 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       client.receiptReader:undefined;
      const path=isolated&&candidate&&matchesReceiptTarget(candidate,surface,action,ref)?
       receiptPath(last.nodes,step.args.element_token):undefined;
+     const press=direct&&review.watch&&review.receipt&&stream&&revision!==undefined?
+      prepareDisclosure(ref,title,direct,{quick:review.quick===true,front:stream.frontmost,reader:stream.webReader,
+       authorized:review.beforeDispatch,signal}):undefined;
      const baseline=isolated&&stream?(await stream.check(signal,title)).revision:undefined;
      await review.watch?.check();
      const started=performance.now();
      let submitted=false;
      const metric=review.metric;
+     if(press&&direct&&stream&&revision!==undefined&&review.receipt&&review.watch){
+      // Use the same synchronous one-use authorization fence and the
+      // same post-action checks. A successful press is never an effect.
+      await measure(metric,'driverAck',async()=>press());
+      metric?.('nativeDispatch',1);
+      const priorRevision=revision;
+      stream.dispatched(priorRevision,true);
+      images.takeBaseline();
+      const at=performance.now();
+      const [verified]=await together(measure(metric,'axRead',async()=>{
+       // The inverse must be found in a new whole-window walk. Allow
+       // one delayed read when the application is still painting.
+       if(await stream.webInverse(direct,signal))return true;
+       await stream.receiptWindow(priorRevision,signal);
+       return stream.webInverse(direct,signal);
+      }),together(guardTools(client,signal),driver(signal)).then(([,current])=>{
+       if(current.command!==command||current.version!==version)fail('assist_changed');
+      }));
+      await review.watch.check();
+      check(signal);
+      metric?.('webInverse',Number(verified));
+      if(verified){
+       metric?.('nativeProven',1);
+       review.receipt(performance.now()-at);
+      }
+      return;
+     }
      const dispatch=measure(metric,'driverAck',()=>dispatchVoiceStep(signal,review.beforeDispatch,()=>{
       const result=client.callTool({name:'run_steps',
        arguments:{...target,steps:[step],...(observe?{observe}:{})}},{signal,timeout:observe?treeBudget+5000:5000});
@@ -1457,10 +1488,10 @@ export function createAssistCapture(){
    return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt,native,revision};
   },
   async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,beforeDispatch?:()=>void,supersededImage?:string,watch?:InputWatch,
-   receipt?: (elapsed:number)=>void,metric?:ReceiptMetric){
+   receipt?: (elapsed:number)=>void,metric?:ReceiptMetric,quick=false){
    const ref=controlled(id),active=signalFor(signal);
    await performWithRecheck(before,action,active,async inspect=>{
-    const {frame}=await readControl(id,ref,active,{before,intent:action,beforeDispatch,watch,receipt,metric,inspect:async(current,send)=>{
+    const {frame}=await readControl(id,ref,active,{before,intent:action,beforeDispatch,watch,receipt,metric,quick,inspect:async(current,send)=>{
      if(ref!==controlled(id))fail('assist_changed');
      await inspect(current,send);
     }});

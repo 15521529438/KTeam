@@ -214,6 +214,115 @@ enum AssistStream {
 }
 
 
+#if KTEAM_HOST_DISCLOSURE
+// Compiled only into the host add-on. The stream helper has no input
+// command, no dispatch symbol, and no durable handle to an approved action.
+struct HostDisclosure:Decodable {
+    let pid:pid_t
+    let window:CGWindowID
+    let stamp,bundle,app,title:String
+    let x,y,width,height:Double
+    let document:String?
+    fileprivate let target:PinnedButton.Target
+    private static let lock = NSLock()
+    private static let pairs = ["显示侧边栏":"隐藏侧边栏","隐藏侧边栏":"显示侧边栏",
+                                "显示边栏":"隐藏边栏","隐藏边栏":"显示边栏"]
+
+    static func decode(_ data:Data) -> HostDisclosure? {
+        guard (1..<16384).contains(data.count),
+              let raw = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+              let value = try? JSONDecoder().decode(Self.self,from:data),
+              let button = raw["target"] as? [String:Any], button.count == 6,
+              raw.count == (value.document == nil ? 11 : 12),
+              value.pid > 0, value.window > 0, !value.stamp.isEmpty,
+              !value.bundle.isEmpty, !value.app.isEmpty, value.document?.isEmpty != true,
+              value.width >= 100, value.height >= 64,
+              [value.x,value.y,value.width,value.height].allSatisfy({ $0.isFinite }) else { return nil }
+        // Both nested objects have a closed schema. Reject duplicate keys
+        // even if the JSON decoder would silently retain just one value.
+        var quoted = false, escaped = false, keys = 0
+        for c in data {
+            if escaped { escaped = false }
+            else if quoted && c == 92 { escaped = true }
+            else if c == 34 { quoted.toggle() }
+            else if !quoted && c == 58 { keys += 1 }
+        }
+        let t = value.target
+        guard keys == raw.count + button.count, pairs[t.label] == t.inverse,
+              [t.x,t.y,t.w,t.h].allSatisfy({ $0.isFinite }),
+              (4...1024).contains(t.w), (4...1024).contains(t.h),
+              CGRect(x:value.x,y:value.y,width:value.width,height:value.height).contains(t.frame) else { return nil }
+        return value
+    }
+
+    struct Guard {
+        let front:pid_t
+        let input:[UInt32]
+        let deadline:TimeInterval
+        private static func counters() -> [UInt32] {
+            let events:[CGEventType] = [.keyDown,.keyUp,.flagsChanged,.scrollWheel,.mouseMoved,
+                .leftMouseDown,.leftMouseUp,.leftMouseDragged,.rightMouseDown,.rightMouseUp,.rightMouseDragged,
+                .otherMouseDown,.otherMouseUp,.otherMouseDragged]
+            return events.map { CGEventSource.counterForEventType(.hidSystemState,eventType:$0) }
+        }
+        init?(pid:pid_t) {
+            deadline = ProcessInfo.processInfo.systemUptime + 0.175
+            input = Self.counters()
+            guard let current = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                  current > 0, current != pid else { return nil }
+            front = current
+        }
+        var active:Bool {
+            AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() && !IsSecureEventInputEnabled() &&
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == front &&
+                !CGEventSource.buttonState(.hidSystemState,button:.left) &&
+                !CGEventSource.buttonState(.hidSystemState,button:.right) &&
+                !CGEventSource.buttonState(.hidSystemState,button:.center) &&
+                Self.counters() == input && ProcessInfo.processInfo.systemUptime < deadline
+        }
+    }
+
+    func matches(_ row:[String:Any]) -> Bool {
+        var owner:[String:Any] = ["pid":pid,"window":window,"stamp":stamp,"bundle":bundle,"app":app,
+                                  "title":title,"x":x,"y":y,"width":width,"height":height]
+        if let document { owner["document"] = document }
+        return (owner as NSDictionary).isEqual(to:row)
+    }
+
+    func matchesButton(_ labels:[String],frame:CGRect) -> Bool {
+        // Account only for the normalized-coordinate round trip.
+        abs(frame.origin.x - target.x) < 1e-6 && abs(frame.origin.y - target.y) < 1e-6 &&
+            abs(frame.width - target.w) < 1e-6 && abs(frame.height - target.h) < 1e-6 &&
+            labels.contains(target.label) &&
+            labels.allSatisfy { $0.isEmpty || $0 == target.label }
+    }
+
+    fileprivate func checked(_ gate:Guard) -> [String:Any]? {
+        guard gate.active, let row = try? AssistCapture.checkedTarget(pid:pid,id:window).get(),
+              matches(row), gate.active else { return nil }
+        return row
+    }
+
+    fileprivate func submit() -> Bool {
+        guard Self.lock.try() else { return false }
+        defer { Self.lock.unlock() }
+        guard let gate = Guard(pid:pid), let row = checked(gate) else { return false }
+        return PinnedButton.pressSidebar(self,gate,row:row)
+    }
+}
+
+@_cdecl("KTeamPressDisclosure")
+public func KTeamPressDisclosure(_ json:UnsafePointer<CChar>?) -> Int32 {
+    guard let json else { return 0 }
+    let count = strnlen(json,16384)
+    guard count > 0, count < 16384 else { return 0 }
+    return autoreleasepool {
+        guard let request = HostDisclosure.decode(Data(bytes:json,count:count)) else { return 0 }
+        return request.submit() ? 1 : 0
+    }
+}
+#endif
+
 // The pipe owns a single short-lived AX reference. A match can only prove
 // the inverse label on this element; it confers no authority to act on it.
 private struct PinnedButton {
@@ -356,6 +465,23 @@ private struct PinnedButton {
     // the exact inverse from a fresh walk, without hit-testing another app
     // above this window or retaining handles for subsequent input.
     static func webInverse(_ target:Target,pid:pid_t,row:[String:Any]) -> Bool {
+        webDisclosure(target,pid:pid,row:row,operation:.read)
+    }
+
+    private enum WebOperation {
+        case read
+        #if KTEAM_HOST_DISCLOSURE
+        case sidebar(HostDisclosure,HostDisclosure.Guard)
+        #endif
+    }
+
+    #if KTEAM_HOST_DISCLOSURE
+    static func pressSidebar(_ request:HostDisclosure,_ gate:HostDisclosure.Guard,row:[String:Any]) -> Bool {
+        webDisclosure(request.target,pid:request.pid,row:row,operation:.sidebar(request,gate))
+    }
+    #endif
+
+    private static func webDisclosure(_ target:Target,pid:pid_t,row:[String:Any],operation:WebOperation) -> Bool {
         let deadline = ProcessInfo.processInfo.systemUptime + 0.080
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
               let x = row["x"] as? CGFloat, let y = row["y"] as? CGFloat,
@@ -380,6 +506,24 @@ private struct PinnedButton {
             }
         }
         guard let window = match, AXUIElementGetPid(window,&owner) == .success, owner == pid else { return false }
+        #if KTEAM_HOST_DISCLOSURE
+        func soleBackgroundWindow(_ until:TimeInterval) -> Bool {
+            guard let current = fields(app,[kAXWindowsAttribute,kAXFrontmostAttribute],until),
+                  current[kAXFrontmostAttribute] as? Bool == false,
+                  let windows = current[kAXWindowsAttribute] as? [AXUIElement], windows.count == 1,
+                  CFEqual(windows[0],window),
+                  let state = fields(window,position + [kAXRoleAttribute,kAXSubroleAttribute,kAXTitleAttribute,
+                                                         kAXModalAttribute,kAXMinimizedAttribute],until),
+                  state[kAXModalAttribute] as? Bool == false, state[kAXMinimizedAttribute] as? Bool == false,
+                  state[kAXRoleAttribute] as? String == kAXWindowRole,
+                  state[kAXSubroleAttribute] as? String == kAXStandardWindowSubrole,
+                  state[kAXTitleAttribute] as? String == title, bounds(state) == area else { return false }
+            return true
+        }
+        if case .sidebar = operation {
+            guard windows.count == 1, soleBackgroundWindow(deadline) else { return false }
+        }
+        #endif
         let old = target.label.filter { !$0.isWhitespace }, new = target.inverse.filter { !$0.isWhitespace }
         let structure = [kAXRoleAttribute,kAXSubroleAttribute,kAXChildrenAttribute]
         let names = [kAXTitleAttribute,"AXLabel",kAXDescriptionAttribute]
@@ -438,6 +582,18 @@ private struct PinnedButton {
                     page = node
                 } else if role == kAXButtonRole {
                     guard let info = fields(node,names,deadline) else { return nil }
+                    #if KTEAM_HOST_DISCLOSURE
+                    if case .sidebar = operation {
+                        // A second title or label must not conceal another
+                        // candidate, even on a hidden or disabled button.
+                        for key in names {
+                            guard let value = info[key] else { continue }
+                            guard let text = value as? String else { return nil }
+                            let normalized = text.filter { !$0.isWhitespace }
+                            if (normalized == old || normalized == new) && text != name(info) { return nil }
+                        }
+                    }
+                    #endif
                     if let text = name(info) {
                         let normalized = text.filter { !$0.isWhitespace }
                         if normalized == old || normalized == new {
@@ -478,9 +634,31 @@ private struct PinnedButton {
                   let actions = raw as? [String], actions.contains(kAXPressAction),
                   AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
                   ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            #if KTEAM_HOST_DISCLOSURE
+            if case let .sidebar(request,gate) = operation {
+                // Scaling is a read-only allowance for an inverse animation.
+                // A press requires the original exact target and a fresh check
+                // of both window bindings immediately before the only write.
+                guard label == target.label, request.matchesButton(names.compactMap { attrs[$0] as? String },frame:rect),
+                      request.checked(gate) != nil,
+                      soleBackgroundWindow(gate.deadline),
+                      let last = fields(hit,site + names + [kAXEnabledAttribute,kAXParentAttribute,kAXRoleAttribute],gate.deadline),
+                      visible(last), last[kAXEnabledAttribute] as? Bool == true,
+                      last[kAXRoleAttribute] as? String == kAXButtonRole,
+                      let parent = last[kAXParentAttribute], CFEqual(parent as CFTypeRef,container),
+                      let lastFrame = bounds(last),
+                      request.matchesButton(names.compactMap { last[$0] as? String },frame:lastFrame),
+                      AXUIElementGetPid(hit,&owner) == .success, owner == pid,
+                      AXUIElementSetMessagingTimeout(hit,0.060) == .success, gate.active else { return nil }
+                return AXUIElementPerformAction(hit,kAXPressAction as CFString) == .success
+            }
+            #endif
             if label == target.label { previous = hit }
             return label == target.inverse
         }
+        #if KTEAM_HOST_DISCLOSURE
+        if case .sidebar = operation { return scan() == true }
+        #endif
         return AssistStream.verifyDisclosure(scan:scan,unchanged:{
             guard let previous, AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
                   let attrs = fields(previous,names,deadline) else { return false }

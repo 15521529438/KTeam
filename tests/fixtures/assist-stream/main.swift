@@ -2,6 +2,48 @@ import CoreMedia
 import AppKit
 import ScreenCaptureKit
 
+#if KTEAM_HOST_DISCLOSURE
+// Pure envelope/target checks. No valid request is submitted to the OS.
+do {
+    let row:[String:Any] = ["pid":7,"window":19,"bundle":"example.fixture","stamp":"fixture",
+                            "app":"示例","title":"示例：视图","x":-120,"y":10,"width":800,"height":640]
+    let button:[String:Any] = ["label":"显示侧边栏","inverse":"隐藏侧边栏","x":-99.5,"y":16,"w":25,"h":23]
+    func payload(_ change:[String:Any] = [:],_ patch:[String:Any] = [:]) -> Data {
+        var request = row.merging(change) { _,next in next }
+        request["target"] = button.merging(patch) { _,next in next }
+        return try! JSONSerialization.data(withJSONObject:request)
+    }
+    let valid = HostDisclosure.decode(payload())!
+    precondition(valid.matches(row))
+    let frame = CGRect(x:-99.5,y:16,width:25,height:23)
+    precondition(valid.matchesButton(["显示侧边栏",""],frame:frame))
+    precondition(!valid.matchesButton(["隐藏侧边栏"],frame:frame))
+    precondition(!valid.matchesButton(["显示侧边栏","发送"],frame:frame))
+    precondition(!valid.matchesButton(["显示侧边栏"],frame:frame.offsetBy(dx:0.5,dy:0)))
+    precondition(!valid.matchesButton(["显示侧边栏"],frame:frame.insetBy(dx:1,dy:1)))
+    for (label,inverse) in [("显示侧边栏","隐藏侧边栏"),("显示边栏","隐藏边栏")] {
+        for change in [["label":label,"inverse":inverse],["label":inverse,"inverse":label]] {
+            precondition(HostDisclosure.decode(payload([:],change)) != nil)
+        }
+    }
+    let mismatches:[[String:Any]] = [["pid":9],["window":17],["stamp":"changed"],["bundle":"another"],
+        ["app":"另一应用"],["title":"另一窗口"],["document":"另一文档"],["x":80],["height":641],["extra":true]]
+    for patch in mismatches { precondition(!valid.matches(row.merging(patch) { _,next in next })) }
+    let invalid:[[String:Any]] = [["pid":false],["pid":0],["pid":1.25],["window":0],["stamp":""],
+        ["document":NSNull()],["action":"press"],["token":"other"],["width":1000,"extra":true]]
+    for change in invalid { precondition(HostDisclosure.decode(payload(change)) == nil) }
+    let denied:[[String:Any]] = [["label":"发送"],["inverse":"显示侧边栏"],["label":"显示 侧边栏"],
+        ["label":"显示工具栏","inverse":"隐藏工具栏"],["label":"展开侧边栏","inverse":"收起侧边栏"],
+        ["x":-121],["y":-3],["w":1],["h":true],["element_token":"reused"],["role":"AXButton"]]
+    for patch in denied { precondition(HostDisclosure.decode(payload([:],patch)) == nil) }
+    let duplicate = Data("{\"pid\":7,".utf8) + payload().dropFirst()
+    precondition(HostDisclosure.decode(duplicate) == nil)
+    precondition(KTeamPressDisclosure(nil) == 0)
+    precondition("{}".withCString(KTeamPressDisclosure) == 0)
+    precondition(String(repeating:"a",count:16384).withCString(KTeamPressDisclosure) == 0)
+}
+#endif
+
 if CommandLine.arguments.dropFirst() == ["--assist-video-jpeg"] {
     WindowVideoDecoder.run()
 }

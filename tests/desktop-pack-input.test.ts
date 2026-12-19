@@ -73,13 +73,13 @@ test('staging omits dangling documentation links and leaves the source tree unto
   }finally{remove(dir);remove(outside);remove(stage);}
 });
 
-test('staging preserves the macOS packaging hook and its Swift source',()=>{
+test('staging preserves the macOS packaging hook and its Swift and C sources',()=>{
   const dir=tree(),stage=mkdtempSync(join(tmpdir(),'kteam-pack-mac-'));
   try{
     mkdirSync(join(dir,'scripts'));
     mkdirSync(join(dir,'desktop','mac-personal'),{recursive:true});
     mkdirSync(join(dir,'desktop','point-ask'),{recursive:true});
-    const files=['scripts/pack-mac-personal.mjs','desktop/mac-personal/bridge.swift',
+    const files=['scripts/pack-mac-personal.mjs','desktop/mac-personal/bridge.swift','desktop/point-ask/VoiceDisclosure.c',
       'desktop/point-ask/AssistCapture.swift','desktop/point-ask/AssistStream.swift','desktop/point-ask/AssistGuide.swift','desktop/point-ask/main.swift','desktop/point-ask/Selection.swift','desktop/point-ask/MessageSelection.swift',
       'desktop/point-ask/CanvasSelection.swift','desktop/point-ask/LocalRecognition.swift','desktop/point-ask/PanelLayout.swift','desktop/point-ask/Chat.swift',
       'desktop/point-ask/PermissionCard.swift','desktop/point-ask/PermissionGuide.swift','desktop/point-ask/VoiceOption.swift'];
