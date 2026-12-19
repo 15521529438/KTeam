@@ -10,27 +10,29 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Current version 0.14.2** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.14.2](#whats-new-in-0142) or [Earlier versions (brief)](#earlier-versions-brief).
+**Current version 0.15.0** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.15.0](#whats-new-in-0150) or [Earlier versions (brief)](#earlier-versions-brief).
 
 ---
 
-## What's new in 0.14.2
+## What's new in 0.15.0
 
-### Reply to the address the sender asked for
+### Review the same work with several members
 
-A reply draft now prefers the original message’s **Reply-To** address. IMAP, Gmail and Outlook reads include that header. Ticket, support and on-behalf-of mail often puts the real reply address in **Reply-To** and leaves `noreply@` in **From**. Using **Reply-To** reduces the chance of sending the reply to that address.
+In **项目协作与验收** (Project review), the group owner sets the goal and acceptance criteria, then chooses a lead and separate reviewers. Split the checks, ask for independent assessments, have reviewers challenge one another or compare written proposals. Once you freeze the material, reviewers submit their first answers without seeing anyone else's.
 
-- When **Reply-To** lists several addresses, the draft keeps the first valid mailbox.
-- A missing or invalid **Reply-To** falls back to **From**. If that address is also unusable, the draft is not saved.
-- The draft still has one recipient. Saving it does not send the message or mark the original as read. Each send still needs its own approval.
+For a monthly client report, link the group's existing acceptance records and check the original goal and designated reviewer for each item. Confirm receipt with the client directly. In the assistant's **协作进展** view, see which replies are outstanding, check when KTeam will look again and return to the original work.
 
-Open **Settings → Connectors → App connectors → 邮箱连接器**, preview recent mail and open a message. Write the **回复草稿** and click **保存回复草稿**.
+### Check a text file on another computer
 
-### See Reply-To on the send approval
+Pair the computers in **Settings → 跨机器共享群** and register the other computer for checks. In a delivered text file, open **产物审阅 → 跨设备检查** and send a copy to the selected computer to check for conflict markers, placeholders and formatting issues. For a standalone check, you can also request a copy with trailing whitespace removed. Review it and choose **接收为新产物** to save it separately. The original stays intact.
 
-When the chosen recipient is not the original **From** mailbox, the desktop and mobile send-approval cards show **收件人来源** as **Reply-To** and list **原发件人 From** beside it. The saved-draft note uses the same comparison: `收件人来自 Reply-To，原发件人 From：…`. If **Reply-To** and **From** are the same mailbox, that label stays off. The label does not add a recipient or approve the send.
+### Check each voice action on your Mac
 
-[Full 0.14.2 release notes](release-notes/0.14.2.md)
+Choose **看屏并操作** on the voice bar and select a window. Compatible vision models offer **实时看屏** (live screen sharing). In sampled mode, KTeam sends the selected window or changed regions to the displayed model up to four times per utterance. Image charges may apply. Your speech service still handles transcription.
+
+Try “Show the sidebar, then hide it.” KTeam checks controls and nearby screen changes in the original window. If it cannot confirm the result, it pauses so you can check before continuing. An arrow can point to Send. You still send the message yourself.
+
+[Full 0.15.0 release notes](release-notes/0.15.0.md)
 
 ## Working in chats and teams
 
@@ -56,6 +58,20 @@ In a Mac direct chat, a local Codex member can read and write its own managed KT
 - Open **Settings → Connectors → App connectors**. At the top of the page, find all Lingee sessions in one row under **Enterprise connectors**. Switch sessions to check connection status and recent inbox activity.
 - On Mac, open the **Messages** connector and follow the link to the required system permission. Choose one member and enable reading and sending separately for that direct chat. Review the recipient and full text before approving each send.
 - In a local Codex member’s **Bot settings → Agent**, click **Test connection** to check the selected model. If your account cannot use it, open that member’s model settings from the chat notice. Changing models does not retry the original task.
+
+### Reply to the address the sender asked for
+
+A reply draft now prefers the original message’s **Reply-To** address. IMAP, Gmail and Outlook reads include that header. Ticket, support and on-behalf-of mail often puts the real reply address in **Reply-To** and leaves `noreply@` in **From**. Using **Reply-To** reduces the chance of sending the reply to that address.
+
+- When **Reply-To** lists several addresses, the draft keeps the first valid mailbox.
+- A missing or invalid **Reply-To** falls back to **From**. If that address is also unusable, the draft is not saved.
+- The draft still has one recipient. Saving it does not send the message or mark the original as read. Each send still needs its own approval.
+
+Open **Settings → Connectors → App connectors → 邮箱连接器**, preview recent mail and open a message. Write the **回复草稿** and click **保存回复草稿**.
+
+### See Reply-To on the send approval
+
+When the chosen recipient is not the original **From** mailbox, the desktop and mobile send-approval cards show **收件人来源** as **Reply-To** and list **原发件人 From** beside it. The saved-draft note uses the same comparison: `收件人来自 Reply-To，原发件人 From：…`. If **Reply-To** and **From** are the same mailbox, that label stays off. The label does not add a recipient or approve the send.
 
 ## Ask about anything on your Mac
 
@@ -97,7 +113,7 @@ Boundaries in three buckets: **shipped / limited / explicitly out**. Undelivered
 
 | Category | Contents |
 |---|---|
-| Collaboration | Multi-bot group chat / DMs, AIMP discussion and approval cards, dispatch and delivery, desktop drafts, private follow-ups, Team Command Room (collaboration map, handoff timeline and manual refresh), routines, phone pairing for shared session/approval flows |
+| Collaboration | Multi-bot group chat / DMs, AIMP discussion and approval cards, dispatch and delivery, desktop drafts, private follow-ups, project reviews, cross-device text checks, Team Command Room (collaboration map, handoff timeline and manual refresh), routines, phone pairing for shared session/approval flows |
 | Local agents | Built-in, xiaok CLI, Codex, Kimi, ZCode, Antigravity, Grok Build, CodeBuddy, Lingee CLI (discover → bind only after login and a real call succeed) |
 | Connectors | Mail (Gmail, Outlook, QQ, NetEase 163, other IMAP/SMTP), enterprise connectors (Lingee, Yunzhijia, WeCom, DingTalk, Feishu), Telegram Bot, Obsidian vault, local iMessage (Mac only), Mac calendar / reminders / places (Apple silicon) |
 | Tools | Web search and read, skills, plugins, MCP |
@@ -198,6 +214,7 @@ Official releases publish automatically after GitHub Actions passes Mac/Windows 
 
 See [release notes](release-notes/) for the full history.
 
+- **0.14.2** — [Reply-To for drafts and recipient details on send approvals](release-notes/0.14.2.md)
 - **0.14.1** — [Voice window control, KTeam Space lookups and HTML previews](release-notes/0.14.1.md)
 - **0.13.0** — [Chat follow-ups, HTML previews, team progress and connectors](release-notes/0.13.0.md)
 - **0.12.0** — [Team Command Room, recurring tasks, KTeam Space and send approvals](release-notes/0.12.0.md)
