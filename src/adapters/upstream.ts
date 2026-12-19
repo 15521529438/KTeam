@@ -194,6 +194,26 @@ export class Upstreams {
   externalReply(roomId:string,input:Record<string,unknown>){return this.request('broker',`/rooms/${encodeURIComponent(roomId)}/agent-messages`,'POST',input);}
   registerNativeParticipant(input:Record<string,unknown>){return this.request('broker','/participants/register','POST',input);}
   listRuntimes() { return this.request('kswarm', '/runtimes'); }
+  async inspectionTask(projectId:string) {
+    const result=await this.request('kswarm','/projects/'+encodeURIComponent(projectId));
+    return {status:(result.project as any).status,tasks:result.tasks as {id:string;title:string;assignedAgent:string}[]};
+  }
+  addInspectionTask(projectId:string,assignedAgent:string,title:string) {
+    return this.request('kswarm','/projects/'+encodeURIComponent(projectId)+'/tasks/human','POST',{tasks:[{id:'audit',assignedAgent,title}]});
+  }
+  projectCollaboration(projectId:string) {return this.request('kswarm','/projects/'+encodeURIComponent(projectId)+'/collaboration');}
+  async collaborationReady(){
+    const health=await this.request('kswarm','/health');
+    const features=health.features as any;
+    if(!this.options.kswarmToken||!(features?.project_collaboration_v1===true||Array.isArray(features)&&features.includes('project_collaboration_v1')))
+      throw new KTeamError('project_collaboration_unavailable',503);
+  }
+  createCollaboration(input:{requestId:string;poAgent:string;members:string[];name:string;goal:string}){
+    return this.request('kswarm','/projects/collaboration','POST',{...input,schemaVersion:1});
+  }
+  changeCollaboration(projectId:string,expectedRevision:number,requestId:string,action:string,data:Record<string,unknown>){
+    return this.request('kswarm','/projects/'+encodeURIComponent(projectId)+'/collaboration','POST',{...data,action,requestId,expectedRevision,schemaVersion:1});
+  }
   listProjects() { return this.request('kswarm', '/projects'); }
   listTeams() { return this.request('broker', '/rooms'); }
   getTeam(roomId: string) { return this.request('broker', '/rooms/' + encodeURIComponent(roomId)); }

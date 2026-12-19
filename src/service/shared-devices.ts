@@ -1,4 +1,4 @@
-import {createHash,createPrivateKey,createPublicKey,generateKeyPairSync,randomBytes,randomUUID,sign,verify,timingSafeEqual} from 'node:crypto';
+import {createHmac,createHash,createPrivateKey,createPublicKey,generateKeyPairSync,randomBytes,randomUUID,sign,verify,timingSafeEqual} from 'node:crypto';
 import {isIP} from 'node:net';
 import {KTeamError,fields,record,text} from '../errors.js';
 import {TeamStore} from './team-store.js';
@@ -66,7 +66,7 @@ export class SharedDevices{
  view(){const s=this.state();return {...this.identity(),trust:s.trust,devices:s.devices.map(({token,publicKey,counter,...d})=>({...d,publicKey})),requests:s.invites.filter(i=>!i.receipt&&i.expiresAt>this.now()).map(({id,publicKey,expiresAt,approved})=>({id,publicKey,expiresAt,approved}))};}
  /** Called only by the existing local, authenticated administrator entry. */
  configureTrust(value:unknown){const trust=sharedTrust(value);if(trust.coordinatorId!==this.identity().coordinatorId)throw new KTeamError('shared_single_coordinator_required',409);return this.change(s=>{if(s.trust&&JSON.stringify(s.trust)!==JSON.stringify(trust))throw new KTeamError('shared_identity_rotation_required',409);s.trust=trust;return trust;});}
- invite(){return this.change(s=>{if(!s.trust)throw new KTeamError('shared_trust_required',409);s.invites=s.invites.filter(i=>i.receipt||i.expiresAt>this.now());if(s.invites.filter(i=>!i.receipt).length>=3)throw new KTeamError('shared_invite_limit',429);const token=secret(),invite={id:randomUUID(),secretHash:digest(token),challenge:secret(),expiresAt:this.now()+120_000,attempts:0};s.invites.push(invite);return {inviteId:invite.id,secret:token,challenge:invite.challenge,expiresAt:invite.expiresAt,trust:s.trust,...this.identity()};});}
+ invite(){return this.change(s=>{if(!s.trust)throw new KTeamError('shared_trust_required',409);s.invites=s.invites.filter(i=>i.expiresAt>this.now());if(s.invites.filter(i=>!i.receipt).length>=3)throw new KTeamError('shared_invite_limit',429);const token=secret(),invite={id:randomUUID(),secretHash:digest(token),challenge:secret(),expiresAt:this.now()+120_000,attempts:0};s.invites.push(invite);return {inviteId:invite.id,secret:token,challenge:invite.challenge,expiresAt:invite.expiresAt,trust:s.trust,...this.identity()};});}
  pair(value:unknown){
   const i=record(value);fields(i,['inviteId','secret','publicKey','signature','coordinatorId']);
   const publicKey=sharedPublicKey(i.publicKey),id=text(i.inviteId,'invite_id'),token=text(i.secret,'invite_secret');
@@ -78,8 +78,8 @@ export class SharedDevices{
    if(i.coordinatorId!==digest(s.publicKey))return {error:'shared_coordinator_identity_mismatch'};
    try{proof(publicKey,sharedPairStatement(id,invite.challenge,digest(s.publicKey),publicKey),i.signature);}catch{invite.attempts++;return {error:'shared_signature_invalid'};}
    if(invite.publicKey&&invite.publicKey!==publicKey)return {error:'shared_pair_conflict'};
-   if(invite.receipt){const d=s.devices.find(d=>d.deviceId===invite.receipt!.deviceId);if(!d||d.revoked||d.generation!==invite.receipt.deviceGeneration||s.generation!==invite.receipt.coordinatorGeneration)return {error:'shared_pair_retired'};return {value:{paired:true,credential:invite.receipt}};}
    if(invite.expiresAt<=this.now())return {error:'shared_invite_unavailable'};
+   if(invite.receipt){const d=s.devices.find(d=>d.deviceId===invite.receipt!.deviceId);if(!d||d.revoked||d.generation!==invite.receipt.deviceGeneration||s.generation!==invite.receipt.coordinatorGeneration)return {error:'shared_pair_retired'};return {value:{paired:true,credential:invite.receipt}};}
    invite.publicKey=publicKey;
    if(!invite.approved)return {value:{paired:false}};
    const credential=this.issueDevice(s,publicKey,id);
@@ -115,6 +115,13 @@ export class SharedDevices{
   return {workspaceId:s.workspaceId,principalId:s.principalId,deviceId:device.deviceId,
    deviceGeneration:device.generation,coordinatorGeneration:s.generation,token:device.token,
    coordinatorId:digest(s.publicKey),publicKey:s.publicKey,pairingId};
+ }
+ /** Domain-separated workspace key, available only to the current authenticated attempt. */
+ artifactKey(session:SharedSession,manifestHash:string){
+  this.assert(session);
+  const k='shared-artifact-workspace-key:v1';
+  const master=this.store.state<string>(k)??this.store.stateOnce(k,secret());
+  return createHmac('sha256',master).update('kteam-artifact-key-v1:'+manifestHash).digest('hex');
  }
  /** The authenticated local administrator explicitly enrolls its own desktop. */
  enrollLocal(value:string){

@@ -616,6 +616,51 @@ test('本机回执只认同一窗口的唯一状态转换，重绘、消失、�
  assert.equal(verifyLocalChange(view([collapse,expand]).surface,click,closed),false);
 });
 
+test('中间步回执只证明本代已派发的操作，后续读屏失败时仅报告已核对步数，不再派发',async()=>{
+ for(const mode of ['receipt','probe','secondRead','twoSteps','missing','stale','cancel','takeover',
+  'assist_capture_sensitive','assist_permission','assist_changed'] as const){
+  const id=randomUUID(),limit=mode==='twoSteps'?2:1;
+  let sent=0,plans=0,verified=0,reads=0;
+  let takeover!:()=>void;
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,label:'应用',app:'试验',frontmost:true}];},
+   watchInput(_panel,stop){takeover=stop;return {async check(){},close(){}};},
+   async observe(){
+    if(sent===limit&&++reads===(mode==='secondRead'?2:1)){
+     if(mode==='cancel')computer.interrupt();
+     if(mode==='takeover')takeover();
+     if(mode==='stale')computer.hold(1)();
+     throw Error(mode.startsWith('assist_')?mode:'assist_capture');
+    }
+    const image='shot'+sent;
+    const surface=view([{...button,label:sent?'隐藏边栏':'显示边栏'}],image).surface;
+    return {app:'试验',surface,frame:{png:Buffer.from(image),width:64,height:48}};
+   },
+   async perform(_id,_before,_action,_signal,dispatch,_prior,_watch,receipt){
+    dispatch!();sent++;
+    if(mode!=='missing'&&mode!=='probe')receipt!(45);
+   },
+   async localReceipt(){return mode==='probe';},
+   close(){}
+  });
+  try{
+   await computer.preview();
+   const run=computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},localNavigation:true,
+    metric(name){if(name==='verified')verified++;},
+    notify({approval}){if(approval)computer.decide(1,approval.id,true);},
+    async request(_payload,local){plans++;local!(false);return click;}});
+   if(mode==='cancel')await assert.rejects(run,{message:'assist_cancelled'});
+   else if(mode.startsWith('assist_'))await assert.rejects(run,{message:mode});
+   else if(mode==='missing'||mode==='stale'||mode==='takeover')await assert.rejects(run,{message:'assist_effect_unknown'});
+   else assert.deepEqual(await run,{partial:{verifiedSteps:limit,issue:'capture'}});
+   assert.equal(verified,mode==='missing'?0:limit,mode);
+   assert.equal(reads,mode==='secondRead'?2:1,mode);
+   assert.equal(sent,limit,mode);
+   assert.equal(plans,limit,mode);
+  }finally{computer.close();}
+ }
+});
+
 test('连续展开再隐藏须等反向按钮连续两次稳定，审批使用最后一帧，失稳或换窗不重派',async()=>{
  const show={...button,label:'显示边栏'},hide={...button,label:'隐藏边栏'};
  const bounds={x:0,y:0,width:240,height:80};

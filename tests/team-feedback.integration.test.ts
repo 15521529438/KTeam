@@ -30,6 +30,8 @@ test('approval facts expose actual paths and distinguish mixed inspection from a
  assert.equal(windows.mixedInspection,true);assert.ok(windows.facts.some(f=>f.kind==='delete'&&f.target===String.raw`C:\old\env`));assert.ok(windows.facts.some(f=>f.reason.includes('切换')&&f.target===String.raw`C:\old\project`));assert.ok(!windows.facts.some(f=>/\\[sq]$/i.test(f.target)));
  const awk=inspectOperation('bash',{command:"cd /work/tree; awk '/^not ok/{f=1} f{print; c++} c>45{exit}' /tmp/report.tap | head -60"},'/home/kai');
  assert.deepEqual(awk.facts.map(f=>f.target),['/work/tree','/tmp/report.tap']);
+ const lines=inspectOperation('bash',{command:`cd /work/tree && awk '/skip|test/ {print FILENAME":"NR": "$0}' /tmp/input | head -3`},'/work');
+ assert.deepEqual(lines.facts.map(f=>f.target),['/work/tree','/tmp/input']);
  const relative=inspectOperation('write',{file_path:String.raw`..\report.txt`},String.raw`C:\new\project`);assert.equal(relative.facts[0]?.target,String.raw`C:\new\report.txt`);
 });
 test('approval facts preserve the actual write and exclude markup in an inert document',()=>{

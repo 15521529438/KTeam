@@ -6,6 +6,8 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export interface UsageStats {
+  /** Local fallback for a stream that supplied no usable provider counts. */
+  estimated?: true;
   inputTokens: number;
   outputTokens: number;
   cacheCreationInputTokens?: number;

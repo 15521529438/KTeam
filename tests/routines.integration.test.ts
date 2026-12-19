@@ -208,7 +208,12 @@ test('a group routine can consult a real member, requires an explicit write appr
   await saveBotProfile(f.upstream,f.store,{botId:f.member.bot.id,expectedRevision:0,description:'周报',instructions:'按来源写报告',participation:'mentions',workspace,followup:false});
   const report=join(workspace,'weekly-report.html');
   automation=new TeamAutomation(f.upstream,f.store,1,async turn=>{await turn.onRequest?.();turns++;
-   const prompt=JSON.parse(turn.prompt);if(prompt.sourceConversation?.routine){assert.equal(prompt.sourceConversation.userMessage,undefined);return {text:'审阅意见：请标明合成资料及待确认项。',model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};}
+   const prompt=JSON.parse(turn.prompt);if(prompt.sourceConversation?.routine){
+    assert.equal(prompt.sourceConversation.routine,true);
+    assert.equal(prompt.sourceConversation.userMessage,undefined);
+    assert.deepEqual(prompt.sourceConversation.history,[]);
+    assert.equal(turn.tools?.length,0);
+    return {text:'审阅意见：请标明合成资料及待确认项。',model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};}
    const contact=turn.tools!.find(tool=>tool.definition.name==='contact_bot')!;assert.ok(contact);const reply=JSON.parse(await contact.execute({botId:reviewer.bot.id,message:'请审阅周报范围。',wait:true},{}));assert.equal(reply.completed,true);
    const adapter={getModelName:()=> 'fixture',getModelPolicy:()=>({contextLimit:200000,compactThreshold:0.85}),async*stream(){yield {type:'done'};}};const owner=await turn.prepareRuntime!(adapter,'fixture',turn.system,turn.tools!);try{const written=await owner.runOwned(()=>owner.registry.executeTool('write',{file_path:report,content:'<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>合成项目周报</title><h1>合成项目周报</h1><p>本周已核对两项，剩余一项待确认。此为合成验收资料。</p></html>'}));assert.match(String(written),/已写入/,String(written));}finally{await owner.close();}
    return {text:'已结合审阅意见生成合成项目周报 weekly-report.html，待你验收。',model:'fixture',fingerprint:'fixture',usage:{inputTokens:1,outputTokens:1}};

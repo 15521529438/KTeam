@@ -35,7 +35,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',comman
   ...(frame.length?{videoHardware:true,videoBytes:frame.length}:{}),
   ...(mode==='button'?{revision:prove?'3':'2',frontmost:false}:{}),
   ...(mode==='codec'&&!video?command==='prewarm'?{videoHardware:!patch.videoUnavailable}:{}:
-      mode==='button'?pin?patch.pin??{pinned:true}:prove?patch.prove??{proven:true}:{}:
+      mode==='button'?command.startsWith('web ')?patch.web??{webInverse:true}:pin?patch.pin??{pinned:true}:prove?patch.prove??{proven:true}:{}:
       mode==='wait'&&command==='check'?{revision:'2'}:patch)};
  const line=Buffer.from(JSON.stringify(header)+'\\n');
  const pixels=image?Buffer.from([30,20,10,255,90,80,70,mode==='alpha'?254:255]):Buffer.alloc(0);
@@ -65,6 +65,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line',comman
  return (mode:Mode,patch:Record<string,unknown>={})=>{
   const log=join(dir,++index+'.log');
   writeFileSync(helper+'.json',JSON.stringify({mode,patch,log}));
+  // Check the newly created executable once with an empty input pipe.
+  // Keep first-launch validation of a temporary script out of the protocol
+  // tests. Each stream still starts its own process with the real timeout.
+  if(index===1){
+   assert.equal(execFileSync(helper,['--assist-stream','123','45'],{input:'',timeout:10000}).length,0);
+   assert.equal(existsSync(log),false);
+  }
   const stream=new WindowStream(helper,ref);
   t.after(()=>stream.close());
   return {stream,log};
@@ -210,6 +217,32 @@ test('事件等待拒绝窗口和权限变化、缺失或伪造的序号，取�
 });
 
 const button={x:-180.5,y:48,w:28,h:24,label:'显示侧边栏',inverse:'隐藏侧边栏'};
+test('网页反向状态只接收绑定原窗的独立布尔结果，拒绝额外字段、越界、重复和取消',posix,async t=>{
+ const create=fixture(t);
+ const {stream}=create('button');
+ await assert.rejects(stream.webInverse(button,signal),/assist_changed/);
+ await stream.check(signal);
+ for(const patch of [{label:'确认'},{x:500},{inverse:'发送'}])
+  await assert.rejects(stream.webInverse({...button,...patch},signal),/assist_changed/);
+ await stream.pin(button,signal);
+ assert.ok(await stream.webInverse(button,signal));
+ await assert.rejects(stream.prove(signal),/assist_changed/);
+ const pending=assert.rejects(stream.webInverse(button,signal),/assist_changed/);
+ await assert.rejects(stream.webInverse(button,signal),/assist_changed/);
+ await pending;
+ assert.ok(await stream.webInverse(button,signal));
+ await assert.rejects(stream.webInverse(button,AbortSignal.abort()),/assist_cancelled/);
+ const missed=create('button',{web:{webInverse:false}}).stream;
+ await missed.check(signal);
+ assert.equal(await missed.webInverse(button,signal),false);
+ for(const web of [{},{webInverse:1},{webInverse:true,title:'另一窗口'},{webInverse:true,window:52},
+  {webInverse:true,proven:true},{webInverse:true,bytes:0},{webInverse:true,revision:'-1'}]){
+  const invalid=create('button',{web}).stream;
+  await invalid.check(signal);
+  await assert.rejects(invalid.webInverse(button,signal),/assist_changed/);
+ }
+});
+
 test('仅绑定且已启动的窗口流可核验可逆按钮，等待和检查保留绑定，结果只取一次',posix,async t=>{
  const create=fixture(t);
  const inactive=create('reply');

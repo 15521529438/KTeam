@@ -1,3 +1,4 @@
+import {savePermission} from './tool-lifecycle.js';
 import {computerUseTool,type ApplicationSigningIdentity} from './tool-approval-policy.js';
 import type {FileMutation,FileOperation} from './file-mutation-approval.js';
 import {toolDirectoryAccesses} from './tool-access.js';
@@ -15,6 +16,12 @@ export function persistentToolEligible(core:any,name:string,input:Record<string,
 /** Human grants only: creation is private to the live approval decision path. */
 export class ToolPermissions{
  constructor(private store:TeamStore){this.restoreTerminalDirectories();}
+ currentDirectories(botId:string):{access:DirectoryAccess;routine:boolean}[]{
+  return this.store.stateEntries('tool-directory-permission:').flatMap(({value:g})=>
+   g?.kind==='directory'&&g.botId===botId&&!g.revokedAt&&typeof g.directory==='string'&&
+   g.access?.directory===g.directory&&g.access.anchor?.path===g.directory&&directoryAccessCurrent(g.access)
+    ?[{access:g.access,routine:g.operations==='routine'}]:[]);
+ }
  private restoreTerminalDirectories(){
   // Old durable approvals wrote the harness cwd, even when bash ran elsewhere.
   for(const receipt of this.store.operationsWithPrefix('tool-approval:')){
@@ -24,7 +31,7 @@ export class ToolPermissions{
     if(cwd===scope.cwd)continue;
     const old=this.store.state<any>(this.key(scope,'bash')),target={...scope,cwd},key=this.key(target,'bash');
     if(!old||old.revokedAt||this.store.state(key))continue;
-    this.store.setState(key,{id:randomUUID(),...this.scope(target),toolName:'bash',createdAt:new Date().toISOString(),restoredFrom:receipt.id});
+    savePermission(this.store,key,{id:randomUUID(),...this.scope(target),toolName:'bash',createdAt:new Date().toISOString(),restoredFrom:receipt.id});
    }catch{/* Missing or changed directories never receive a guessed grant. */}
   }
  }
@@ -38,12 +45,19 @@ export class ToolPermissions{
  // Human routine grants belong to the member and directory, not its selected model.
  // Exact command grants retain their binding fence; current tool policy and deny rules run first.
  return input&&core&&['bash','read','write','edit'].includes(name)&&persistentToolEligible(core,name,input)?this.list().find(value=>!value.kind&&value.botId===scope.botId&&value.toolName===name&&value.cwd===scope.cwd)??null:null;}
- remember(scope:PermissionScope,name:string){scope={...scope,cwd:realpathSync(scope.cwd)};const key=this.key(scope,name),old=this.find(scope,name);if(old)return old;const grant={id:randomUUID(),...this.scope(scope),toolName:name,createdAt:new Date().toISOString()};this.store.setState(key,grant);return grant;}
+ remember(scope:PermissionScope,name:string){scope={...scope,cwd:realpathSync(scope.cwd)};const key=this.key(scope,name),old=this.find(scope,name);if(old)return old;const grant={id:randomUUID(),...this.scope(scope),toolName:name,createdAt:new Date().toISOString()};savePermission(this.store,key,grant);return grant;}
  private directoryKey(scope:PermissionScope,directory:string){return 'tool-directory-permission:'+createHash('sha256').update(JSON.stringify([scope.botId,scope.bindingRevision??null,directory])).digest('hex');}
- rememberDirectory(scope:PermissionScope,access:DirectoryAccess,operations:'files'|'routine'='files'){if(!directoryAccessCurrent(access))throw new KTeamError('tool_directory_changed',409);const key=this.directoryKey(scope,access.directory),old=this.store.state<any>(key);if(old&&!old.revokedAt&&(operations==='files'||old.operations==='routine')&&directoryAccessCurrent(old.access))return old;const grant={id:randomUUID(),...this.scope(scope),kind:'directory',toolName:'files',operations,directory:access.directory,access,createdAt:new Date().toISOString()};this.store.setState(key,grant);return grant;}
- findDirectory(scope:PermissionScope,name:string,input:Record<string,unknown>,core:any){const candidates=toolDirectoryAccesses(core,name,input,scope.cwd);if(!candidates.length)return null;const grants=this.list().filter(grant=>grant.kind==='directory'&&(['read','write','edit'].includes(name)||grant.operations==='routine')&&grant.botId===scope.botId&&directoryAccessCurrent(grant.access));return candidates.every(candidate=>directoryAccessCurrent(candidate)&&grants.some(grant=>insideDirectory(grant.directory,name==='bash'?candidate.directory:candidate.target)))?grants.find(grant=>insideDirectory(grant.directory,name==='bash'?candidates[0]!.directory:candidates[0]!.target))??null:null;}
+ rememberDirectory(scope:PermissionScope,access:DirectoryAccess,operations:'files'|'routine'='files'){if(!directoryAccessCurrent(access))throw new KTeamError('tool_directory_changed',409);const key=this.directoryKey(scope,access.directory),old=this.store.state<any>(key);if(old&&!old.revokedAt&&(operations==='files'||old.operations==='routine')&&directoryAccessCurrent(old.access))return old;const grant={id:randomUUID(),...this.scope(scope),kind:'directory',toolName:'files',operations,directory:access.directory,access,createdAt:new Date().toISOString()};savePermission(this.store,key,grant);return grant;}
+ directoryGrants(scope:PermissionScope,name:string,input:Record<string,unknown>,core:any){
+  const candidates=toolDirectoryAccesses(core,name,input,scope.cwd);
+  if(!candidates.length)return [];
+  const grants=this.list().filter(grant=>grant.kind==='directory'&&(['read','write','edit'].includes(name)||grant.operations==='routine')&&grant.botId===scope.botId&&directoryAccessCurrent(grant.access));
+  const matches=candidates.map(candidate=>directoryAccessCurrent(candidate)&&grants.find(grant=>insideDirectory(grant.directory,name==='bash'?candidate.directory:candidate.target)));
+  return matches.every(Boolean)?[...new Set(matches)]:[];
+ }
+ findDirectory(scope:PermissionScope,name:string,input:Record<string,unknown>,core:any){return this.directoryGrants(scope,name,input,core)[0]??null;}
  private commandKey(scope:PermissionScope,access:CommandAccess){return 'tool-command-permission:'+createHash('sha256').update(JSON.stringify([this.scope({...scope,cwd:realpathSync(scope.cwd)}),access.commandHash])).digest('hex');}
- rememberCommand(scope:PermissionScope,access:CommandAccess,display=''){if(!commandAccessCurrent(access))throw new KTeamError('tool_command_changed',409);const grant={id:randomUUID(),...this.scope(scope),kind:'command',toolName:'bash',access,display,createdAt:new Date().toISOString()};this.store.setState(this.commandKey(scope,access),grant);return grant;}
+ rememberCommand(scope:PermissionScope,access:CommandAccess,display=''){if(!commandAccessCurrent(access))throw new KTeamError('tool_command_changed',409);const grant={id:randomUUID(),...this.scope(scope),kind:'command',toolName:'bash',access,display,createdAt:new Date().toISOString()};savePermission(this.store,this.commandKey(scope,access),grant);return grant;}
  findCommand(scope:PermissionScope,input:Record<string,unknown>,core:any){const access=commandAccess(core,String(input.command??''),scope.cwd);if(!access)return null;const grant=this.store.state<any>(this.commandKey(scope,access));return grant&&!grant.revokedAt&&JSON.stringify(grant.access)===JSON.stringify(access)&&commandAccessCurrent(grant.access)?grant:null;}
  private applicationKey(botId:string,bundleId:string){return 'tool-application-permission:'+createHash('sha256').update(JSON.stringify([botId,bundleId])).digest('hex');}
  findApplication(botId:string,bundleId:string){
@@ -54,7 +68,7 @@ export class ToolPermissions{
   const old=this.findApplication(botId,identity.bundleId);
   if(old?.signer===identity.signer)return old;
   const grant:ApplicationGrant={id:randomUUID(),kind:'application',botId,appName,...identity,toolName:computerUseTool,createdAt:new Date().toISOString()};
-  this.store.setState(this.applicationKey(botId,identity.bundleId),grant);
+  savePermission(this.store,this.applicationKey(botId,identity.bundleId),grant);
   return grant;
  }
  private fileKey(botId:string,operation:FileOperation,path:string){return 'tool-file-permission:'+createHash('sha256').update(JSON.stringify([botId,operation,path])).digest('hex');}
@@ -68,7 +82,7 @@ export class ToolPermissions{
   if(old)return old;
   const {operation,path,parent}=file;
   const grant:FileGrant={id:randomUUID(),botId,kind:'file',toolName:'files',operation,path,parent,createdAt:new Date().toISOString()};
-  this.store.setState(this.fileKey(botId,operation,path),grant);
+  savePermission(this.store,this.fileKey(botId,operation,path),grant);
   return grant;
  }
 
@@ -87,7 +101,7 @@ export class ToolPermissions{
    default:key=this.key(scope,grant.toolName);
   }
   this.store.transaction(()=>{
-   this.store.setState(key,{...grant,revokedAt:new Date().toISOString()});
+   savePermission(this.store,key,{...grant,revokedAt:new Date().toISOString()});
    if(grant.kind!=='application'&&grant.kind!=='file'){
     const epoch=grant.kind==='directory'?this.directoryEpoch(scope):this.epochKey(scope);
     this.store.setState(epoch,(this.store.state<number>(epoch)??0)+1);

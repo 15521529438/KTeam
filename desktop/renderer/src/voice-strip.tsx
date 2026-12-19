@@ -12,7 +12,7 @@ type Props={
 };
 type Control={windows:{id:string;label:string}[];windowId:string;preview?:{png:string;width:number;height:number}};
 type VoiceChoices={quickNavigation?:true;brief?:true;remember?:boolean;realtime?:true};
-type Destination={realtime?:string;brief?:boolean;remember?:boolean;stamp:string;provider:string;asr:string;model:string;streaming:boolean;control?:Control};
+type Destination={realtime?:string;sampled?:boolean;brief?:boolean;remember?:boolean;stamp:string;provider:string;asr:string;model:string;streaming:boolean;control?:Control};
 export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
 type Recording={
  controller:AbortController;stamp:string;id?:string;interrupt?:()=>void;
@@ -79,7 +79,8 @@ function Confirm({to,select,start}:{to:Destination;select:(id:string)=>void;star
   {c&&<>
    <label className="strip-option"><input type="checkbox" checked={quick} onChange={e=>setQuick(e.currentTarget.checked)}/>本次允许直接切换侧栏等可逆导航</label>
    {to.realtime&&<label className="strip-option"><input type="checkbox" checked={realtime} onChange={e=>setRealtime(e.currentTarget.checked)}/>实时看屏 · {to.realtime}</label>}
-   {realtime&&<p>语音和选窗画面会在说话时持续发往 {to.provider}，不可用时按需使用原模型。</p>}
+   {realtime&&(to.sampled?<p>说话时将选中窗口的画面和局部变化发给 {to.provider}，每段最多 4 次，可能产生图片费用。语音仍由原服务识别。</p>:
+    <p>语音和选窗画面会在说话时持续发往 {to.provider}，不可用时按需使用原模型。</p>)}
    <details className="strip-prefs">
     <summary>回答和窗口偏好</summary>
     <label className="strip-option"><input type="checkbox" checked={brief} onChange={e=>setBrief(e.currentTarget.checked)}/>优先简短回答</label>
@@ -278,8 +279,10 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
   {stage==='confirm'&&destination?<Confirm to={destination} select={id=>void inspect(true,id)} start={options=>void start(options)}/>:<>
    {state?.phase==='unanswered'&&<div className="strip-detail strip-error" role="alert">
     {state.verifiedSteps&&`已核对 ${state.verifiedSteps} 步操作。`}
-    {state.issue==='protocol'?'模型回复格式异常':'模型请求失败'}
-    {state.verifiedSteps?'，本轮已停止，不会重复执行。可以继续说。':'，本轮未能取得结果。请先核对窗口，再继续说。'}
+    {state.issue==='capture'?'未能读取更新后的窗口，后续操作未执行。请核对窗口后继续说。':<>
+     {state.issue==='protocol'?'模型回复格式异常':'模型请求失败'}
+     {state.verifiedSteps?'，本轮已停止，不会重复执行。可以继续说。':'，本轮未能取得结果。请先核对窗口，再继续说。'}
+    </>}
    </div>}
    {notice&&<div className="strip-detail strip-error" role="alert">{notice.message}
     {notice.page&&<button {...caption('打开设置')} onClick={()=>notice.page&&settings(notice.page)}><Settings2 size={16}/></button>}

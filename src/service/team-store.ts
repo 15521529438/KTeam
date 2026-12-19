@@ -1,3 +1,5 @@
+import {chargeWork,settleWork} from './root-budget.js';
+import {captureApproval} from './tool-lifecycle.js';
 import {stagedDeliveryEnabled} from './staged-delivery.js';
 import {installViewRevisions} from './view-revisions.js';
 import {workPage,projectGeneratedFiles} from './work-projection.js';
@@ -18,6 +20,7 @@ export class TeamStore {
   this.db.exec(`CREATE TABLE IF NOT EXISTS bot_bindings(bot_id TEXT PRIMARY KEY,value_json TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS team_settings(room_id TEXT PRIMARY KEY,value_json TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS team_jobs(id TEXT PRIMARY KEY,room_id TEXT NOT NULL,origin_id TEXT NOT NULL,state TEXT NOT NULL,value_json TEXT NOT NULL);
+   CREATE INDEX IF NOT EXISTS team_jobs_origin ON team_jobs(room_id,origin_id);
    CREATE TABLE IF NOT EXISTS team_call_budgets(day TEXT PRIMARY KEY,calls INTEGER NOT NULL);
    CREATE TABLE IF NOT EXISTS team_seen(room_id TEXT NOT NULL,sequence INTEGER NOT NULL,PRIMARY KEY(room_id,sequence));
    CREATE TABLE IF NOT EXISTS team_outbox(id TEXT PRIMARY KEY,room_id TEXT NOT NULL,intent_hash TEXT NOT NULL,envelope_json TEXT,state TEXT NOT NULL,origin_id TEXT);
@@ -96,6 +99,7 @@ export class TeamStore {
   this.db.prepare("DELETE FROM product_operations WHERE id GLOB 'assist-note:*' AND json_extract(value_json,'$.savedAt')<=?").run(until);
  }
  saveOperation(value:any,expectedRevision:number){
+  if(value.id.startsWith('tool-approval:'))value=captureApproval(this,value,expectedRevision?this.operation(value.id):null);
   const next={...value,revision:expectedRevision+1};
   if(expectedRevision===0){const result=this.db.prepare('INSERT OR IGNORE INTO product_operations VALUES(?,?,?)').run(value.id,next.revision,JSON.stringify(next));if(result.changes!==1)throw new KTeamError('operation_conflict',409);}
   else if(this.db.prepare('UPDATE product_operations SET revision=?,value_json=? WHERE id=? AND revision=?').run(next.revision,JSON.stringify(next),value.id,expectedRevision).changes!==1)throw new KTeamError('operation_conflict',409);
@@ -262,6 +266,14 @@ export class TeamStore {
  }
  jobForMessage(roomId:string,messageId:string){const row=this.db.prepare("SELECT value_json FROM team_jobs WHERE room_id=? AND EXISTS(SELECT 1 FROM json_each(team_jobs.value_json,'$.results') WHERE json_extract(value,'$.messageId')=?) ORDER BY rowid DESC LIMIT 1").get(roomId,messageId);return row?JSON.parse(String(row.value_json)):null;}
  inboxJobs(){return this.db.prepare("SELECT id,room_id AS roomId,state,substr(json_extract(value_json,'$.reason'),1,512) AS reason FROM (SELECT * FROM team_jobs ORDER BY rowid DESC LIMIT 100) WHERE state IN ('unknown','blocked')").all();}
+ /** An upgrade cannot infer the contents of an earlier reply from a truncated job page. */
+ groupAnswerAlreadySent(roomId:string,originId:string,correctedJobId?:string){
+  return !!this.db.prepare(`SELECT 1 FROM team_jobs WHERE room_id=? AND origin_id=? AND id!=?
+   AND coalesce(json_extract(value_json,'$.trigger'),'') IN ('','group-response','group-discussion','recovery')
+   AND coalesce(json_extract(value_json,'$.groupResponse.planningBlocked'),0)=0
+   AND (json_extract(value_json,'$.delivery')='room' OR json_array_length(value_json,'$.results')>0
+    OR (state='unknown' AND json_extract(value_json,'$.execution.phase')='delivery')) LIMIT 1`).get(roomId,originId,correctedJobId??'');
+ }
  jobs(roomId?:string){return this.db.prepare('SELECT value_json FROM team_jobs '+(roomId?'WHERE room_id=? ':'')+'ORDER BY rowid DESC LIMIT 100').all(...(roomId?[roomId]:[])).map(row=>JSON.parse(String(row.value_json)));}
  /** A busy history in one status must not evict another status. Rank lightweight
   * candidates before projecting fields. Execution context and bodies stay in SQLite. */
@@ -373,11 +385,14 @@ export class TeamStore {
   if(this.workPaused())throw new KTeamError('team_paused',409);
   const previousCalls=job.calls;
   this.db.exec('BEGIN IMMEDIATE');try{
-   const receiptId=witness?'request-attempt:'+witness.attemptId:undefined;if(receiptId&&this.operation(receiptId)?.counted){this.db.exec('COMMIT');return;}
+   const receiptId=witness?'request-attempt:'+witness.attemptId:undefined;const priorReceipt=receiptId?this.operation(receiptId):null;
+   if(priorReceipt&&(priorReceipt.jobId!==job.id||priorReceipt.roomId!==job.roomId||['logicalCallId','adapter','kind','requestDigest'].some(k=>priorReceipt.witness[k]!==witness[k])))throw new KTeamError('request_witness_changed',409);
+   if(priorReceipt?.counted){this.db.exec('COMMIT');return;}
    const day=calendarWindow().today+':'+team.roomId;const calls=Number(this.db.prepare('SELECT calls FROM team_call_budgets WHERE day=?').get(day)?.calls??0);
    if(job.calls>=team.maxRuns||calls>=team.dailyCalls)throw new KTeamError('team_budget_exhausted',409);
    this.db.prepare('INSERT INTO team_call_budgets VALUES(?,1) ON CONFLICT(day) DO UPDATE SET calls=calls+1').run(day);
-   job.calls++;if(persistJob)this.save(job);if(receiptId){const prior=this.operation(receiptId);this.saveOperation({...prior,id:receiptId,roomId:job.roomId,jobId:job.id,witness,counted:true,createdAt:prior?.createdAt??Date.now()},prior?.revision??0);}this.db.exec('COMMIT');
+   const budgetRoot=persistJob&&job.id?chargeWork(this,job,team,'call',!!receiptId):undefined;
+   job.calls++;if(persistJob)this.save(job);if(receiptId){const prior=this.operation(receiptId);this.saveOperation({...prior,id:receiptId,roomId:job.roomId,jobId:job.id,witness,budgetRoot,counted:true,createdAt:prior?.createdAt??Date.now()},prior?.revision??0);}this.db.exec('COMMIT');
   }catch(e){this.db.exec('ROLLBACK');job.calls=previousCalls;throw e;}
  }
  withModelBudgetEvidence(job:any){
@@ -393,7 +408,7 @@ export class TeamStore {
  }
  observeRequest(job:any,witness:any){
   if(!witness||witness.version!==1||typeof witness.attemptId!=='string'||!/^[a-z0-9-]{36}$/.test(witness.attemptId)||!['reserved','responded','unknown'].includes(witness.phase))throw new KTeamError('request_witness_invalid');
-  this.transaction(()=>{const id='request-attempt:'+witness.attemptId,prior=this.operation(id);if(prior&&JSON.stringify([prior.witness.logicalCallId,prior.witness.adapter,prior.witness.kind,prior.witness.requestDigest])!==JSON.stringify([witness.logicalCallId,witness.adapter,witness.kind,witness.requestDigest]))throw new KTeamError('request_witness_changed',409);if(prior?.witness.phase==='responded')return;this.saveOperation({...prior,id,roomId:job.roomId,jobId:job.id,witness,counted:prior?.counted??false,createdAt:prior?.createdAt??Date.now()},prior?.revision??0);});
+  this.transaction(()=>{const id='request-attempt:'+witness.attemptId,prior=this.operation(id);if(prior&&JSON.stringify([prior.witness.logicalCallId,prior.witness.adapter,prior.witness.kind,prior.witness.requestDigest])!==JSON.stringify([witness.logicalCallId,witness.adapter,witness.kind,witness.requestDigest]))throw new KTeamError('request_witness_changed',409);if(prior&&(prior.jobId!==job.id||prior.roomId!==job.roomId))throw new KTeamError('request_witness_changed',409);if(prior?.witness.phase==='responded'||(prior&&witness.phase==='reserved'))return;if(prior?.budgetRoot)settleWork(this,prior.budgetRoot,prior.witness.phase,witness.phase);this.saveOperation({...prior,id,roomId:job.roomId,jobId:job.id,witness,counted:prior?.counted??false,createdAt:prior?.createdAt??Date.now()},prior?.revision??0);});
  }
  markSeen(roomId:string,sequences:number[]){const statement=this.db.prepare('INSERT OR IGNORE INTO team_seen VALUES(?,?)');for(const seq of sequences)statement.run(roomId,seq);}
  seen(roomId:string):number[]{return this.db.prepare('SELECT sequence FROM team_seen WHERE room_id=? ORDER BY sequence').all(roomId).map(row=>Number(row.sequence));}

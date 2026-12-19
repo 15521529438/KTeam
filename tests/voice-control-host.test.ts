@@ -37,13 +37,35 @@ test('单步规划只接受当前控件允许的操作，拒绝额外字段、�
 
 test('控件写入确认只以标志告诉模型，避免把提示当作输入框正文',()=>{
  const session=new VoiceControlSession();
- const input=step(speak(session,'读出字段内容'));
+ const input=step(speak(session,'请点击明细'));
  const field={...controls[1]!,value:'需确认填写'},other={...controls[0]!,value:'已选中'};
  const {prompt}=session.claim({...input,controls:[field,other]},0);
  const items=JSON.parse(prompt).controls;
  assert.deepEqual(items,[{...controls[1],requiresConfirmation:true},other]);
  assert.doesNotMatch(prompt,/需确认填写/);
  assert.equal(field.value,'需确认填写');
+});
+
+test('只读问答不发送操作编号和写入提示，保留控件顺序及可见状态，后续操作重新授权',()=>{
+ const session=new VoiceControlSession();
+ const field={...controls[1]!,value:'未提交的正文'};
+ const first={...controls[0]!,value:'已选中'};
+ const second={...first,id:13,value:'未选中'};
+ const snapshot=[field,first,second];
+ const turn=session.claim({...step(speak(session,'读出字段内容')),controls:snapshot},0);
+ assert.equal(turn.readOnly,true);
+ assert.deepEqual(JSON.parse(turn.prompt).controls,[
+  {role:field.role,label:field.label},
+  {role:first.role,label:first.label,value:first.value},
+  {role:second.role,label:second.label,value:second.value}
+ ]);
+ assert.doesNotMatch(turn.prompt,/未提交的正文|requiresConfirmation|"actions"|"id"/);
+ assert.throws(()=>turn.finish(JSON.stringify(click)),/assist_control_protocol/);
+ const next=session.claim({...step(speak(session,'请点击明细',2),2),controls:[field,first]},1);
+ assert.equal(next.readOnly,false);
+ assert.deepEqual(JSON.parse(next.prompt).controls,[{...controls[1],requiresConfirmation:true},first]);
+ assert.deepEqual(next.finish(JSON.stringify(click)),click);
+ assert.equal(field.value,'未提交的正文');
 });
 
 test('闲聊、转述、未说完和否定句即使模型提出合法控件也不能执行',()=>{

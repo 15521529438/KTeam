@@ -1,3 +1,5 @@
+import {handoffRecoveryMarker} from '../protocol/handoff-receipt.js';
+import {indexLegacyPermissions,linkApproval,windowGrantEnded,type Grant} from './tool-lifecycle.js';
 import {spacePythonCandidate} from './space-python-files.js';
 import {pythonJsonQuery} from '../protocol/python-json-query.js';
 import {readOnlyNetworkAllowed} from './read-only-shell.js';
@@ -72,7 +74,25 @@ export class ToolApprovals{
  }
  setApprovalDeviceGuard(guard:(device:ApprovalDevice)=>void){this.assertApprovalDevice=guard;}
  setDurableGuard(guard:(approval:any)=>Promise<void>){this.durableGuard=guard;}
- constructor(private store:TeamStore,private readonly windowApplication=computerWindowApplication,private readonly applicationSigning=computerApplicationSigning){this.permissions=new ToolPermissions(store);for(const old of store.operationsWithPrefix('tool-approval:').filter(v=>v.status==='pending'&&!v.durable))store.saveOperation({...old,status:'cancelled',reason:'host_restarted',cancelledAt:Date.now()},old.revision);}
+ constructor(private store:TeamStore,private readonly windowApplication=computerWindowApplication,private readonly applicationSigning=computerApplicationSigning){
+  this.permissions=new ToolPermissions(store);
+  const receipts=store.operationsWithPrefix('tool-approval:');
+  indexLegacyPermissions(store,receipts);
+  for(const old of receipts){
+   if(old.status!=='pending')continue;
+   // Durable approvals belong to the parked handoff, not the old process.
+   if(old.durable&&old.expiresAt<=Date.now())continue;
+   if(old.durable&&typeof old.handoffId==='string'&&old.handoffId.startsWith('work-handoff:')){
+    const op=store.operation(old.handoffId),job=store.job(old.jobId);
+    const eligible=job&&(['waiting','running'].includes(job.state)||
+     job.state==='unknown'&&job.reason==='host_restarted_result_unknown');
+    if(eligible&&op&&job.currentHandoffId===op.id&&job.handoffVersion===op.version&&op.approvalId===old.id&&
+     job.roomId===old.roomId&&op.roomId===old.roomId&&op.jobId===job.id&&op.botId===old.botId&&
+     ['waiting','parking','parked','resuming'].includes(op.status)&&op.recoveryMarker===handoffRecoveryMarker(op))continue;
+   }
+   store.saveOperation({...old,status:'cancelled',reason:'host_restarted',cancelledAt:Date.now()},old.revision);
+  }
+ }
  private access(core:any,scope:any,name:string,input:Record<string,unknown>,fresh=false,terminal=name==='bash'?analyzeTerminalCommand(String(input.command??'')):undefined){
   if(name===imessageSendTool)return imessageSendApproval();
   if(name==='bash'&&typeof input.command==='string'&&terminalEnterpriseApproval(input.command)&&
@@ -163,12 +183,15 @@ export class ToolApprovals{
   const approval=this.store.operation(pointer.approvalId);
   const usable=approvedApplication(window)?['allowed','executing','completed'].includes(approval?.status):approval?.status==='completed'&&approval.executionResult==='completed';
   if(approval?.decision!=='allow_window'||!usable||
-     approval.windowApproval?.id!==window.id||approval.expiresAt<=Date.now()||this.store.workPaused())return false;
+     approval.windowApproval?.id!==window.id||windowGrantEnded(this.store,approval,Date.now())||this.store.workPaused())return false;
   if(approval.approvalDevice){
    try{if(!this.assertApprovalDevice)return false;this.assertApprovalDevice(approval.approvalDevice);}
    catch{return false;}
   }
   return true;
+ }
+ private windowGrant(approval:any,at:number){
+  return linkApproval(this.store,approval,[{id:randomUUID(),botId:approval.botId,createdAt:new Date(at).toISOString()}],approval.expiresAt);
  }
  private rememberWindowApproval(window:WindowApproval,approvalId:string){
   const previous=this.store.operation(window.id);
@@ -251,7 +274,7 @@ export class ToolApprovals{
    const humanDecision=Number.isFinite(p.decidedAt)&&['allow_once','allow_window','allow_application','allow_file','allow_always','allow_directory','allow_directory_routine','deny'].includes(p.decision);
    const policyDecision=['policy_allow','policy_replan'].includes(p.decision)&&typeof p.policyReconciledAt==='string';
    const decided=includeDecisions&&(humanDecision||policyDecision);
-   const expired=p.status==='pending'&&p.durable&&p.expiresAt<=now;
+   const expired=p.approvalHistory?.at(-1)?.to==='expired'||p.status==='pending'&&p.durable&&p.expiresAt<=now;
    const time=decided?(humanDecision?p.decidedAt:Date.parse(p.policyReconciledAt)):p.status==='cancelled'?p.cancelledAt:expired?p.expiresAt:undefined;
    if(typeof time!=='number'||now-time>86400000)return [];
    const job=includeDecisions?this.store.job(p.jobId):undefined;
@@ -298,7 +321,18 @@ export class ToolApprovals{
    return {ok:true as const,status:row.status,reused:true};
   }
  }
- async decide(value:unknown,assertReviewer:()=>void=()=>{},approvalDevice?:ApprovalDevice):Promise<{ok:true;status:string;reused?:boolean}>{
+ private grantsFor(row:any,core:any):Grant[]{
+  if(typeof row.cwd!=='string')return [];
+  const scope={botId:row.botId,cwd:row.cwd,bindingRevision:row.bindingRevision};
+  const directories=this.permissions.directoryGrants(scope,row.toolName,row.input,core);
+  if(directories.length||row.toolName!=='bash')return directories;
+  const command=this.permissions.findCommand(scope,row.input,core);
+  return command?[command]:[];
+ }
+ async decide(value:unknown,assertReviewer:()=>void=()=>{},approvalDevice?:ApprovalDevice){
+  return this.applyDecision(value,assertReviewer,approvalDevice);
+ }
+ private async applyDecision(value:unknown,assertReviewer:()=>void,approvalDevice?:ApprovalDevice,automatic?:()=>Grant[]):Promise<{ok:true;status:string;reused?:boolean}>{
   const early=record(value);const approvalId=typeof early.id==='string'?early.id:'';
   const previous=approvalId?this.decisionTail.get(approvalId):undefined;
   let release!:()=>void;const gate=new Promise<void>(resolve=>{release=resolve;});
@@ -344,18 +378,24 @@ export class ToolApprovals{
   this.store.transaction(()=>{
    const applicationGrant=applicationSigning?this.permissions.rememberApplication(prior.botId,applicationSigning,prior.windowAppName):undefined;
    const fileGrant=input.decision==='allow_file'?this.permissions.rememberFile(prior.botId,prior.fileMutation):undefined;
+   const grants:Grant[]=automatic?.()??[];
+   if(automatic&&!grants.length)throw new KTeamError('tool_approval_changed',409);
+   if(applicationGrant)grants.push(applicationGrant);
+   if(fileGrant)grants.push(fileGrant);
    if(grantDirectory)for(const target of targets)for(const directory of accesses)
-    this.permissions.rememberDirectory({botId:target.botId,cwd:prior.cwd,bindingRevision:target.bindingRevision},directory,input.decision==='allow_directory_routine'?'routine':'files');
+    grants.push(this.permissions.rememberDirectory({botId:target.botId,cwd:prior.cwd,bindingRevision:target.bindingRevision},directory,input.decision==='allow_directory_routine'?'routine':'files'));
    if(input.decision==='allow_always'){
     if(!prior.canAlways)throw new KTeamError('tool_permission_once_required',409);
     const scope={botId:prior.botId,cwd:prior.cwd,bindingRevision:prior.bindingRevision};
-    if(prior.commandAccess)this.permissions.rememberCommand(scope,prior.commandAccess,prior.display);
-    else this.permissions.remember(scope,prior.toolName);
+    grants.push(prior.commandAccess?this.permissions.rememberCommand(scope,prior.commandAccess,prior.display):this.permissions.remember(scope,prior.toolName));
    }
-   this.store.saveOperation({...prior,status:allowed?'allowed':'denied',decision:input.decision,decidedAt:Date.now(),approvalDevice,
+   const decidedAt=Date.now();
+   const windowGrant=input.decision==='allow_window'&&prior.windowApproval&&approvedApplication(prior.windowApproval);
+   const relatedAuthorizationIds=windowGrant?this.windowGrant(prior,decidedAt):linkApproval(this.store,prior,grants);
+   this.store.saveOperation({...prior,status:allowed?'allowed':'denied',decision:input.decision,decidedAt,approvalDevice,
+    relatedAuthorizationIds,automaticGrant:automatic?true:undefined,
     applicationGrantId:applicationGrant?.id,fileGrantId:fileGrant?.id,applyToGroup,grantedBotIds:allowed&&grantDirectory?targets.map(target=>target.botId):undefined},prior.revision);
-   if(input.decision==='allow_window'&&prior.windowApproval&&approvedApplication(prior.windowApproval))
-    this.rememberWindowApproval(prior.windowApproval,id);
+   if(windowGrant)this.rememberWindowApproval(prior.windowApproval,id);
   });
   current.resolve(allowed);
   if(input.decision==='deny'&&access&&!prior.fileMutation){
@@ -372,9 +412,9 @@ export class ToolApprovals{
    const core=await sharedRuntime(),rows=[...this.pending.values()].map(value=>value.record).concat(this.store.operationsWithPrefix('tool-approval:').filter(value=>value.durable&&value.status==='pending'));
    for(const other of rows){
     if(other.id===id||!targets.some(target=>target.botId===other.botId&&target.bindingRevision===other.bindingRevision)||other.requireFreshApproval||other.customAsk||typeof other.cwd!=='string')continue;
-    const scope={botId:other.botId,cwd:other.cwd,bindingRevision:other.bindingRevision};
-    if(!this.permissions.findDirectory(scope,other.toolName,other.input,core)&&!(other.toolName==='bash'&&this.permissions.findCommand(scope,other.input,core)))continue;
-    try{await this.decide({id:other.id,expectedHash:other.hash,decision:'allow_once'});}catch{/* Changed scope, policy or expired calls stay unapproved. */}
+    const resolve=()=>this.grantsFor(other,core);
+    if(!resolve().length)continue;
+    try{await this.applyDecision({id:other.id,expectedHash:other.hash,decision:'allow_once'},()=>{},undefined,resolve);}catch{/* Changed scope, policy or expired calls stay unapproved. */}
    }
   }
   if(applicationSigning||input.decision==='allow_file')await this.reconcilePendingPolicy().catch(()=>{/* The grant is already saved. */});
@@ -551,7 +591,13 @@ export class ToolApprovals{
     }
     const activeApplication=reusedApplication&&this.applicationGrant(row.botId,window,reusedApplication.id);
     if(decision==='prompt'&&window&&approvedApplication(window)&&(activeApplication||this.windowApprovalGranted(window))){
-     this.store.saveOperation({...current,status:'allowed',decision:'policy_cua_grant',reusedWindowGrant:window.id,applicationGrantId:activeApplication?activeApplication.id:undefined},current.revision);
+     this.store.transaction(()=>{
+      const priorId=this.store.operation(window.id)?.approvalId;
+      const prior=priorId&&this.store.operation(priorId);
+      const relatedAuthorizationIds=activeApplication?linkApproval(this.store,current,[activeApplication]):
+       prior?.relatedAuthorizationIds?.length?linkApproval(this.store,current,[{id:prior.relatedAuthorizationIds[0],botId:prior.botId,createdAt:new Date(prior.decidedAt).toISOString()}],prior.expiresAt):[];
+      this.store.saveOperation({...current,status:'allowed',decision:'policy_cua_grant',reusedWindowGrant:window.id,relatedAuthorizationIds,applicationGrantId:activeApplication?activeApplication.id:undefined},current.revision);
+     });
      continue;
     }
     if((refreshWindow||addApplicationOption)&&decision==='prompt'){
@@ -570,7 +616,10 @@ export class ToolApprovals{
     }
     if(decision==='allow'){
      const details=fileGrant?{...access,...this.fileChange(row.toolName,row.input,access.directoryAccess),directoryGroupScope:undefined}:{};
-     this.store.saveOperation({...current,...details,status:'allowed',decision:'policy_allow',spaceReceipt:receipt,policyReviewRevision:activeRevision,policyReconciledAt:new Date().toISOString()},current.revision);
+     this.store.transaction(()=>{
+      const relatedAuthorizationIds=linkApproval(this.store,current,fileGrant?[fileGrant]:this.grantsFor(current,core));
+      this.store.saveOperation({...current,...details,status:'allowed',decision:'policy_allow',relatedAuthorizationIds,spaceReceipt:receipt,policyReviewRevision:activeRevision,policyReconciledAt:new Date().toISOString()},current.revision);
+     });
     }
     else if(JSON.stringify([current.canAlways,current.highRisk,current.directoryAccesses,current.commandAccess,current.reason,current.riskTags])!==
      JSON.stringify([access.canAlways,access.highRisk,access.directoryAccesses,access.commandAccess,access.reason,access.riskTags]))
@@ -598,9 +647,11 @@ export class ToolApprovals{
   const id='tool-approval:'+createHash('sha256').update(JSON.stringify([jobId,batchId,index])).digest('hex'),prior=this.store.operation(id);
   if(!prior?.durable||prior.status!=='executing')return;
   this.store.transaction(()=>{
-   this.store.saveOperation({...prior,status:'completed',executionResult:typeof ok==='boolean'?(ok?'completed':'failed'):undefined,finishedAt:Date.now()},prior.revision);
-   if(ok===true&&prior.decision==='allow_window'&&prior.windowApproval&&!approvedApplication(prior.windowApproval))
-    this.rememberWindowApproval(prior.windowApproval,id);
+   const finishedAt=Date.now();
+   const windowGrant=ok===true&&prior.decision==='allow_window'&&prior.windowApproval&&!approvedApplication(prior.windowApproval);
+   const relatedAuthorizationIds=windowGrant?this.windowGrant(prior,finishedAt):prior.relatedAuthorizationIds;
+   this.store.saveOperation({...prior,status:'completed',executionResult:typeof ok==='boolean'?(ok?'completed':'failed'):undefined,finishedAt,relatedAuthorizationIds},prior.revision);
+   if(windowGrant)this.rememberWindowApproval(prior.windowApproval,id);
   });
  }
  close(){this.closed=true;for(const p of [...this.pending.values()])p.resolve(false);}

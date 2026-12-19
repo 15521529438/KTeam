@@ -50,7 +50,7 @@ function invoke(command: string, args: string[], data: unknown, signal: AbortSig
  * own daemon transport supports a named observation across approval pauses.
  * This adapter sits below the native ABI, never retries or remaps input. */
 export function taskWindowConnection(connection: CuaConnection, config: { type: string; command?: string; args?: string[] },
-  task: string | undefined, timeout: number, assertCurrent?: () => Promise<void>): CuaConnection {
+  task: string | undefined, timeout: number, assertCurrent?: () => Promise<void>, structuredTree = false): CuaConnection {
   if (process.platform !== 'darwin' || !task || config.type !== 'stdio' || config.args?.length !== 1 ||
       config.args[0] !== 'mcp' || !config.command || !isAbsolute(config.command) || realpathSync(config.command) !== driver) return connection;
   return {
@@ -78,7 +78,11 @@ export function taskWindowConnection(connection: CuaConnection, config: { type: 
       const session = renewed.get(initial) ?? initial;
       await assertCurrent?.();
       if (identity() !== verified) throw Error('computer_driver_changed');
-      const result = await invoke(driver, ['call', name], { ...input, session }, signal, timeout);
+      // Only the signed daemon route has a durable, window-bound snapshot.
+      // Keep the same rendering for existing clients and include structured
+      // rows for stable element references and optional post-action checks.
+      const capture = structuredTree && name === 'get_window_state' ? { tree_format: 'both', max_elements: 2000 } : {};
+      const result = await invoke(driver, ['call', name], { ...capture, ...input, session }, signal, timeout);
       let response;
       try { response = JSON.parse(result.text); } catch { throw Error('computer_driver_result_unverified'); }
       if (!response || typeof response !== 'object' || Array.isArray(response)) throw Error('computer_driver_result_unverified');

@@ -62,6 +62,18 @@ for n in ast.walk(tree):
     assert name not in files or files[name]==mode
     files[name]=mode
 assert 1<=len(files)<=8 and any(mode.startswith('r') for mode in files.values())
+if any('/' in name for name in files):
+    # Nested inputs are for read-only text queries. Keep the broader single-directory
+    # file conversion grammar (including write buffers) out of this path.
+    methods={'read','readline','readlines','split','splitlines','strip','lstrip','rstrip','lower','upper','join',
+             'find','rfind','count','startswith','endswith','replace','decode','escape','search','match','fullmatch',
+             'finditer','findall','sub','start','end','span','group','groups'}
+    for n in ast.walk(tree):
+        assert not isinstance(n,ast.ImportFrom)
+        if isinstance(n,ast.Import):
+            assert all(a.name=='re' for a in n.names)
+        if isinstance(n,ast.Attribute):
+            assert isinstance(n.ctx,ast.Load) and n.attr in methods
 print(json.dumps(files))
 `;
 const worker=String.raw`
@@ -146,11 +158,11 @@ function analyze(runtime:Runtime,program:string){
  return files;
 }
 
-export function spacePythonFiles(command:string,cwd:string,root=cwd){
+export function spacePythonFiles(command:string,base:string,root=base,workspace=base){
  if(!spacePythonCandidate(command)||!existsSync(launcher)||command.includes('\0'))return;
  const start=invocationHeader(command)!;
  const lines=command.trim().split('\n').slice(1),end=lines.indexOf(start.delimiter);
- if(start.directory)cwd=resolve(cwd,start.directory);
+ const cwd=start.directory?resolve(base,start.directory):base;
  if(!insideDirectory(root,cwd))return;
  if(end<1)return;
  const program=lines.slice(0,end).join('\n');
@@ -161,9 +173,13 @@ export function spacePythonFiles(command:string,cwd:string,root=cwd){
   const parent={cwd,dev:String(directory.dev),ino:String(directory.ino)};
   const parsed=analyze(runtime,program);
   if(!parsed)return;
+  // A caller-supplied workdir or cd must not expand a nested query to another member's tree.
+  const nested=Object.keys(parsed).some(name=>name.includes('/'));
+  if(nested&&(!insideDirectory(workspace,base)||!insideDirectory(workspace,cwd)||
+     Object.values(parsed).some(mode=>!mode.startsWith('r'))))return;
   const files:File[]=[],preview:[string,string,number][]=[],segments:string[]=['python3 -',start.program,...(start.segment?[start.segment]:[])];
   for(const [name,mode] of Object.entries(parsed)){
-   if(isSensitivePath(name.toLowerCase())||!/^[\p{L}\p{N}_-][\p{L}\p{N}_. -]{0,160}$/u.test(name))return;
+   if(name.split('/').some(part=>isSensitivePath(part.toLowerCase())||!/^[\p{L}\p{N}_-][\p{L}\p{N}_. -]{0,160}$/u.test(part)))return;
    const path=join(cwd,name),version=spaceFileVersion(path);
    if(version===undefined||canonicalFile(path)!==path||mode.startsWith('r')&&!version)return;
    if(mode.startsWith('w')&&!/\.(?:txt|md|html?|csv|tsv|jsonl?|xml|log|sdef)$/i.test(name))return;

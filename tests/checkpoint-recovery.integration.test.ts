@@ -26,8 +26,20 @@ test('legacy checkpoint-only fences reconcile after the real scope is drained; l
   await owner.close();owner=undefined;store.setState('harness-fence:'+botId,{reason:'native_stop_unconfirmed',processId:'unconfirmed'});await recovery.wakeSafe();assert.equal(store.state<any>('harness-fence:'+botId).reason,'native_stop_unconfirmed');
   store.setState('harness-fence:'+botId,{reason:'harness_runtime_close_failed',jobId:job.id});
   const processId='harness-process:'+job.id+':prior-shell';store.saveOperation({id:processId,state:'stopped',pid:process.pid,birth:processBirth(process.pid)},0);await recovery.wakeSafe();assert(store.state('harness-fence:'+botId),'a still-live recorded process must remain fenced');
+  const existing=store.operation(processId);
+  store.saveOperation({...existing,birth:undefined},existing.revision);
+  await recovery.wakeSafe();
+  assert(store.state('harness-fence:'+botId),'a missing birth receipt cannot distinguish a running PID from PID reuse');
   const ended=spawnSync(process.execPath,['-e','process.exit(0)']);assert.equal(ended.status,0);const row=store.operation(processId);store.saveOperation({...row,pid:ended.pid},row.revision);
-  await recovery.wakeSafe();assert.equal(store.state('harness-fence:'+botId),null);assert(store.state('harness-checkpoint-reconciled:'+job.id));const receipt=store.operation('work-recovery:'+job.id);assert(receipt);assert.equal(store.job(receipt.jobId).state,'queued');assert.equal(store.job(receipt.jobId).recoveryOf,job.id);await recovery.wakeSafe();assert.equal(store.operationsWithPrefix('work-recovery:').length,1);
+  const uncertain=store.operation(processId);
+  store.saveOperation({...uncertain,stopConfirmed:false},uncertain.revision);
+  await recovery.wakeSafe();
+  assert(store.state('harness-fence:'+botId),'an explicit failed stop cannot be inferred from an exited parent PID');
+  assert.equal(store.operation('work-recovery:'+job.id),null);
+  store.saveOperation(uncertain,store.operation(processId).revision);
+  await recovery.wakeSafe();
+  assert.equal(store.operation(processId).stopConfirmed,true);
+  assert.equal(store.state('harness-fence:'+botId),null);assert(store.state('harness-checkpoint-reconciled:'+job.id));const receipt=store.operation('work-recovery:'+job.id);assert(receipt);assert.equal(store.job(receipt.jobId).state,'queued');assert.equal(store.job(receipt.jobId).recoveryOf,job.id);await recovery.wakeSafe();assert.equal(store.operationsWithPrefix('work-recovery:').length,1);
  }finally{await owner?.close();store.close();await f.close();}
 });
 

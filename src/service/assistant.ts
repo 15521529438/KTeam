@@ -93,9 +93,11 @@ export class TeamAssistant {
   const value={roomId,transcriptWindow:{limit:12,returned:(transcript.messages as any[]).length,hasMoreBefore:transcript.hasMoreBefore===true},title:(scope.room as any).title,roomRevision:(scope.room as any).revision,checkedAt:new Date().toISOString(),paused:this.store.settings(roomId)?.paused===true,
    members:(scope.members as any[]).filter(m=>m.status==='active'&&m.subject?.kind==='agent').map(m=>m.subject.logicalAgentId),
    waitingForUser:waiting,execution:waiting.length?'needs_input':live.length?'running':jobs[0]?.state??'no_run',activeBotIds:live.map(j=>j.activeBotId).filter(Boolean),
-   tasks:taskRows.slice(-12).map(t=>({id:t.taskRef,state:t.state,revision:t.revision,description:t.terms?.description,assignee:t.terms?.assignee})),
+   tasks:taskRows.slice(-12).map(t=>({id:t.taskRef,state:t.state,revision:t.revision,description:t.terms?.description,assignee:t.terms?.assignee,termsHash:t.termsHash,epoch:t.epoch})),
    shared:conversation.shared,
-   latestMessages:(transcript.messages as any[]??[]).slice(-8).map(m=>({messageId:m.messageId,sequence:m.roomSequence,threadId:m.threadId,replyToMessageId:m.replyToMessageId,taskRef:m.sourceRef?.taskRef,sender:m.sender,text:String(m.text??'').slice(0,1800),createdAt:m.createdAt})),
+   latestMessages:(transcript.messages as any[]??[]).slice(-8).map(m=>({messageId:m.messageId,sequence:m.roomSequence,threadId:m.threadId,replyToMessageId:m.replyToMessageId,taskRef:m.sourceRef?.taskRef,sender:m.sender,
+    ...(m.sender?.kind==='agent'&&m.kind==='text'&&m.responsePolicy==='none'&&!m.sourceRef&&!m.replyToMessageId&&!m.mentions?.length&&!m.recipientLogicalAgentId?{broadcast:true}:{}),
+    text:String(m.text??'').slice(0,1800),createdAt:m.createdAt})),
    latestRun:jobs[0]?{id:jobs[0].id,state:jobs[0].state,reason:jobs[0].reason,finishedAt:jobs[0].finishedAt}:null};
   await this.validateSources([value]);return value;
  }

@@ -65,7 +65,9 @@ test('concurrent peer contacts reserve the durable per-root limit before asynchr
 test('pausing the source group cancels an executing peer consultation and stops its actual AIMP task',async()=>{
  const f=await setup();let automation:TeamAutomation|undefined,started=false,aborted=false;
  const chats=new PrivateConversations(f.upstream,f.store,f.coordinator,()=>{void automation!.tick();});try{
-  automation=new TeamAutomation(f.upstream,f.store,1,async input=>{await input.onRequest?.();started=true;await new Promise((_,reject)=>{input.signal.addEventListener('abort',()=>{aborted=true;reject(input.signal.reason);},{once:true});});throw Error('unreachable');},f.coordinator);
+  automation=new TeamAutomation(f.upstream,f.store,1,async input=>{await input.onRequest?.();assert.equal(input.tools?.length,0);
+   assert.deepEqual(JSON.parse(input.prompt).sourceConversation,{history:[]});
+   assert.doesNotMatch(input.prompt,/查看KTeam源码并与团队协作/);started=true;await new Promise((_,reject)=>{input.signal.addEventListener('abort',()=>{aborted=true;reject(input.signal.reason);},{once:true});});throw Error('unreachable');},f.coordinator);
   const scope=await admission(f,f.a.bot.id),receipt=JSON.parse(await chats.contact(scope,{botId:f.b.bot.id,message:'核对回滚范围',wait:false}));const until=Date.now()+5000;while(!started&&Date.now()<until)await sleep();assert.equal(started,true);
   await automation.pause(f.roomId);assert.equal(aborted,true);assert.equal(f.store.jobs(receipt.roomId)[0].state,'stopped');const tasks=(await f.upstream.aimp(receipt.roomId,'tasks')).tasks;assert.ok(tasks.some((t:any)=>t.state==='halted'));
  }finally{chats.close();await automation?.close();await f.close();}
@@ -163,9 +165,14 @@ test('assistant notice only publishes if the source is still current',async()=>{
  }
 });
 
-test('peer consultation receives the original group request but never another private conversation',async()=>{
+async function assignedPeer(f:any,chats:PrivateConversations,scope:any,message:string){
+ const op='work-handoff:'+id(),botId=f.b.bot.id;
+ f.store.saveOperation({id:op,jobId:scope.jobId,botId:scope.botId,status:'creating',requests:[{botId,message}]},0);
+ return JSON.parse(await chats.contact(scope,{botId,message,wait:false},op));
+}
+test('assigned peer receives the original group request but never another private conversation',async()=>{
  const f=await setup(),chats=new PrivateConversations(f.upstream,f.store,f.coordinator,()=>{});try{
-  const scope=await admission(f,f.a.bot.id),receipt=JSON.parse(await chats.contact(scope,{botId:f.b.bot.id,message:'请核实产品甲，不要替换为产品乙',wait:false}));
+  const scope=await admission(f,f.a.bot.id),receipt=await assignedPeer(f,chats,scope,'请核实产品甲，不要替换为产品乙');
   await f.upstream.sendMessage(f.b.roomId,{text:'PRIVATE_NOT_SOURCE_CONTEXT_55',kind:'text',threadId:'private',responsePolicy:'none',contextScope:{kind:'room_only'},idempotencyKey:id()});
   const job=f.store.jobs(receipt.roomId)[0],context=await chats.sourceContext(job);
   assert.equal(context?.roomId,f.roomId);assert.equal(context?.title,'产品团队');assert.equal(context?.userMessage?.text,'查看KTeam源码并与团队协作');assert.doesNotMatch(JSON.stringify(context),/PRIVATE_NOT_SOURCE_CONTEXT_55/);
@@ -174,7 +181,7 @@ test('peer consultation receives the original group request but never another pr
 });
 test('peer source context is rejected if membership is revoked while its messages are being read',async()=>{
  const f=await setup(),chats=new PrivateConversations(f.upstream,f.store,f.coordinator,()=>{});try{
-  const scope=await admission(f,f.a.bot.id),receipt=JSON.parse(await chats.contact(scope,{botId:f.b.bot.id,message:'核对来源',wait:false})),job=f.store.jobs(receipt.roomId)[0],get=f.upstream.messages.bind(f.upstream);
+  const scope=await admission(f,f.a.bot.id),receipt=await assignedPeer(f,chats,scope,'核对来源'),job=f.store.jobs(receipt.roomId)[0],get=f.upstream.messages.bind(f.upstream);
   f.upstream.messages=async(roomId:string,...args:any[])=>{const result=await get(roomId,...args);if(roomId===f.roomId){const changed=f.broker.room.updateRoomMembers({roomId,removeAgentIds:[f.b.bot.id]},{sessionId:'revoke-read',requestSource:'user',actor:{kind:'user',userId:'user.local'},issuedAt:new Date().toISOString()});assert.equal(changed.ok,true);}return result;};
   await assert.rejects(chats.sourceContext(job),/bot_private_scope_denied/);
  }finally{chats.close();await f.close();}
@@ -323,4 +330,40 @@ test('group work stages a private brief and publishes the public original first'
   assert.equal(notice.sourceRef.originMessageId, job.results[0].messageId);
   assert.equal((await f.upstream.conversationMessage(f.roomId,notice.sourceRef.originMessageId)).message.text, groupText);
  } finally { await automation?.close(); await f.close(); }
+});
+
+test('opposite live consultations cannot close a cross-branch wait cycle and the reply receives no write tools',async()=>{
+ const f=await setup(),chats=new PrivateConversations(f.upstream,f.store,f.coordinator,()=>{});
+ let automation:TeamAutomation|undefined;
+ const cancels=new AbortController();
+ let first:Promise<string>|undefined;
+ try{
+  let received=0;
+  automation=new TeamAutomation(f.upstream,f.store,1,async input=>{
+   received++;await input.onRequest?.();
+   assert.equal(input.tools?.length,0);assert.equal(input.disallowToolCalls,true);
+   assert.doesNotMatch(input.prompt,/查看KTeam源码/);
+   return {text:'核对了问题。',model:'fixture-model',fingerprint:'frozen',usage:{inputTokens:1,outputTokens:1}};
+  },f.coordinator);
+  const a=await admission(f,f.a.bot.id,'from-a'),b=await admission(f,f.b.bot.id,'from-b');
+  first=chats.contact({...a,signal:cancels.signal},{botId:f.b.bot.id,message:'只读确认待办。',wait:true});
+  const until=Date.now()+5000;
+  while(!f.store.operationsWithPrefix('bot-contact:').some(row=>row.status==='sent')&&Date.now()<until)await sleep();
+  const [op]=f.store.operationsWithPrefix('bot-contact:');
+  assert.equal(op.status,'sent');
+  assert.equal(f.store.job(op.jobId).peer.consultation,true);
+  await assert.rejects(chats.contact(b,{botId:f.a.bot.id,message:'这条会造成互相等待。',wait:true}),(error:any)=>{
+   assert.equal(error.code,'bot_contact_cycle_denied');
+   assert.deepEqual(error.details.cycle,[f.b.bot.id,f.a.bot.id,f.b.bot.id]);
+   return true;
+  });
+  assert.equal(f.store.operationsWithPrefix('bot-contact:').length,1);
+  await automation.tick();
+  const result=JSON.parse(await first);
+  assert.equal(result.completed,true);assert.equal(received,1);
+  assert.equal(f.store.operation(op.id).wait.outcome,'delivered');
+  assert.equal((await f.upstream.messages(op.roomId,0,100)).messages.length,2);
+ }finally{
+  cancels.abort();await first?.catch(()=>{});await automation?.close();chats.close();await f.close();
+ }
 });

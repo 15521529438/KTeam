@@ -26,6 +26,7 @@ let loaded:Promise<any>|undefined;
 export const sharedRuntime=()=>loaded??=import(pathToFileURL(entry).href);
 const finalAnswerInstruction='本轮工具执行已到轮次上限。现在直接向用户交付一份独立完整的答复，只依据已完成的工具结果和已核对的事实。列出已有报告或文件的实际位置，明确哪些部分已完成、哪些尚待核实。不要声称未执行的工作已完成，不要再请求或模拟工具调用。';
 const finalAnswerRecovery={
+ progressReminder:(remaining:number)=>`本轮最多还可用 ${remaining} 轮工具。核对原始交付条件和剩余工作。已有足够证据就停止探索，优先完成授权范围内的交付和验证。不要重做已完成或结果不明的操作。`,
  instruction:'上一份总结含有未执行的工具请求。请只用普通文字报告已有回执、未完成事项和验证缺口，省略工具标记和参数。',
  errorForText:(text:string)=>unexecutedModelToolOutput(text)
   ?new KTeamError('model_response_protocol_invalid',502,{causeCode:'final_answer_tool_markup'}):undefined,
@@ -48,7 +49,15 @@ export async function modelIdentity(modelId:string){
  const binding=core.resolveRuntimeModelBinding(frozen);
  return {core,adapter,origin:new URL(binding.baseUrl).origin,model:adapter.getModelName(),fingerprint:hash({modelId,providerId:binding.providerId,protocol:binding.protocol,baseUrl:binding.baseUrl,wireModel:binding.wireModel,runtimeOptions:binding.runtimeOptions})};
 }
-async function nativeTurnOwned(input:{modelId:string;fingerprint?:string;system:string;prompt:string;images?:any[];signal:AbortSignal;onText?:(text:string)=>void;onRequest?:(witness?:any)=>void|Promise<void>;requestAccountingMode?:'shadow'|'enforce';onRequestWitness?:(witness:any)=>void|Promise<void>;requestKind?:'chat'|'routing'|'distill';tools?:any[];maxIterations?:number;finalAnswerOnLimit?:boolean;disallowToolCalls?:boolean;takePendingInput?:()=>string|undefined;onInputReady?:()=>void|Promise<void>;onInputCheckpoint?:(messages:any[])=>boolean;onInputClosed?:(ok:boolean)=>void;contextRecovery?:()=>Promise<string>;prepareRuntime?:(adapter:any,model:string,system:string,tools:any[])=>Promise<HarnessRuntimeOwner>;registryOptions?:{permissionManager:any;onPrompt?:(name:string,input:Record<string,unknown>,meta?:any)=>Promise<boolean|{approved:true;assertCurrent:()=>void;prepareInput:(input:Record<string,unknown>)=>Record<string,unknown>}>}}):Promise<{text:string;usage:{inputTokens:number;outputTokens:number};usageReported?:boolean;model:any;fingerprint:string}>{
+async function nativeTurnOwned(input:{onToolAdmission?:()=>void;modelId:string;fingerprint?:string;system:string;prompt:string;images?:any[];voiceVision?:'summary'|'answer';signal:AbortSignal;onText?:(text:string)=>void;onRequest?:(witness?:any)=>void|Promise<void>;requestAccountingMode?:'shadow'|'enforce';onRequestWitness?:(witness:any)=>void|Promise<void>;requestKind?:'chat'|'routing'|'distill';tools?:any[];maxIterations?:number;finalAnswerOnLimit?:boolean;disallowToolCalls?:boolean;takePendingInput?:()=>string|undefined;onInputReady?:()=>void|Promise<void>;onInputCheckpoint?:(messages:any[])=>boolean;onInputClosed?:(ok:boolean)=>void;contextRecovery?:()=>Promise<string>;prepareRuntime?:(adapter:any,model:string,system:string,tools:any[])=>Promise<HarnessRuntimeOwner>;registryOptions?:{permissionManager:any;onPrompt?:(name:string,input:Record<string,unknown>,meta?:any)=>Promise<boolean|{approved:true;assertCurrent:()=>void;prepareInput:(input:Record<string,unknown>)=>Record<string,unknown>}>}}):Promise<{text:string;usage:{inputTokens:number;outputTokens:number};usageReported?:boolean;model:any;fingerprint:string}>{
+ // Only the isolated, metered summary may omit the calendar. A read-only
+ // answer still needs time context and the original full image.
+ const observing=input.voiceVision==='summary',answering=input.voiceVision==='answer';
+ if((observing||answering)&&(input.requestKind!=='routing'||input.tools?.length!==0||input.disallowToolCalls!==true||
+  input.maxIterations!==1||input.images?.length!==1||input.images[0]?.type!=='image'||
+  !input.fingerprint||!input.onRequest||input.requestAccountingMode==='shadow'||input.prepareRuntime||
+  input.registryOptions||input.takePendingInput||input.contextRecovery||input.finalAnswerOnLimit))
+  throw new KTeamError('assist_invalid',400);
  const {core,adapter,model,fingerprint,origin}=await modelIdentity(input.modelId);
  if(input.fingerprint&&input.fingerprint!==fingerprint)throw new KTeamError('model_binding_changed',409);
  const tools=input.tools??[];
@@ -56,9 +65,13 @@ async function nativeTurnOwned(input:{modelId:string;fingerprint?:string;system:
  // Empty registries must also omit the platform's automatically added tool_search.
  // Advertising it made tool-free routing consume its sole iteration on a rejected call.
  const registry=owner?.registry??new core.ToolRegistry({autoMode:true,...input.registryOptions,...(!tools.length?{nativeReadonlyOnly:true}:{})},tools);if(!owner)registry.setAllowedTools(tools.flatMap((tool:any)=>[tool.definition.name,...(tool.companionTools??[]).map((child:any)=>child.definition.name)]).concat(tools.length?['tool_search']:[]));
- let text='',usage={inputTokens:0,outputTokens:0},failure:Error|undefined,completed=false,usageReported=false,suspended:string|undefined;
+ let text='',usage={inputTokens:0,outputTokens:0},failure:Error|undefined,completed=false,usageReported:boolean|undefined,suspended:string|undefined;
  const invocationUsage=new Map<string,{inputTokens:number;outputTokens:number}>();
- const observeUsage=(event:any)=>{usageReported=true;if(event.providerUsage&&event.providerInvocationId){const prior=invocationUsage.get(event.providerInvocationId)??{inputTokens:0,outputTokens:0};invocationUsage.set(event.providerInvocationId,{inputTokens:Math.max(prior.inputTokens,event.providerUsage.inputTokens??0),outputTokens:Math.max(prior.outputTokens,event.providerUsage.outputTokens??0)});usage=[...invocationUsage.values()].reduce((sum,next)=>({inputTokens:sum.inputTokens+next.inputTokens,outputTokens:sum.outputTokens+next.outputTokens}),{inputTokens:0,outputTokens:0});}else if(!invocationUsage.size)usage={inputTokens:Math.max(0,event.usage.inputTokens??0),outputTokens:Math.max(0,event.usage.outputTokens??0)};};
+ const observeUsage=(event:any)=>{
+  // Keep estimates available to older callers, but never mark a mixed turn as fully reported.
+  // Context compaction updates session occupancy without a provider event.
+  if(event.providerUsage)usageReported=usageReported!==false&&event.providerUsage.estimated!==true;
+  if(event.providerUsage&&event.providerInvocationId){const prior=invocationUsage.get(event.providerInvocationId)??{inputTokens:0,outputTokens:0};invocationUsage.set(event.providerInvocationId,{inputTokens:Math.max(prior.inputTokens,event.providerUsage.inputTokens??0),outputTokens:Math.max(prior.outputTokens,event.providerUsage.outputTokens??0)});usage=[...invocationUsage.values()].reduce((sum,next)=>({inputTokens:sum.inputTokens+next.inputTokens,outputTokens:sum.outputTokens+next.outputTokens}),{inputTokens:0,outputTokens:0});}else if(!invocationUsage.size)usage={inputTokens:Math.max(0,event.usage.inputTokens??0),outputTokens:Math.max(0,event.usage.outputTokens??0)};};
  const budgetAbort=new AbortController();let budgetFailure:unknown;
  const admit=async(witness?:any)=>{
   budgetAbort.signal.throwIfAborted();
@@ -66,19 +79,20 @@ async function nativeTurnOwned(input:{modelId:string;fingerprint?:string;system:
   catch(error){budgetFailure=error;budgetAbort.abort(error);throw error;}
  };
  const signal=AbortSignal.any([input.signal,budgetAbort.signal]);
- const calendar=calendarWindow();
- const time=`当前主机时间：${new Date().toISOString()}。用户时区：${calendar.timeZone}。今天是${calendar.today}（${calendar.weekday}）。本周明确为${calendar.weekStart}至${calendar.weekEnd}，上周为${calendar.lastWeekStart}至${calendar.lastWeekEnd}。自然周为周一至周日，周日仍属于本周。用户说本周即使用上述本周日期，不自行改成上周，也不要求用户二选一。`;
- const systemPrompt = owner ? owner.system + '\n' + time : time + '\n' + input.system;
+ const calendar=observing?undefined:calendarWindow();
+ const time=calendar?`当前主机时间：${new Date().toISOString()}。用户时区：${calendar.timeZone}。今天是${calendar.today}（${calendar.weekday}）。本周明确为${calendar.weekStart}至${calendar.weekEnd}，上周为${calendar.lastWeekStart}至${calendar.lastWeekEnd}。自然周为周一至周日，周日仍属于本周。用户说本周即使用上述本周日期，不自行改成上周，也不要求用户二选一。`:'';
+ const systemPrompt = observing ? input.system : owner ? owner.system + '\n' + time : time + '\n' + input.system;
  const snapshot = owner?.promptSnapshot;
  const promptSnapshot = snapshot && {...snapshot,rendered:systemPrompt,segments:[
   ...snapshot.segments,{key:'dynamic_context',title:'Host clock',kind:'background_context',text:time,cacheable:false},
  ]};
- const runtime=new core.AgentRuntime({toolApprovalPort:owner?.toolApprovalPort,adapter,registry,session:owner?.session??new core.AgentSessionState(),controller:new core.AgentRunController(),systemPrompt,promptSnapshot,memoryStore:owner?.memoryStore,takePendingInput:input.takePendingInput,contextRecovery:input.contextRecovery,checkpoint:owner?async()=>{await owner.persist();if(input.onInputCheckpoint?.(owner.session.getMessages())){text='';input.onText?.('');}}:undefined,spillDir:owner?.spillDir,maxIterations:input.maxIterations??3,...(input.finalAnswerOnLimit?{finalAnswerInstruction,finalAnswerRecovery}:{})});
+ const runtime=new core.AgentRuntime({...(observing||answering?{reasoningMode:'disabled'}:{}),...(answering?{responseFormat:'json_object'}:{}),toolApprovalPort:owner?.toolApprovalPort,adapter,registry,session:owner?.session??new core.AgentSessionState(),controller:new core.AgentRunController(),systemPrompt,promptSnapshot,memoryStore:owner?.memoryStore,takePendingInput:input.takePendingInput,contextRecovery:input.contextRecovery,checkpoint:owner?async()=>{await owner.persist();if(input.onInputCheckpoint?.(owner.session.getMessages())){text='';input.onText?.('');}}:undefined,spillDir:owner?.spillDir,maxIterations:input.maxIterations??3,...(input.finalAnswerOnLimit?{finalAnswerInstruction,finalAnswerRecovery}:{})});
  try{
   await input.onInputReady?.();
   await requestBudget.run({origin,mode:input.requestAccountingMode??'enforce',before:admit},()=>owner?owner.runOwned(()=>run()):run());
   async function run(){return runtime.run(input.images?.length?[{type:'text',text:input.prompt},...input.images]:input.prompt,(event:any)=>{
    if(input.disallowToolCalls&&event.type==='tool_started')throw new KTeamError('routine_readonly_tool_refused',403);
+   if(event.type==='tool_started')input.onToolAdmission?.();
    if(owner&&!['assistant_text','execution_progress'].includes(event.type))owner.onEvent({...event,...(event.error?{error:{name:event.error.name,message:core.redactSecrets(String(event.error.message??event.error)).text.slice(0,1000)}}:{})});
    if(event.type==='final_answer_started'){text='';input.onText?.('');}
    if(event.type==='assistant_text'){text+=event.delta;input.onText?.(unexecutedModelToolOutput(text)?'':text);}
@@ -97,7 +111,7 @@ async function nativeTurnOwned(input:{modelId:string;fingerprint?:string;system:
   if(unexecutedModelToolOutput(text)){failure=new KTeamError('model_response_protocol_invalid',502);throw failure;}
   if(owner)await requestBudget.run({origin,mode:input.requestAccountingMode??'enforce',before:async witness=>{await input.onRequest?.(witness);}},()=>owner.distill(text));
   signal.throwIfAborted();
-  return {text,usage,usageReported,model,fingerprint};
+  return {text,usage,usageReported:usageReported===true,model,fingerprint};
  }catch(error){if(budgetFailure)throw budgetFailure;if(owner?.session.getToolBatch()&&!suspended)throw new KTeamError('tool_batch_execution_unknown',503);throw error;}
  finally{try{input.onInputClosed?.((!!suspended||completed)&&!failure&&!signal.aborted&&!budgetFailure);}finally{if(owner)await owner.close();else registry.dispose();}}
 }

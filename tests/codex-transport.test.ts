@@ -9,9 +9,12 @@ import {SessionProbe,resolveLaunch} from '../src/runtime/codex-transport.js';
 const fake=fileURLToPath(new URL('../../tests/fixtures/codex-transport-fake.mjs',import.meta.url));
 test('native Codex transport pins named profile on thread/turn/probe and declines permission expansion',async()=>{
  const root=realpathSync(mkdtempSync(join(tmpdir(),'kteam-codex-transport-'))),log=join(root,'requests.json');
- const probe=new SessionProbe({executable:fake,prefixArgs:[log],cwd:root,permissions:'kteam-fixture',runtimeWorkspaceRoots:[root],environment:{PATH:process.env.PATH},timeoutMs:2000});
+ // Initializing also starts a fresh Node process on the runner.
+ const probe=new SessionProbe({executable:fake,prefixArgs:[log],cwd:root,permissions:'kteam-fixture',runtimeWorkspaceRoots:[root],environment:{PATH:process.env.PATH},timeoutMs:10000});
  try{
-  await probe.connect();const bound=await probe.create();assert.equal(bound.activePermissionProfile.id,'kteam-fixture');
+  await probe.connect();
+  probe.options.timeoutMs=2000;
+  const bound=await probe.create();assert.equal(bound.activePermissionProfile.id,'kteam-fixture');
   const {turnId}=await probe.start('nonce');await probe.waitFor('turn/completed',e=>e.params.turn.id===turnId);
   await probe.executeProbe({command:['/bin/echo','probe'],processId:'test',permissionProfile:'evil'} as any);await probe.stopProbe('test');
   const observed=JSON.parse(readFileSync(log,'utf8'));

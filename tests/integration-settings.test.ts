@@ -23,6 +23,11 @@ test('memory embedding settings reach the production memory store and changing m
 test('MCP settings checks reap an uncooperative server launched by a wrapper',async()=>{
  const f=fixture();
  const pidFile=join(f.root,'mcp-pid'),wrapper=join(f.root,'wrapper.mjs');
+ const childPid=()=>{
+  const pid=Number(readFileSync(pidFile,'utf8'));
+  assert.ok(Number.isSafeInteger(pid)&&pid>1&&pid!==process.pid,'expected a child process ID');
+  return pid;
+ };
  try{
   writeFileSync(wrapper,`import {spawn} from 'node:child_process';
 const service=spawn(process.execPath,process.argv.slice(2),{stdio:'inherit'});
@@ -37,37 +42,39 @@ service.on('exit',code=>process.exit(code??1));
   for(let attempt=0;attempt<2;attempt++){
    const report=await f.settings.test({expectedRevision:saved.revision,kind:'mcp',id});
    assert.deepEqual(report.tools,['proof']);
-   const pid=Number(readFileSync(pidFile,'utf8'));
+   const pid=childPid();
    assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
+   rmSync(pidFile);
   }
   const stalled=join(f.root,'stalled.mjs');
-  writeFileSync(stalled,`import {writeFileSync} from 'node:fs';
-writeFileSync(process.argv[2],String(process.pid));
+  writeFileSync(stalled,`import {writeFileSync,renameSync} from 'node:fs';
 process.on('SIGTERM',()=>{});
 process.stdin.resume();
 setInterval(()=>{},1000);
+writeFileSync(process.argv[2]+'.tmp',String(process.pid));
+renameSync(process.argv[2]+'.tmp',process.argv[2]);
 `);
   const revision=await f.settings.save({expectedRevision:saved.revision,section:'mcp',id,value:{
    name:'wrapped',type:'stdio',enabled:true,command:process.execPath,args:[wrapper,stalled,pidFile],
   }});
-  rmSync(pidFile);
   const checking=f.settings.test({expectedRevision:revision.revision,kind:'mcp',id});
   const interrupted=assert.rejects(checking,/integration_test_failed|integration_busy/);
   const spawnDeadline=Date.now()+5000;
   while(!existsSync(pidFile)&&Date.now()<spawnDeadline)await new Promise(resolve=>setTimeout(resolve,25));
-  const pid=Number(readFileSync(pidFile,'utf8'));
+  const pid=childPid();
   await f.settings.close();
   await interrupted;
   const stopped=Date.now()+3000;
   for(;;){
    try{process.kill(pid,0);}
    catch(error){if((error as NodeJS.ErrnoException).code==='ESRCH')break;throw error;}
-   assert.ok(Date.now()<stopped,'the stopped MCP child must be reaped');
+   assert.ok(Date.now()<stopped,`the stopped MCP child ${pid} must be reaped`);
    await new Promise(resolve=>setTimeout(resolve,25));
   }
+  rmSync(pidFile);
  }finally{
   await f.settings.close();
-  if(existsSync(pidFile)){try{process.kill(Number(readFileSync(pidFile,'utf8')),'SIGKILL');}catch{}}
+  if(existsSync(pidFile)){try{process.kill(childPid(),'SIGKILL');}catch{}}
   f.close();
  }
 });

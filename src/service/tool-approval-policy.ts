@@ -40,7 +40,8 @@ export function computerWindowTarget(input:Record<string,unknown>,cwd?:unknown){
  const pixel=(value:unknown)=>typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=0x7fffffff;
  const point=pixel(x)&&pixel(y);
  const observation=action==='capture'||action==='screenshot';
- const narrowObservation=observation&&fields.every(field=>field==='query'&&typeof query==='string');
+ const narrowObservation=observation&&fields.every(field=>field==='query'&&typeof query==='string')||
+  action==='capture'&&fields.length===1&&typeof input.cursor==='string'&&/^ax-[0-9a-f-]{36}$/.test(input.cursor);
  const windowScope=scope===undefined||scope==='window';
  const pointerFields=(extra:string[])=>fields.every(field=>['x','y','scope','capture_after','delivery_mode',...extra].includes(field))&&
   windowScope&&(capture_after===undefined||typeof capture_after==='boolean')&&

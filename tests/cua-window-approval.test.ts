@@ -1,3 +1,5 @@
+import {parkApproval} from './helpers/approval-handoff.js';
+import {toolLifecycle} from '../src/service/tool-lifecycle.js';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -186,8 +188,22 @@ test('one durable CUA decision covers window-local operations by this task and m
   await assert.rejects(approvalFor('stopped-task',click),core.isToolApprovalPause);
   store.save(job);
   const expired=store.operation(row.id);
+  const authorization={id:toolLifecycle(store,{id:row.id}).record.relatedAuthorizationId};
+  const active=toolLifecycle(store,authorization).record;
+  assert.equal(active.status,'active');
+  assert.deepEqual(active.relatedApprovalIds,[row.id]);
   store.saveOperation({...expired,expiresAt:Date.now()-1},expired.revision);
   await assert.rejects(approvalFor('expired-window',click),core.isToolApprovalPause);
+  const ended=toolLifecycle(store,authorization).record;
+  assert.equal(ended.status,'expired');
+  assert.deepEqual(ended.history.slice(0,-1),active.history);
+  assert.equal(ended.history.at(-1)!.reason,'expired');
+  assert.deepEqual(toolLifecycle(store,authorization).record,ended);
+  const lease=store.operation(expired.id);
+  store.saveOperation({...lease,expiresAt:Date.now()+60000},lease.revision);
+  assert.deepEqual(toolLifecycle(store,authorization).record,ended);
+  await assert.rejects(approvalFor('previously-expired-window',click),core.isToolApprovalPause);
+  assert.equal(toolLifecycle(store,{id:row.id}).record.status,'allowed');
 
   // A pending field write written by the former policy must ask for the new
   // app scope. Its old single-step card and the earlier narrow consent cannot grant it.
@@ -195,6 +211,7 @@ test('one durable CUA decision covers window-local operations by this task and m
   delete (field as Partial<typeof captureWithApp>).query;
   await assert.rejects(approvalFor('ego-field',field),core.isToolApprovalPause);
   const oldCard=prompted;
+  parkApproval(store,oldCard.id);
   assert.equal(approvals.list(roomId).find(item=>item.id===oldCard.id)?.canAllowWindow,false);
   approvals.close();
   const egoLite={bundleId:'com.citrolabs.ego.lite',name:'ego lite'};

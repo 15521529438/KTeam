@@ -16,7 +16,7 @@ const toolCall = {
  function:{name:'read_fixture',arguments:'{}'},
 };
 
-for(const scenario of ['answer','tool','empty','truncated','denied','early-answer'] as const){
+for(const scenario of ['answer','tool','empty','truncated','denied','early-answer','long-run'] as const){
  test('last iteration of a hosted turn: '+scenario,async()=>{
   const root=privateTempDir(join(tmpdir(),'kteam-final-answer-'));
   const previousConfig=process.env.KTEAM_MODEL_CONFIG_DIR;
@@ -29,14 +29,14 @@ for(const scenario of ['answer','tool','empty','truncated','denied','early-answe
    for await(const chunk of req)raw+=chunk;
    requests.push(JSON.parse(raw));
    const first=requests.length===1;
-   const asksForTool=scenario==='tool'||first&&scenario!=='early-answer';
+   const asksForTool=scenario==='long-run'?requests.length<33:scenario==='tool'||first&&scenario!=='early-answer';
    const content=first&&asksForTool?'中间进度。':!first&&scenario==='empty'?undefined:finalAnswer;
    const reason=asksForTool?'tool_calls':!first&&scenario==='truncated'?'length':'stop';
    res.writeHead(200,{'content-type':'text/event-stream'});
    const send=(delta:unknown,finish_reason:string|null)=>res.write('data: '+JSON.stringify({
     id:'fixture-'+requests.length,choices:[{index:0,delta,finish_reason}],
    })+'\n\n');
-   send({role:'assistant',content,...(asksForTool?{tool_calls:[toolCall]}:{})},null);
+   send({role:'assistant',content,...(asksForTool?{tool_calls:[{...toolCall,id:toolCall.id+requests.length}]}:{})},null);
    send({},reason);
    res.end('data: [DONE]\n\n');
   });
@@ -50,7 +50,7 @@ for(const scenario of ['answer','tool','empty','truncated','denied','early-answe
    config.defaultModelId='fixture';
    writeFileSync(join(root,'config.json'),JSON.stringify(config));
    const turn=nativeTurn({
-    modelId:'fixture',system:'根据工具回执回答。',prompt:'读一次并交付查证结果。',maxIterations:2,finalAnswerOnLimit:true,
+    modelId:'fixture',system:'根据工具回执回答。',prompt:'读一次并交付查证结果。',maxIterations:scenario==='long-run'?33:2,finalAnswerOnLimit:true,
     tools:[{
      permission:'safe',
      definition:{name:'read_fixture',description:'Read a fixture',inputSchema:{type:'object',properties:{}}},
@@ -62,6 +62,19 @@ for(const scenario of ['answer','tool','empty','truncated','denied','early-answe
     },
     onText:text=>onText.push(text),signal:AbortSignal.timeout(10000),
    });
+   if(scenario==='long-run'){
+    assert.equal((await turn).text,finalAnswer);
+    assert.equal(executions,32);
+    assert.equal(admissions,33);
+    const reminders=requests.filter(req=>JSON.stringify(req.messages).includes('最多还可用'));
+    assert.equal(reminders.length,1);
+    assert.equal(requests[22],reminders[0]);
+    assert.match(JSON.stringify(requests[22].messages),/最多还可用 10 轮工具/);
+    assert(requests[22].tools.length>0);
+    assert.equal(requests[32].tools?.length??0,0);
+    assert.equal(requests[32].messages.at(-1).role,'user');
+    return;
+   }
    if(scenario==='answer'||scenario==='early-answer')assert.equal((await turn).text,finalAnswer);
    else if(scenario==='denied')await assert.rejects(turn,(error:Error)=>/fixture_admission_denied/.test(String(error.cause??error)));
    else if(scenario==='truncated')await assert.rejects(turn,/provider_incomplete|incomplete/i);
@@ -157,9 +170,18 @@ for(const scenario of ['recovered','repeated','budget-denied','cancelled','struc
    assert.equal(events.filter(e=>e.type==='run_completed').length,Number(scenario==='recovered'||scenario==='structured-call'));
    for(const request of requests.slice(1)){
     assert.equal(request.tools?.length??0,0);
-    assert.equal(request.messages.filter((m:any)=>m.role==='tool'&&m.content.includes('RECEIPT_ONCE')).length,1);
+    assert.equal(JSON.stringify(request.messages).split('RECEIPT_ONCE').length-1,1);
+    assert.equal(request.messages.at(-1).role,'user');
    }
-   if(requests[2])assert.match(JSON.stringify(requests[2].messages),/上一份总结含有未执行的工具请求/);
+   assert.equal(requests[1].messages.filter((m:any)=>m.role==='tool'&&m.content.includes('RECEIPT_ONCE')).length,1);
+   if(requests[2]){
+    assert.match(JSON.stringify(requests[2].messages),/上一份总结含有未执行的工具请求/);
+    assert.deepEqual(requests[2].messages.filter((m:any)=>m.role!=='system').map((m:any)=>m.role),['user']);
+    const report=requests[2].messages.at(-1).content;
+    assert.match(report,/读一次并交付查证结果/);
+    assert.match(report,/RECEIPT_ONCE/);
+    assert.doesNotMatch(report,/tool_calls|tool_use_id|read-1|proof\.txt/);
+   }
    const {directory,identity}=harnessLocation(scope,workspace);
    const snapshot=await new core.FileSessionStore(join(directory,'sessions')).load('kteam_'+identity);
    const history=JSON.stringify(snapshot.messages);

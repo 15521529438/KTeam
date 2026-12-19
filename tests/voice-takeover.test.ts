@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -25,6 +26,9 @@ test('接管管道只接受明确放行，保留窗口负坐标，接管、掉�
    event==='disconnect'?' else process.exit(1);':' else console.log("'+event+'");',
    '});'
   ].join('\n'),{mode:0o700});
+  // Confirm the fresh fixture starts and exits on EOF before testing the
+  // real one-second handshake and shutdown on a separate process.
+  assert.equal(execFileSync(path,['--assist','takeover'],{input:'',timeout:10000,encoding:'utf8'}),'ready\n');
   let count=0;
   const watch=watchVoiceInput(path,()=>({x:-40,y:12,width:320,height:36}),()=>count++);
   try{

@@ -5,7 +5,7 @@ export const dangerousVoiceControl=/(?:发送|传送|提交|發送|提交订单|
 export const verifiedControlResult=(label:string)=>label.slice(0,195)+'，已核对窗口变化';
 export const entryLabel=(name:string,text:string)=>'将「'+name+'」填写为「'+text+'」';
 export const clickLabel=(name:string)=>'点击「'+name+'」';
-export type PartialControlResult={verifiedSteps:number;issue:'protocol'|'provider'};
+export type PartialControlResult={verifiedSteps:number;issue:'protocol'|'provider'|'capture'};
 const id=z.number().int().positive();
 export const voiceControl=z.strictObject({
  id,role:z.string().min(1).max(56),label:z.string().max(160),value:z.string().max(160).optional(),

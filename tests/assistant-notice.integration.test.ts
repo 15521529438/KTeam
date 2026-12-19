@@ -69,7 +69,7 @@ async function setup(){
  };
  let closed=false;
  const closeHost=async()=>{if(!closed){closed=true;await automation.close();await assistant.close();store.close();}};
- return {...f,master,roomId,privateRoomId:a.roomId,closeHost,message,store,assistant,automation,op,calls,triage,counts,posted,change,
+ return {...f,master,roomId,task,logicalAgentId,privateRoomId:a.roomId,closeHost,message,store,assistant,automation,op,calls,triage,counts,posted,change,
   during(fn:()=>Promise<void>){duringTurn=fn;},
   async close(){await closeHost();await f.close();}};
 }
@@ -101,6 +101,26 @@ test('team notices compare enabled, shadow and legacy dismissal with source read
    }finally{await f.close();}
   }
  }finally{if(old===undefined)delete process.env.KTEAM_REMINDER_MODE;else process.env.KTEAM_REMINDER_MODE=old;}
+});
+
+test('lease renewals and ordinary broadcasts do not wake the assistant, a new reply does',async()=>{
+ const f=await setup();
+ try{
+  const {task,roomId,logicalAgentId}=f;
+  const admission={logicalAgentId,taskRef:task.taskRef,epoch:task.epoch,bindingRevision:1,hostFence:1};
+  const renewed=await f.upstream.aimp(roomId,'heartbeat',admission);
+  assert(renewed.task.revision>task.revision);
+  await f.assistant.scan();assert.equal(f.triage.length,1);
+  const ctx={sessionId:id(),requestSource:'agent',actor:{kind:'agent',logicalAgentId},allowedLogicalAgentIds:[logicalAgentId],issuedAt:new Date().toISOString()};
+  for(let i=0;i<10;i++){
+   const r=f.broker.room.sendRoomMessage({roomId,kind:'text',text:'普通广播 '+i,responsePolicy:'none',mentions:[],contextScope:{kind:'room_only'},idempotencyKey:id()},ctx);
+   assert(r.ok);if(i===0||i===9)await f.assistant.scan();
+  }
+  assert.equal(f.triage.length,1);
+  const reply=f.broker.room.sendRoomMessage({roomId,kind:'text',text:'请确认新的验收条件。',responsePolicy:'none',
+   replyToMessageId:f.message.messageId,threadId:f.message.threadId,mentions:[],contextScope:{kind:'room_only'},idempotencyKey:id()},ctx);
+  assert(reply.ok,reply.code);await f.assistant.scan();assert.equal(f.triage.length,2);
+ }finally{await f.close();}
 });
 
 test('a same-thread reply invalidates a queued decision without closing the task or using another conversation',async()=>{

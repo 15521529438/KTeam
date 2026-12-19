@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {AssistTreeText,dispatchVoiceStep,receiptPath,verifiedClickObservation} from '../desktop/assist-capture.js';
+import {AssistTreeText,keepPrefetchStream,opensNamedPanel,verifyOpeningPanel,checkedMotionFrame,dispatchVoiceStep,readAssistTree,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {matchesReceiptTarget,navigationReceiptTarget,voiceSurface} from '../desktop/voice-controls.js';
 
@@ -14,6 +14,76 @@ const before=voiceSurface(ref.app,'单窗',ref,[root,show],Buffer.from('sample')
 const click={action:'click',id:1} as const;
 const full={pid:5,window_id:7,window_title:'单窗',snapshot_id:'fresh',elements:[root,hide],total_element_count:2,
  elements_complete:true,window_bounds:{x:0,y:0,width:640,height:480},truncated:false};
+
+test('补读只等具名面板展开，普通导航、收起和非按钮不额外等待',()=>{
+ for(const [label,expected] of [['展开详情',true],['显示更多',true],['显示边栏',false],['收起详情',false],['隐藏工具栏',false],['更多',false]] as const){
+  const surface=voiceSurface(ref.app,'单窗',ref,[root,{...show,label}],Buffer.from('sample')).surface;
+  assert.equal(opensNamedPanel(surface,click),expected,label);
+ }
+ const radio={...show,role:'AXRadioButton',value:'0',label:'展开详情'};
+ const surface=voiceSurface(ref.app,'单窗',ref,[root,radio],Buffer.from('sample')).surface;
+ assert.equal(opensNamedPanel(surface,click),false);
+});
+
+test('具名面板按原窗重读，重绘和旧快照不算成功，取消或权限变化立即停止',async()=>{
+ const open={...show,label:'展开详情'};
+ const surface=voiceSurface(ref.app,'单窗',ref,[root,open],Buffer.from('sample')).surface;
+ const run=async(mode:string)=>{
+  const abort=new AbortController();
+  let reads=0,waits=0;
+  const verified=await verifyOpeningPanel(ref,surface,click,abort.signal,async()=>{
+   reads++;
+   if(mode==='mounting'&&reads===1)await new Promise(resolve=>setTimeout(resolve,65));
+   const id=mode==='stale'?'same':String(reads);
+   const label=reads===1||mode==='noChange'?open.label:'收起详情';
+   return {revision:'paint',tree:await readAssistTree(ref,async()=>({
+    ...full,tree_format:'elements',element_count:2,returned_element_count:2,snapshot_id:id,
+    elements:[root,{...open,label,...(mode==='mounting'?{expanded:true}:{}),element_token:mode==='wrongToken'?'other:1':id+':1'}],
+    window_title:mode==='changed'?'其他':full.window_title,
+    window_bounds:mode==='moved'?{...full.window_bounds,x:17}:full.window_bounds
+   }))};
+  },async()=>{
+   waits++;
+   if(mode==='interrupt')abort.abort();
+   if(mode==='denied')throw Error('permission');
+   if(mode==='cancelQuiet'&&waits===2)abort.abort();
+   return mode!=='quiet'&&mode!=='cancelQuiet';
+  });
+  return {verified,reads,waits};
+ };
+ assert.deepEqual(await run('late'),{verified:true,reads:2,waits:1});
+ assert.deepEqual(await run('quiet'),{verified:true,reads:2,waits:2});
+ assert.deepEqual(await run('mounting'),{verified:true,reads:2,waits:0});
+ await assert.rejects(run('cancelQuiet'),/assist_cancelled/);
+ for(const mode of ['stale','wrongToken'])assert.deepEqual(await run(mode),{verified:false,reads:2,waits:1});
+ assert.deepEqual(await run('noChange'),{verified:false,reads:6,waits:5});
+ await assert.rejects(run('denied'),/permission/);
+ await assert.rejects(run('interrupt'),/assist_cancelled/);
+ for(const mode of ['changed','moved'])await assert.rejects(run(mode),/assist_changed/);
+ assert.equal((await run('recovered')).verified,true);
+});
+
+test('动态画面只用包围本帧的同窗双读，拒绝过期、复用或变化的控件',async()=>{
+ const read=(id:string,extra:Record<string,unknown>={})=>readAssistTree(ref,async()=>({
+  ...full,tree_format:'elements',element_count:2,returned_element_count:2,snapshot_id:id,
+  elements:[root,{...show,element_token:id+':1'}],...extra
+ }));
+ const first=await read('first'),last=await read('last');
+ const surface=voiceSurface(ref.app,last.title,ref,last.nodes,Buffer.from('moving')).surface;
+ assert.notEqual(surface.image,before.image);
+ assert.equal(checkedMotionFrame(ref,first,last,surface,300),true);
+ for(const age of [1350,Infinity,-1,NaN])assert.equal(checkedMotionFrame(ref,first,last,surface,age),false);
+ for(const invalid of [last,await read('a',{window_title:'其他窗口'}),await read('b',{max_depth:3}),
+  await read('c',{window_bounds:{...full.window_bounds,x:1}}),await read('d',{elements:[root,hide]})]){
+  assert.equal(checkedMotionFrame(ref,invalid,last,surface,300),false);
+ }
+ assert.equal(checkedMotionFrame(ref,first,await read('e',{query:'过滤'}),surface,300),false);
+ await assert.rejects(read('f',{truncated:true}));
+ await assert.rejects(read('g',{window_id:9}));
+ await assert.rejects(read('missing',{observations:{}}));
+ await assert.rejects(read('h',{elements:[root,{...show,is_password:true}]}));
+ assert.equal(checkedMotionFrame(ref,first,await read('recovered'),surface,300),true);
+});
 
 test('快速回读沿用同窗按钮的祖先路径，不信任旧索引、循环或重复令牌',()=>{
  const page={role:'AXWebArea',depth:2,element_index:1,parent_index:0};
@@ -30,6 +100,85 @@ test('快速回读沿用同窗按钮的祖先路径，不信任旧索引、循�
  assert.equal(receiptPath([root,page,old,old],old.element_token),undefined);
  assert.equal(receiptPath([{...root,subrole:'AXDialog'},page,old],old.element_token),undefined);
  assert.equal(receiptPath(shifted,old.element_token),undefined);
+});
+
+test('浏览器工具栏回读至少包含第二层的按钮，区分网页和嵌套容器',()=>{
+ const toolbar={role:'AXToolbar',depth:1,element_index:1,parent_index:0};
+ const field={...show,depth:2,element_index:2,parent_index:1};
+ const first=receiptPath([root,toolbar,field],field.element_token)!;
+ assert.equal(first.depth,2);
+ const reversed={...field,label:hide.label,element_token:hide.element_token};
+ assert.deepEqual(receiptPath([root,toolbar,reversed],reversed.element_token),first);
+ for(const replacement of [{...toolbar,role:'AXWebArea'},{...toolbar,role:'AXGroup'}]){
+  const other=receiptPath([root,replacement,field],field.element_token)!;
+  assert.equal(other.depth,2);
+  assert.notEqual(other.key,first.key);
+ }
+ assert.equal(receiptPath([root,{...toolbar,role:'AXGroup'},
+  {...toolbar,element_index:2,parent_index:1,depth:2},{...field,element_index:3,parent_index:2,depth:3}],
+  field.element_token)?.depth,2);
+});
+
+test('直属工具栏成功派发后直接完整回读，按下态重绘不能提前读，网页保留独立投影',async()=>{
+ for(const mode of ['toolbar','toolbar-timeout','page','timeout','failed']){
+  const toolbar=mode.startsWith('toolbar')||mode==='failed';
+  const parent={role:toolbar?'AXToolbar':'AXWebArea',depth:1,element_index:1,parent_index:0};
+  const button={...show,depth:2,element_index:2,parent_index:1};
+  const path=receiptPath([root,parent,button],button.element_token)!;
+  let finish!:()=>void;
+  const reads:string[]=[];
+  const ack=new Promise<void>((resolve,reject)=>{
+   finish=()=>mode==='failed'?reject(Error('assist_effect_unknown')):resolve();
+  });
+  const read=receiptReadStart(ack,Promise.resolve(!mode.endsWith('timeout')),path).then(reader=>reads.push(reader));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(reads,mode==='page'?['isolated']:[],mode);
+  finish();
+  if(mode==='failed')await assert.rejects(read,/assist_effect_unknown/);
+  else await read;
+  assert.deepEqual(reads,mode==='failed'?[]:[toolbar?'primary':'isolated'],mode);
+ }
+});
+
+test('后台窗口忽略提前重绘，派发成功后使用完整主连接，失败不做推断',async()=>{
+ for(const path of [undefined,{depth:3,key:'nested'}]){
+  let done!:()=>void;
+  const ack=new Promise<void>(resolve=>{done=resolve;});
+  const readers:string[]=[];
+  const read=receiptReadStart(ack,Promise.resolve(true),path,false).then(v=>readers.push(v));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(readers,[]);
+  done();
+  await read;
+  assert.deepEqual(readers,['primary']);
+  await assert.rejects(receiptReadStart(Promise.reject(Error('unknown')),Promise.resolve(true),path,false),/unknown/);
+ }
+});
+
+test('只有预取普通读取失败时保留原绑定，身份、权限、敏感信息和中断错误仍停用',()=>{
+ assert.equal(keepPrefetchStream(true,Error('assist_capture')),true);
+ assert.equal(keepPrefetchStream(false,Error('assist_capture')),false);
+ for(const reason of ['assist_changed','assist_capture_sensitive','assist_taken_over','assist_permission','assist_effect_unknown','assist_cancelled'])
+  assert.equal(keepPrefetchStream(true,Error(reason)),false);
+ assert.equal(keepPrefetchStream(true,'assist_capture'),false);
+});
+
+test('工具栏完整回读可与尚未完成的重绘并行，嵌套工具栏不借用直属路径',async()=>{
+ const button={...show,depth:2,element_index:2,parent_index:1};
+ const bar={role:'AXToolbar',depth:1,element_index:1,parent_index:0};
+ const path=receiptPath([root,bar,button],button.element_token)!;
+ let wake!:()=>void;
+ const redraw=new Promise<boolean>(resolve=>{wake=()=>resolve(true);});
+ const chosen:string[]=[];
+ const read=receiptReadStart(Promise.resolve(),redraw,path).then(reader=>chosen.push(reader));
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(chosen,['primary']);
+ wake();
+ await read;
+ assert.deepEqual(chosen,['primary']);
+ const nested=receiptPath([root,{...bar,role:'AXGroup'},{...bar,depth:2,element_index:2,parent_index:1},
+  {...button,depth:3,element_index:3,parent_index:2}],button.element_token)!;
+ assert.equal(await receiptReadStart(Promise.resolve(),redraw,nested),'isolated');
 });
 
 test('原生复核只绑定唯一可见的可逆按钮，保留屏幕原点和逆操作间距',()=>{
@@ -153,10 +302,10 @@ test('末步消费即时回执，缺证、打断后恢复或审批切换都只�
 });
 
 test('中间步骤以正向变化核验一次，继续前仍要两次稳定复核，证据缺失、接管或画面不稳不重放',async()=>{
- for(const mode of ['immediate','read','missing','unstable','cancel','failed'] as const){
+ for(const mode of ['immediate','read','missing','unstable','settled','revoked','held','lost','cancel','failed'] as const){
   const id=randomUUID(),probes:boolean[]=[];
   let clicks=0,plans=0,receipts=0,verified=0;
-  const unstable=mode==='unstable';
+  const unstable=mode==='unstable'||mode==='settled'||mode==='revoked'||mode==='held'||mode==='lost';
   const computer=new VoiceComputer({
    async controlList(){return [{id,app:ref.app,label:ref.app,frontmost:true}];},
    async checkControl(){return true;},startControl(){},
@@ -166,7 +315,12 @@ test('中间步骤以正向变化核验一次，继续前仍要两次稳定复�
      assert.equal(verified,mode==='missing'?0:1);
     }
     const png=Buffer.from('frame'+clicks);
-    const reverse=unstable?{...hide,frame:{...hide.frame,x:20+probes.length}}:hide;
+    if(clicks===1&&probes.length===4){
+     if(mode==='revoked')throw Error('assist_permission');
+     if(mode==='held')computer.hold(1)();
+    }
+    const x=20+Math.min(probes.length,mode==='settled'?4:5);
+    const reverse=mode==='lost'&&probes.length===4?show:unstable?{...hide,frame:{...hide.frame,x}}:hide;
     const surface=voiceSurface(ref.app,'单窗',ref,[root,clicks===1?reverse:show],png).surface;
     return {app:ref.app,frame:{width:64,height:48,png},surface,native:true,revision:String(clicks),capturedAt:performance.now()};
    },
@@ -193,20 +347,24 @@ test('中间步骤以正向变化核验一次，继续前仍要两次稳定复�
     async request(payload,local){
      plans++;
      assert.equal(verified,plans-1);
-     if(payload.step===2)assert.equal(probes.length,2);
+     if(payload.step===2)assert.equal(probes.length,mode==='settled'?5:2);
      if(payload.step===3)return {action:'answer',text:'完成'};
      local!(payload.step===2);
      return click;
     }});
    const failed=mode==='cancel'||mode==='failed';
    if(mode==='cancel')await assert.rejects(run,/assist_cancelled/);
-   else if(unstable||failed)await assert.rejects(run,/assist_effect_unknown/);
+   else if(mode==='revoked')await assert.rejects(run,/assist_permission/);
+   else if(mode==='held'||failed)await assert.rejects(run,/assist_effect_unknown/);
+   else if(mode==='unstable'||mode==='lost')assert.deepEqual(await run,{partial:{verifiedSteps:1,issue:'capture'}});
    else await run;
-   assert.deepEqual(probes,failed?[]:unstable?[true,false,false]:[true,false]);
+   const stopped=unstable&&mode!=='settled';
+   const count=mode==='unstable'||mode==='settled'?5:unstable?4:2;
+   assert.deepEqual(probes,failed?[]:Array.from({length:count},(_,i)=>i===0),mode);
    assert.equal(receipts,unstable||mode==='immediate'?0:1);
-   assert.equal(verified,failed?0:unstable?1:2);
-   assert.equal(plans,unstable||failed?1:3);
-   assert.equal(clicks,unstable||failed?1:2);
+   assert.equal(verified,failed?0:stopped?1:2);
+   assert.equal(plans,stopped||failed?1:3);
+   assert.equal(clicks,stopped||failed?1:2);
   }finally{computer.close();}
  }
 });

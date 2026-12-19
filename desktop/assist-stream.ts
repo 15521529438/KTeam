@@ -84,7 +84,7 @@ export class WindowStream{
    if(child.exitCode===null&&child.signalCode===null)child.kill();
   }
  }
- private async request(command:'check'|'frame'|'wait'|'video'|'prewarm'|'pin'|'prove',signal:AbortSignal,argument?:string){
+ private async request(command:'check'|'frame'|'wait'|'video'|'prewarm'|'pin'|'prove'|'web',signal:AbortSignal,argument?:string){
   if(signal.aborted)throw Error('assist_cancelled');
   if(this.reject)throw invalid();
   if(command==='frame'||command==='video'||command==='prewarm')this.pinned=undefined;
@@ -123,12 +123,12 @@ export class WindowStream{
       if(typeof h.title!=='string'||this.ref.document&&this.ref.document!==h.document||
          h.document!==undefined&&typeof h.document!=='string')throw invalid();
       if(this.binding&&(this.binding.title!==h.title||this.binding.document!==h.document))throw invalid();
-      if((command==='wait'||command==='pin'||command==='prove'||h.revision!==undefined)&&!isRevision(h.revision))throw invalid();
-      if(command==='pin'||command==='prove'){
-       const key=command==='pin'?'pinned':'proven';
+      if((command==='wait'||command==='pin'||command==='prove'||command==='web'||h.revision!==undefined)&&!isRevision(h.revision))throw invalid();
+      if(command==='pin'||command==='prove'||command==='web'){
+       const key=command==='web'?'webInverse':command==='pin'?'pinned':'proven';
        if(typeof h[key]!=='boolean'||h.frontmost!==undefined&&typeof h.frontmost!=='boolean'||
           Object.keys(h).some(k=>k!==key&&!proofFields.has(k)))throw invalid();
-      }else if(h.pinned!==undefined||h.proven!==undefined)throw invalid();
+      }else if(h.pinned!==undefined||h.proven!==undefined||h.webInverse!==undefined)throw invalid();
       this.binding??={title:h.title,document:h.document as string|undefined,active:false};
       this.binding.active||=h.revision!==undefined;
       header=h;
@@ -160,12 +160,13 @@ export class WindowStream{
    };
    signal.addEventListener('abort',abort,{once:true});
    child.stdout.on('data',data);
-   child.stdin.write((command==='wait'||command==='pin'?command+' '+argument:command)+'\n');
+   child.stdin.write((command==='wait'||command==='pin'||command==='web'?command+' '+argument:command)+'\n');
   });
  }
  async check(signal:AbortSignal){
   const {header}=await this.request('check',signal);
   return {title:header.title as string,document:header.document as string|undefined,
+   ...(header.webReader===true?{webReader:true}:{}),
    ...(typeof header.frontmost==='boolean'?{frontmost:header.frontmost}:{}),
    ...(isRevision(header.revision)?{revision:header.revision}:{})};
  }
@@ -181,6 +182,17 @@ export class WindowStream{
   if(header.pinned!==true)return false;
   this.pinned=signal;
   return true;
+ }
+ // A direct web disclosure may replace the element itself. Require a
+ // fresh, window-bound inverse check rather than reusing a pinned AX node.
+ async webInverse(target:ButtonTarget,signal:AbortSignal){
+  const sequence=++this.pinSequence;
+  this.pinned=undefined;
+  if(!this.binding?.active)throw invalid();
+  const {header}=await this.request('web',signal,encodeButton(target,this.ref));
+  if(signal.aborted)throw Error('assist_cancelled');
+  if(this.dead||sequence!==this.pinSequence)throw invalid();
+  return header.webInverse===true;
  }
  async prove(signal:AbortSignal):Promise<boolean>{
   const sequence=this.pinSequence,source=this.pinned;
