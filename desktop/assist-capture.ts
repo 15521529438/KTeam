@@ -592,7 +592,7 @@ export function webExpansionAfterAck(site:NavigationSite|undefined,label:string|
 }
 
 export async function verifiedNavigationObservation(response:Item,ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,
- prior:NavigationSite,refresh?:(args:Item)=>Promise<Item>,afterAck=false){
+ prior:NavigationSite,refresh?:(args:Item)=>Promise<Item>,afterAck?:{at:number;signal:AbortSignal}){
  const packet=response.observation;
  if(response.ok!==true||response.executed!==1||response.failed_step!=null||response.total!==undefined&&response.total!==1||
     response.observe!=null||response.window_state!=null||response.error||response.isError||response.screenshot_file_path)return false;
@@ -600,6 +600,15 @@ export async function verifiedNavigationObservation(response:Item,ref:ToolbarWin
   include_screenshot:false,timeout_ms:treeBudget}));
  if(afterAck){
   if(packet!=null||!read||!webExpansionAfterAck(prior,navigationReceiptTarget(before,action,ref)?.label))return false;
+  // A read in the same paint as the press often returns the old button.
+  // Count elapsed permission checks toward the short settling interval.
+  const {signal,at}=afterAck;
+  check(signal);
+  const remaining=24-(performance.now()-at);
+  if(remaining>0){
+   try{await delay(remaining,undefined,{signal});}catch(error){check(signal);throw error;}
+  }
+  check(signal);
   return verifySnapshot(await read());
  }
  if(!record(packet)||packet.ok!==true||packet.tool!=='get_window_state'||
@@ -678,6 +687,7 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
  const seen=new Set<string>(),end=performance.now()+550,maxReads=6;
  for(let attempt=1;attempt<=maxReads;attempt++){
   check(signal);
+  const start=performance.now();
   const {tree,revision}=await read();
   check(signal);
   if(tree.bounds!=null&&!sameFrame(tree.bounds,ref))fail('assist_changed');
@@ -694,7 +704,10 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
    return rows.length===1&&token===id+':'+rows[0]!.element_index;
   }
   if(!revision||attempt===maxReads||performance.now()>=end)return false;
-  await wait(revision);
+  // On large pages the read itself spans a full repaint window. Avoid
+  // adding a second idle interval to the first two such reads. Back off
+  // on later misses, even if the window is constantly changing.
+  if(attempt>2||performance.now()-start<60)await wait(revision);
   check(signal);
   if(performance.now()>=end)return false;
  }
@@ -953,7 +966,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
         return (await read('get_window_state',args)).data;
        };
        const [verified,current]=await together(measure(metric,'axRead',
-        ()=>verifiedNavigationObservation(response,ref,surface,action,site,refresh,afterAck)),currentDriver);
+        ()=>verifiedNavigationObservation(response,ref,surface,action,site,refresh,afterAck?{at,signal}:undefined)),currentDriver);
        if(current.command!==command||current.version!==version)fail('assist_changed');
        if(!verified)return;
        const state=await measure(metric,'receiptCheck',()=>stream.check(signal,title));

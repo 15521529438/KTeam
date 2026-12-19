@@ -176,6 +176,12 @@ test('整窗网页直属展开在单次点击确认后读取，旧状态、歧�
  assert.equal(webExpansionAfterAck(undefined,target.label),false);
 
  const ack={ok:true,executed:1,total:1};
+ const timing={at:performance.now()-100,signal:new AbortController().signal};
+ const stop=new AbortController();
+ const pending=verifiedNavigationObservation(ack,ref,surface,click,site,async()=>assert.fail('中断后不得读取'),
+  {at:performance.now(),signal:stop.signal});
+ stop.abort();
+ await assert.rejects(pending,/assist_cancelled/);
  const inverse={...target,label:'隐藏边栏',element_token:'fresh:2'};
  const changed=state([root,area,inverse],'fresh');
  let reads=0;
@@ -187,7 +193,7 @@ test('整窗网页直属展开在单次点击确认后读取，旧状态、歧�
    assert.equal(args.include_screenshot,false);
    for(const key of ['max_depth','query','since','steps'])assert.ok(!(key in args));
    return next;
-  },true);
+  },timing);
  for(const patch of [{ok:false},{executed:0},{executed:2},{failed_step:0},{total:2},{error:'failed'},
   {observation:{ok:true,tool:'get_window_state',state:changed}},{observe:{}},{window_state:changed}])
   assert.equal(await verify({...ack,...patch}),false);
@@ -198,20 +204,20 @@ test('整窗网页直属展开在单次点击确认后读取，旧状态、歧�
  assert.equal(reads,3);
  const press=state([root,area,{...target,element_token:'pressed:2'}],'pressed');
  const queue=[press,changed];
- assert.ok(await verifiedNavigationObservation(ack,ref,surface,click,site,async()=>queue.shift()!,true));
+ assert.ok(await verifiedNavigationObservation(ack,ref,surface,click,site,async()=>queue.shift()!,timing));
  assert.equal(queue.length,0);
  let retry=false;
  await assert.rejects(verifiedNavigationObservation(ack,ref,surface,click,site,async()=>{
   if(retry)throw Error('assist_permission');
   retry=true;
   return press;
- },true),/assist_permission/);
+ },timing),/assist_permission/);
  for(const patch of [{max_depth:3},{snapshot_id:'old'},{query:'边栏'},{window_title:'另一窗口'}])
   assert.equal(await verify(ack,{...changed,...patch}),false);
  assert.equal(await verify(ack,state([root,area,inverse,{...inverse,element_index:3,element_token:'fresh:3'}],'fresh')),false);
  await assert.rejects(verify(ack,{...changed,pid:6}),/assist_capture/);
  await assert.rejects(verify(ack,{...changed,truncated:true}),/assist_capture/);
  await assert.rejects(verifiedNavigationObservation(ack,ref,surface,click,site,
-  async()=>{throw Error('assist_permission');},true),/assist_permission/);
+  async()=>{throw Error('assist_permission');},timing),/assist_permission/);
  assert.ok(await verify(ack));
 });

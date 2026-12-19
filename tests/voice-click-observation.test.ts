@@ -33,6 +33,7 @@ test('具名面板按原窗重读，重绘和旧快照不算成功，取消或�
   let reads=0,waits=0;
   const verified=await verifyOpeningPanel(ref,surface,click,abort.signal,async()=>{
    reads++;
+   if(mode==='slow'&&reads===1)await new Promise(resolve=>setTimeout(resolve,65));
    const id=mode==='stale'?'same':String(reads);
    const label=reads===1||mode==='noChange'?open.label:'收起详情';
    return {revision:'paint',tree:await readAssistTree(ref,async()=>({
@@ -50,6 +51,7 @@ test('具名面板按原窗重读，重绘和旧快照不算成功，取消或�
   return {verified,reads,waits};
  };
  assert.deepEqual(await run('late'),{verified:true,reads:2,waits:1});
+ assert.deepEqual(await run('slow'),{verified:true,reads:2,waits:0});
  for(const mode of ['stale','wrongToken'])assert.deepEqual(await run(mode),{verified:false,reads:2,waits:1});
  assert.deepEqual(await run('noChange'),{verified:false,reads:6,waits:5});
  await assert.rejects(run('denied'),/permission/);
