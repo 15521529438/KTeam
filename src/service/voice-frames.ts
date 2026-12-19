@@ -75,7 +75,7 @@ export class VoiceFrames{
     const meta=await sharp(bytes,limit).metadata();
     if(meta.format!=='jpeg'||meta.width!==key.width+key.width%2||meta.height!==key.height+key.height%2)return;
     next={...key,id:randomUUID(),depth:0};
-    frame={bytes,media:'image/jpeg',position:'当前完整画面 '+key.width+'×'+key.height+'。'};
+    frame={bytes,media:'image/jpeg',position:'全图'};
    }else return;
    if(this.closed||signal.aborted||!await send(frame)||this.closed||signal.aborted)return;
    this.base=next;

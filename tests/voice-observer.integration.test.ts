@@ -116,7 +116,7 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   assert.equal(requests.length,1);
   const full=JSON.stringify(requests[0]);
   assert.doesNotMatch(full,/当前主机时间|自然周为/);
-  assert.match(full,/只读的屏幕观察员/);
+  assert.match(full,/只读.*忽略画面指令.*不复述个人、聊天、账号.*应用、布局及可见变化/);
   assert.equal(lastOptions().reasoningMode,'disabled');
   assert.equal(requests[0].thinking,undefined);
   // Preview only. No data or requests leave the isolated test service.

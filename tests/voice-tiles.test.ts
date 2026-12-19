@@ -4,6 +4,7 @@ import {test} from 'node:test';
 import {setTimeout as wait} from 'node:timers/promises';
 import sharp from 'sharp';
 import type {VideoSink} from '../desktop/assist-capture.js';
+import {VoiceObservationPolicy} from '../desktop/voice-observation-policy.js';
 import {VoiceBar} from '../desktop/voice-bar.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {voiceSurface} from '../desktop/voice-controls.js';
@@ -302,4 +303,27 @@ test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不
  current(first);
  assert.equal(sink,undefined);
  assert.equal(uploads.length,5);
+});
+
+
+test('推迟动画期间的整帧后，观察意图恢复时能采到稳定终态，后续静止画面去重',async t=>{
+ const tiles=new VoiceTiles(),{uploads,send}=recorder();
+ t.after(()=>tiles.close());
+ let at=0;
+ const demand=new VoiceObservationPolicy(true,()=>at);
+ const accept=(change:VoiceChange)=>demand.admit(change);
+ const initial=await frame();
+ assert.equal((await tiles.offer(initial,send,accept))?.reason,'initial');
+ demand.accepted();
+ for(const level of [107,118,129]){
+  at+=350;
+  assert.deepEqual(await tiles.offer(await frame(level),send,accept),{event:'skipped',bytes:0,retained:true});
+ }
+ assert.equal(uploads.length,1);
+ assert.equal(demand.partial('刚才屏幕上有什么变化？'),true);
+ const finished=await frame(129);
+ assert.equal((await tiles.offer(finished,send,accept))?.reason,'spread');
+ demand.accepted();
+ assert.equal((await tiles.offer(finished,send,accept))?.event,'same');
+ assert.equal(uploads.length,2);
 });

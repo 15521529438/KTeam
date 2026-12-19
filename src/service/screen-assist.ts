@@ -18,7 +18,7 @@ import {integrationRevision,readIntegrations} from './integration-settings.js';
 import {transcribeAudio} from './voice.js';
 import {voicePacket} from '../protocol/assist-voice.js';
 import {voiceControl,controlStepLimit,dangerousVoiceControl} from '../protocol/voice-control.js';
-import {controlFailureCode,VoiceControlSession,voiceControlSystem,voiceReadSystem,silentControlTranscript} from './voice-control.js';
+import {compactVoiceReadPrompt,controlFailureCode,VoiceControlSession,voiceControlSystem,voiceReadSystem,silentControlTranscript} from './voice-control.js';
 import {AssistVoiceAudio,voiceRoute} from './assist-voice.js';
 
 const id=z.string().min(1).max(256),target={roomId:id,botId:id};
@@ -500,7 +500,8 @@ export class ScreenAssistHost{
       return reply.text;
      }
      const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,
-      system:hint?instructions+'\n'+hint:instructions,prompt,images,
+      system:hint?instructions+'\n'+hint:instructions,
+      prompt:step?.readOnly&&images?.length===1?compactVoiceReadPrompt(prompt):prompt,images,
       ...(step?.readOnly&&images?.length===1?{voiceVision:'answer' as const}:{}),
       tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',onRequest:async witness=>{
        await this.revalidate(l);signal.throwIfAborted();

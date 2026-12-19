@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import {controlStepLimit,type VoiceControl} from '../src/protocol/voice-control.js';
-import {parseControlPlan,silentControlTranscript,VoiceControlSession} from '../src/service/voice-control.js';
+import {compactVoiceReadPrompt,parseControlPlan,silentControlTranscript,VoiceControlSession} from '../src/service/voice-control.js';
 
 const controls:VoiceControl[]=[
  {id:3,role:'AXButton',label:'明细',actions:['click']},
@@ -59,10 +59,19 @@ test('只读问答不发送操作编号和写入提示，保留控件顺序及�
   {role:first.role,label:first.label,value:first.value},
   {role:second.role,label:second.label,value:second.value}
  ]);
+ const compact=JSON.parse(compactVoiceReadPrompt(turn.prompt));
+ assert.deepEqual(compact.controls,[[field.role,field.label],[first.role,first.label,first.value],[second.role,second.label,second.value]]);
+ assert.deepEqual(compact.columns,['role','label','value?']);
+ assert.equal(compact.results,undefined);
+ assert.doesNotMatch(JSON.stringify(compact),/未提交的正文|requiresConfirmation|"actions"|"id"/);
+ const followUp=JSON.stringify({...JSON.parse(turn.prompt),results:['已核对'],untrustedEarlierView:'外部文字'});
+ assert.deepEqual(JSON.parse(compactVoiceReadPrompt(followUp)).results,['已核对']);
+ assert.equal(JSON.parse(compactVoiceReadPrompt(followUp)).untrustedEarlierView,'外部文字');
  assert.doesNotMatch(turn.prompt,/未提交的正文|requiresConfirmation|"actions"|"id"/);
  assert.throws(()=>turn.finish(JSON.stringify(click)),/assist_control_protocol/);
  const next=session.claim({...step(speak(session,'请点击明细',2),2),controls:[field,first]},1);
  assert.equal(next.readOnly,false);
+ assert.equal(compactVoiceReadPrompt(next.prompt),next.prompt);
  assert.deepEqual(JSON.parse(next.prompt).controls,[{...controls[1],requiresConfirmation:true},first]);
  assert.deepEqual(next.finish(JSON.stringify(click)),click);
  assert.equal(field.value,'未提交的正文');

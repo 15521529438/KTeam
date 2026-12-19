@@ -46,7 +46,7 @@ test('局部画面要求同话段已接收的关键帧，限制尺寸、序列�
   assert.equal(schema.safeParse({clip,tile:{...part(randomUUID()),...invalid}}).success,false);
  }
  let used:Buffer|undefined;
- const first=await key(frames,async frame=>{used=frame.bytes;assert.equal(frame.media,'image/jpeg');return true;});
+ const first=await key(frames,async frame=>{used=frame.bytes;assert.equal(frame.media,'image/jpeg');assert.equal(frame.position,'全图');return true;});
  assert.ok(first&&used&&used.every(x=>x===0));
  const delta={tile:part(first)};
  assert.equal(await other.deliver(delta,pixels,signal,allow),undefined);
