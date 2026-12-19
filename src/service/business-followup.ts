@@ -11,6 +11,13 @@ const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).d
 const prefix=(roomId?:string)=>'business-followup:'+(roomId?hash(roomId)+':':'');
 const key=(roomId:string,messageId:string)=>prefix(roomId)+hash(messageId);
 type Stored=FollowupRecord&{sourceHash:string};
+type OutcomePin={
+ id:string;roomId:string;messageId:string;outcomeRevision:number;
+ projectId:string;inputDigest:string;evidenceDigest:string;authorityRevision:number;
+ revision:number;status:'attached'|'withdrawing'|'withdrawn';
+};
+const pins=(roomId?:string,messageId?:string)=>'review-outcome:'+(roomId?hash(roomId)+':'+(messageId?hash(messageId)+':':''):'');
+const changed=()=>new KTeamError('project_review_evidence_changed',409);
 function visible({id,roomId,messageId,revision,events}:Stored):FollowupRecord{
  return {id,roomId,messageId,revision,events};
 }
@@ -128,6 +135,63 @@ export class BusinessFollowups{
   return (this.signals(roomId,[messageId]).get(messageId)??'none')===item.signal;
  }
 
+ // The synchronous fence must run after every asynchronous scope check, immediately
+ // before the outbound write. Only the host's stored source can authorize this version.
+ assertOutcomeVersion(roomId:string,messageId:string,revision:number){
+  const source:Stored|undefined=this.store.operation(key(roomId,messageId));
+  if(source?.roomId!==roomId||source.messageId!==messageId||source.revision!==revision)throw changed();
+  const signal=this.signals(roomId,[messageId]).get(messageId)??'none';
+  if(['active','unknown','unavailable'].includes(signal))throw changed();
+ }
+ pinOutcome(input:Omit<OutcomePin,'id'|'revision'|'status'>){
+  this.store.transaction(()=>{
+   this.assertOutcomeVersion(input.roomId,input.messageId,input.outcomeRevision);
+   const id=pins(input.roomId,input.messageId)+hash([input.projectId,input.inputDigest,input.evidenceDigest]);
+   const prior:OutcomePin|undefined=this.store.operation(id);
+   if(prior){
+    if(prior.status!=='attached'||prior.outcomeRevision!==input.outcomeRevision||input.authorityRevision<prior.authorityRevision)throw changed();
+    if(input.authorityRevision>prior.authorityRevision)this.store.saveOperation({...prior,authorityRevision:input.authorityRevision},prior.revision);
+    return;
+   }
+   this.store.saveOperation({...input,id,status:'attached'},0);
+  });
+ }
+ private async withdraw(pin:OutcomePin){
+  // Never withdraw from a replacement round, even after losing a response or restarting.
+  for(let attempt=0;attempt<3;attempt++){
+   if(this.store.operation(pin.id)?.status!=='withdrawing')return;
+   await this.owner(pin.roomId);
+   const state=(await this.upstream.projectCollaboration(pin.projectId)).collaboration as any;
+   if(state?.schemaVersion!==1||!Number.isSafeInteger(state.revision)||state.revision<pin.authorityRevision)return;
+   const proof=state.evidence?.find((e:any)=>e.kind==='outcomes');
+   if(state.inputDigest===pin.inputDigest&&proof?.evidenceDigest===pin.evidenceDigest){
+    await this.owner(pin.roomId);
+    try{
+     const reply=await this.upstream.changeCollaboration(pin.projectId,state.revision,hash(['withdraw',pin.id]),
+      'withdrawEvidence',{kind:'outcomes',evidenceDigest:pin.evidenceDigest});
+     const latest=reply.collaboration as any;
+     if(!latest||latest.accepted||latest.evidence?.some((e:any)=>e.kind==='outcomes'&&e.evidenceDigest===pin.evidenceDigest))return;
+    }catch{
+     // The competing acceptance may have won the CAS. Re-read before using the same key.
+     continue;
+    }
+   }else if(state.revision===pin.authorityRevision&&!proof){
+    // Evidence may still be in flight with this exact expected revision.
+    return;
+   }
+   const current=this.store.operation(pin.id);
+   if(current?.status==='withdrawing')this.store.saveOperation({...current,status:'withdrawn'},current.revision);
+   return;
+  }
+ }
+ async reconcileOutcomes(roomId?:string,messageId?:string){
+  const pending=this.store.operationsWithPrefix(pins(roomId,messageId)).filter((row:OutcomePin)=>row.status==='withdrawing');
+  for(const row of pending){
+   // A network failure must never undo a locally committed correction.
+   try{await this.withdraw(row);}catch{/* Keep the original key pending for recovery. */}
+  }
+ }
+
  async list(roomId:string,only?:Set<string>):Promise<FollowupList>{
   await this.owner(roomId);
   const records=only?[...only].flatMap(messageId=>{
@@ -185,7 +249,7 @@ export class BusinessFollowups{
   await this.owner(roomId);
   const sourceHash=await this.anchor(roomId,messageId);
   await this.owner(roomId);
-  return this.store.transaction(()=>{
+  const saved=this.store.transaction(()=>{
    const id=key(roomId,messageId),current:Stored|undefined=this.store.operation(id)??undefined;
    if(current&&current.sourceHash!==sourceHash)throw unavailable();
    const signal=this.signals(roomId,[messageId]).get(messageId)??'none',now=Date.now();
@@ -194,8 +258,16 @@ export class BusinessFollowups{
    const item=projectFollowup(visible(row),signal,now);
    try{this.store.saveOperation(row,expectedRevision);}
    catch(error){if(error instanceof KTeamError&&error.code==='operation_conflict')throw new KTeamError('followup_conflict',409);throw error;}
+   // Invalidate every linked snapshot in the same transaction as the correction.
+   // A new review link does not erase an earlier accepted project's dependency.
+   for(const pin of this.store.operationsWithPrefix(pins(roomId,messageId))){
+    if(pin.status==='attached'&&pin.outcomeRevision<item.revision)
+     this.store.saveOperation({...pin,status:'withdrawing',supersededBy:item.revision},pin.revision);
+   }
    beforeCommit?.(item);
-   return {ok:true,item};
+   return {ok:true as const,item};
   });
+  await this.reconcileOutcomes(roomId,messageId);
+  return saved;
  }
 }

@@ -1,6 +1,7 @@
+import {reserveAutomaticRecovery,unresolvedLocalExecution,verifyRecoveryEffects} from './recovery-admission.js';
 import {routineSessionScope} from '../protocol/routine-execution.js';
 import {unexecutedModelToolOutput} from '../protocol/model-tool-output.js';
-import {processBirth,sameProcessBirth} from '../runtime/platform-process.js';
+import {processBirth,processGroup,sameProcessBirth} from '../runtime/platform-process.js';
 import {Routines,routineWork} from './routines.js';
 import {resumeWorkspace} from './kteam-space.js';
 import {profile} from './bot-profile.js';
@@ -250,6 +251,7 @@ export class WorkRecovery {
       this.store.operation(operationId)||this.store.hasGeneratedFiles(roomId,prior.id)||
       this.store.operationsWithPrefix('tool-approval:').some(row=>row.jobId===prior.id)||
       this.store.operationsWithPrefix('harness-process:'+prior.id+':').length)return;
+     reserveAutomaticRecovery(this.store,source);
      const id='job-'+operationId;
      this.store.enqueueFollowup({id,roomId,originId:source.originId,trigger:'group-response',
       groupResponse:structuredClone(prior.groupResponse),groupReplyFormatRetry:true,
@@ -298,9 +300,18 @@ export class WorkRecovery {
   if(this.store.jobs().some(candidate=>candidate.activeBotId===botId&&(active(candidate)||candidate.state==='waiting')))return false;
   const processes=this.store.operationsWithPrefix('harness-process:'+job.id+':');
   for(const row of processes){
-   if(row.state!=='stopped')return false;if(!row.pid)continue;
+   if(row.state!=='stopped'||row.stopConfirmed===false)return false;
+   if(row.pgid!=null){
+    if(!Number.isSafeInteger(row.pgid)||row.pgid<=0)return false;
+    try{if(processGroup(row.pgid,undefined,{birth:row.birth}).length)return false;}catch{return false;}
+   }
+   if(row.pid==null)continue;
+   if(!Number.isSafeInteger(row.pid)||row.pid<=0)return false;
    try{process.kill(row.pid,0);}catch(error){if((error as NodeJS.ErrnoException).code==='ESRCH')continue;return false;}
-   try{if(sameProcessBirth(processBirth(row.pid),row.birth))return false;}catch{return false;}
+   try{
+    const actual=processBirth(row.pid);
+    if(!actual||!row.birth||!sameProcessBirth(row.birth,row.birth)||sameProcessBirth(actual,row.birth))return false;
+   }catch{return false;}
   }
   const task=((await this.upstream.aimp(roomId,'tasks')).tasks as any[]).find(task=>task.taskRef===job.task?.taskRef);if(task&&!['halted','delivered','rejected','expired','cancelled'].includes(task.state))return false;
   let release:(()=>void)|undefined;
@@ -311,9 +322,20 @@ export class WorkRecovery {
    const core=await sharedRuntime(),sessions=new core.FileSessionStore(join(directory,'sessions')),snapshot=await sessions.load('kteam_'+identity);if(!snapshot)return false;
    // Prove the checkpoint store accepts its saved state. This never executes a pending tool batch.
    await sessions.save(snapshot);
-   if(this.store.state<any>('harness-fence:'+botId)?.jobId!==job.id)return false;
-   this.store.setState('harness-checkpoint-reconciled:'+job.id,{at:new Date().toISOString(),sessionId:snapshot.sessionId,processIds:processes.map(row=>row.id)});
-   this.store.setState('harness-fence:'+botId,null);return true;
+   return this.store.transaction(()=>{
+    const current=this.store.state<any>('harness-fence:'+botId);
+    if(current?.jobId!==job.id||current.reason!==fence.reason)return false;
+    const live=this.store.operationsWithPrefix('harness-process:'+job.id+':');
+    if(live.length!==processes.length||processes.some(row=>this.store.operation(row.id)?.revision!==row.revision))return false;
+    // Old checkpoint rows predate stopConfirmed. Only the exact PID receipts verified
+    // above may be upgraded, atomically with releasing the checkpoint fence.
+    const at=new Date().toISOString();
+    for(const row of processes)if(row.pid&&row.stopConfirmed===undefined)
+     this.store.saveOperation({...row,stopConfirmed:true,stopReconciledAt:at},row.revision);
+    this.store.setState('harness-checkpoint-reconciled:'+job.id,{at,sessionId:snapshot.sessionId,processIds:processes.map(row=>row.id)});
+    this.store.setState('harness-fence:'+botId,null);
+    return true;
+   });
   }catch{return false;}finally{release?.();}
  }
  private async wakeCheckpointRecovery(readJobs:ReadJobs){
@@ -323,7 +345,8 @@ export class WorkRecovery {
    const attempt='auto-checkpoint:'+digest(JSON.stringify([roomId,job.originId,job.reason]));
    // A recovery has a new job ID, while the original turn and failure remain the same.
    if(this.store.operation(attempt)||jobs.some(candidate=>candidate.originId===job.originId&&candidate.reason===job.reason&&this.store.operation('auto-checkpoint:'+candidate.id)))continue;
-   if(job.reason==='harness_runtime_close_failed'&&!this.store.state('harness-fence:'+job.activeBotId))continue;
+   if(job.reason==='harness_runtime_close_failed'&&!this.store.state('harness-fence:'+job.activeBotId)&&
+    !this.store.state('harness-checkpoint-reconciled:'+job.id))continue;
    try{
     if(!await this.reconcileCheckpointFence(roomId,job.activeBotId))continue;
     const tasks=(await this.upstream.aimp(roomId,'tasks')).tasks as any[];
@@ -358,7 +381,7 @@ export class WorkRecovery {
   const continuation = this.store.operation('work-recovery:' + job.id);
   const failure = executionFailure(job);
   const priorTask = tasks.find(task => task.taskRef === job.task?.taskRef);
-  const needsStop = priorTask && ['proposed','committed','working','blocked'].includes(priorTask.state);
+  const needsStop = unresolvedLocalExecution(this.store,job) || priorTask && ['proposed','committed','working','blocked','result_unknown'].includes(priorTask.state);
   return {jobId: job.id, state: job.state, hostInterrupted: failure?.code === 'host_restarted_result_unknown',
    canContinue: job.handoffRecovery!=='interrupted' && !job.artifactPeerReview && !this.store.workPaused() && !this.store.settings(roomId)?.paused && !jobs.some(active) && !needsStop && !continuation,
    reason: this.store.workPaused() || this.store.settings(roomId)?.paused ? 'team_paused' : needsStop ? 'recovery_waiting_stop' : undefined,
@@ -400,6 +423,7 @@ export class WorkRecovery {
    if (!this.store.binding(botId) || !(members.members as any[]).some(member => member.status === 'active' && member.subject?.logicalAgentId === botId)) throw new KTeamError('recovery_member_changed', 409);
    if (!await this.reconcileCheckpointFence(roomId,botId)) throw new KTeamError('native_stop_unconfirmed', 409);
   }
+  await verifyRecoveryEffects(this.upstream,this.store,prior,tasks);
   // Scheduled runs have an owner receipt rather than a Room message.
   const routine=routineWork(prior)?await new Routines(this.upstream,this.store).recoverySource(prior):undefined;
   if(!routine)await this.upstream.conversationMessage(roomId, prior.originId);
@@ -413,6 +437,8 @@ export class WorkRecovery {
    if (latestWork(this.store.jobs(roomId))?.id !== jobId || this.store.jobs(roomId).some(active)) throw new KTeamError('recovery_in_progress', 409);
    if (this.store.workPaused() || this.store.settings(roomId)?.paused) throw new KTeamError('team_paused', 409);
    if(routine)new Routines(this.upstream,this.store).assertJob({...prior,trigger:'recovery',routine});
+   if(unresolvedLocalExecution(this.store,this.store.job(jobId)))throw new KTeamError('recovery_waiting_stop',409);
+   if(autoId)reserveAutomaticRecovery(this.store,prior);
    const nextId = 'job-recovery-' + digest(jobId).slice(0, 32);
    if(autoId)this.store.saveOperation({id:autoId,sourceJobId:jobId,status:'queued'},0);
    this.store.saveOperation({id: operationId, jobId: nextId, sourceJobId: jobId, requestId, status: 'queued'}, 0);

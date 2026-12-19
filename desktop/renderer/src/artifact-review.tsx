@@ -1,3 +1,4 @@
+import {ArtifactDispatch} from './shared-artifact';
 import {useEffect,useRef,useState} from 'react';
 import type {ArtifactReviewDecision,ArtifactReviewView} from '../../../src/protocol/artifact-review';
 import {api,explain} from './api';
@@ -153,6 +154,7 @@ function ReviewEditor({identity,view,refresh}:{identity:Identity;view:ArtifactRe
    </div>
   </div>
   <aside className="artifact-review-notes" aria-label="审阅意见">
+   {!view.historical&&<ArtifactDispatch key={draftKey} {...identity} expectedSha256={view.sha256}/>}
    {!!view.peerReviewers?.length&&<details>
     <summary>请另一位成员复核</summary>
     <label>复核成员<select value={reviewer} disabled={busy} onChange={event=>{setReviewer(event.target.value);setRequested(false);}}>

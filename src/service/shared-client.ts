@@ -1,3 +1,5 @@
+import {SharedArtifactWorker} from './shared-artifact-worker.js';
+import {workRoute} from './shared-artifact-contract.js';
 import https from 'node:https';
 import {createHash,createPublicKey,generateKeyPairSync,randomUUID,sign} from 'node:crypto';
 import {KTeamError,fields,record,text} from '../errors.js';
@@ -87,7 +89,12 @@ export class SharedDesktopClient{
  private history=new Map<string,Cached>();
  private roomList?:{rooms:unknown[];cachedAt:number};
  private expiration?:ReturnType<typeof setTimeout>;
- constructor(private store:TeamStore,private now=Date.now,private request:typeof pinnedRequest=pinnedRequest){}
+ private artifacts:SharedArtifactWorker;
+ constructor(private store:TeamStore,private now=Date.now,private request:typeof pinnedRequest=pinnedRequest){
+  this.artifacts=new SharedArtifactWorker(store,now);
+  this.artifacts.clear(this.connection());
+ }
+ private purge=(trust:SharedTrust,body:string)=>this.request(trust,'POST',workRoute+'/cleaned',body);
  private connection(){return this.store.state<Connection>(stateKey);}
  private requireConnection(){
   const connection=this.connection();
@@ -128,6 +135,7 @@ export class SharedDesktopClient{
   if(times.length)this.expiration=setTimeout(()=>this.expire(),Math.max(1,Math.min(...times)+sharedCacheMs-this.now())).unref();
  }
  private install(trust:SharedTrust,credential:SharedCredential,key:KeyPair){
+  this.artifacts.clear(this.connection());
   this.clearHistory();
   this.store.setState(stateKey,{trust,credential,privateKey:key.privateKey,counter:0} satisfies Connection);
  }
@@ -135,6 +143,7 @@ export class SharedDesktopClient{
   const active=this.connection();
   if(active&&trust&&active.trust.endpoint===trust.endpoint&&active.trust.certificateSha256===trust.certificateSha256&&
      (!deviceId||active.credential.deviceId===deviceId)){
+   this.artifacts.clear(active);
    this.authorizationEpoch++;
    this.clearHistory();
    this.store.setState(stateKey,null);
@@ -152,7 +161,7 @@ export class SharedDesktopClient{
   this.expire();
   const {action}=input;
   const allowed={
-   state:[],logout:[],'pair-local':[],pair:['trust','invite'],'pair-check':[],status:[],rooms:[],
+   'artifact-probe':[],'artifact-receive':['expectedManifestHash'],state:[],logout:[],'pair-local':[],pair:['trust','invite'],'pair-check':[],status:[],rooms:[],
    receipt:['requestId'],create:['title','memberAgentIds'],history:['roomId'],draft:['roomId'],
    'save-draft':['roomId','text'],'discard-expired-draft':['roomId'],
    members:['roomId','expectedRoomRevision','addAgentIds','removeAgentIds'],
@@ -169,7 +178,18 @@ export class SharedDesktopClient{
    return {connection:active?{trust:active.trust,deviceId:active.credential.deviceId,generation:active.credential.coordinatorGeneration}:null,
     pairing:pairing?{publicKey:pairing.key.publicKey}:null,pending:active?this.pending(active):[],draftRooms};
   }
+  if(action==='artifact-probe'||action==='artifact-receive'){
+   const identity=this.requireConnection();
+   const expected=action==='artifact-receive'?text(input.expectedManifestHash,'manifest',64):undefined;
+   return this.artifacts.run(identity,expected,input=>{
+    if(identity.credential.token!==this.connection()?.credential.token)throw new KTeamError('shared_device_unauthorized',401);
+    return this.authorized('POST',workRoute,input);
+   },this.purge);
+  }
   if(action==='logout'){
+   const active=this.connection();
+   this.artifacts.clear(active);
+   if(active)await this.artifacts.flush(this.purge,active.trust.coordinatorId).catch(()=>{});
    this.clearHistory();
    this.store.transaction(()=>{this.store.setState(stateKey,null);this.store.setState(stateKey+':pair',null);});
    return {ok:true};

@@ -13,7 +13,7 @@ export function WorkWaitingNotice({job,bots,busy,onDetails,onPause,onOpenConfirm
  const title=needsApproval?'需要你确认操作':needsAnswer?'需要你补充信息':waiting.condition?'正在等待'+waiting.condition.label:needsInput?name(children.find(child=>child.state==='waiting_user').botId)+'等待你确认':blocked?'部分成员受阻':waiting.lastError||allReturned?'正在核对协作结果':'团队正在协作';
  const description=needsApproval?'请核对操作内容，确认或拒绝后继续。':needsAnswer?'请到私聊补充信息，成员收到后继续处理。':waiting.condition?waiting.doneWhen:needsInput?(children.some(child=>child.approvalRoomId===job.roomId)?'请在群里的授权卡处理确认事项。':'请到对应成员的私聊处理确认事项。'):blocked?'有成员暂时无法继续，请查看下面的原因。':waiting.lastError?'暂时无法读取最新进度，正在重新连接。':allReturned?'成员结果已返回，接下来由'+name(job.activeBotId)+'核对。':'成员完成后，'+name(job.activeBotId)+'会检查结果并继续推进。';
  const Icon=blocked?AlertCircle:needsApproval||needsAnswer||waiting.condition?Clock3:UsersRound;
- const deadline=Number(waiting.deadline);
+ const deadline=Number(waiting.deadline),check=waiting.reconciliation;
  const goToConfirmation=(event:MouseEvent<HTMLButtonElement>,roomId:string,id:string)=>{
   event.currentTarget.closest('details')?.removeAttribute('open');
   onOpenConfirmation(roomId,id);
@@ -37,6 +37,9 @@ export function WorkWaitingNotice({job,bots,busy,onDetails,onPause,onOpenConfirm
    </>}
   </li>)}</ul>}
   <footer><div className="work-waiting-details">
+   {check&&<small role="status">交付核对 {check.attempts}/{check.maxChecks} · {name(check.ownerId)}负责
+    {check.receipts?.map((row:any)=><span key={row.botId}> · {name(row.botId)} {({verified:'已核实',late:'已迟交',failed:'未通过',unknown:'待查证',pending:'待返回'} as Record<string,string>)[row.state]??'待核实'}{row.receivedAt?' '+new Date(row.receivedAt).toLocaleTimeString():''}</span>)}
+    {check.nextCheckAt?' · 下次核对 '+new Date(check.nextCheckAt).toLocaleTimeString():''}</small>}
    {Number.isFinite(deadline)&&deadline>0&&<small>本阶段期限：{new Date(deadline).toLocaleString()}。到期仍未完成时会保留进度并提示。</small>}
    <button type="button" className="text-button" onClick={onSource}>查看原消息</button>
    <button type="button" className="text-button" disabled={busy} onClick={onDetails}>查看执行记录<ArrowRight size={13}/></button>

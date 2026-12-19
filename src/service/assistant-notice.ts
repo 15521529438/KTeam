@@ -13,7 +13,7 @@ const hash=(value:unknown)=>digest(JSON.stringify(value));
 export interface NoticeSource {
  roomId:string;
  roomRevision:number;
- latestMessages:{messageId:string;sender:{kind:string};threadId?:string;replyToMessageId?:string;taskRef?:string;text:string}[];
+ latestMessages:{messageId:string;sender:{kind:string};threadId?:string;replyToMessageId?:string;taskRef?:string;text:string;broadcast?:boolean}[];
  latestRun:{id:string;state:string;reason?:string}|null;
  waitingForUser:{id:string}[];
  tasks:{id:string;state:string;revision?:number}[];
@@ -21,16 +21,20 @@ export interface NoticeSource {
 }
 
 export function noticeSource(group:NoticeSource){
- const message=group.latestMessages.filter(m=>m.sender?.kind==='agent').at(-1);
+ const message=group.latestMessages.filter(m=>m.sender?.kind==='agent'&&!m.broadcast).at(-1);
  const run=group.latestRun;
  if(!message&&!run)return;
+ if(!message&&!group.waitingForUser.length&&group.latestMessages.length&&group.latestMessages.every(m=>m.broadcast)&&
+    !['blocked','unknown','waiting_user'].includes(run?.state??''))return;
  // Keep the original inbox identity. New evidence invalidates a decision, not a delivery receipt.
  const messageId=message?.messageId;
  const sourceId=hash([group.roomId,messageId,run?.id,run?.state,run?.reason,group.waitingForUser]);
  const reply=message&&group.latestMessages.slice(group.latestMessages.indexOf(message)+1).filter(m=>
   m.sender?.kind==='user'&&(m.replyToMessageId?m.replyToMessageId===messageId:!!message.threadId&&m.threadId===message.threadId)).at(-1);
  const task=message?.taskRef?group.tasks.find(t=>t.id===message.taskRef):undefined;
- const evidenceRevision=hash([sourceId,group.roomRevision,message,reply,task,group.shared]);
+ // A lease renewal advances the protocol revision without changing the obligation.
+ const evidence=task?{...task,revision:undefined}:undefined;
+ const evidenceRevision=hash([sourceId,group.roomRevision,message,reply,evidence,group.shared]);
  return {sourceId,evidenceRevision,messageId,message,reply,task};
 }
 

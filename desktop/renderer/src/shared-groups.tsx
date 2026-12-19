@@ -1,3 +1,4 @@
+import {ArtifactTransfers} from './shared-artifact';
 import {useEffect,useRef,useState} from 'react';
 import {RefreshCw,ShieldCheck,Users} from 'lucide-react';
 import {api,explain} from './api';
@@ -133,6 +134,7 @@ export function SharedGroupsSettings(){
     {state?.connection&&<button className="secondary" disabled={busy} onClick={()=>void perform(async()=>{setState(undefined);await client('logout');})}>退出共享会话</button>}
    </div>
   </section>
+  {(state?.connection||settings?.trust)&&<ArtifactTransfers key={state?.connection?.deviceId??'coordinator'} connected={!!state?.connection} listening={!!settings?.listening}/>}
   {state?.connection&&<SharedRoomWorkspace key={state.connection.deviceId+':'+state.connection.generation} onUnauthorized={()=>void client('state').then(setState).catch(()=>setState(undefined))}/>}
  </div>;
 }

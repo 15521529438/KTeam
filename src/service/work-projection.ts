@@ -37,13 +37,20 @@ export function projectGroupPlan(store:TeamStore,job:any){
     const child=owned?.children?.find((row:any)=>row.botId===request.botId);
     const childJob=child?handoffChildJob(store,job,child):undefined;
     const receipt=handoffChildReceipt(childJob,request.botId);
-    const verified=owned?.status==='returned'&&receipt&&owned.results?.find((item:any)=>item.botId===request.botId&&item.state==='delivered'&&item.roomId===child.roomId&&item.messageId===receipt.messageId);
+    // A crash can leave a verified broker reply without a local completion write. The
+    // original execution stays interrupted. Only the saved result of that exact request is evidence.
+    const result=owned?.status==='returned'&&childJob&&owned.results?.find((item:any)=>item.botId===request.botId&&item.state==='delivered'&&item.roomId===child.roomId);
+    const interrupted=childJob?.state==='unknown'&&childJob.reason==='host_restarted_result_unknown'&&!childJob.stopCause&&!childJob.stopResultUnknown;
+    const underReview=interrupted||['queued','held','routing','running','waiting'].includes(childJob?.state);
+    const proof=result&&owned.reconciliation?.receipts?.find((row:any)=>row.botId===request.botId&&row.state==='verified'&&row.messageId===result.messageId&&row.receivedAt===result.receivedAt);
+    const verified=result&&(receipt?result.messageId===receipt.messageId&&(!result.taskRef||result.taskRef===receipt.taskRef):
+     proof&&underReview&&childJob.task?.taskRef===result.taskRef&&result.taskRef&&Number.isFinite(result.receivedAt)&&/^[a-f0-9]{64}$/.test(result.sha256));
     const state=childJob?.state==='delivered'&&!receipt?'unknown':childJob?.state;
     return {botId:request.botId,deliverable:request.message,state:state??(child?'unknown':owned?.dispatchFailures?.some((row:any)=>row.botId===request.botId)?'blocked':'unassigned'),
-     ...(verified?{evidence:{roomId:child.roomId,messageId:receipt.messageId}}:{})};
+     ...(verified?{evidence:{roomId:child.roomId,messageId:result.messageId}}:{})};
    });
    const ready=requests.length>0&&requests.every(request=>request.evidence);
-   const witness=ready?createHash('sha256').update(JSON.stringify([owned.id,stage.doneWhen,requests])).digest('hex'):undefined;
+   const witness=ready?createHash('sha256').update(JSON.stringify([owned.id,stage.doneWhen,requests.map(request=>({...request,state:'delivered'}))])).digest('hex'):undefined;
    const saved=witness?store.operation(stageReviewId(job.id,index)):undefined;
    const review=saved?.witness===witness&&saved?{decision:saved.decision,note:saved.note,revision:saved.revision}:undefined;
    return {dependsOn:index>0?index:undefined,doneWhen:stage.doneWhen,requests,witness,review};
