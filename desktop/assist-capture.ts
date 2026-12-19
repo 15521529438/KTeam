@@ -290,8 +290,12 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
  try{
   const result=await send();
   const response=result.structuredContent;
-  if(!result.isError&&record(response)&&response.ok===true&&response.executed===1&&
-     response.failed_step==null&&(response.total===undefined||response.total===1))return response;
+  if(!result.isError&&record(response)&&response.ok===true&&!response.error&&!response.isError&&
+     response.executed===1&&response.failed_step==null&&(response.total===undefined||response.total===1)){
+   const steps=response.steps;
+   if(steps===undefined||Array.isArray(steps)&&steps.length===1&&record(steps[0])&&
+      steps[0].ok!==false&&!steps[0].isError&&!steps[0].error)return response;
+  }
  }catch{/* A synchronous transport failure can also follow a side effect. */}
  return fail('assist_effect_unknown');
 }

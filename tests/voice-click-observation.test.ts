@@ -207,7 +207,8 @@ test('窗口重绘只允许复用同一位置同一状态的原生回执绑定�
 });
 
 test('点击回包显示部分失败或额外步骤时禁止进入独立取树',async()=>{
- for(const change of [{failed_step:0},{total:2}]){
+ for(const change of [{failed_step:0},{total:2},{error:'denied'},{isError:true},
+  {steps:[{ok:false}]},{steps:[{ok:true,error:'failed'}]},{steps:[{ok:true},{ok:true}]}]){
   let sent=0;
   await assert.rejects(dispatchVoiceStep(new AbortController().signal,undefined,async()=>{
    sent++;
