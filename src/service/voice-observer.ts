@@ -39,7 +39,9 @@ export class VoiceObserver{
   const source=sharp(bytes,{limitInputPixels:1152*1152,failOn:'error'});
   const {format,width,height}=await source.metadata();
   if(!this.open||format!=='jpeg'||width>1152||height>1152)return;
-  const edge=640;
+  // This is a layout hint only. Read-only questions and actions still
+  // get their own current full-resolution frame; preserve exact crops.
+  const edge=480;
   if(Math.max(width,height)<=edge)return this.input.prepare(bytes,media);
   const overview=await source.resize(edge,edge,{fit:'inside',withoutEnlargement:true})
    .jpeg({quality:90,chromaSubsampling:'4:4:4'}).toBuffer();
@@ -50,6 +52,7 @@ export class VoiceObserver{
  async enqueue(picture:CheckedPicture){
   if(!this.ready)return false;
   this.active=true;
+  const started=performance.now();
   let queued=false;
   try{
    const tile=picture.media==='image/png';
@@ -59,11 +62,12 @@ export class VoiceObserver{
    // No frame bytes outlive prepare. A new delta is blocked until the
    // selected provider has answered, independently of the control path.
    queued=true;
-   void this.observe(image.image,picture.position,tile).finally(()=>{this.active=false;});
+   void this.observe(image.image,picture.position,tile,started).finally(()=>{this.active=false;});
    return true;
   }finally{if(!queued)this.active=false;}
  }
- private async observe(image:unknown,position:string,tile:boolean){
+ private async observe(image:unknown,position:string,tile:boolean,started:number){
+  const prepared=performance.now();
   const {root,start,modelId,fingerprint}=this.input;
   const signal=AbortSignal.any([this.input.signal,this.controller.signal,AbortSignal.timeout(8000)]);
   let received=0,reported=0,calls=0,failed=0,input=0,output=0;
@@ -91,6 +95,7 @@ export class VoiceObserver{
   finally{
    try{
     appendVoiceMetrics(root,'voice-vision.jsonl',{atMs:Date.now(),visionStartMs:start,
+     visionPrepareMs:prepared-started,visionElapsedMs:performance.now()-started,
      visionCalls:calls,visionReceived:received,visionInputTokens:input,visionOutputTokens:output,
      visionUsageReported:reported,visionFailed:failed,visionTile:Number(tile)});
    }catch{/* A failed diagnostics write never resends an image. */}

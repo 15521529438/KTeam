@@ -131,7 +131,8 @@ test('首次派发与生效之间的并行耗时单独累计，下一步和下�
  now+=92;
  first.metric('verified');
  first.metric('dispatch');first.metric('driverAck',800);first.metric('nativeProven',1);
- now+=810;first.metric('verified');
+ first.metric('axRead',233);first.metric('receiptCheck',9);
+ now+=810;first.metric('verified');first.metric('axRead',13);
  first.finish();
  timing.start();timing.end(0);timing.turn(2).finish();timing.close();
  const [a,b]=read();
@@ -139,6 +140,7 @@ test('首次派发与生效之间的并行耗时单独累计，下一步和下�
  assert.equal(a.stopToEffectMs!-a.stopToDispatchMs!,92);
  assert.deepEqual([a.effect1Ms,a.effect2Ms,a.effect3Ms,b.effect1Ms],[92,810,undefined,undefined]);
  assert.deepEqual([a.axReadMs,a.repaintWaitMs,a.driverAckMs,a.receiptCheckMs],[41,50,64,54]);
+ assert.deepEqual([a.driverAck2Ms,a.axRead2Ms,a.receiptCheck2Ms,a.nativeProven2,b.driverAck2Ms],[800,233,9,1,undefined]);
  assert.equal(a.nativePinned,1);assert.equal(a.nativeProven,undefined);
  assert.deepEqual([a.videoKeyFrames,a.videoDuplicates,a.videoTiles,a.videoKeyBytes,a.videoTileBytes],[1,1,1,5200,100]);
  assert.equal(b.driverAckMs,undefined);assert.equal(b.videoKeyFrames,undefined);
@@ -161,4 +163,19 @@ test('原生网页复核按实际完成的步骤独立记录，区分补读、�
  assert.ok(first&&second);
  assert.deepEqual([first.webInverse1,first.webInverse2,first.webInverse3,first.webInverse4],[0,1,undefined,undefined]);
  assert.equal(second.webInverse1,undefined);
+});
+
+test('按话段统计全图回退、组合区域、编码复用和推迟，不输出画面或转写',async t=>{
+ const {metrics,read}=fixture(t);
+ const {VoiceTiming}=await import('../desktop/voice-timing.js');
+ const time=new VoiceTiming(()=>500,metrics);
+ time.start();
+ time.area('initial');time.area('spread');time.area('multi',3);
+ time.video('reused');time.video('deferred');time.turn(1).finish();
+ time.start();time.area('geometry');time.turn(2).finish();time.close();
+ const [a,b]=read();
+ assert.deepEqual([a!.videoInitial,a!.videoSpread,a!.videoMulti,a!.videoRegions,a!.videoReused,a!.videoDeferred],[1,1,1,3,1,1]);
+ assert.deepEqual([a!.videoReason1,a!.videoReason2,a!.videoReason3,b!.videoReason1,b!.videoReason2],[1,5,9,3,undefined]);
+ assert.equal(b!.videoGeometry,1);
+ assert.equal(b!.videoReused,undefined);
 });

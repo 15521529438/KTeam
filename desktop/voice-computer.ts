@@ -12,7 +12,8 @@ import {canVerifyEntry,canVerifyLocally,describeAction,quickNavigationTarget,ver
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
  Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
-type Warm={reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
+type Selection={windowId:string;identity:string};
+type Warm={selected:Selection;reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
  probing?:boolean;invalid?:boolean;probe?:Promise<{error:unknown}|undefined>};
 export type StepEvent='plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan'|'driverAck'|'repaintWait'|'axRead'|'receiptCheck'|'nativePinned'|'nativeProven'|'webInverse';
 export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
@@ -40,7 +41,7 @@ const answer=(suggestion:string):AssistText=>({suggestion,tradeoff:'',draft:''})
 // The renderer never receives a driver token, a process ID or an executable plan.
 export class VoiceComputer{
  private choices?:Awaited<ReturnType<Capture['controlList']>>;
- private selected?:{windowId:string;identity:string};
+ private selected?:Selection;
  private turn?:Turn;
  private answerHint?:{sequence:number;guide:Guide};
  clearGuide(){
@@ -91,9 +92,9 @@ export class VoiceComputer{
   }
   const prior=videoSample?this.warm:undefined;
   if(!prior)this.discardWarm();
-  const windowId=this.selected.windowId,controller=new AbortController();
-  const read=this.capture.observe(windowId,controller.signal,false,true).catch(()=>undefined);
-  const warm:Warm={controller,read,reading:true};
+  const selected=this.selected,controller=new AbortController();
+  const read=this.capture.observe(selected.windowId,controller.signal,false,true).catch(()=>undefined);
+  const warm:Warm={selected,controller,read,reading:true};
   if(prior)this.refresh=warm;
   else this.warm=warm;
   void read.then(observation=>{
@@ -104,14 +105,14 @@ export class VoiceComputer{
     // overwrite an observation already claimed by a planning turn.
     if(this.refresh!==warm)return;
     this.refresh=undefined;
-    if(this.turn||this.warm!==prior||!observation||this.selected?.identity!==observation.surface.identity){
+    if(this.turn||this.warm!==prior||!observation||this.selected!==selected||selected.identity!==observation.surface.identity){
      this.releaseWarm(warm);
      return;
     }
     this.releaseWarm(prior);
     this.warm=warm;
    }
-   if(observation&&this.warm===warm&&this.selected?.identity===observation.surface.identity)stage?.(observation.frame.png);
+   if(observation&&this.warm===warm&&this.selected===selected&&selected.identity===observation.surface.identity)stage?.(observation.frame.png);
   }).catch(()=>{});
   this.expireWarm(warm);
  }
@@ -130,7 +131,7 @@ export class VoiceComputer{
    if(age>=0&&age<1350){
     warm.probing=true;
     try{
-     if(await this.capture.checkControl!(selected.windowId,warm.controller.signal,observation.revision)!==false)return;
+     if(await this.capture.checkControl!(selected.windowId,warm.controller.signal,observation.revision)===true)return;
     }finally{warm.probing=false;}
    }
    // A claim may have started during the check. That claim must also
@@ -162,29 +163,55 @@ export class VoiceComputer{
   if(this.refresh)this.releaseWarm(this.refresh);
   this.warm=this.refresh=undefined;
  }
+ private async claimWarm(warm:Warm,windowId:string,signal:AbortSignal,claimedAt?:number){
+  const cancel=()=>warm.controller.abort();
+  signal.addEventListener('abort',cancel,{once:true});
+  const observation=await warm.read;
+  const failed=warm.probe&&await warm.probe;
+  signal.removeEventListener('abort',cancel);
+  if(!observation)return;
+  try{
+   signal.throwIfAborted();
+   if(failed)throw failed.error;
+   // A queued refresh can finish after it leaves the prefetch slot.
+   // Equal app names and titles do not identify a window or a selection.
+   if(warm.selected!==this.selected||warm.selected.windowId!==windowId||
+      warm.selected.identity!==observation.surface.identity)throw failure('assist_changed');
+   const current=!warm.invalid&&await this.capture.checkControl!(windowId,signal,observation.revision);
+   signal.throwIfAborted();
+   if(warm.selected!==this.selected)throw failure('assist_changed');
+   const bound=!observation.native||observation.revision!==undefined;
+   const age=performance.now()-(observation.capturedAt??-Infinity);
+   // Only an ordinary read started for this turn may finish after
+   // the age bound. A speculative video refresh never gets this exemption.
+   const afterClaim=claimedAt!==undefined&&observation.capturedAt!==undefined&&observation.capturedAt>=claimedAt;
+   if(bound&&current===true&&age>=0&&(afterClaim||age<1350))return observation;
+  }catch(error){observation.frame.png.fill(0);throw error;}
+  observation.frame.png.fill(0);
+ }
  private async firstObservation(windowId:string,signal:AbortSignal,metric:Input['metric']){
-  const warm=this.warm;
+  const {warm,refresh}=this;
   if(warm){
    this.warm=undefined;clearTimeout(warm.expires);
+   // A revision probe queues behind an in-flight video sample. A miss
+   // can use that completed sample instead of starting a third AX walk.
+   // Never wait for video or accept a stale, unbound or unchecked result.
+   if(refresh){this.refresh=undefined;clearTimeout(refresh.expires);}
    const claimedAt=performance.now();
-   const cancel=()=>warm.controller.abort();
-   signal.addEventListener('abort',cancel,{once:true});
-   const observation=await warm.read;
-   const failed=warm.probe&&await warm.probe;
-   signal.removeEventListener('abort',cancel);
-   if(observation){
-    try{
-     signal.throwIfAborted();
-     if(failed)throw failed.error;
-     const current=!warm.invalid&&await this.capture.checkControl!(windowId,signal,observation.revision);
-     const bound=!observation.native||observation.revision!==undefined;
-     const age=performance.now()-(observation.capturedAt??-Infinity);
-     // A slow tree can finish long after the screenshot. A shot actually
-     // captured after this turn asked for it is a regular fresh read.
-     const afterClaim=observation.capturedAt!==undefined&&observation.capturedAt>=claimedAt;
-     if(bound&&current!==false&&age>=0&&(afterClaim||age<1350)){metric?.('prefetched');return observation;}
-    }catch(error){observation.frame.png.fill(0);throw error;}
-    observation.frame.png.fill(0);
+   let usedRefresh=false;
+   try{
+    const first=await this.claimWarm(warm,windowId,signal,claimedAt);
+    if(first){metric?.('prefetched');return first;}
+    if(refresh?.capturedAt!==undefined&&!refresh.reading&&!refresh.controller.signal.aborted){
+     const newer=await this.claimWarm(refresh,windowId,signal);
+     if(newer){
+      usedRefresh=true;
+      metric?.('prefetched');
+      return newer;
+     }
+    }
+   }finally{
+    if(refresh&&!usedRefresh)this.releaseWarm(refresh);
    }
   }
   signal.throwIfAborted();
@@ -293,7 +320,8 @@ export class VoiceComputer{
  async run(input:Input):Promise<AssistText|{partial:PartialControlResult}>{
   if(!this.selected||this.turn||!this.ready)throw failure('assist_stale');
   this.clearGuide();
-  const {windowId,identity}=this.selected;
+  const selected=this.selected;
+  const {windowId,identity}=selected;
   const {sequence,controlId,previous}=input;
   const turn:Turn={generation:0,controller:new AbortController(),progress:{sequence,step:1,message:'正在查看窗口'}};
   this.turn=turn;
@@ -313,6 +341,7 @@ export class VoiceComputer{
   const guard=()=>{
    if(takenOver)throw failure(unverified?'assist_effect_unknown':'assist_taken_over');
    if(signal.aborted||turn!==this.turn)throw failure('assist_cancelled');
+   if(this.selected!==selected)throw failure('assist_changed');
    input.guard();
   };
   const results:string[]=[],used=new Set<string>();
@@ -599,10 +628,10 @@ export class VoiceComputer{
    if(this.turn===turn){
     this.capture.guide?.(windowId);
     this.turn=undefined;
-    if(completed&&navigating&&!signal.aborted){
+    if(completed&&navigating&&!signal.aborted&&this.selected===selected){
      if(reusable&&reusable.revision!==undefined){
       this.lastWarm=performance.now();
-      this.warm={controller:new AbortController(),reading:false,read:Promise.resolve(reusable)};
+      this.warm={selected,controller:new AbortController(),reading:false,read:Promise.resolve(reusable)};
       this.expireWarm(this.warm);
       reusable=undefined;
      }else this.warmSelected();

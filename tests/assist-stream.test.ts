@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {test,type TestContext} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import sharp from 'sharp';
-import {AdaptiveVideoCadence,WindowOCR,WindowStream,type StreamWindow} from '../desktop/assist-stream.js';
+import {AdaptiveVideoCadence,VideoEncodingCache,WindowOCR,WindowStream,type StreamWindow} from '../desktop/assist-stream.js';
 import {isWindowVideo,maxVideoBytes} from '../src/protocol/window-video.js';
 import {decodeVoiceVideo} from '../src/service/voice-video.js';
 
@@ -14,7 +14,7 @@ const posix={skip:process.platform==='win32'};
 const ref:StreamWindow={pid:123,window:45,stamp:'launch',bundle:'test.app',app:'App',
  document:'file:///plan',x:-200,y:40,width:400,height:200};
 const title='视图',signal=new AbortController().signal;
-type Mode='reply'|'split'|'partial'|'eof'|'extra'|'alpha'|'invalid'|'long'|'wait'|'codec'|'button';
+type Mode='reply'|'split'|'partial'|'eof'|'extra'|'alpha'|'invalid'|'long'|'wait'|'codec'|'button'|'cached';
 const packet=Buffer.from('000000016780000000016880000000016580','hex');
 
 function fixture(t:TestContext){
@@ -26,23 +26,29 @@ function fixture(t:TestContext){
 const {appendFileSync}=require('node:fs');
 require('node:assert/strict').deepEqual(process.argv.slice(2),['--assist-stream','123','45']);
 const {mode,patch,log}=require(__filename+'.json');
+let number=0;
 require('node:readline').createInterface({input:process.stdin}).on('line',command=>{
- const video=command==='video',image=command==='frame'||video;
+ const requested=command.startsWith('video ');
+ const video=command==='video'||requested,image=command==='frame'||video;
+ const pixels=image?Buffer.from([30,20,10,255,90,80,70,mode==='alpha'?254:255]):Buffer.alloc(0);
+ if(video&&++number>=(patch.changeAt??Infinity))pixels[4]++;
+ const cached=requested&&(patch.forge||require('node:crypto').createHash('sha256').update(pixels).digest('base64')===command.slice(6));
  const pin=command.startsWith('pin '),prove=command==='prove';
- const frame=video&&!patch.videoUnavailable?Buffer.from(patch.hex??'${packet.toString("hex")}','hex'):Buffer.alloc(0);
+ const frame=video&&!cached&&!patch.videoUnavailable?Buffer.from(patch.hex??'${packet.toString("hex")}','hex'):Buffer.alloc(0);
  const header={...${JSON.stringify(ref)},title:${JSON.stringify(title)},
   ...(image?{pixelWidth:2,pixelHeight:1,bytes:8}:{}),
+  ...(mode==='cached'?{revision:String(number),...(cached?{videoCached:true,...patch.cached}:{})}:{}),
   ...(frame.length?{videoHardware:true,videoBytes:frame.length}:{}),
   ...(mode==='button'?{revision:prove?'3':'2',frontmost:false}:{}),
   ...(mode==='codec'&&!video?command==='prewarm'?{videoHardware:!patch.videoUnavailable}:{}:
       mode==='button'?command.startsWith('web ')?patch.web??{webInverse:true}:pin?patch.pin??{pinned:true}:prove?patch.prove??{proven:true}:{}:
-      mode==='wait'&&command==='check'?{revision:'2'}:patch)};
+      mode==='wait'&&command==='check'?{revision:'2'}:mode==='cached'?{}:patch)};
  const line=Buffer.from(JSON.stringify(header)+'\\n');
- const pixels=image?Buffer.from([30,20,10,255,90,80,70,mode==='alpha'?254:255]):Buffer.alloc(0);
  const packet=Buffer.concat([line,pixels,frame]);
  const mark=()=>appendFileSync(log,process.pid+' '+command+'\\n');
  if(mode==='partial')return process.stdout.write(packet.subarray(0,-1),mark);
  mark();
+ if(cached&&patch.hold)return setTimeout(()=>process.stdout.write(packet),60);
  if(mode==='button'&&(pin&&patch.stall==='pin'||prove&&patch.stall==='prove'))return;
  if(mode==='wait'&&command.startsWith('wait ')&&patch.stall)return;
  if(mode==='eof')return process.stdout.end(packet.subarray(0,-1),()=>process.exit(0));
@@ -115,6 +121,79 @@ test('仅已绑定窗口可预热和附带视频，分段接收独立关键帧�
  assert.deepEqual(withVideo.video,{codec:'h264',format:'annexb',hardware:true,keyFrame:true,width:2,height:2,data:packet});
  assert.deepEqual(await stream.frame(title,signal),single);
  assert.match(readFileSync(log,'utf8'),/^(\d+) check\n\1 frame\n\1 prewarm\n\1 video\n\1 frame\n$/);
+});
+
+test('同段已确认帧可省略双重编码，仍读取新序号，单色阶变化重新编码',posix,async t=>{
+ const {stream}=fixture(t)('cached',{changeAt:4});
+ const cache=new VideoEncodingCache();
+ t.after(()=>cache.close());
+ await stream.check(signal);
+ const first=await stream.frame(title,signal,cache);
+ const expected=Buffer.from(first.png);
+ assert.deepEqual(first.video?.rgb,Buffer.from([10,20,30,70,80,90]));
+ const settle=cache.stage({...first.video!,source:first});
+ first.png.fill(0);first.video!.rgb!.fill(0);first.video!.data.fill(0);
+ assert.equal((await stream.frame(title,signal,cache)).video?.reused,undefined);
+ settle('key');
+ const same=await stream.frame(title,signal,cache);
+ assert.equal(same.revision,'3');
+ assert.equal(same.video?.reused,true);
+ assert.deepEqual(same.png,expected);
+ assert.deepEqual(same.video?.data,packet);
+ cache.stage({...same.video!,source:same})('same');
+ const changed=await stream.frame(title,signal,cache);
+ assert.equal(changed.video?.reused,undefined);
+ assert.deepEqual(changed.video?.rgb,Buffer.from([10,20,30,70,80,91]));
+ assert.deepEqual(await sharp(changed.png).raw().toBuffer(),changed.video!.rgb);
+ cache.stage({...changed.video!,source:changed})('tile');
+ const next=await stream.frame(title,signal,cache);
+ assert.equal(next.video?.reused,true);
+ assert.deepEqual(next.png,changed.png);
+ cache.stage({...next.video!,source:next})('skipped');
+ assert.equal((await stream.frame(title,signal,cache)).video?.reused,undefined);
+});
+
+test('新话段和新管道必须重新编码，停止后的在途回执不能恢复旧图',posix,async t=>{
+ const create=fixture(t);
+ const {stream,log}=create('cached',{hold:true});
+ const cache=new VideoEncodingCache();
+ const fresh=new VideoEncodingCache();
+ t.after(()=>{cache.close();fresh.close();});
+ await stream.check(signal);
+ const first=await stream.frame(title,signal,cache);
+ cache.stage({...first.video!,source:first})('key');
+ const other=create('cached').stream;
+ await other.check(signal);
+ assert.equal((await other.frame(title,signal,cache)).video?.reused,undefined);
+ const pending=stream.frame(title,signal,cache);
+ await waitUntil(()=>readFileSync(log,'utf8').includes(' video '));
+ cache.close();
+ const retired=await pending;
+ assert.equal(retired.video,undefined);
+ assert.deepEqual(retired.png,first.png);
+ const next=await stream.frame(title,signal,fresh);
+ assert.equal(next.video?.reused,undefined);
+ const settle=fresh.stage({...next.video!,source:next});
+ fresh.close();settle('key');
+ assert.equal((await stream.frame(title,signal,fresh)).video?.reused,undefined);
+});
+
+test('缓存回执必须与当次像素及完整尺寸一致，拒绝无请求的命中和冲突的编码声明',posix,async t=>{
+ const create=fixture(t);
+ for(const patch of [{changeAt:2,forge:true},{cached:{videoHardware:true}},
+   {cached:{pixelWidth:1,pixelHeight:2}},{cached:{videoBytes:18}},{cached:{videoUnavailable:'hardware'}}]){
+  const {stream}=create('cached',patch);
+  const cache=new VideoEncodingCache();
+  await stream.check(signal);
+  const first=await stream.frame(title,signal,cache);
+  cache.stage({...first.video!,source:first})('key');
+  await assert.rejects(stream.frame(title,signal,cache),/assist_changed/);
+  await assert.rejects(stream.check(signal),/assist_stream_unavailable/);
+  cache.close();
+ }
+ const unrequested=create('codec',{videoCached:true}).stream;
+ await unrequested.check(signal);
+ await assert.rejects(unrequested.frame(title,signal,true),/assist_changed/);
 });
 
 test('无视频硬件或编码失败仍能复核图片，损坏视频、未声明视频和身份变化必须关闭管道',posix,async t=>{

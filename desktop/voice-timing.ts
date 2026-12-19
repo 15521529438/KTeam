@@ -3,8 +3,13 @@ import type {VoiceMedia} from '../src/service/voice-media.js';
 import type {VoicePerformance} from './voice-performance.js';
 
 type Stats=VoiceMedia['stats'];
-const videoFields={moving:'videoMoving',key:'videoKeyFrames',tile:'videoTiles',same:'videoDuplicates',near:'videoSimilar',skipped:'videoSkipped'} as const;
-type Mark={video?:Record<string,number>;start:number;hintAt?:number;stop?:number;quiet?:number;kind?:number;base:Stats};
+const refreshFields={initial:'videoInitial',window:'videoWindow',geometry:'videoGeometry',depth:'videoDepth',
+ spread:'videoSpread',ax:'videoAx',oversize:'videoOversize',delta:'videoDelta',multi:'videoMulti'} as const;
+// Stable numeric codes in the order in which the bounded observer
+// accepted images. Join to usage by visionStartMs and observation index.
+const reasonCode={initial:1,window:2,geometry:3,depth:4,spread:5,ax:6,oversize:7,delta:8,multi:9} as const;
+const videoFields={reused:'videoReused',deferred:'videoDeferred',moving:'videoMoving',key:'videoKeyFrames',tile:'videoTiles',same:'videoDuplicates',near:'videoSimilar',skipped:'videoSkipped'} as const;
+type Mark={frames?:number;video?:Record<string,number>;start:number;hintAt?:number;stop?:number;quiet?:number;kind?:number;base:Stats};
 const empty=()=>({audioBytes:0,screenBytes:0,audioPackets:0,screenFrames:0,fallbacks:0});
 
 export class VoiceTiming{
@@ -24,6 +29,14 @@ export class VoiceTiming{
   const increment=(key:string,n:number)=>{counters[key]=(counters[key]??0)+n;};
   increment(videoFields[event],1);
   if(event==='key'||event==='tile')increment(event==='key'?'videoKeyBytes':'videoTileBytes',bytes);
+ }
+ area(reason?:keyof typeof refreshFields,regions=0){
+  if(!this.utterance||!reason)return;
+  const counters=this.utterance.video??={},field=refreshFields[reason];
+  counters[field]=(counters[field]??0)+1;
+  const index=this.utterance.frames=(this.utterance.frames??0)+1;
+  if(index<=4)counters['videoReason'+index]=reasonCode[reason];
+  if(regions)counters.videoRegions=(counters.videoRegions??0)+regions;
  }
  hint(){
   const m=this.utterance;
@@ -81,10 +94,11 @@ export class VoiceTiming{
     case 'localPlan':values.localPlans=(values.localPlans??0)+1;break;
     case 'localReceipt':values.localReceiptMs??=ms;break;
     case 'driverAck':case 'repaintWait':case 'axRead':case 'receiptCheck':case 'nativePinned':case 'nativeProven':{
-     // Concurrent probes can overlap. Only count work for the first dispatch.
-     if(values.stopToDispatchMs===undefined||values.stopToEffectMs!==undefined)break;
+     // These intervals may overlap. Keep the original keys for step one
+     // and attribute subsequent probes only to their active dispatch.
+     if(dispatch===undefined||n.verified>=7)break;
      const count=event==='nativePinned'||event==='nativeProven';
-     const key=count?event:event+'Ms';
+     const key=event+(n.verified?String(n.verified+1):'')+(count?'':'Ms');
      values[key]=(values[key]??0)+(count?1:ms);
      break;
     }

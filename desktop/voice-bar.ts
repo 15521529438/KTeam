@@ -1,5 +1,7 @@
 import {voiceAppHint,windowPreference} from '../src/service/voice-preferences.js';
-import {AdaptiveVideoCadence} from './assist-stream.js';
+import type {VideoSink} from './assist-capture.js';
+import {VoiceObservationPolicy} from './voice-observation-policy.js';
+import {AdaptiveVideoCadence,VideoEncodingCache} from './assist-stream.js';
 import {VoiceMedia} from '../src/service/voice-media.js';
 import {VoiceTiming} from './voice-timing.js';
 import {VoiceTiles} from './voice-tiles.js';
@@ -33,11 +35,11 @@ const request=z.discriminatedUnion('action',[
 ]);
 type Target={roomId:string;botId:string};
 type Options={quickNavigation?:true;remember?:boolean;brief?:true;realtime?:true};
-type Candidate=Target&{hint?:string;realtime?:string;computer?:VoiceComputer;stamp:string;hostStamp:string;streaming:boolean;expires:number};
+type Candidate=Target&{hint?:string;sampled?:true;realtime?:string;computer?:VoiceComputer;stamp:string;hostStamp:string;streaming:boolean;expires:number};
 type Context=AssistText&{question:string};
 type Hold={release:()=>void;started:boolean};
 type Session=Target&{
- quickNavigation?:boolean;video?:{busy:boolean;stop?:()=>void};
+ quickNavigation?:boolean;sampled?:true;video?:{busy:boolean;partial?:(text:string)=>void;stop?:()=>void};
  localNavigation?:boolean;media?:VoiceMedia;timing?:VoiceTiming;endTurn?:(failed:boolean,interrupted:boolean)=>void;
  speech?:{ended:boolean;probing?:boolean};
  assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;idle:number;hard:number;
@@ -110,7 +112,7 @@ export class VoiceBar{
     const rank=(label:string)=>{const i=preference.recent.indexOf(voiceAppHint(target,label));return i<0?100:i;};
     selection.windows.sort((a,b)=>rank(a.label)-rank(b.label));
    }
-   this.candidate={roomId,botId,stamp,hostStamp:info.stamp,streaming:info.streaming,expires:this.now()+60000,computer,hint,realtime:info.realtime};
+   this.candidate={roomId,botId,stamp,hostStamp:info.stamp,streaming:info.streaming,expires:this.now()+60000,computer,hint,sampled:info.sampled,realtime:info.realtime};
    return {...display,stamp,...(selection?{control:selection}:{}),...(preference?{remember:true,brief:preference.brief}:{})};
   }catch(error){computer?.close();throw error;}
  }
@@ -122,7 +124,7 @@ export class VoiceBar{
   if(!control&&(options.realtime||options.quickNavigation||options.brief||options.remember!==undefined)||
      options.remember&&!c.hint||options.realtime&&!c.realtime)throw fail('assist_invalid');
   this.candidate=undefined;
-  const s:Session={roomId,botId,assistId:randomUUID(),key:randomUUID(),stamp,ready:false,computer:c.computer,quickNavigation:options.quickNavigation,streaming:c.streaming,segments:new Set(),
+  const s:Session={roomId,botId,assistId:randomUUID(),key:randomUUID(),stamp,ready:false,computer:c.computer,sampled:c.sampled,quickNavigation:options.quickNavigation,streaming:c.streaming,segments:new Set(),
    sequence:0,interrupting:false,beat:now+15000,idle:now+60000,hard:now+600000};
   this.current=s;
   this.timer=setInterval(()=>{if(this.current===s&&this.expired(s))this.close();},250).unref();
@@ -164,11 +166,12 @@ export class VoiceBar{
   const video:NonNullable<Session['video']>={busy:false};
   s.video=video;
   const tiles=new VoiceTiles(),cadence=new AdaptiveVideoCadence(),deadline=this.now()+30000;
+  const encoding=new VideoEncodingCache(),policy=new VoiceObservationPolicy(!!s.sampled,this.now);
   let changed=false,acknowledged=false,timer:NodeJS.Timeout;
   const stop=()=>{
    if(video.stop!==stop)return;
    video.stop=undefined;
-   clearTimeout(timer);tiles.close();computer.setVideoSink();
+   clearTimeout(timer);tiles.close();encoding.close();video.partial=undefined;computer.setVideoSink();
   };
   video.stop=stop;
   const valid=()=>video.stop===stop&&s.video===video&&this.current===s&&s.speech===speech&&!speech.ended&&
@@ -176,15 +179,25 @@ export class VoiceBar{
   const sample=()=>{
    if(!valid())return stop();
    if(!video.busy&&media.ready&&s.stream?.id)computer.prefetch(undefined,false,true);
-   timer=setTimeout(sample,acknowledged?cadence.nextDelay(changed,video.busy):160).unref();
+   timer=setTimeout(sample,acknowledged?policy.delay(cadence.nextDelay(changed,video.busy)):160).unref();
    changed=false;
   };
-  computer.setVideoSink(frame=>{
+  video.partial=text=>{
+   // Wake a quiet-page timer once on a change in intent. Repeated
+   // partials must neither trigger a burst nor postpone the next sample.
+   if(!policy.partial(text)||!valid())return;
+   cadence.reset();
+   clearTimeout(timer);
+   timer=setTimeout(sample,125).unref();
+  };
+  computer.setVideoSink(Object.assign((frame:Parameters<VideoSink>[0])=>{
    const clip=s.stream?.id;
    if(!clip||!valid()||video.busy||!media.ready)return;
    if(frame.moving)s.timing?.video('moving');
    const current=()=>valid()&&s.stream?.id===clip;
    video.busy=true;
+   const settle=encoding.stage(frame);
+   if(frame.reused)s.timing?.video('reused');
    void tiles.offer(frame,async(bytes,area)=>{
     if(!current())return;
     const ref=await media.send('screen',bytes);
@@ -194,13 +207,22 @@ export class VoiceBar{
     const refusal=refusedVideo.safeParse(reply).data;
     if(refusal?.clip===clip)return {retained:refusal.retained};
     return acceptedVideo.safeParse(reply).data?.base;
+   },change=>{
+    if(policy.admit(change))return true;
+    s.timing?.video('deferred');
+    return false;
    }).then(result=>{
+    settle(current()?(result?.retained?'same':result?.event):undefined);
     if(!result||!current())return;
-    if(result.event==='key'||result.event==='tile')changed=acknowledged=true;
-    else if(result.event==='skipped'&&!result.retained)acknowledged=false;
+    if(result.event==='key'||result.event==='tile'){
+     changed=acknowledged=true;policy.accepted();
+     s.timing?.area(result.reason,result.regions);
+    }else if(result.event==='skipped'&&!result.retained){
+     acknowledged=false;policy.expired();
+    }
     s.timing?.video(result.event,result.bytes);
    }).catch(stop).finally(()=>{video.busy=false;});
-  },stop);
+  },{encoding}),stop);
   timer=setTimeout(sample,160).unref();
  }
  private async audio(s:Session,packet:VoicePacket,tentative=false){
@@ -324,6 +346,8 @@ export class VoiceBar{
    }
    const result=await send();
    const reply=transcript(result,stream);
+   if(packet.action==='audio'&&speech&&s.speech===speech&&!speech.ended&&!stream.hold&&typeof reply.text==='string')
+    s.video?.partial?.(reply.text);
    stream.next++;
    return reply;
   }finally{

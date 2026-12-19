@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {readAssistTree,verifiedEntryObservation} from '../desktop/assist-capture.js';
+import {AssistTreeText,readAssistTree,verifiedBatchEntry,verifiedEntryObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {canVerifyEntry,canVerifyLocally,describeAction,voiceSurface} from '../desktop/voice-controls.js';
 
@@ -105,4 +105,23 @@ test('只有本轮批准的末步写入接受派发内回执，拒批、失效�
    assert.equal(reads,['ok','denied','failed','cancel'].includes(mode)?2:3,mode);
   }finally{computer.close();}
  }
+});
+
+test('同批填写复核只承认一次成功派发后的完整原字段，拒绝歧义回包、旧值和越权窗口',async()=>{
+ const raw={pid:5,window_id:7,window_title:'单窗',snapshot_id:'new',tree_format:'elements',
+  elements_complete:false,truncated:false,elements:[root,fresh],total_element_count:2,element_count:2,returned_element_count:2};
+ const text=new AssistTreeText();
+ const check=(state:Record<string,unknown>={},response:Record<string,unknown>={},observation:Record<string,unknown>={})=>
+  verifiedBatchEntry({ok:true,executed:1,total:1,observation:{ok:true,tool:'get_window_state',state:{...raw,...state},
+   ...observation},...response},ref,before,action,'old',text);
+ assert.equal(await check(),true);
+ for(const patch of [{executed:2},{failed_step:0},{total:2},{window_state:{}},{observe:{}},{error:'error'}])
+  assert.equal(await check({},patch),false);
+ for(const patch of [{ok:false},{elements:[]},{error:'error'},{tool:'set_value'}])
+  assert.equal(await check({},{},patch),false);
+ for(const patch of [{snapshot_id:'old'},{elements:[root,field]},{query:'备注'},{max_depth:2}])
+  assert.equal(await check(patch),false);
+ await assert.rejects(check({pid:9}),/assist_capture/);
+ await assert.rejects(check({truncated:true}),/assist_capture/);
+ assert.equal(await check(),true);
 });

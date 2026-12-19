@@ -31,6 +31,21 @@ enum AssistStream {
     static func frameWait(video:Bool,frontmost:Bool) -> TimeInterval {
         video || frontmost ? freshFrameBudget : 0
     }
+    // A clip may supply the digest of a previously accepted encoding.
+    // Always reacquire and return the complete window pixels independently.
+    static func videoReference(_ command:String) throws -> Data? {
+        guard command.hasPrefix("video ") else { return nil }
+        guard command.utf8.count == 51, command.hasSuffix("\n"),
+              let reference = Data(base64Encoded:String(command.dropFirst(6).dropLast())),
+              reference.count == 32, "video " + reference.base64EncodedString() + "\n" == command else {
+            throw Failure.invalid
+        }
+        return reference
+    }
+    static func sameVideo(_ bytes:Data,_ reference:Data?) -> Bool {
+        guard let reference else { return false }
+        return SHA256.hash(data:bytes).elementsEqual(reference)
+    }
     static func run(_ arguments:[String]) -> Never {
         guard #available(macOS 14.2,*), arguments.count == 2,
               let pid = pid_t(arguments[0]), pid > 0,
@@ -59,7 +74,8 @@ enum AssistStream {
         while let command = readLine(strippingNewline:false) {
             let requested = mach_absolute_time()
             let wait = waitRevision(command)
-            let video = command == "video\n", prewarm = command == "prewarm\n"
+            let reference = try videoReference(command)
+            let video = command == "video\n" || reference != nil, prewarm = command == "prewarm\n"
             let pin = command.hasPrefix("pin "), prove = command == "prove\n", web = command.hasPrefix("web ")
             guard command == "check\n" || command == "frame\n" || ((video || prewarm) && owner != nil) ||
                   ((wait != nil || pin || prove || web) && owner != nil && source != nil) else { throw Failure.invalid }
@@ -103,14 +119,17 @@ enum AssistStream {
                         row["videoHardware"] = feed.prepareVideo()
                     } else {
                         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-                        let capture = try await feed.read(since:requested,wait:frameWait(video:video,frontmost:front))
+                        let wait = feed.frames.waitBudget(since:requested,video:video,frontmost:front)
+                        let capture = try await feed.read(since:requested,wait:wait)
                         bytes = capture.bytes
                         if let revision = capture.revision { row["revision"] = String(revision) }
                         row["pixelWidth"] = feed.config.width
                         row["pixelHeight"] = feed.config.height
                         row["bytes"] = bytes.count
                         if video {
-                            if let reason = feed.encode(bytes,into:&videoBytes) {
+                            if sameVideo(bytes,reference) {
+                                row["videoCached"] = true
+                            } else if let reason = feed.encode(bytes,into:&videoBytes) {
                                 row["videoUnavailable"] = reason
                             } else {
                                 row["videoBytes"] = videoBytes.count
@@ -632,6 +651,21 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
         case .suspended: discard(.suspended)
         default: discard(.stopped)
         }
+    }
+
+    // An idle stream may not send another display tick until the next
+    // interaction. If it already missed two ticks, let the existing
+    // same-filter still path run now. This only shortens the wait: next()
+    // still requires a fresh timestamp and takes priority over the still.
+    func waitBudget(since requested:UInt64,video:Bool,frontmost:Bool) -> TimeInterval {
+        let budget = AssistStream.frameWait(video:video,frontmost:frontmost)
+        guard !video, budget > 0 else { return budget }
+        lock.lock()
+        let last = observed
+        lock.unlock()
+        guard last > 0, requested > last else { return budget }
+        let elapsed = CMClockMakeHostTimeFromSystemUnits(requested - last).seconds
+        return elapsed >= budget ? 0 : budget
     }
 
     func next(since time:UInt64,until deadline:Date) throws -> CVPixelBuffer? {

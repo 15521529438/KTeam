@@ -57,6 +57,16 @@ for (i,byte) in [UInt8(37),18,3,0,1,2,3,200].enumerated() { bytes[i+stride] = by
 CVPixelBufferUnlockBaseAddress(first,[])
 let packed = try WindowPixels.copy(first,width:2,height:2)
 precondition(Array(packed) == [1,2,3,255,135,127,132,255,255,255,255,255,56,57,58,255])
+let reference = try AssistStream.videoReference("video IJi3yZaXJEYQ1wgymM1T4BZjIxvafVkpC3l8M7tI7Mo=\n")
+precondition(AssistStream.sameVideo(packed,reference))
+precondition(!AssistStream.sameVideo(packed,nil))
+var nextPixels = packed
+nextPixels[2] += 1
+precondition(!AssistStream.sameVideo(nextPixels,reference))
+for request in ["video \n","video <invalid>\n","video " + String(repeating:"a",count:44) + "\n"] {
+    do { _ = try AssistStream.videoReference(request); fatalError("bad video reference") }
+    catch AssistStream.Failure.invalid {}
+}
 for width in [1,3,1153] {
     do { _ = try WindowPixels.copy(first,width:width,height:2); fatalError("unexpected width") }
     catch AssistStream.Failure.invalid {}
@@ -128,6 +138,25 @@ if #available(macOS 14.2,*) {
             let expected = video || front ? AssistStream.freshFrameBudget : 0
             precondition(AssistStream.frameWait(video:video,frontmost:front) == expected)
         }
+    }
+    do {
+        let idle = WindowFrames()
+        let tick = CMClockConvertHostTimeToSystemUnits(CMTime(value:1,timescale:20))
+        let requested = tick * 4
+        let full = AssistStream.freshFrameBudget
+        precondition(idle.waitBudget(since:requested,video:false,frontmost:true) == full)
+        idle.offer(.complete,at:tick,image:first)
+        precondition(idle.waitBudget(since:requested,video:false,frontmost:true) == 0)
+        precondition(idle.waitBudget(since:requested,video:true,frontmost:true) == full)
+        precondition(idle.waitBudget(since:requested,video:false,frontmost:false) == 0)
+        precondition((try! idle.next(since:requested,until:Date())) == nil)
+        idle.offer(.idle,at:tick*3,image:nil)
+        precondition(idle.waitBudget(since:requested,video:false,frontmost:true) == full)
+        precondition((try! idle.next(since:requested,until:Date())) == nil)
+        idle.offer(.complete,at:requested,image:next)
+        precondition((try! idle.next(since:requested,until:Date())) === next)
+        // A stream update racing the still must not lend it its revision.
+        precondition((try! idle.sampled(first,since:requested)) == nil)
     }
     let frames = WindowFrames()
     func image(since time:UInt64) -> CVPixelBuffer? {

@@ -7,7 +7,7 @@ import type {VideoSink} from '../desktop/assist-capture.js';
 import {VoiceBar} from '../desktop/voice-bar.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {voiceSurface} from '../desktop/voice-controls.js';
-import {VoiceTiles} from '../desktop/voice-tiles.js';
+import {VoiceTiles,type VoiceChange} from '../desktop/voice-tiles.js';
 import {VoiceMedia} from '../src/service/voice-media.js';
 import {VoiceFrames} from '../src/service/voice-frames.js';
 
@@ -70,7 +70,7 @@ test('文字、单像素及贴边变化无损裁切，奇数尺寸不带补齐�
  }
 });
 
-test('整块状态提示和消失都需要提交，远距变化恢复关键帧',async t=>{
+test('短暂提示出现和消失各提交一次，两端单像素变化在同一张无损拼图中',async t=>{
  const tiles=new VoiceTiles(),{uploads,send}=recorder();
  t.after(()=>tiles.close());
  const start=await frame(),square=await frame(96,rgb=>{
@@ -84,7 +84,84 @@ test('整块状态提示和消失都需要提交，远距变化恢复关键帧',
   assert.deepEqual(area.tile,{base:area.tile.base,left:0,top:0,width:128,height:128,fullWidth:width,fullHeight:height});
  }
  const distant=await frame(96,rgb=>{rgb[0]=97;rgb[rgb.length-1]=97;});
- assert.equal((await tiles.offer(distant,send))?.event,'key');
+ const result=await tiles.offer(distant,send);
+ assert.equal(result?.reason,'multi');assert.equal(result?.regions,2);
+ const {area,data}=uploads[3]!;
+ assert.ok('tile' in area);
+ assert.equal(area.tile.base,uploads[2]!.id);
+ assert.deepEqual(area.tile.regions,[
+  {left:0,top:0,width:64,height:64},{left:352,top:256,width:33,height:63}
+ ]);
+ const {data:rgb,info}=await sharp(data).raw().toBuffer({resolveWithObject:true});
+ assert.equal(info.width,64);assert.equal(info.height,131);
+ assert.equal(rgb[0],97);
+ assert.equal(rgb[(130*64+32)*3+2],97);
+ assert.ok(rgb.subarray(64*64*3,68*64*3).every(n=>n===128));
+ assert.equal(rgb.at(-1),128);
+});
+
+test('保留微小红点、勾选标记和低对比度禁用状态，结构相似不代表内容未变',async t=>{
+ const tiles=new VoiceTiles(),{uploads,send}=recorder(),changes:VoiceChange[]=[];
+ t.after(()=>tiles.close());
+ const notify=(change:VoiceChange)=>{changes.push(change);return true;};
+ const base=await frame();
+ assert.equal((await tiles.offer(base,send,notify))?.reason,'initial');
+ const red=await frame(96,rgb=>{rgb.set([255,0,0],(width*36+36)*3);});
+ assert.equal((await tiles.offer(red,send,notify))?.reason,'delta');
+ assert.deepEqual((await sharp(uploads[1]!.data).raw().toBuffer()).subarray((96*36+36)*3,(96*36+36)*3+3),Buffer.from([255,0,0]));
+ const controls=await frame(96,rgb=>{
+  rgb.set([255,0,0],(width*36+36)*3);
+  for(let x=0;x<6;x++)rgb.fill(0,((36+Math.min(x,4-x))*width+36+x)*3,((36+Math.min(x,4-x))*width+37+x)*3);
+  for(let y=224;y<256;y++)rgb.fill(104,(width*y+320)*3,(width*y+352)*3);
+ },'changed');
+ assert.equal((await tiles.offer(controls,send,notify))?.reason,'multi');
+ const rgb=await sharp(uploads[2]!.data).raw().toBuffer();
+ assert.equal(rgb[(36*96+36)*3],0);
+ assert.equal(rgb[((96+4+32)*96+32)*3],104);
+ assert.equal(changes[0]!.subtle,true);
+ assert.equal(changes[1]!.axChanged,true);
+ const dimmed=await frame(96,rgb=>{
+  for(let y=224;y<256;y++)rgb.fill(104,(width*y+320)*3,(width*y+352)*3);
+ },'changed');
+ await tiles.offer(dimmed,send,notify);
+ await tiles.offer(await frame(96,undefined,'changed'),send,notify);
+ assert.equal(changes[3]!.subtle,true);
+ assert.equal(changes[3]!.changedRatio,1024/(width*height));
+ assert.equal(changes[3]!.reason,'delta');
+});
+
+test('采样推迟保留已确认基准，直接借用 RGB 时不持有采集缓冲，跨窗必须重建',async t=>{
+ const tiles=new VoiceTiles(),{uploads,send}=recorder();
+ t.after(()=>tiles.close());
+ const initial=await frame(),rgb=Buffer.alloc(width*height*3,96);
+ const sendInitial=tiles.offer({...initial,rgb},send,()=>false);
+ rgb.fill(0);
+ assert.equal((await sendInitial)?.event,'key');
+ // An AX-only change must remain detectable if visual demand arrives
+ // after a local-only sample. No coordinates or pixels enter the policy.
+ const axOnly=await frame(96,undefined,'new-layout');
+ assert.deepEqual(await tiles.offer(axOnly,send,diff=>diff.reason!=='ax'),{event:'skipped',bytes:0,retained:true});
+ assert.equal((await tiles.offer(initial,send))?.event,'same');
+ const next=await frame(96,pixels=>{pixels[89]=123;});
+ assert.deepEqual(await tiles.offer(next,send,()=>false),{event:'skipped',bytes:0,retained:true});
+ assert.equal((await tiles.offer(initial,send))?.event,'same');
+ assert.equal((await tiles.offer(next,send))?.reason,'delta');
+ const area=uploads[1]!.area;
+ assert.ok('tile' in area&&area.tile.base===uploads[0]!.id);
+ assert.equal((await tiles.offer({...next,identity:'elsewhere'},send,()=>false))?.reason,'window');
+ assert.equal((await tiles.offer({...initial,rgb:Buffer.alloc(5)},send))?.event,'skipped');
+ assert.equal((await tiles.offer(initial,send))?.reason,'initial');
+});
+
+test('变化过于分散时发送完整关键帧，不能因限制区域数量截断变化',async t=>{
+ const tiles=new VoiceTiles(),{uploads,send}=recorder();
+ t.after(()=>tiles.close());
+ await tiles.offer(await frame(),send);
+ const many=await frame(96,rgb=>{
+  for(const at of [0,width-1,150*width+160,(height-1)*width,height*width-1])rgb[at*3]=97;
+ });
+ assert.equal((await tiles.offer(many,send))?.reason,'spread');
+ assert.ok('size' in uploads[1]!.area);
 });
 
 test('回执缺失、旧回执、损坏输入和异常发送均撤销基线，后续可以重建',async t=>{

@@ -131,7 +131,9 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   assert.equal(body.response_format,undefined);
   assert.ok(full.includes('data:image/jpeg;base64,'+key.bytes.toString('base64')));
   assert.match(full,/整帧_POSITION_01/);
-  assert.deepEqual(rows()[0],{atMs:rows()[0]!.atMs,visionStartMs:start,visionCalls:1,visionReceived:1,
+  const {visionPrepareMs,visionElapsedMs}=rows()[0]!;
+  assert.ok(visionPrepareMs!>=0&&visionElapsedMs!>=visionPrepareMs!);
+  assert.deepEqual(rows()[0],{atMs:rows()[0]!.atMs,visionStartMs:start,visionPrepareMs,visionElapsedMs,visionCalls:1,visionReceived:1,
    visionInputTokens:107,visionOutputTokens:9,visionUsageReported:1,visionFailed:0,visionTile:0});
   await until(()=>observer.ready);
   mode='noUsage';

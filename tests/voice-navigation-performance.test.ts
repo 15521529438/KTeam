@@ -138,3 +138,57 @@ test('视频采样不顶掉已核验热帧，未开启、正在采样或已经�
  assert.equal(frames.length,3);
  assert.ok(frames.every(png=>png.every(v=>v===0)));
 });
+
+test('版本复核失效时只复用本次排队期间已完成且重新核验过的视频帧，拒绝过期和权限丢失',async t=>{
+ let now=100;
+ t.mock.method(performance,'now',()=>now);
+ for(const mode of ['current','changed','denied','expired','unbound','wrongTitle','reselected','unconfirmed','recovered']){
+  let finish!:()=>void;
+  const checked:string[]=[],frames:Buffer[]=[];
+  const computer=new VoiceComputer({
+   controlList:picker,async checkControl(_id,_signal,revision){
+    checked.push(revision!);
+    if(revision==='1'){
+     finish();
+     await tick();
+     if(mode==='expired')now+=1351;
+     return false;
+    }
+    if(mode==='denied')throw Error('assist_permission');
+    if(mode==='reselected')await computer.preview(windowId);
+    if(mode==='unconfirmed')return undefined as unknown as boolean;
+    return mode!=='changed';
+   },setVideoSink(){},
+   async observe(){
+    const index=frames.length;
+    const png=Buffer.from('view'+index);
+    frames.push(png);
+    if(index===2)await new Promise<void>(resolve=>{finish=resolve;});
+    const surface=view([button],png);
+    if(index===2&&mode==='wrongTitle')surface.identity='其他窗口';
+    return {native:true,revision:index===2&&mode==='unbound'?undefined:String(index),app:'应用',
+     capturedAt:now,frame:{png,width:32,height:16},surface};
+   },
+   async perform(){assert.fail('不应操作');},close(){}
+  });
+  try{
+   await computer.preview();
+   computer.setVideoSink(()=>{});
+   computer.prefetch();
+   await tick();
+   now+=300;
+   computer.prefetch(undefined,false,true);
+   const rejected=mode==='wrongTitle'||mode==='reselected'||mode==='denied';
+   const result=computer.run({...input,localNavigation:false,async request(payload){
+    assert.equal(rejected,false);
+    assert.equal(Buffer.from(String(payload.png),'base64').toString(),['current','recovered'].includes(mode)?'view2':'view3');
+    return {action:'answer',text:'已查看'};
+   }});
+   if(rejected)await assert.rejects(result,mode==='denied'?/assist_permission/:/assist_changed/);
+   else await result;
+   assert.deepEqual(checked,mode==='unbound'||mode==='wrongTitle'?['1']:['1','2']);
+   await tick();
+   assert.ok(frames.every(frame=>frame.every(v=>v===0)));
+  }finally{computer.close();}
+ }
+});
