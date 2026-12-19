@@ -43,7 +43,12 @@ test('custom macOS drivers keep the original MCP transport without caller labels
  assert.match(await run('job-one',capture),/s00000001:9/);
  const click={action:'click',...address,element_token:'s00000001:9',capture_after:true,session:'another'};
  assert.doesNotMatch(await run('job-one',click,{},false),/dispatched/);
- assert.match(await run('job-one',click),/dispatched/);
+ const raw=await run('job-one',click);
+ assert.match(raw,/dispatched/);
+ const receipt=JSON.parse(raw);
+ assert.equal(receipt.effect,'blocked');
+ assert.equal(receipt.code,'computer_effect_unknown');
+ assert.equal(receipt.retryable,false);
  const rows=readFileSync(calls,'utf8').trim().split('\n').map(line=>JSON.parse(line));
  assert.deepEqual(rows.map(row=>row.name),['get_window_state','click','get_window_state']);
  assert.equal(prompts.length,3);

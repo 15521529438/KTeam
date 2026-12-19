@@ -1,3 +1,4 @@
+import { computerReceipts, pointerAction } from '../../../../src/runtime/computer-receipts.js';
 import type { Tool } from '../../types.js';
 import type { McpInvocationOptions, McpRuntimeToolResult } from '../mcp/runtime/client.js';
 import {
@@ -9,6 +10,7 @@ import {
 import { classifyCuaRuntimeFailure } from '../../platform/mcp/cua-runtime-failure.js';
 
 export interface ComputerUseBackend {
+  taskScope?: string;
   abiProfile?: CuaAbiProfile;
   requiresImageInput?: boolean;
   prepareActionInput?(action: string, input: Record<string, unknown>): Record<string, unknown>;
@@ -55,7 +57,8 @@ export function createComputerUseTool(backend: ComputerUseBackend, abiProfile: C
   const PUBLIC_CUA_ACTIONS: readonly string[] = abiProfile.contracts.map(c => c.action);
   const repeatedRecoverableErrors = new Set<string>();
   let lastErrorGeneration: number | undefined;
-  return {
+  const receipt = computerReceipts(backend.taskScope);
+  const tool: Tool = {
     permission: 'write',
     definition: {
       name: 'kteam_computer_use',
@@ -83,6 +86,9 @@ export function createComputerUseTool(backend: ComputerUseBackend, abiProfile: C
           value: { type: 'string' },
           on_screen_only: { type: 'boolean' },
           query: { type: 'string' },
+          ...(abiProfile.platform === 'darwin' ? {
+            cursor: { type: 'string', description: 'Continue capture with this cursor and the same pid and window_id only.' },
+          } : {}),
           ...(abiProfile.platform === 'win32' ? {
             url: { type: 'string', description: 'One user-authorized HTTP/HTTPS URL to open in the default browser. Then list_windows and capture; never use shell start.' },
             snapshot_id: { type: 'string', description: 'Host snapshot identity returned by this generation of capture. Required with element_index.' },
@@ -218,6 +224,10 @@ export function createComputerUseTool(backend: ComputerUseBackend, abiProfile: C
       }
       if (result.isError) {
         const recoverable = classifyRecoverableComputerUseError(result);
+        if (pointerAction(action)) {
+          const recovery = recoverable ? JSON.parse(returnRecoverableError(recoverable, true)) : {};
+          return JSON.stringify({ ...recovery, ok: false, action, result: sanitizeToolResult(result) });
+        }
         if (recoverable) return returnRecoverableError(recoverable, true);
         return `Error: ${result.summary || result.text || 'computer-use action failed'}`;
       }
@@ -230,39 +240,35 @@ export function createComputerUseTool(backend: ComputerUseBackend, abiProfile: C
       if (targetBackend.requiresImageInput && ['capture', 'screenshot'].includes(action)) images.push(...result.images);
 
       if (input.capture_after === true && action !== 'capture' && action !== 'screenshot' && action !== 'list_apps' && action !== 'list_windows') {
-        const captureInput = await buildCaptureInput(invocationBackend, input, options);
-        options?.signal?.throwIfAborted();
-        if (typeof captureInput === 'string') {
-          const recoverable = classifyRecoverableComputerUseError(captureInput);
-          if (recoverable) return returnRecoverableError(recoverable, true);
-          response.captureAfter = { error: captureInput };
-          return JSON.stringify(response);
-        }
-        // The follow-up observation goes through the same frozen translator as the
-        // public `capture` action, so both paths force include_screenshot and share
-        // one allowed-field set (design §6.1).
-        const captureTranslated = translateCuaAction('capture', captureInput, invocationProfile);
-        let capture: McpRuntimeToolResult;
+        // A failed optional observation must not erase or replay an already
+        // dispatched action. Keep recovery metadata on the observation itself.
         try {
-          capture = await callComputerUseBackend(
-            invocationBackend,
-            captureTranslated.operation,
-            captureTranslated.input,
-            options,
-          );
+          const captureInput = await buildCaptureInput(invocationBackend, input, options);
           options?.signal?.throwIfAborted();
+          if (typeof captureInput === 'string') throw new Error(captureInput);
+          const translatedCapture = translateCuaAction('capture', captureInput, invocationProfile);
+          const capture = await callComputerUseBackend(invocationBackend, translatedCapture.operation, translatedCapture.input, options);
+          options?.signal?.throwIfAborted();
+          if (capture.isError) {
+            const recoverable = classifyRecoverableComputerUseError(capture);
+            if (recoverable && !pointerAction(action)) return returnRecoverableError(recoverable, true);
+            response.captureAfter = pointerAction(action)
+              ? { error: recoverable ? JSON.parse(returnRecoverableError(recoverable, true)) : capture.summary || capture.text || 'capture failed' }
+              : sanitizeToolResult(capture);
+          } else {
+            if (targetBackend.requiresImageInput) images.push(...capture.images);
+            response.captureAfter = sanitizeToolResult(capture);
+          }
         } catch (error) {
           options?.signal?.throwIfAborted();
+          if (!(error instanceof Error) || error.name === 'AbortError' || 'status' in error) throw error;
           const recoverable = classifyRecoverableComputerUseError(error);
-          if (recoverable) return returnRecoverableError(recoverable, true);
-          throw error;
+          if (!pointerAction(action)) {
+            if (recoverable) return returnRecoverableError(recoverable, true);
+            if (!error.message.startsWith('Error:')) throw error;
+          }
+          response.captureAfter = { error: recoverable ? JSON.parse(returnRecoverableError(recoverable, true)) : error.message };
         }
-        if (capture.isError) {
-          const recoverable = classifyRecoverableComputerUseError(capture);
-          if (recoverable) return returnRecoverableError(recoverable, true);
-        }
-        if (targetBackend.requiresImageInput && !capture.isError) images.push(...capture.images);
-        response.captureAfter = sanitizeToolResult(capture);
       }
 
       options?.signal?.throwIfAborted();
@@ -274,6 +280,10 @@ export function createComputerUseTool(backend: ComputerUseBackend, abiProfile: C
       return JSON.stringify(response);
     },
   };
+  return { ...tool, async execute(input, context) {
+    context?.signal?.throwIfAborted();
+    return receipt(input, () => tool.execute(input, context), context?.signal);
+  } };
 }
 
 async function callComputerUseBackend(

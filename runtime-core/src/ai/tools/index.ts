@@ -1113,7 +1113,7 @@ export class ToolRegistry {
         toolName: tool.definition.name,
         input: cloneToolInput(input),
         result: observedResult,
-        ok: commandResultVerdict(commandFact) ?? (name === 'bash' ? isSuccessfulModelToolResult(observedResult) : isSuccessfulToolResult(observedResult)),
+        ok: commandResultVerdict(commandFact) ?? (name === 'bash' || name === 'kteam_computer_use' ? isSuccessfulModelToolResult(observedResult) : isSuccessfulToolResult(observedResult)),
       });
       context?.signal?.throwIfAborted();
 
@@ -1327,7 +1327,14 @@ function isDomainLevelFailurePayload(normalized: string): boolean {
   try {
     parsed = JSON.parse(normalized);
   } catch {
-    return false;
+    // Registry warnings and spill references follow the one-line JSON
+    // receipt. They cannot turn a failed pointer action into a success.
+    const end = normalized.indexOf('\n');
+    if (end <= 0) return false;
+    try {
+      const receipt = JSON.parse(normalized.slice(0, end));
+      return receipt?.ok === false && (receipt.effect === 'blocked' || receipt.effect === 'not_applied');
+    } catch { return false; }
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     return false;

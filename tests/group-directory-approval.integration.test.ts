@@ -1,3 +1,4 @@
+import {parkApproval} from './helpers/approval-handoff.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
@@ -64,7 +65,7 @@ test('changed recipient binding rejects all grants; high-risk commands retain in
 
 test('durable group directory approval survives host restart and resumes the original tool boundary once',async()=>{const f=await fixture();let restored:ToolApprovals|undefined;try{
  const model=await modelIdentity('fixture'),facts={batchId:'group-batch',index:0,permissionFingerprint:createHash('sha256').update(JSON.stringify(f.core.mergeRules(await f.core.loadSettings(f.workspace)))).digest('hex'),settingsRevision:await runtimeIntegrationRevision(),runtimeRevision:await runtimeArtifactRevision()},scope={...f.scope,sessionCwd:f.workspace,modelId:'fixture',modelFingerprint:model.fingerprint,permissionEpoch:0,deadline:Date.now()+60000},args={file_path:join(f.workspace,'durable.txt'),content:'durable'};
- const waiting=async(row:any)=>{const job=f.store.job('peer');job.state='waiting';f.store.save(job);f.store.saveOperation({id:'handoff-fixture',status:'waiting'},0);f.store.saveOperation({...f.store.operation(row.id),handoffId:'handoff-fixture'},row.revision);};
+ const waiting=async(row:any)=>parkApproval(f.store,row.id);
  await assert.rejects(f.approvals.prepareDurable(scope,'write',args,facts,'prompt','write',waiting,async()=>{}));const pending=await f.pending();assert.equal(pending.roomId,f.roomId);f.approvals.close();
  restored=new ToolApprovals(f.store);restored.setDirectoryGroupProvider(value=>groupDirectoryApproval(f.upstream,f.store,value));restored.setDurableGuard(async()=>{});
  await restored.decide({id:pending.id,expectedHash:pending.hash,decision:'allow_directory_routine',applyToGroup:true});assert.equal(restored.permissions.list().length,2);

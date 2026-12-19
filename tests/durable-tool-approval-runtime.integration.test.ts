@@ -87,8 +87,19 @@ for(const scenario of ['allow_once','deny','allow_always','allow_directory','dir
   await api.decideToolApproval({id:approval.id,expectedHash:approval.hash,decision});assert.equal((await api.decideToolApproval({id:approval.id,expectedHash:approval.hash,decision})).reused,true);
   if(scenario==='crash'){
    await until(async()=>existsSync(hooks)&&readFileSync(hooks,'utf8')==='PA');
-   const before=new DatabaseSync(join(root,'team-extensions.sqlite'),{readOnly:true});try{assert.equal(before.prepare("SELECT json_extract(value_json,'$.status') AS status FROM product_operations WHERE id=?").get(approval.id)?.status,'executing');}finally{before.close();}
-   const processes=new DatabaseSync(join(root,'team-extensions.sqlite'),{readOnly:true});let ownedPids:number[]=[];try{const rows=processes.prepare("SELECT value_json FROM product_operations WHERE id LIKE 'harness-process:%'").all();const running=rows.map((row:any)=>JSON.parse(row.value_json)).filter((item:any)=>item.state==='running');assert.ok(running.length,'executing permission hook must have a recorded original process owner');ownedPids=[...new Set<number>(running.flatMap((item:any)=>processGroup(item.pid).map(member=>member.pid)))];assert.ok(ownedPids.length);}finally{processes.close();}
+   // Observe the approval and its process owner in one snapshot while the host is writing.
+   const before=new DatabaseSync(join(root,'team-extensions.sqlite'),{readOnly:true});
+   let running;
+   try{
+    before.exec('PRAGMA busy_timeout=5000; BEGIN');
+    assert.equal(before.prepare("SELECT json_extract(value_json,'$.status') AS status FROM product_operations WHERE id=?").get(approval.id)?.status,'executing');
+    const rows=before.prepare("SELECT value_json FROM product_operations WHERE id LIKE 'harness-process:%'").all();
+    running=rows.map((row:any)=>JSON.parse(row.value_json)).filter((item:any)=>item.state==='running');
+    before.exec('COMMIT');
+   }finally{before.close();}
+   assert.ok(running.length,'executing permission hook must have a recorded original process owner');
+   const ownedPids=[...new Set<number>(running.flatMap((item:any)=>processGroup(item.pid).map(member=>member.pid)))];
+   assert.ok(ownedPids.length);
    await host.crash();
    const drained=Date.now()+(10000*(process.platform==='win32'?3:1));let remaining:number[]=[];do{remaining=ownedPids.filter(pid=>{try{process.kill(pid,0);return true;}catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')throw error;return false;}});if(!remaining.length)break;await new Promise(resolve=>setTimeout(resolve,50));}while(Date.now()<drained);if(remaining.length&&process.platform==='win32'){const facts=execFileSync(powershellPath(),['-NoProfile','-NonInteractive','-Command',`Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -in @(${remaining.join(',')}) } | Select-Object ProcessId,ParentProcessId,Name | ConvertTo-Json -Compress`],{encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:15000});assert.fail('host crash must physically reap the recorded hook tree: '+facts);}assert.deepEqual(remaining,[],'host crash must physically reap the recorded hook tree');
    host=await proofHost(root,configRoot,f.upstream.options);
