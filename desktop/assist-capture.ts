@@ -296,7 +296,7 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
 }
 
 type ReceiptStage='driverAck'|'repaintWait'|'axRead'|'receiptCheck';
-type ReceiptMetric=(event:ReceiptStage|'nativePinned'|'nativeProven',value:number)=>void;
+type ReceiptMetric=(event:ReceiptStage|'nativePinned'|'nativeProven'|'webInverse',value:number)=>void;
 
 // Concurrent waits overlap. Each span belongs to one action and records no
 // text, control identity, coordinates or pixels. Never shift a dispatch mark.
@@ -992,6 +992,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
        let native=false;
        const webInverse=direct?async()=>{
         native=await stream.webInverse(direct,signal);
+        metric?.('webInverse',Number(native));
         return native;
        }:undefined;
        const [verified,current]=await together(measure(metric,'axRead',

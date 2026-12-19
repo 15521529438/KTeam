@@ -52,19 +52,26 @@ export class VoiceTiming{
   if(kind!==undefined)values.boundaryKind=kind;
   const n={verified:0,observations:0,observeMs:0,approvalMs:0,prefetched:0,
    calls:0,inputTokens:0,outputTokens:0,modelMs:0,corrected:0,usageReported:1};
-  let dispatch:number|undefined;
+  let dispatch:number|undefined,webInverse:number|undefined;
   const metric=(event:StepEvent,ms=0)=>{
    switch(event){
     case 'plan':values.stopToPlanMs??=since();break;
     case 'dispatch':
      dispatch=since();
+     webInverse=undefined;
      values.stopToDispatchMs??=dispatch;
+     break;
+    // Only attribute a native web result to a verified, dispatched step.
+    // Missing means the reader wasn't used. Zero means a guarded fallback.
+    case 'webInverse':
+     if(dispatch!==undefined&&(ms===0||ms===1))webInverse=ms;
      break;
     case 'verified':{
      const at=since();
      values.stopToEffectMs??=at;
      n.verified++;
      if(dispatch!==undefined)values['effect'+n.verified+'Ms']=Math.max(0,at-dispatch);
+     if(dispatch!==undefined&&webInverse!==undefined)values['webInverse'+n.verified]=webInverse;
      dispatch=undefined;
      break;
     }

@@ -143,3 +143,22 @@ test('首次派发与生效之间的并行耗时单独累计，下一步和下�
  assert.deepEqual([a.videoKeyFrames,a.videoDuplicates,a.videoTiles,a.videoKeyBytes,a.videoTileBytes],[1,1,1,5200,100]);
  assert.equal(b.driverAckMs,undefined);assert.equal(b.videoKeyFrames,undefined);
 });
+
+test('原生网页复核按实际完成的步骤独立记录，区分补读、未启用和中断，不跨轮复用',async t=>{
+ const {metrics,read}=fixture(t);
+ const {VoiceTiming}=await import('../desktop/voice-timing.js');
+ const timing=new VoiceTiming(()=>500,metrics);
+ timing.start();timing.end(0);
+ const turn=timing.turn(1);
+ turn.metric('dispatch');turn.metric('webInverse',0);turn.metric('verified');
+ turn.metric('dispatch');turn.metric('webInverse',1);turn.metric('verified');
+ turn.metric('webInverse',1);turn.metric('dispatch');turn.metric('verified');
+ turn.metric('dispatch');turn.metric('webInverse',1);turn.finish(true,true);
+ timing.start();timing.end(0);
+ const next=timing.turn(2);
+ next.metric('dispatch');next.metric('verified');next.finish();timing.close();
+ const [first,second]=read();
+ assert.ok(first&&second);
+ assert.deepEqual([first.webInverse1,first.webInverse2,first.webInverse3,first.webInverse4],[0,1,undefined,undefined]);
+ assert.equal(second.webInverse1,undefined);
+});
