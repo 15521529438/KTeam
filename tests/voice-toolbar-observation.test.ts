@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {AssistImageGuard,readAssistTree,toolbarReceipt,webButtonReceipt,webExpansionAfterAck,verifiedNavigationObservation} from '../desktop/assist-capture.js';
+import {AssistImageGuard,readAssistTree,toolbarReceipt,webButtonReceipt,webExpansionAfterAck,webExpansionDelay,verifiedNavigationObservation} from '../desktop/assist-capture.js';
 import {voiceSurface} from '../desktop/voice-controls.js';
 
 const ref={pid:5,window:7,app:'测试',x:0,y:0,width:640,height:480};
@@ -161,6 +161,14 @@ test('网页按下动画只允许同位置补读一次，缺少新快照、原�
  await assert.rejects(verify(press,{...after,truncated:true}),/assist_capture/);
 });
 
+test('网页展开仅在投递预算内等待绘制，已耗时和慢回执不重复等待',()=>{
+ assert.equal(webExpansionDelay(100,320,320),24);
+ assert.equal(webExpansionDelay(100,320,333),11);
+ assert.equal(webExpansionDelay(100,363,365),10);
+ assert.equal(webExpansionDelay(100,409,409),0);
+ assert.equal(webExpansionDelay(100,320,380),0);
+});
+
 test('整窗网页直属展开在单次点击确认后读取，旧状态、歧义回包和权限丢失都不能证明成功',async()=>{
  const area={...bar,role:'AXWebArea',depth:2,frame:{x:0,y:0,w:640,h:480}};
  const target={...button,depth:3},entries=[root,area,target];
@@ -176,10 +184,10 @@ test('整窗网页直属展开在单次点击确认后读取，旧状态、歧�
  assert.equal(webExpansionAfterAck(undefined,target.label),false);
 
  const ack={ok:true,executed:1,total:1};
- const timing={at:performance.now()-100,signal:new AbortController().signal};
+ const timing={sent:performance.now()-120,at:performance.now()-100,signal:new AbortController().signal};
  const stop=new AbortController();
  const pending=verifiedNavigationObservation(ack,ref,surface,click,site,async()=>assert.fail('中断后不得读取'),
-  {at:performance.now(),signal:stop.signal});
+  {sent:performance.now(),at:performance.now(),signal:stop.signal});
  stop.abort();
  await assert.rejects(pending,/assist_cancelled/);
  const inverse={...target,label:'隐藏边栏',element_token:'fresh:2'};

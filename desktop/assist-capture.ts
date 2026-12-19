@@ -591,8 +591,14 @@ export function webExpansionAfterAck(site:NavigationSite|undefined,label:string|
  return !!site&&'web' in site&&!!label&&/^(显示|展开)/u.test(label)&&!!navigationInverse(label);
 }
 
+// A read in the same paint as the press often returns the old button.
+// Reserve the end of the budget for a fresh tree and window validation.
+export function webExpansionDelay(sent:number,at:number,now:number){
+ return Math.max(0,Math.min(at+24,sent+275)-now);
+}
+
 export async function verifiedNavigationObservation(response:Item,ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,
- prior:NavigationSite,refresh?:(args:Item)=>Promise<Item>,afterAck?:{at:number;signal:AbortSignal}){
+ prior:NavigationSite,refresh?:(args:Item)=>Promise<Item>,afterAck?:{sent:number;at:number;signal:AbortSignal}){
  const packet=response.observation;
  if(response.ok!==true||response.executed!==1||response.failed_step!=null||response.total!==undefined&&response.total!==1||
     response.observe!=null||response.window_state!=null||response.error||response.isError||response.screenshot_file_path)return false;
@@ -600,11 +606,9 @@ export async function verifiedNavigationObservation(response:Item,ref:ToolbarWin
   include_screenshot:false,timeout_ms:treeBudget}));
  if(afterAck){
   if(packet!=null||!read||!webExpansionAfterAck(prior,navigationReceiptTarget(before,action,ref)?.label))return false;
-  // A read in the same paint as the press often returns the old button.
-  // Count elapsed permission checks toward the short settling interval.
-  const {signal,at}=afterAck;
+  const {signal,sent,at}=afterAck;
   check(signal);
-  const remaining=24-(performance.now()-at);
+  const remaining=webExpansionDelay(sent,at,performance.now());
   if(remaining>0){
    try{await delay(remaining,undefined,{signal});}catch(error){check(signal);throw error;}
   }
@@ -971,7 +975,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
         return (await read('get_window_state',args)).data;
        };
        const [verified,current]=await together(measure(metric,'axRead',
-        ()=>verifiedNavigationObservation(response,ref,surface,action,site,refresh,afterAck?{at,signal}:undefined)),currentDriver);
+        ()=>verifiedNavigationObservation(response,ref,surface,action,site,refresh,afterAck?{sent:started,at,signal}:undefined)),currentDriver);
        if(current.command!==command||current.version!==version)fail('assist_changed');
        if(!verified)return;
        const state=await measure(metric,'receiptCheck',()=>stream.check(signal,title));
