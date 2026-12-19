@@ -161,21 +161,19 @@ test('网页按下动画只允许同位置补读一次，缺少新快照、原�
  await assert.rejects(verify(press,{...after,truncated:true}),/assist_capture/);
 });
 
-test('仅后台网页直属展开在单次点击确认后读取，旧状态、歧义回包和权限丢失都不能证明成功',async()=>{
+test('整窗网页直属展开在单次点击确认后读取，旧状态、歧义回包和权限丢失都不能证明成功',async()=>{
  const area={...bar,role:'AXWebArea',depth:2,frame:{x:0,y:0,w:640,h:480}};
  const target={...button,depth:3},entries=[root,area,target];
  const surface=voiceSurface(ref.app,'单窗',ref,entries,Buffer.from('first')).surface;
  const tree=await readAssistTree(ref,async()=>state(entries,'old'));
  const site=webButtonReceipt(ref,tree,target.element_token)!;
  const toolbar=toolbarReceipt(ref,await readAssistTree(ref,async()=>state(previous,'old')),button.element_token)!;
- assert.ok(webExpansionAfterAck(site,false,target.label));
- assert.ok(webExpansionAfterAck(site,false,'展开工具栏'));
+ assert.ok(webExpansionAfterAck(site,target.label));
+ assert.ok(webExpansionAfterAck(site,'展开工具栏'));
  for(const label of ['隐藏边栏','收起工具栏','显示密码','展开详情',undefined])
-  assert.equal(webExpansionAfterAck(site,false,label),false);
- assert.equal(webExpansionAfterAck(site,true,target.label),false);
- assert.equal(webExpansionAfterAck(site,undefined,target.label),false);
- assert.equal(webExpansionAfterAck(toolbar,false,target.label),false);
- assert.equal(webExpansionAfterAck(undefined,false,target.label),false);
+  assert.equal(webExpansionAfterAck(site,label),false);
+ assert.equal(webExpansionAfterAck(toolbar,target.label),false);
+ assert.equal(webExpansionAfterAck(undefined,target.label),false);
 
  const ack={ok:true,executed:1,total:1};
  const inverse={...target,label:'隐藏边栏',element_token:'fresh:2'};
@@ -195,9 +193,19 @@ test('仅后台网页直属展开在单次点击确认后读取，旧状态、�
   assert.equal(await verify({...ack,...patch}),false);
  assert.equal(reads,0);
  assert.equal(await verify(ack,state([root,area,{...target,element_token:'fresh:2'}],'fresh')),false);
- assert.equal(reads,1);
- assert.ok(await verify(ack));
  assert.equal(reads,2);
+ assert.ok(await verify(ack));
+ assert.equal(reads,3);
+ const press=state([root,area,{...target,element_token:'pressed:2'}],'pressed');
+ const queue=[press,changed];
+ assert.ok(await verifiedNavigationObservation(ack,ref,surface,click,site,async()=>queue.shift()!,true));
+ assert.equal(queue.length,0);
+ let retry=false;
+ await assert.rejects(verifiedNavigationObservation(ack,ref,surface,click,site,async()=>{
+  if(retry)throw Error('assist_permission');
+  retry=true;
+  return press;
+ },true),/assist_permission/);
  for(const patch of [{max_depth:3},{snapshot_id:'old'},{query:'边栏'},{window_title:'另一窗口'}])
   assert.equal(await verify(ack,{...changed,...patch}),false);
  assert.equal(await verify(ack,state([root,area,inverse,{...inverse,element_index:3,element_token:'fresh:3'}],'fresh')),false);

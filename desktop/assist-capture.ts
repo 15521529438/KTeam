@@ -584,10 +584,11 @@ export function toolbarReceipt(ref:ToolbarWindow,tree:ToolbarTree,token:string|u
 
 type NavigationSite=NonNullable<ReturnType<typeof toolbarReceipt>|ReturnType<typeof webButtonReceipt>>;
 
-// A background web expansion often returns the still-pressed button in
-// the batch. Read on the same connection after ACK and fresh permissions.
-export function webExpansionAfterAck(site:NavigationSite|undefined,frontmost:boolean|undefined,label:string|undefined){
- return frontmost===false&&!!site&&'web' in site&&!!label&&/^(显示|展开)/u.test(label)&&!!navigationInverse(label);
+// Embedded web views can publish the pressed button before opening the
+// sidebar. Choose the read by control structure, never by the foreground
+// app hint (which can lag a window switch).
+export function webExpansionAfterAck(site:NavigationSite|undefined,label:string|undefined){
+ return !!site&&'web' in site&&!!label&&/^(显示|展开)/u.test(label)&&!!navigationInverse(label);
 }
 
 export async function verifiedNavigationObservation(response:Item,ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,
@@ -598,7 +599,7 @@ export async function verifiedNavigationObservation(response:Item,ref:ToolbarWin
  const read=refresh&&(()=>refresh({pid:ref.pid,window_id:ref.window,tree_format:'elements',max_elements:2000,
   include_screenshot:false,timeout_ms:treeBudget}));
  if(afterAck){
-  if(packet!=null||!read||!webExpansionAfterAck(prior,false,navigationReceiptTarget(before,action,ref)?.label))return false;
+  if(packet!=null||!read||!webExpansionAfterAck(prior,navigationReceiptTarget(before,action,ref)?.label))return false;
   return verifySnapshot(await read());
  }
  if(!record(packet)||packet.ok!==true||packet.tool!=='get_window_state'||
@@ -620,7 +621,7 @@ export async function verifiedNavigationObservation(response:Item,ref:ToolbarWin
    // A web view can acknowledge the press before replacing its label. Only
    // the same enabled button in a fresh snapshot permits one read-only
    // follow-up. Neither unchanged state nor an animation proves success.
-   if(!read||afterAck||previous||!('web' in prior)||surface.identity!==before.identity)return false;
+   if(!read||previous||!('web' in prior)||surface.identity!==before.identity)return false;
    const rows=surface.controls.filter(c=>c.role==='AXButton'&&c.label===original.label);
    const current=rows[0];
    if(rows.length!==1||!current||!navigationReceiptTarget(surface,{action:'click',id:current.id},ref)||
@@ -914,7 +915,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       step.tool==='click'&&matchesReceiptTarget(candidate,surface,action,ref);
      const toolbar=reversible&&call.toolbarObservation?toolbarReceipt(ref,last,step.args.element_token):undefined;
      const site=toolbar??(reversible?webButtonReceipt(ref,last,step.args.element_token):undefined);
-     const afterAck=webExpansionAfterAck(site,stream?.frontmost,candidate?.label);
+     const afterAck=webExpansionAfterAck(site,candidate?.label);
      const observe=(site?!afterAck:!pinned&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action))?
       {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget,...(toolbar?{max_depth:2}:{})}:undefined;
      const isolated=candidate&&!pinned&&!site&&!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
@@ -942,8 +943,10 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       const permission=guardTools(client,signal,ack);
       const proof=ack.then(async({response,at})=>{
        const currentDriver=driver(signal);
+       let refreshed=false;
        const refresh=async(args:Item)=>{
-        const [read,current]=await together(permission,currentDriver);
+        const [read,current]=await together(refreshed?guardTools(client,signal):permission,currentDriver);
+        refreshed=true;
         if(current.command!==command||current.version!==version)fail('assist_changed');
         await review.watch?.check();
         check(signal);
