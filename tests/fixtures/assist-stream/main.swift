@@ -38,6 +38,8 @@ do {
     for patch in denied { precondition(HostDisclosure.decode(payload([:],patch)) == nil) }
     let duplicate = Data("{\"pid\":7,".utf8) + payload().dropFirst()
     precondition(HostDisclosure.decode(duplicate) == nil)
+    precondition(KTeamCheckDisclosure(nil) == 0)
+    precondition("{}".withCString(KTeamCheckDisclosure) == 0)
     precondition(KTeamPressDisclosure(nil) == 0)
     precondition("{}".withCString(KTeamPressDisclosure) == 0)
     precondition(String(repeating:"a",count:16384).withCString(KTeamPressDisclosure) == 0)

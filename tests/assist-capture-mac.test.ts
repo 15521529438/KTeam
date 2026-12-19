@@ -11,7 +11,7 @@ import {createAssistCapture,getAssistAnchor,getAssistText,redactAssistFrame} fro
 
 const root=fileURLToPath(new URL('../..',import.meta.url));
 function buildHelper(output:string){
-  execFileSync('xcrun',['--sdk','macosx','swiftc','-swift-version','5','-target',
+  execFileSync('xcrun',['--sdk','macosx','swiftc','-swift-version','5','-D','KTEAM_HOST_DISCLOSURE','-target',
    (process.arch==='arm64'?'arm64':'x86_64')+'-apple-macos12.0',
    join(root,'desktop','point-ask','AssistCapture.swift'),join(root,'desktop','point-ask','AssistStream.swift'),
    join(root,'tests','fixtures','assist-stream','main.swift'),'-o',output],{timeout:90_000});

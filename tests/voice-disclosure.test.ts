@@ -16,6 +16,13 @@ test('后台侧栏仅接受明确快速导航和有界目标，缺授权、未�
  assert.equal(prepareDisclosure(selected,'',button,grant(),bad),undefined);
  assert.equal(prepareDisclosure(selected,'窗口',button,grant(),()=>undefined),undefined);
 });
+test('只读预检拒绝多窗等不支持的目标时保留驱动，不消费授权或尝试点击',()=>{
+ const bad=()=>assert.fail('预检不能执行操作');
+ const probe=(eligible:(body:string)=>boolean)=>prepareDisclosure(selected,'窗口',button,
+  {...grant(),authorized:bad},()=>({eligible,press:bad}));
+ assert.equal(probe(body=>{assert.equal(JSON.parse(body).window,9);return false;}),undefined);
+ assert.throws(()=>probe(()=>{throw Error('broken');}),/broken/);
+});
 test('一个侧栏请求只消费一次同步派发检查，原生失败、迟到取消和异常都不能重放',()=>{
  for(const state of ['allowed','hold','cancel','after','refuse','unknown']){
   const controller=new AbortController();
@@ -25,13 +32,13 @@ test('一个侧栏请求只消费一次同步派发检查，原生失败、迟�
    checks++;
    if(state==='hold')throw Error('assist_held');
    if(state==='after')controller.abort();
-  }},()=>input=>{
+  }},()=>({eligible:()=>true,press:input=>{
    assert.equal(checks,1);
    presses++;
    assert.deepEqual(JSON.parse(input),{...selected,title:'窗口',target:button});
    if(state==='unknown')throw Error('lost');
    return state!=='refuse';
-  });
+  }}));
   assert.ok(send);
   target.label='发送';
   if(state==='cancel')controller.abort();

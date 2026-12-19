@@ -303,22 +303,31 @@ struct HostDisclosure:Decodable {
         return row
     }
 
-    fileprivate func submit() -> Bool {
+    fileprivate func checkOrSubmit(_ submit:Bool) -> Bool {
         guard Self.lock.try() else { return false }
         defer { Self.lock.unlock() }
         guard let gate = Guard(pid:pid), let row = checked(gate) else { return false }
-        return PinnedButton.pressSidebar(self,gate,row:row)
+        return PinnedButton.checkedSidebar(self,gate,row:row,submit:submit)
     }
 }
 
 @_cdecl("KTeamPressDisclosure")
 public func KTeamPressDisclosure(_ json:UnsafePointer<CChar>?) -> Int32 {
+    checkedDisclosure(json,submit:true)
+}
+
+@_cdecl("KTeamCheckDisclosure")
+public func KTeamCheckDisclosure(_ json:UnsafePointer<CChar>?) -> Int32 {
+    checkedDisclosure(json,submit:false)
+}
+
+private func checkedDisclosure(_ json:UnsafePointer<CChar>?,submit:Bool) -> Int32 {
     guard let json else { return 0 }
     let count = strnlen(json,16384)
     guard count > 0, count < 16384 else { return 0 }
     return autoreleasepool {
         guard let request = HostDisclosure.decode(Data(bytes:json,count:count)) else { return 0 }
-        return request.submit() ? 1 : 0
+        return request.checkOrSubmit(submit) ? 1 : 0
     }
 }
 #endif
@@ -471,18 +480,22 @@ private struct PinnedButton {
     private enum WebOperation {
         case read
         #if KTEAM_HOST_DISCLOSURE
-        case sidebar(HostDisclosure,HostDisclosure.Guard)
+        case sidebar(HostDisclosure,HostDisclosure.Guard,submit:Bool)
         #endif
     }
 
     #if KTEAM_HOST_DISCLOSURE
-    static func pressSidebar(_ request:HostDisclosure,_ gate:HostDisclosure.Guard,row:[String:Any]) -> Bool {
-        webDisclosure(request.target,pid:request.pid,row:row,operation:.sidebar(request,gate))
+    static func checkedSidebar(_ request:HostDisclosure,_ gate:HostDisclosure.Guard,row:[String:Any],submit:Bool) -> Bool {
+        webDisclosure(request.target,pid:request.pid,row:row,operation:.sidebar(request,gate,submit:submit))
     }
     #endif
 
     private static func webDisclosure(_ target:Target,pid:pid_t,row:[String:Any],operation:WebOperation) -> Bool {
-        let deadline = ProcessInfo.processInfo.systemUptime + 0.080
+        var budget = 0.080
+        #if KTEAM_HOST_DISCLOSURE
+        if case .sidebar = operation { budget = 0.115 }
+        #endif
+        let deadline = ProcessInfo.processInfo.systemUptime + budget
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
               let x = row["x"] as? CGFloat, let y = row["y"] as? CGFloat,
               let w = row["width"] as? CGFloat, let h = row["height"] as? CGFloat,
@@ -508,8 +521,19 @@ private struct PinnedButton {
         guard let window = match, AXUIElementGetPid(window,&owner) == .success, owner == pid else { return false }
         #if KTEAM_HOST_DISCLOSURE
         func soleBackgroundWindow(_ until:TimeInterval) -> Bool {
-            guard let current = fields(app,[kAXWindowsAttribute,kAXFrontmostAttribute],until),
-                  current[kAXFrontmostAttribute] as? Bool == false,
+            // An app-local AXFrontmost can be true for both windows after
+            // background navigation. Check the system focus independently.
+            let system = AXUIElementCreateSystemWide()
+            var focusedPID:pid_t = 0
+            var currentFocus:CFTypeRef?
+            guard AXUIElementSetMessagingTimeout(system,0.015) == .success,
+                  AXUIElementCopyAttributeValue(system,kAXFocusedApplicationAttribute as CFString,&currentFocus) == .success,
+                  let focus = currentFocus, CFGetTypeID(focus) == AXUIElementGetTypeID(),
+                  AXUIElementGetPid(focus as! AXUIElement,&focusedPID) == .success,
+                  focusedPID > 0, focusedPID != pid,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == focusedPID,
+                  NSRunningApplication(processIdentifier:pid)?.isActive == false,
+                  let current = fields(app,[kAXWindowsAttribute],until),
                   let windows = current[kAXWindowsAttribute] as? [AXUIElement], windows.count == 1,
                   CFEqual(windows[0],window),
                   let state = fields(window,position + [kAXRoleAttribute,kAXSubroleAttribute,kAXTitleAttribute,
@@ -635,7 +659,7 @@ private struct PinnedButton {
                   AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
                   ProcessInfo.processInfo.systemUptime < deadline else { return nil }
             #if KTEAM_HOST_DISCLOSURE
-            if case let .sidebar(request,gate) = operation {
+            if case let .sidebar(request,gate,submit) = operation {
                 // Scaling is a read-only allowance for an inverse animation.
                 // A press requires the original exact target and a fresh check
                 // of both window bindings immediately before the only write.
@@ -650,6 +674,9 @@ private struct PinnedButton {
                       request.matchesButton(names.compactMap { last[$0] as? String },frame:lastFrame),
                       AXUIElementGetPid(hit,&owner) == .success, owner == pid,
                       AXUIElementSetMessagingTimeout(hit,0.060) == .success, gate.active else { return nil }
+                // No handle survives the read-only eligibility check. An
+                // actual submission repeats this walk under a new gate.
+                guard submit else { return true }
                 return AXUIElementPerformAction(hit,kAXPressAction as CFString) == .success
             }
             #endif

@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern int32_t KTeamCheckDisclosure(const char *json);
 extern int32_t KTeamPressDisclosure(const char *json);
 
 // Use the actual mapped images, never a path, PID or process type supplied by JS.
@@ -54,7 +55,7 @@ static bool trustedHost(void) {
     return trusted;
 }
 
-static napi_value press(napi_env env, napi_callback_info info) {
+static napi_value handle(napi_env env, napi_callback_info info, bool submit) {
     napi_value argv[2], result;
     size_t argc = 2, length, written;
     char json[16384];
@@ -64,11 +65,19 @@ static napi_value press(napi_env env, napi_callback_info info) {
         length > 0 && length < sizeof(json)) {
         if (napi_get_value_string_utf8(env, argv[0], json, sizeof(json), &written) == napi_ok &&
             written == length && !memchr(json, 0, written)) {
-            ok = KTeamPressDisclosure(json) == 1;
+            ok = (submit ? KTeamPressDisclosure(json) : KTeamCheckDisclosure(json)) == 1;
         }
         memset_s(json, sizeof(json), 0, sizeof(json));
     }
     return napi_get_boolean(env, ok, &result) == napi_ok ? result : NULL;
+}
+
+static napi_value eligible(napi_env env, napi_callback_info info) {
+    return handle(env, info, false);
+}
+
+static napi_value press(napi_env env, napi_callback_info info) {
+    return handle(env, info, true);
 }
 
 NAPI_MODULE_INIT() {
@@ -76,7 +85,10 @@ NAPI_MODULE_INIT() {
         napi_throw_error(env, "ERR_KTEAM_HOST", "KTeam main application required");
         return NULL;
     }
-    napi_property_descriptor method = {.utf8name = "press", .method = press, .attributes = napi_enumerable};
-    if (napi_define_properties(env, exports, 1, &method) != napi_ok) return NULL;
+    napi_property_descriptor methods[] = {
+        {.utf8name = "eligible", .method = eligible, .attributes = napi_enumerable},
+        {.utf8name = "press", .method = press, .attributes = napi_enumerable}
+    };
+    if (napi_define_properties(env, exports, 2, methods) != napi_ok) return NULL;
     return exports;
 }
