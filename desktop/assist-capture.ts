@@ -682,7 +682,7 @@ export function opensNamedPanel(before:VoiceSurface,action:VoiceAction){
 // After the first miss, follow the bound window for a short time. Only a
 // fresh semantic match proves the result. Never redispatch the input here.
 export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,
- read:()=>Promise<{tree:ToolbarTree;revision?:string}>,wait:(revision:string)=>Promise<unknown>){
+ read:()=>Promise<{tree:ToolbarTree;revision?:string}>,wait:(revision:string)=>Promise<boolean>){
  if(!opensNamedPanel(before,action))return false;
  const seen=new Set<string>(),end=performance.now()+550,maxReads=6;
  for(let attempt=1;attempt<=maxReads;attempt++){
@@ -704,10 +704,15 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
    return rows.length===1&&token===id+':'+rows[0]!.element_index;
   }
   if(!revision||attempt===maxReads||performance.now()>=end)return false;
-  // On large pages the read itself spans a full repaint window. Avoid
-  // adding a second idle interval to the first two such reads. Back off
-  // on later misses, even if the window is constantly changing.
-  if(attempt>2||performance.now()-start<60)await wait(revision);
+  // Repeated full AX walks compete with a lazy page's initial render.
+  // When the view is unchanged, let the window signal a new paint first.
+  // A quiet window still gets a bounded resample (AX may publish silently).
+  // Once the panel starts mounting, follow the partial update promptly.
+  if(surface.axRevision===before.axRevision){
+   const painted=await wait(revision);
+   check(signal);
+   if(!painted&&end-performance.now()>160)await wait(revision);
+  }else if(attempt>2||performance.now()-start<60)await wait(revision);
   check(signal);
   if(performance.now()>=end)return false;
  }

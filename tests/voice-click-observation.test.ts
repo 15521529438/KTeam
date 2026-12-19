@@ -33,12 +33,12 @@ test('具名面板按原窗重读，重绘和旧快照不算成功，取消或�
   let reads=0,waits=0;
   const verified=await verifyOpeningPanel(ref,surface,click,abort.signal,async()=>{
    reads++;
-   if(mode==='slow'&&reads===1)await new Promise(resolve=>setTimeout(resolve,65));
+   if(mode==='mounting'&&reads===1)await new Promise(resolve=>setTimeout(resolve,65));
    const id=mode==='stale'?'same':String(reads);
    const label=reads===1||mode==='noChange'?open.label:'收起详情';
    return {revision:'paint',tree:await readAssistTree(ref,async()=>({
     ...full,tree_format:'elements',element_count:2,returned_element_count:2,snapshot_id:id,
-    elements:[root,{...open,label,element_token:mode==='wrongToken'?'other:1':id+':1'}],
+    elements:[root,{...open,label,...(mode==='mounting'?{expanded:true}:{}),element_token:mode==='wrongToken'?'other:1':id+':1'}],
     window_title:mode==='changed'?'其他':full.window_title,
     window_bounds:mode==='moved'?{...full.window_bounds,x:17}:full.window_bounds
    }))};
@@ -46,12 +46,15 @@ test('具名面板按原窗重读，重绘和旧快照不算成功，取消或�
    waits++;
    if(mode==='interrupt')abort.abort();
    if(mode==='denied')throw Error('permission');
-   return true;
+   if(mode==='cancelQuiet'&&waits===2)abort.abort();
+   return mode!=='quiet'&&mode!=='cancelQuiet';
   });
   return {verified,reads,waits};
  };
  assert.deepEqual(await run('late'),{verified:true,reads:2,waits:1});
- assert.deepEqual(await run('slow'),{verified:true,reads:2,waits:0});
+ assert.deepEqual(await run('quiet'),{verified:true,reads:2,waits:2});
+ assert.deepEqual(await run('mounting'),{verified:true,reads:2,waits:0});
+ await assert.rejects(run('cancelQuiet'),/assist_cancelled/);
  for(const mode of ['stale','wrongToken'])assert.deepEqual(await run(mode),{verified:false,reads:2,waits:1});
  assert.deepEqual(await run('noChange'),{verified:false,reads:6,waits:5});
  await assert.rejects(run('denied'),/permission/);
