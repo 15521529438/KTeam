@@ -63,6 +63,22 @@ for width in [1,3,1153] {
 }
 
 if #available(macOS 14.2,*) {
+    func disclosure(_ first:Bool?,_ next:Bool?,_ stale:Int,_ budget:TimeInterval = 0.08) -> [Int] {
+        var reads = 0, waits = 0, left = budget
+        let ok = AssistStream.verifyDisclosure(scan:{
+            reads += 1
+            return reads == 1 ? first : next
+        },unchanged:{ waits < stale },remaining:{ left },pause:{ waits += 1; left -= $0 })
+        return [ok ? 1 : 0, reads, waits]
+    }
+    precondition(disclosure(true,nil,10) == [1,1,0])
+    precondition(disclosure(nil,true,0) == [0,1,0])
+    precondition(disclosure(false,true,0) == [1,2,0])
+    precondition(disclosure(false,true,3) == [1,2,3])
+    precondition(disclosure(false,nil,1) == [0,2,1])
+    precondition(disclosure(false,false,20) == [0,2,5])
+    precondition(disclosure(false,true,2,0.011) == [0,1,0])
+    precondition(disclosure(false,false,4,0.030) == [0,2,0])
     precondition(AssistStream.waitRevision("wait \(UInt64.max)\n") == UInt64.max)
     for command in ["wait -1\n","wait 1","wait 01\n","wait +1\n","wait 1\nframe\n"] {
         precondition(AssistStream.waitRevision(command) == nil)

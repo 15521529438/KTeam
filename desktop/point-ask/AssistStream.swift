@@ -150,6 +150,21 @@ enum AssistStream {
         if let feed = source { await feed.stop() }
     }
 
+    // Only a complete scan can prove a disclosure. When the first scan
+    // sees the old control, wait on that button's label before walking
+    // a potentially much larger tree. Replacement is just a wakeup.
+    static func verifyDisclosure(scan:() -> Bool?, unchanged:() -> Bool, remaining:() -> TimeInterval,
+                                 pause:(TimeInterval) -> Void) -> Bool {
+        guard let first = scan() else { return false }
+        if first { return true }
+        for _ in 0..<5 {
+            guard remaining() > 0.012 else { return false }
+            if remaining() <= 0.036 || !unchanged() { break }
+            pause(0.004)
+        }
+        return remaining() > 0.012 && scan() == true
+    }
+
     static func waitRevision(_ command:String) -> UInt64? {
         guard command.hasPrefix("wait "), command.hasSuffix("\n"),
               let value = UInt64(command.dropFirst(5).dropLast()),
@@ -335,10 +350,12 @@ private struct PinnedButton {
                 attrs[$0] == nil || attrs[$0] as? String == ""
             }
         }
+        var previous:AXUIElement?
         var left = 512
         // Only a complete walk with the original, unchanged control may
         // request one further read. A failed or ambiguous walk returns nil.
         func scan() -> Bool? {
+            guard AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
             var todo:[(AXUIElement,Int,Bool,Bool)] = [(window,0,true,false)]
             var page:AXUIElement?, hit:AXUIElement?, label:String?
             while let (node,depth,allowed,direct) = todo.popLast() {
@@ -384,13 +401,14 @@ private struct PinnedButton {
                   let actions = raw as? [String], actions.contains(kAXPressAction),
                   AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
                   ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            if label == target.label { previous = hit }
             return label == target.inverse
         }
-        guard let first = scan() else { return false }
-        if first { return true }
-        guard deadline - ProcessInfo.processInfo.systemUptime > 0.012 else { return false }
-        Thread.sleep(forTimeInterval:0.008)
-        return scan() == true
+        return AssistStream.verifyDisclosure(scan:scan,unchanged:{
+            guard let previous, AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+                  let attrs = fields(previous,names,deadline) else { return false }
+            return name(attrs) == target.label
+        },remaining:{ deadline - ProcessInfo.processInfo.systemUptime },pause:{ Thread.sleep(forTimeInterval:$0) })
     }
 
     static func match(_ target:Target,pid:pid_t,row:[String:Any],prior:PinnedButton? = nil) -> PinnedButton? {
