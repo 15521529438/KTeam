@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {AssistTreeText,keepPrefetchStream,opensNamedPanel,checkedMotionFrame,dispatchVoiceStep,readAssistTree,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
+import {AssistTreeText,keepPrefetchStream,opensNamedPanel,verifyOpeningPanel,checkedMotionFrame,dispatchVoiceStep,readAssistTree,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {matchesReceiptTarget,navigationReceiptTarget,voiceSurface} from '../desktop/voice-controls.js';
 
@@ -23,6 +23,39 @@ test('补读只等具名面板展开，普通导航、收起和非按钮不额�
  const radio={...show,role:'AXRadioButton',value:'0',label:'展开详情'};
  const surface=voiceSurface(ref.app,'单窗',ref,[root,radio],Buffer.from('sample')).surface;
  assert.equal(opensNamedPanel(surface,click),false);
+});
+
+test('具名面板按原窗重读，重绘和旧快照不算成功，取消或权限变化立即停止',async()=>{
+ const open={...show,label:'展开详情'};
+ const surface=voiceSurface(ref.app,'单窗',ref,[root,open],Buffer.from('sample')).surface;
+ const run=async(mode:string)=>{
+  const abort=new AbortController();
+  let reads=0,waits=0;
+  const verified=await verifyOpeningPanel(ref,surface,click,abort.signal,async()=>{
+   reads++;
+   const id=mode==='stale'?'same':String(reads);
+   const label=reads===1||mode==='noChange'?open.label:'收起详情';
+   return {revision:'paint',tree:await readAssistTree(ref,async()=>({
+    ...full,tree_format:'elements',element_count:2,returned_element_count:2,snapshot_id:id,
+    elements:[root,{...open,label,element_token:mode==='wrongToken'?'other:1':id+':1'}],
+    window_title:mode==='changed'?'其他':full.window_title,
+    window_bounds:mode==='moved'?{...full.window_bounds,x:17}:full.window_bounds
+   }))};
+  },async()=>{
+   waits++;
+   if(mode==='interrupt')abort.abort();
+   if(mode==='denied')throw Error('permission');
+   return true;
+  });
+  return {verified,reads,waits};
+ };
+ assert.deepEqual(await run('late'),{verified:true,reads:2,waits:1});
+ for(const mode of ['stale','wrongToken'])assert.deepEqual(await run(mode),{verified:false,reads:2,waits:1});
+ assert.deepEqual(await run('noChange'),{verified:false,reads:6,waits:5});
+ await assert.rejects(run('denied'),/permission/);
+ await assert.rejects(run('interrupt'),/assist_cancelled/);
+ for(const mode of ['changed','moved'])await assert.rejects(run(mode),/assist_changed/);
+ assert.equal((await run('recovered')).verified,true);
 });
 
 test('动态画面只用包围本帧的同窗双读，拒绝过期、复用或变化的控件',async()=>{

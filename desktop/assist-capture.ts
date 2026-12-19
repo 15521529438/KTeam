@@ -582,12 +582,26 @@ export function toolbarReceipt(ref:ToolbarWindow,tree:ToolbarTree,token:string|u
  if(site)return {snapshot:tree.entrySnapshot,site,title:tree.title};
 }
 
+type NavigationSite=NonNullable<ReturnType<typeof toolbarReceipt>|ReturnType<typeof webButtonReceipt>>;
+
+// A background web expansion often returns the still-pressed button in
+// the batch. Read on the same connection after ACK and fresh permissions.
+export function webExpansionAfterAck(site:NavigationSite|undefined,frontmost:boolean|undefined,label:string|undefined){
+ return frontmost===false&&!!site&&'web' in site&&!!label&&/^(显示|展开)/u.test(label)&&!!navigationInverse(label);
+}
+
 export async function verifiedNavigationObservation(response:Item,ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,
- prior:NonNullable<ReturnType<typeof toolbarReceipt>|ReturnType<typeof webButtonReceipt>>,
- refresh?:(args:Item)=>Promise<Item>){
+ prior:NavigationSite,refresh?:(args:Item)=>Promise<Item>,afterAck=false){
  const packet=response.observation;
  if(response.ok!==true||response.executed!==1||response.failed_step!=null||response.total!==undefined&&response.total!==1||
-    response.observe!=null||response.window_state!=null||!record(packet)||packet.ok!==true||packet.tool!=='get_window_state'||
+    response.observe!=null||response.window_state!=null||response.error||response.isError||response.screenshot_file_path)return false;
+ const read=refresh&&(()=>refresh({pid:ref.pid,window_id:ref.window,tree_format:'elements',max_elements:2000,
+  include_screenshot:false,timeout_ms:treeBudget}));
+ if(afterAck){
+  if(packet!=null||!read||!webExpansionAfterAck(prior,false,navigationReceiptTarget(before,action,ref)?.label))return false;
+  return verifySnapshot(await read());
+ }
+ if(!record(packet)||packet.ok!==true||packet.tool!=='get_window_state'||
     packet.error||packet.isError||packet.screenshot_file_path||packet.elements!=null||!record(packet.state))return false;
  return verifySnapshot(packet.state);
  async function verifySnapshot(raw:Item,previous?:string):Promise<boolean>{
@@ -606,14 +620,12 @@ export async function verifiedNavigationObservation(response:Item,ref:ToolbarWin
    // A web view can acknowledge the press before replacing its label. Only
    // the same enabled button in a fresh snapshot permits one read-only
    // follow-up. Neither unchanged state nor an animation proves success.
-   if(!refresh||previous||!('web' in prior)||surface.identity!==before.identity)return false;
+   if(!read||afterAck||previous||!('web' in prior)||surface.identity!==before.identity)return false;
    const rows=surface.controls.filter(c=>c.role==='AXButton'&&c.label===original.label);
    const current=rows[0];
    if(rows.length!==1||!current||!navigationReceiptTarget(surface,{action:'click',id:current.id},ref)||
       !sameWebButton(prior.site,webButtonSite(tree.nodes,tokens.get(current.id),id,ref)))return false;
-   const fresh=await refresh({pid:ref.pid,window_id:ref.window,tree_format:'elements',max_elements:2000,
-    include_screenshot:false,timeout_ms:treeBudget});
-   return verifySnapshot(fresh,id);
+   return verifySnapshot(await read(),id);
   }
   const inverse=navigationReceiptTarget(surface,{action:'click',id:target},ref);
   if(!inverse||inverse.label!==original.inverse||inverse.inverse!==original.label)return false;
@@ -652,19 +664,40 @@ export function verifiedEntryObservation(ref:Pick<WindowRef,'app'|'x'|'y'|'width
  return rows.length===1&&token===tree.entrySnapshot+':'+rows[0]!.element_index&&rows[0]!.value===action.text;
 }
 
-// A named disclosure can mount the group and its collapse button in
-// different paints. On the fallback read only, let one more paint occur
-// before taking the full tree. The wakeup itself is never a receipt.
 export function opensNamedPanel(before:VoiceSurface,action:VoiceAction){
  return action.action==='click'&&canVerifyLocally(before,action)&&!quickNavigationTarget(before,action)&&
   before.controls.some(c=>c.id===action.id&&c.role==='AXButton'&&/^(展开|显示)/u.test(c.label));
 }
-async function waitForPanel(stream:ControlStream,signal:AbortSignal){
- check(signal);
- const {revision}=await stream.check(signal);
- check(signal);
- if(revision!==undefined)await stream.receiptWindow(revision,signal);
- check(signal);
+// A lazy disclosure can publish its group and inverse in separate paints.
+// After the first miss, follow the bound window for a short time. Only a
+// fresh semantic match proves the result. Never redispatch the input here.
+export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,
+ read:()=>Promise<{tree:ToolbarTree;revision?:string}>,wait:(revision:string)=>Promise<unknown>){
+ if(!opensNamedPanel(before,action))return false;
+ const seen=new Set<string>(),end=performance.now()+550,maxReads=6;
+ for(let attempt=1;attempt<=maxReads;attempt++){
+  check(signal);
+  const {tree,revision}=await read();
+  check(signal);
+  if(tree.bounds!=null&&!sameFrame(tree.bounds,ref))fail('assist_changed');
+  const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
+  if(surface.identity!==before.identity)fail('assist_changed');
+  const id=tree.entrySnapshot;
+  if(!id||seen.has(id))return false;
+  seen.add(id);
+  const target=verifiedLocalTarget(before,action,surface);
+  if(target!==undefined){
+   const token=tokens.get(target);
+   if(!token)return false;
+   const rows=tree.nodes.filter((node):node is Item=>record(node)&&node.element_token===token);
+   return rows.length===1&&token===id+':'+rows[0]!.element_index;
+  }
+  if(!revision||attempt===maxReads||performance.now()>=end)return false;
+  await wait(revision);
+  check(signal);
+  if(performance.now()>=end)return false;
+ }
+ return false;
 }
 
 async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:AbortSignal,
@@ -881,9 +914,10 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       step.tool==='click'&&matchesReceiptTarget(candidate,surface,action,ref);
      const toolbar=reversible&&call.toolbarObservation?toolbarReceipt(ref,last,step.args.element_token):undefined;
      const site=toolbar??(reversible?webButtonReceipt(ref,last,step.args.element_token):undefined);
-     const observe=site||!pinned&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action)?
+     const afterAck=webExpansionAfterAck(site,stream?.frontmost,candidate?.label);
+     const observe=(site?!afterAck:!pinned&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action))?
       {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget,...(toolbar?{max_depth:2}:{})}:undefined;
-     const isolated=candidate&&!pinned&&!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
+     const isolated=candidate&&!pinned&&!site&&!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
       client.receiptReader:undefined;
      const path=isolated&&candidate&&matchesReceiptTarget(candidate,surface,action,ref)?
       receiptPath(last.nodes,step.args.element_token):undefined;
@@ -916,7 +950,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
         return (await read('get_window_state',args)).data;
        };
        const [verified,current]=await together(measure(metric,'axRead',
-        ()=>verifiedNavigationObservation(response,ref,surface,action,site,refresh)),currentDriver);
+        ()=>verifiedNavigationObservation(response,ref,surface,action,site,refresh,afterAck)),currentDriver);
        if(current.command!==command||current.version!==version)fail('assist_changed');
        if(!verified)return;
        const state=await measure(metric,'receiptCheck',()=>stream.check(signal,title));
@@ -1188,14 +1222,19 @@ export function createAssistCapture(){
    const result=await withControl(id,ref,signalFor(signal),async({client,images,treeText},active,stream)=>{
     images.takeBaseline();
     if(!stream)return fail('assist_changed');
-    const panel=opensNamedPanel(before,action);
-    const repaint=measure(metric,'repaintWait',async()=>{
-     await stream.afterDispatch(active,true);
-     if(panel)await waitForPanel(stream,active);
-    });
-    const ready=guardTools(client,active);
+    if(opensNamedPanel(before,action)){
+     const verified=await verifyOpeningPanel(ref,before,action,active,async()=>{
+      const call=await guardTools(client,active);
+      const tree=await measure(metric,'axRead',()=>readAssistTree(ref,
+       async args=>(await call('get_window_state',args)).data,treeText));
+      const {revision}=await measure(metric,'receiptCheck',()=>stream.check(active,tree.title));
+      return {tree,revision};
+     },revision=>measure(metric,'repaintWait',()=>stream.receiptWindow(revision,active)));
+     return {frame:undefined,verified};
+    }
+    const repaint=measure(metric,'repaintWait',()=>stream.afterDispatch(active,true));
     const verified=await independentReceipt(ref,stream,active,before,action,treeText,metric,
-     panel?together(ready,repaint).then(([call])=>call):ready,repaint);
+     guardTools(client,active),repaint);
     return {frame:undefined,verified};
    });
    return result.verified;
