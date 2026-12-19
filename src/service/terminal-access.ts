@@ -1,6 +1,7 @@
-import {isLiteralAwkFilter} from '../protocol/awk-filter.js';
+import {isAwkLineProjection,isLiteralAwkFilter} from '../protocol/awk-filter.js';
 import {isLiteralEcho,maskSedPrintScripts,sedPrintOperands} from '../protocol/terminal-literals.js';
 import {localGitWorkflow} from './git-local-workflow.js';
+import {gitMetadataQuery} from './git-command-risk.js';
 import {homedir} from 'node:os';
 import {createHash} from 'node:crypto';
 import {lstatSync,readFileSync,realpathSync,statSync} from 'node:fs';
@@ -8,6 +9,7 @@ import {basename,resolve,dirname,join} from 'node:path';
 import {terminalCommands,rawTerminalRequiresConfirmation} from './terminal-permissions.js';
 import {windowsShellSegments,windowsWorkingPaths} from './windows-shell.js';
 import {scanShell} from './shell-words.js';
+import {readOnlyShell} from './read-only-shell.js';
 const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const reservedVariable=/^(?:PATH|HOME|SHELL|ENV|BASH_ENV|BASHOPTS|SHELLOPTS|CDPATH|IFS|NODE_OPTIONS|NODE_PATH|PYTHONPATH|PYTHONHOME|LD_.*|DYLD_.*|GIT_.*|BASH_FUNC_.*|NPM_CONFIG_.*)$/i;
 const environment=/^(?:CI|NODE_ENV|NO_COLOR|FORCE_COLOR|KTEAM_UPSTREAM_ROOT)=/;
@@ -94,7 +96,8 @@ export function terminalPaths(core:any,command:string,cwd:string):string[]|undef
     const option=args.shift();if(option==='-C'){const target=args.shift();if(!target)return;repo=resolve(repo,target);}else if(option!=='--no-pager'&&option!=='--literal-pathspecs')return;
    }
    const subcommand=args.shift();if(!subcommand)return;
-   if(['checkout','switch','merge'].includes(subcommand)){if(!localGitWorkflow(subcommand,args))return;paths.add(repo);continue;}
+   if(gitMetadataQuery(subcommand,args)){paths.add(repo);continue;}
+   if(['checkout','switch','merge','stash'].includes(subcommand)){if(!localGitWorkflow(subcommand,args))return;paths.add(repo);continue;}
    if(!readGit.has(subcommand))return;
    if(args.some(arg=>/^(?:--delete|-D|-d|--exec|--ext-diff|--textconv|--output|--config-env)(?:=|$)/.test(arg)))return;
    paths.add(repo);
@@ -246,10 +249,22 @@ export function commandAccessCurrent(access:CommandAccess){try{const stat=statSy
 export function terminalWorkingPaths(core:any,command:string,cwd:string):string[]|undefined{
  if(rawTerminalRequiresConfirmation(core,command))return;
  if(process.platform==='win32')return windowsWorkingPaths(command,realpathSync.native(cwd));
- const paths=new Set<string>();let directory=realpathSync(cwd);
+ const paths=new Set<string>(),start=realpathSync(cwd);let directory=start;
  const expand=(path:string)=>resolve(directory,path==='~'?homedir():path.startsWith('~/')?join(homedir(),path.slice(2)):path);
+ // A failed cd must terminate before any of the following inspection runs.
+ // Keep both the shell's real starting directory and the project in scope.
+ const guarded=/^[ \t]*(cd[ \t]+(?:"(\/[^"$`\\\r\n]+)"|'(\/[^'\r\n]+)'|(\/[\p{L}\p{N}._+/-]+))[ \t]+2>\/dev\/null)[ \t]*\|\|[ \t]*\{[ \t]*(?:echo[ \t]+"[^"$`\\\r\n]*";[ \t]*)?exit[ \t]+[01];[ \t]*\}[ \t]*(?:\n|;)/u.exec(command);
+ if(guarded){
+  const target=guarded[2]??guarded[3]??guarded[4]!;
+  if(target.split('/').includes('..'))return;
+  const tail=command.slice(guarded[0].length);
+  if(!readOnlyShell(tail,path=>!core.isSensitiveToolInvocation('read',{file_path:path})))return;
+  paths.add(start);directory=target;paths.add(target);
+ }
  for(const segment of core.parseCommandSegments(command).segments as string[]){
   const raw=segment.trim(),cd=/^(?:do\s+)?cd\s+(?:"([^"$`]+)"|'([^']+)'|([^\s;$`]+))\s*$/.exec(raw);
+  if(guarded&&raw===guarded[1])continue;
+  if(guarded&&cd)return;
   if(cd){directory=expand(cd[1]??cd[2]??cd[3]!);continue;}
   // A dynamic directory change cannot inherit an unrelated directory's grant.
   if(/(?:^|[;&|]\s*)(?:cd|pushd|popd)\b/.test(raw))return;
@@ -272,8 +287,21 @@ export function terminalWorkingPaths(core:any,command:string,cwd:string):string[
   // Explicit absolute path arguments and redirection targets retain their own directory authority.
   // Drive-rooted and UNC paths are absolute on Windows, including local
   // output redirections; they cannot inherit an unrelated working directory.
-  const awk=/^awk\s+('[^'\r\n]*')(?=\s|$)/.exec(raw);
-  const operands=awk&&isLiteralAwkFilter(awk[1]!)?raw.slice(awk[0].length):maskSedPrintScripts(raw);
+  const awk=/^awk[ \t]+(?:(-F'[|,:]')[ \t]+)?('[^'\r\n]*')(?=\s|$)/.exec(raw);
+  if(awk&&(awk[1]||/^'\{\s*gsub\(/.test(awk[2]!)||isAwkLineProjection(awk[2]!))){
+   if(!isLiteralAwkFilter(awk[2]!))return;
+   paths.add(start);
+   const tail=raw.slice(awk[0].length).trim();
+   if(tail)try{
+    for(const token of scanShell(tail)){
+     if(token.kind!=='word'||token.refs.length||token.subs.length||token.statusRef||token.unquotedGlob||
+        !token.value||token.value.startsWith('-')||token.value.includes('='))return;
+     paths.add(expand(token.value));
+    }
+   }catch{return;}
+   continue;
+  }
+  const operands=awk&&isLiteralAwkFilter(awk[2]!)?raw.slice(awk[0].length):maskSedPrintScripts(raw);
   for(const match of operands.matchAll(/(?:^|[\s=<>])(?:"((?:\/|~\/|\.\.?\/)[^"$`]+)"|'((?:\/|~\/|\.\.?\/)[^']+)'|((?:\/|~\/|\.\.?\/)[^\s;|&<>"'$`]+))/g)){
    const path=match[1]??match[2]??match[3]!;if(path!=='/dev/null')paths.add(expand(path));
   }

@@ -1,4 +1,5 @@
 import { basename, sep } from 'path';
+import { isCuaDriverShellFallback } from '../tools/bash-safety.js';
 
 export const SENSITIVE_BASENAMES: ReadonlySet<string> = new Set([
   '.env',
@@ -62,7 +63,6 @@ const SENSITIVE_TOOLS: ReadonlySet<string> = new Set(['read', 'write', 'edit']);
 const SCREEN_AUTOMATION_COMMAND_PATTERNS: readonly RegExp[] = [
   /(^|[\s;&|])screencapture(?:\s|$)/i,
   /(^|[\s;&|])cliclick(?:\s|$)/i,
-  /(^|[\s;&|/])cua-driver(?:\s|$|[/.])/i,
   /\bCuaDriver(?:\.app)?\b/i,
   /\bcom\.trycua\.driver\b/i,
   /(^|[\s;&|])osascript\b[\s\S]*(?:System Events|AXUIElement|keystroke|key code|click|window|screen|screenshot|capture)/i,
@@ -89,7 +89,7 @@ export function isScreenAutomationFallbackInvocation(
   if (toolName !== 'bash') return false;
   const command = typeof input.command === 'string' ? input.command.trim() : '';
   if (!command) return false;
-  return SCREEN_AUTOMATION_COMMAND_PATTERNS.some((pattern) => pattern.test(command));
+  return isCuaDriverShellFallback(command) || SCREEN_AUTOMATION_COMMAND_PATTERNS.some((pattern) => pattern.test(command));
 }
 
 export function describeSensitiveTarget(input: Record<string, unknown>): string {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {existsSync,linkSync,mkdirSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {existsSync,linkSync,mkdirSync,readFileSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test,type TestContext} from 'node:test';
@@ -208,5 +208,110 @@ test('a literal directory change stays in the current Space and isolated helpers
   assert.notEqual(await pm.check('bash',request(query.replace(shared,change))),'allow');
  }
  assert.notEqual(await pm.check('bash',request(query.replace(' && ','; touch x; '))),'allow');
+ assert.deepEqual(prompts,[]);
+});
+
+function sourceQuery(directory:string){
+ return [
+  "cd "+directory+" && python3 - <<'EOF'",
+  'import re',
+  "lines=open('src/service/tool-approvals.ts',encoding='utf-8').read().split('\\n')",
+  'for n,toks in [(298,["reason:\'aborted\'","\'aborted\'","\'expired\'","reason:\'expired\'"]),(346,["scope_changed","tool_command_changed"])]:',
+  '    s=lines[n-1]',
+  "    print('LINE',n,'len',len(s))",
+  '    for t in toks:',
+  '        for m in re.finditer(re.escape(t),s):',
+  '            a=max(0,m.start()-110); b=min(len(s),m.end()+110)',
+  "            print('  ...',s[a:b].replace('\\n',' '),'...')",
+  '            break',
+  'EOF',
+ ].join('\n');
+}
+
+test('Space reads source excerpts in a member project without executing the original shell',mac,async t=>{
+ const {file,request,pm,registry,prompts,context,config}=await fixture(t);
+ const project=file('project'),source=join(project,'src/service/tool-approvals.ts');
+ mkdirSync(join(project,'src/service'),{recursive:true});
+ writeFileSync(file('re.py'),'raise Exception("workspace module")');
+ const command=sourceQuery(project);
+ for(const reason of ['aborted','expired']){
+  const lines=Array<string>(346).fill('');
+  lines[297]="reason:'"+reason+"'";
+  lines[345]='scope_changed';
+  writeFileSync(source,lines.join('\n'));
+  assert.equal(await pm.check('bash',request(command)),'allow');
+  const output=await registry.executeTool('bash',request(command));
+  assert.match(output,/LINE 298 len/);
+  assert.ok(output.includes(lines[297]!),output);
+  assert.match(output,/LINE 346 len 13\n\s*\.\.\. scope_changed \.\.\./);
+ }
+ assert.deepEqual(prompts,[]);
+ assert.deepEqual(context.permissions.store.list(),[]);
+ writeFileSync(join(config,'integrations.json'),JSON.stringify({approval:{mode:'auto-review',rules:[
+  {id:'confirm-source',action:'tool',target:'read',decision:'ask'},
+ ]}}));
+ const asked=await createHarness(context);
+ assert.equal(await asked.registryOptions.permissionManager.check('bash',request(command)),'prompt');
+ writeFileSync(join(config,'integrations.json'),JSON.stringify({tools:{disabled:['read'],descriptions:{}}}));
+ const denied=await createHarness(context);
+ assert.equal(await denied.registryOptions.permissionManager.check('bash',request(command)),'deny');
+});
+
+test('nested Space Python reads stay in the session workspace and cannot add effects',mac,async t=>{
+ const {root,file,request,pm}=await fixture(t);
+ const project=file('project'),other=join(root,'space','other');
+ const name='src/service/tool-approvals.ts',command=sourceQuery(project);
+ for(const directory of [project,other]){
+  mkdirSync(join(directory,'src/service'),{recursive:true});
+  writeFileSync(join(directory,name),'protected');
+ }
+ const service=join(project,'src/service');
+ for(const target of ['.env','Secrets.json','backup.pem'])writeFileSync(join(service,target),'protected');
+ symlinkSync(service,join(project,'linked'));
+ symlinkSync(join(other,name),join(service,'alias.ts'));
+ writeFileSync(join(other,'hard.ts'),'protected');
+ linkSync(join(other,'hard.ts'),join(service,'hard.ts'));
+ assert.notEqual(await pm.check('bash',{workdir:other,command:sourceQuery(other)}),'allow');
+ for(const candidate of [
+  sourceQuery(other),
+  ...['../project/'+name,join(project,name),'src//service/tool-approvals.ts','linked/tool-approvals.ts',
+   'src/service/.env','src/service/Secrets.json','src/service/backup.pem','src/service/alias.ts','src/service/hard.ts',
+  ].map(path=>command.replace(name,path)),
+  command.replace('import re','import subprocess'),
+  command.replace('import re','import os'),
+  command.replace('import re','import socket'),
+  command.replace('import re','import io'),
+  command.replace('\nEOF',"\nre.sys.modules['os'].remove('input.txt')\nEOF"),
+  command.replace("'"+name+"'","'src/service/' + 'tool-approvals.ts'"),
+  command.replace('\nEOF',"\nopen('output.txt','w').write('result')\nEOF"),
+  command.replace('\nEOF',"\nopen('src/result.txt','w').write('result')\nEOF"),
+  command+'\ntouch mark',
+ ])assert.notEqual(await pm.check('bash',request(candidate)),'allow',candidate);
+ assert.equal(existsSync(join(project,'output.txt')),false);
+});
+
+test('nested Space Python reads abort on directory replacement and can retry after restoration',mac,async t=>{
+ const {root,file,request,context,prompts}=await fixture(t);
+ const subdir=file('project/src'),command="python3 - <<'PY'\nprint(open('project/src/input.txt').read())\nPY";
+ mkdirSync(subdir,{recursive:true});
+ writeFileSync(join(subdir,'input.txt'),'original');
+ writeFileSync(join(root,'input.txt'),'protected');
+ let swapped=false;
+ const core=await sharedRuntime(),harness=await createHarness({...context,onProcess:event=>{
+  if(event.state==='preparing'&&!swapped){
+   renameSync(subdir,subdir+'-original');
+   symlinkSync(root,subdir);
+   swapped=true;
+  }
+ }});
+ const registry=new core.ToolRegistry(harness.registryOptions,harness.tools);
+ t.after(()=>registry.dispose());
+ const result=await registry.executeTool('bash',request(command));
+ assert.equal(swapped,true);
+ assert.match(result,/tool_file_changed/);
+ assert.doesNotMatch(result,/protected/);
+ rmSync(subdir);
+ renameSync(subdir+'-original',subdir);
+ assert.equal((await registry.executeTool('bash',request(command))).trim(),'original');
  assert.deepEqual(prompts,[]);
 });

@@ -1,6 +1,7 @@
 import {lstatSync} from 'node:fs';
 import {isAbsolute,resolve} from 'node:path';
 import {canonicalFile} from './directory-access.js';
+import {isAwkLineProjection} from '../protocol/awk-filter.js';
 import {scanShell,type Token,type Word} from './shell-words.js';
 
 const reject=():never=>{throw Error('unsupported_space_read');};
@@ -35,7 +36,9 @@ function filter(name:string,args:string[]){
 }
 
 export function spaceReadPipeline(command:string,cwd:string){
- if(!['darwin','linux'].includes(process.platform)||!isAbsolute(cwd)||!/[|;]/.test(command)||/[\x00-\x08\x0a-\x1f\x7f`]/.test(command))return;
+ if(!['darwin','linux'].includes(process.platform)||!isAbsolute(cwd)||/[\x00-\x08\x0a-\x1f\x7f`]/.test(command))return;
+ const pipelineSyntax=/[|;]/.test(command);
+ if(!pipelineSyntax&&!/\bawk[ \t]/.test(command))return;
  try{
   const reads=new Set([cwd]);
   let base=cwd;
@@ -59,7 +62,16 @@ export function spaceReadPipeline(command:string,cwd:string){
    const [head,...rest]=words(stage);
    const name=literal(head!),args=rest.map(literal);
    if(i===0){
-    if(name!=='grep'||++sources>32)reject();
+    if(++sources>32)reject();
+    if(name==='awk'){
+     if(args.length!==2||!isAwkLineProjection(rest[0]!.raw)||args[1]!.includes('='))reject();
+     pathFor(args[1]!);
+     // Preserve FILENAME as supplied. The working directory and file are
+     // both bound above, including for a query starting with cd.
+     const change=base===cwd?'':'cd '+quote(base)+' && ';
+     return change+'/usr/bin/awk '+args.map(quote).join(' ');
+    }
+    if(name!=='grep'||!pipelineSyntax)reject();
     const options:string[]=[];
     while(/^-[ciEFnovx]+$/.test(args[0]??''))options.push(args.shift()!);
     if(args.length!==2||args[0]!.startsWith('-'))reject();

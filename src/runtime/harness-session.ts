@@ -4,16 +4,18 @@ import {MailConnectors} from '../service/mail-connectors.js';
 import {runtimeOutputPage} from './runtime-output.js';
 import {harnessLocation,harnessMemoryDirectory,acquireHarnessStorage} from './harness-storage.js';
 import {createHash} from 'node:crypto';
-import {join} from 'node:path';
+import {join,sep} from 'node:path';
 import {mailTools} from './mail-connector.js';
 import {KTeamError} from '../errors.js';
+import {canonicalFile,directoryAccessCurrent,insideDirectory,sensitiveFileInvocation,type DirectoryAccess} from '../service/directory-access.js';
+import {isSensitiveFilePath} from '../../runtime-core/src/shared/stream-safety/redact.js';
 
 export interface HarnessSessionScope {root:string;botId:string;roomId:string;bindingRevision:number;fingerprint:string;profileRevision:number;managedWorkspace?:boolean;routine?:RoutineSessionScope}
 export interface HarnessRuntimeOwner {toolApprovalPort?:any;registry:any;session:any;memoryStore:any;promptSnapshot:any;system:string;persist:()=>Promise<void>;close:()=>Promise<void>;onEvent:(event:any)=>void;runOwned:<T>(work:()=>T)=>T;settleChildren:()=>Promise<any[]>;distill:(text:string)=>Promise<void>;spillDir:string}
 const key=(input:unknown)=>createHash('sha256').update(JSON.stringify(input)).digest('hex');
 // One host owner opens each scope once. Runtime history is private model state,
 // never a writable Room transcript or an authoritative project/task store.
-export async function openHarnessSession(input:{core:any;attachmentFirst?:boolean;concisePrompt?:boolean;discussionOnly?:boolean;toolApprovalPort?:any;toolPolicy?:any;integrations?:any;scope:HarnessSessionScope;cwd:string;defaultWorkspaceRoot?:string;adapter:any;model:string;system:string;query?:string;tools:any[];catalog:any;permissions:any;permissionManagerForCwd:any;onPrompt:any;onPromptForCwd:any;bindTool:(tool:any,cwd?:string)=>any;assertCurrent:()=>Promise<void>;onCloseFailure?:()=>void;processOwner?:any;onEvent?:(event:any)=>void}):Promise<HarnessRuntimeOwner>{
+export async function openHarnessSession(input:{core:any;attachmentFirst?:boolean;concisePrompt?:boolean;discussionOnly?:boolean;toolApprovalPort?:any;toolPolicy?:any;integrations?:any;scope:HarnessSessionScope;cwd:string;defaultWorkspaceRoot?:string;readDirectories?:DirectoryAccess[];adapter:any;model:string;system:string;query?:string;tools:any[];catalog:any;permissions:any;permissionManagerForCwd:any;onPrompt:any;onPromptForCwd:any;bindTool:(tool:any,cwd?:string)=>any;assertCurrent:()=>Promise<void>;onCloseFailure?:()=>void;processOwner?:any;onEvent?:(event:any)=>void}):Promise<HarnessRuntimeOwner>{
  const {core,scope,cwd}=input;
  const {identity,directory}=harnessLocation(scope,cwd);
  const memoryDirectory=harnessMemoryDirectory(scope,cwd,scope.managedWorkspace);
@@ -85,7 +87,26 @@ export async function openHarnessSession(input:{core:any;attachmentFirst?:boolea
     ...snapshot.segments,
     {key:'tool_policy',title:'Member instructions',kind:'system_rule',text:hostInstructions,cacheable:false},
   ]};
-  factory=core.createPlatformRegistryFactory({platform,initialModelTools:attachmentFirst?['read_material','tool_search']:undefined,discloseMcpToolsOnDemand:true,disableHooks:input.discussionOnly||input.toolPolicy?.restricted,source:'chat',sessionId,adapter:()=>input.adapter,promptExecutor:sideCall,skillTool:core.createSkillTool(input.catalog,platform.capabilityRegistry),workflowTools:[...input.tools,...mailTools(integration.mail),...await connectedMail.tools(),{permission:'safe',definition:{name:'read_runtime_output',description:'分段读取当前Bot当前会话的大工具输出。toolCallId来自截断提示中的.txt文件名，不含扩展名。不能读取其他会话或任意文件。',inputSchema:{type:'object',additionalProperties:false,required:['toolCallId'],properties:{toolCallId:{type:'string',pattern:'^[a-zA-Z0-9_-]{1,256}$'},offset:{type:'integer',minimum:0},bytes:{type:'integer',minimum:1,maximum:32000}}}},execute:async(args:any)=>{await input.assertCurrent();const page=runtimeOutputPage(join(directory,'spill',sessionId),args.toolCallId,args.offset??0,args.bytes??16000);await input.assertCurrent();return JSON.stringify(page);}}],memoryStore:memoryEnabled?memory:undefined,permissionManager:input.permissions,permissionManagerForCwd:input.permissionManagerForCwd,onPrompt:input.onPrompt,onPromptForCwd:input.onPromptForCwd,assertCurrent:input.assertCurrent,teamTools:[],disableReminders:true,bindTool:input.bindTool,isToolEnabled:(name:string)=>!integration.tools?.disabled?.includes(name)&&(!input.discussionOnly||discussionToolAllowed(name))&&(name!=='search_agent_templates'||(!input.discussionOnly&&(input.toolPolicy?.opaqueAllowed??true))),buildSystemPrompt:async(childCwd:string)=>(await buildPrompt(childCwd)).rendered+'\n'+input.system,onSubAgentEvent:input.onEvent,onMultiAgentEvent:input.onEvent});
+  let readSandbox;
+  const directories=input.readDirectories?.filter(directoryAccessCurrent);
+  if(directories?.length&&!input.toolPolicy?.restricted){
+   const {allowedPaths,deniedPaths}=platform.sandboxPolicy.getSearchScope();
+   readSandbox=core.createSandboxEnforcer(core.createSandboxPolicy({
+    pathAllowlist:[...allowedPaths,...directories.map(access=>access.directory)],pathDenylist:[...deniedPaths],network:'deny',
+   }),(path:string)=>{
+    if(platform.sandboxPolicy.checkPath(path).allowed)return true;
+    // The worker asks about each file, including results of recursive searches.
+    // Check the original physical root even if a symlink was swapped during startup.
+    // Glob traversal and absolute results use '/' even on Windows. Match
+    // only the separator spelling, keeping the physical path check exact.
+    const nativePath=sep==='\\'?path.replaceAll('/',sep):path;
+    const target=canonicalFile(nativePath);
+    return !!target&&target===nativePath&&!isSensitiveFilePath(target)&&
+     !sensitiveFileInvocation(core,'read',{file_path:target},cwd)&&
+     directories.some(access=>insideDirectory(access.directory,target)&&directoryAccessCurrent(access));
+   });
+  }
+  factory=core.createPlatformRegistryFactory({platform,readSandbox,initialModelTools:attachmentFirst?['read_material','tool_search']:undefined,discloseMcpToolsOnDemand:true,disableHooks:input.discussionOnly||input.toolPolicy?.restricted,source:'chat',sessionId,adapter:()=>input.adapter,promptExecutor:sideCall,skillTool:core.createSkillTool(input.catalog,platform.capabilityRegistry),workflowTools:[...input.tools,...mailTools(integration.mail),...await connectedMail.tools(),{permission:'safe',definition:{name:'read_runtime_output',description:'分段读取当前Bot当前会话的大工具输出。toolCallId来自截断提示中的.txt文件名，不含扩展名。不能读取其他会话或任意文件。',inputSchema:{type:'object',additionalProperties:false,required:['toolCallId'],properties:{toolCallId:{type:'string',pattern:'^[a-zA-Z0-9_-]{1,256}$'},offset:{type:'integer',minimum:0},bytes:{type:'integer',minimum:1,maximum:32000}}}},execute:async(args:any)=>{await input.assertCurrent();const page=runtimeOutputPage(join(directory,'spill',sessionId),args.toolCallId,args.offset??0,args.bytes??16000);await input.assertCurrent();return JSON.stringify(page);}}],memoryStore:memoryEnabled?memory:undefined,permissionManager:input.permissions,permissionManagerForCwd:input.permissionManagerForCwd,onPrompt:input.onPrompt,onPromptForCwd:input.onPromptForCwd,assertCurrent:input.assertCurrent,teamTools:[],disableReminders:true,bindTool:input.bindTool,isToolEnabled:(name:string)=>!integration.tools?.disabled?.includes(name)&&(!input.discussionOnly||discussionToolAllowed(name))&&(name!=='search_agent_templates'||(!input.discussionOnly&&(input.toolPolicy?.opaqueAllowed??true))),buildSystemPrompt:async(childCwd:string)=>(await buildPrompt(childCwd)).rendered+'\n'+input.system,onSubAgentEvent:input.onEvent,onMultiAgentEvent:input.onEvent});
   const registry=factory.createRegistry(cwd);
   let persistence=Promise.resolve();
   const persist=()=>{const write=persistence.catch(()=>{}).then(async()=>{

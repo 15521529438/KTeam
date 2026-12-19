@@ -10,6 +10,33 @@ import {removeTempRoot,tmpRoot} from './helpers/tmp-root.js';
 
 const posix={skip:!['darwin','linux'].includes(process.platform)};
 
+test('a line projection cannot read another input, run code or redirect its output',posix,()=>{
+ const cwd=privateTempDir(join(tmpRoot,'space-lines-'));
+ try{
+  const file=join(cwd,'rows');
+  writeFileSync(file,'hit value\n');
+  writeFileSync(join(cwd,'awk'),'#!/bin/sh\nexit 99\n',{mode:0o700});
+  const single="awk '/hit/ {print FNR, $2}' rows";
+  const plan=spaceReadPipeline(single,cwd);
+  assert.ok(plan);
+  assert.deepEqual(plan.reads,[cwd,file]);assert.deepEqual(plan.writes,[]);
+  assert.equal(execFileSync('/bin/sh',['-c',plan.command],{cwd,env:{PATH:cwd},encoding:'utf8'}).trim(),'1 value');
+  for(const command of [
+   single+' rows',single+' > result',single+' | head -2 rows',single+'; touch result',
+   single.replace('rows','-f'),single.replace('rows','name=rows'),single.replace('rows','"$(echo rows)"'),
+   single.replace('FNR','ENVIRON'),single.replace('FNR','ARGV'),single.replace('FNR','system("id")'),
+   single.replace('FNR','getline'),single.replace('FNR','FNR > "result"'),single.replace('FNR','FNR | "id"'),
+   single.replace('/hit/','BEGIN'),single.replace('/hit/','/hit/{system("id")} /x/'),
+   single.replace("'/hit/",String.raw`'/hit\//`),single.replace('awk ','awk -v file=rows '),
+  ])assert.equal(spaceReadPipeline(command,cwd),undefined,command);
+  linkSync(file,join(cwd,'alias'));
+  assert.equal(spaceReadPipeline(single,cwd),undefined);
+  unlinkSync(file);fixtureLink(join(cwd,'alias'),file);
+  assert.equal(spaceReadPipeline(single,cwd),undefined);
+  assert.equal(existsSync(join(cwd,'result')),false);
+ }finally{removeTempRoot(cwd);}
+});
+
 test('Space log summaries bind the source and use only system filters, including repeated and empty counts',posix,()=>{
  const cwd=privateTempDir(join(tmpRoot,'space-summary-'));
  try{

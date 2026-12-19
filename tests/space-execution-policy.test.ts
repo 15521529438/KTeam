@@ -116,6 +116,37 @@ test('a directory exchanged for a symlink while launching a Space command aborts
  }finally{registry?.dispose();f.close();}
 });
 
+test('a literal line projection in a Space binds the real source and honors file and command restrictions',posix,async()=>{
+ const f=fixture();
+ let registry:any;
+ try{
+  const dir=join(f.work,'nested'),file=join(dir,'source.js');
+  mkdirSync(dir);
+  writeFileSync(file,'other\nskip(test)\nprocess.env.MODE\nSKIP\n');
+  writeFileSync(join(dir,'credentials.json'),'SKIP');
+  writeFileSync(join(f.other,'source.js'),'SKIP');
+  const query=`cd "${f.work}" && awk '/SKIP|skip\\(|process\\.env|signed macOS driver/ {print FILENAME":"NR": "$0}' nested/source.js | cut -c1-260 | head -30`;
+  const core=await sharedRuntime(),h=await f.create();
+  const check=(command:string)=>h.registryOptions.permissionManager.check('bash',{command,workdir:f.workspace});
+  registry=new core.ToolRegistry(h.registryOptions,h.tools);
+  for(let i=0;i<2;i++){
+   assert.equal(await check(query),'allow');
+   const output=await registry.executeTool('bash',{command:query,workdir:f.workspace});
+   assert.match(output,/nested\/source\.js:2: skip\(test\)/);
+   assert.match(output,/nested\/source\.js:3: process\.env\.MODE/);
+  }
+  for(const other of [join(f.other,'source.js'),'nested/credentials.json','../work/nested/source.js']){
+   assert.notEqual(await check(query.replace('nested/source.js',other)),'allow');
+  }
+  const settings=new IntegrationSettings(),state=await settings.view();
+  await settings.save({expectedRevision:state.revision,section:'approval',value:{mode:'auto-review',rules:[
+   {id:'ask-read',decision:'ask',action:'tool',target:'read'},
+  ]}});
+  const guarded=await f.create();
+  assert.equal(await guarded.registryOptions.permissionManager.check('bash',{command:query,workdir:f.workspace}),'prompt');
+ }finally{registry?.dispose();f.close();}
+});
+
 test('a read pipeline never falls back to the original shell after a workdir swap',posix,async()=>{
  const f=fixture();
  let registry:any,swapped=false;

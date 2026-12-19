@@ -45,6 +45,7 @@ export function filterWorkflowToolsForAgent(tools: Tool[], agentId: string): Too
 }
 
 export interface PlatformRegistryFactoryOptions {
+  readSandbox?: PlatformRuntimeContext['sandboxEnforcer'];
   disableHooks?: boolean;
   discloseMcpToolsOnDemand?: boolean;
   initialModelTools?: readonly string[];
@@ -262,6 +263,7 @@ export function createPlatformRegistryFactory(options: PlatformRegistryFactoryOp
       {
         cwd,
         allowOutsideCwd: Boolean(options.platform.sandboxEnforcer),
+        outsideReadGuard: options.readSandbox?.enforceFile,
         // 工具内部再按沙箱策略检查一次（规范化 + 真实路径），不在沙箱包装里的工具（如 render_ui）也受约束
         ...(options.platform.sandboxEnforcer
           ? { outsideCwdGuard: (resolvedPath: string) => options.platform.sandboxPolicy?.checkPath(resolvedPath) ?? { allowed: false, reason: 'sandbox policy unavailable' } }
@@ -276,8 +278,10 @@ export function createPlatformRegistryFactory(options: PlatformRegistryFactoryOp
     const executionTools = options.source === 'chat' && agentId === 'main' && options.runInteractiveBash
       ? baseTools.map(tool => tool.definition.name === 'bash' ? createInteractiveBashTool(options.runInteractiveBash!, { isYolo: () => options.permissionManager?.getMode() === 'yolo' }) : tool)
       : baseTools;
-    const sandboxedTools = applySandboxToTools(executionTools, options.platform.sandboxEnforcer, {
-      onSandboxDenied: handleSandboxDenied,
+    const sandboxedTools = executionTools.map(tool => {
+      const read = options.readSandbox && ['read','glob','grep'].includes(tool.definition.name);
+      return applySandboxToTools([tool], read ? options.readSandbox : options.platform.sandboxEnforcer,
+        { onSandboxDenied: handleSandboxDenied })[0]!;
     });
 
     const wrappedDescriptions=new Map<Tool,ToolDescriptionMetadata>();

@@ -16,6 +16,12 @@ export function persistentToolEligible(core:any,name:string,input:Record<string,
 /** Human grants only: creation is private to the live approval decision path. */
 export class ToolPermissions{
  constructor(private store:TeamStore){this.restoreTerminalDirectories();}
+ currentDirectories(botId:string):{access:DirectoryAccess;routine:boolean}[]{
+  return this.store.stateEntries('tool-directory-permission:').flatMap(({value:g})=>
+   g?.kind==='directory'&&g.botId===botId&&!g.revokedAt&&typeof g.directory==='string'&&
+   g.access?.directory===g.directory&&g.access.anchor?.path===g.directory&&directoryAccessCurrent(g.access)
+    ?[{access:g.access,routine:g.operations==='routine'}]:[]);
+ }
  private restoreTerminalDirectories(){
   // Old durable approvals wrote the harness cwd, even when bash ran elsewhere.
   for(const receipt of this.store.operationsWithPrefix('tool-approval:')){

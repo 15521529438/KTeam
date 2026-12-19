@@ -1,3 +1,5 @@
+import { scanShell } from '../../../../src/service/shell-words.js';
+
 export type BashRiskLevel = 'safe' | 'warn' | 'block';
 
 export interface BashRiskResult {
@@ -5,10 +7,53 @@ export interface BashRiskResult {
   reason?: string;
 }
 
+// The driver name can be a source filename. Only exempt complete literal
+// reads, with optional stdin filters, from the driver-specific check.
+function driverSourceRead(command: string): boolean {
+  if (process.platform === 'win32') return false;
+  const stages: { filter: boolean; words: string[] }[] = [{ filter: false, words: [] }];
+  for (const token of scanShell(command)) {
+    if (token.kind === 'word') {
+      if (token.refs.length || token.subs.length || token.statusRef || token.unquotedGlob) return false;
+      stages.at(-1)!.words.push(token.value);
+    } else {
+      if (token.value !== '&&' && token.value !== '|') return false;
+      stages.push({ filter: token.value === '|', words: [] });
+    }
+  }
+  return stages.every(({ filter, words }, index) => {
+    const [name, ...args] = words;
+    if (index === 0 && name === 'cd') {
+      return stages[1]?.filter === false && args.length === 1 && !!args[0] && !/^[-~]|cua-driver/i.test(args[0]);
+    }
+    if (!filter) {
+      const file = args.pop();
+      if (!file || /^[-~]/.test(file) || !/(?:^|\/)cua-driver\.(?:[cm]?[jt]s|[jt]sx)$/i.test(file)) return false;
+    }
+    const [first = '', second = ''] = args;
+    switch (name) {
+      case 'wc': return !args.length || args.length === 1 && /^-[lcwm]+$/.test(first);
+      case 'grep': return args.length === 1 && !first.startsWith('-') ||
+        args.length === 2 && /^-[ciEFnovx]+$/.test(first) && !second.startsWith('-');
+      case 'cut': return filter && args.length === 1 && /^-[cf][1-9]\d{0,4}(-\d{0,5})?$/.test(first);
+      case '/usr/bin/head': // Fixed executable used by the read-only dispatcher.
+      case 'head':
+      case 'tail': return !args.length || args.length === 1 && /^-[1-9]\d{0,3}$/.test(first) ||
+        args.length === 2 && /^-[cn]$/.test(first) && /^[1-9]\d{0,4}$/.test(second);
+      case 'cat': return !filter && !args.length;
+      default: return false;
+    }
+  });
+}
+
+export function isCuaDriverShellFallback(command: string): boolean {
+  if (!/(^|[\s;&|/\\'"])cua-driver(?=$|[\s;&|/\\.'"<>()])/i.test(command)) return false;
+  try { return !driverSourceRead(command); } catch { return true; }
+}
+
 const BLOCK_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /(^|[\s;&|])screencapture(?:\s|$)/i, reason: 'screen capture must use kteam_computer_use, not shell fallback' },
   { pattern: /(^|[\s;&|])cliclick(?:\s|$)/i, reason: 'desktop control must use kteam_computer_use, not shell fallback' },
-  { pattern: /(^|[\s;&|/])cua-driver(?:\s|$|[/.])/i, reason: 'CUA driver must be managed by KTeam Computer Use, not shell fallback' },
   { pattern: /\bCuaDriver(?:\.app)?\b/i, reason: 'CUA driver must be managed by KTeam Computer Use, not shell fallback' },
   { pattern: /\bcom\.trycua\.driver\b/i, reason: 'CUA driver must be managed by KTeam Computer Use, not shell fallback' },
   { pattern: /\bosascript\b[\s\S]*(?:System Events|AXUIElement|keystroke|key code|click|window|screen|screenshot|capture)/i, reason: 'desktop automation must use kteam_computer_use, not shell fallback' },
@@ -69,6 +114,9 @@ const AUTO_PROMPT_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
 
 export function classifyBashCommand(command: string): BashRiskResult {
   const trimmed = command.trim();
+  if (isCuaDriverShellFallback(trimmed)) {
+    return { level: 'block', reason: 'CUA driver must be managed by KTeam Computer Use, not shell fallback' };
+  }
 
   for (const { pattern, reason } of BLOCK_PATTERNS) {
     if (pattern.test(trimmed)) {

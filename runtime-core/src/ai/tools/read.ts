@@ -20,6 +20,8 @@ export interface WorkspaceToolOptions {
   allowOutsideCwd?: boolean;
   /** allowOutsideCwd 时对工作区外（含符号链接指向区外）路径的二次检查，通常是沙箱策略。 */
   outsideCwdGuard?: OutsideWorkspaceGuard;
+  /** An independent guard for member-authorized reads. Writes retain the workspace guard. */
+  outsideReadGuard?: OutsideWorkspaceGuard;
   artifactRoot?: string;
   /** Host-owned exact read-only references; never accepted from model input. */
   readOnlyPaths?: string[];
@@ -136,7 +138,7 @@ export function createReadTool(options: WorkspaceToolOptions = {}): Tool {
         max_chars?: number;
       };
       let resolvedPath: string;
-      const outsideCwdGuard = options.outsideCwdGuard;
+      const outsideCwdGuard = options.outsideReadGuard ?? options.outsideCwdGuard;
       if (allowOutsideCwd && outsideCwdGuard) {
         // An active sandbox guard owns every path; its rejection cannot become a reference exception.
         resolvedPath = assertWorkspacePath(file_path, cwd, 'read', allowOutsideCwd, outsideCwdGuard);
