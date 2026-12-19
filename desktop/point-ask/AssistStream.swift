@@ -150,6 +150,19 @@ enum AssistStream {
         if let feed = source { await feed.stop() }
     }
 
+    // Some AX clients flatten layout groups. The native reader only
+    // traverses a single full-window host and groups covering the button.
+    static func disclosureContainer(role:String,subrole:String?,frame:CGRect,area:CGRect,
+                                    center:CGPoint,inside:Bool,childCount:Int) -> Bool {
+        let plain = subrole == nil || subrole == ""
+        if inside {
+            return role == kAXGroupRole && (plain || subrole == "AXLandmarkBanner") &&
+                   childCount > 0 && frame.contains(center)
+        }
+        return (role == kAXGroupRole || role == kAXScrollAreaRole) && plain &&
+               childCount == 1 && frame == area
+    }
+
     // Only a complete scan can prove a disclosure. When the first scan
     // sees the old control, wait on that button's label before walking
     // a potentially much larger tree. Replacement is just a wakeup.
@@ -343,12 +356,38 @@ private struct PinnedButton {
         let structure = [kAXRoleAttribute,kAXSubroleAttribute,kAXChildrenAttribute]
         let names = [kAXTitleAttribute,"AXLabel",kAXDescriptionAttribute]
         let site = position + [kAXWindowAttribute,kAXIdentifierAttribute,kAXSubroleAttribute,"AXHidden","AXVisible"]
-        func visible(_ attrs:[String:Any]) -> Bool {
+        func visible(_ attrs:[String:Any],container:Bool = false) -> Bool {
             guard let parent = attrs[kAXWindowAttribute], CFEqual(parent as CFTypeRef,window),
                   attrs["AXHidden"] as? Bool != true, attrs["AXVisible"] as? Bool != false else { return false }
-            return [kAXIdentifierAttribute,kAXSubroleAttribute].allSatisfy {
-                attrs[$0] == nil || attrs[$0] as? String == ""
+            guard attrs[kAXIdentifierAttribute] == nil || attrs[kAXIdentifierAttribute] as? String == "" else { return false }
+            return container || attrs[kAXSubroleAttribute] == nil || attrs[kAXSubroleAttribute] as? String == ""
+        }
+        let maxHostDepth = 8, maxPageDepth = 12
+        // Re-read only the selected ancestry, in both directions. A
+        // replaced wrapper or a sibling page cannot prove the change.
+        func validPath(_ path:[AXUIElement],page:AXUIElement,hit:AXUIElement) -> Bool {
+            guard let index = path.firstIndex(where:{ CFEqual($0,page) }),
+                  index <= maxHostDepth, path.count - index - 1 <= maxPageDepth else { return false }
+            var previous = window
+            let center = CGPoint(x:target.frame.midX,y:target.frame.midY)
+            for (i,node) in path.enumerated() {
+                let next = i+1 < path.count ? path[i+1] : hit
+                guard let info = fields(node,site+[kAXParentAttribute,kAXRoleAttribute,kAXChildrenAttribute],deadline),
+                      let role = info[kAXRoleAttribute] as? String,
+                      let parent = info[kAXParentAttribute], CFEqual(parent as CFTypeRef,previous),
+                      let children = info[kAXChildrenAttribute] as? [AXUIElement],
+                      children.contains(where:{ CFEqual($0,next) }),
+                      visible(info,container:i != index), let frame = bounds(info) else { return false }
+                if i == index {
+                    guard role == "AXWebArea", frame == area else { return false }
+                } else {
+                    guard info[kAXSubroleAttribute] == nil || info[kAXSubroleAttribute] is String,
+                          AssistStream.disclosureContainer(role:role,subrole:info[kAXSubroleAttribute] as? String,
+                            frame:frame,area:area,center:center,inside:i > index,childCount:children.count) else { return false }
+                }
+                previous = node
             }
+            return true
         }
         var previous:AXUIElement?
         var left = 512
@@ -356,9 +395,10 @@ private struct PinnedButton {
         // request one further read. A failed or ambiguous walk returns nil.
         func scan() -> Bool? {
             guard AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
-            var todo:[(AXUIElement,Int,Bool,Bool)] = [(window,0,true,false)]
-            var page:AXUIElement?, hit:AXUIElement?, label:String?
-            while let (node,depth,allowed,direct) = todo.popLast() {
+            var todo:[(AXUIElement,[AXUIElement]?)] = [(window,[])]
+            var root = true
+            var page:AXUIElement?, hit:AXUIElement?, label:String?, path:[AXUIElement]?
+            while let (node,ancestors) = todo.popLast() {
                 left -= 1
                 guard left >= 0, AXUIElementGetPid(node,&owner) == .success, owner == pid,
                       let state = fields(node,structure,deadline), let role = state[kAXRoleAttribute] as? String,
@@ -366,15 +406,15 @@ private struct PinnedButton {
                       !["AXSecureTextField","AXDialog","AXSystemDialog"].contains(state[kAXSubroleAttribute] as? String ?? "")
                 else { return nil }
                 if role == "AXWebArea" {
-                    guard allowed, page == nil, let info = fields(node,site,deadline),
-                          visible(info), bounds(info) == area else { return nil }
+                    guard page == nil, let ancestors, ancestors.count <= maxHostDepth else { return nil }
                     page = node
                 } else if role == kAXButtonRole {
                     guard let info = fields(node,names,deadline) else { return nil }
                     if let text = name(info) {
                         let normalized = text.filter { !$0.isWhitespace }
                         if normalized == old || normalized == new {
-                            guard direct, hit == nil, text == target.label || text == target.inverse else { return nil }
+                            guard let ancestors, hit == nil, text == target.label || text == target.inverse else { return nil }
+                            path = ancestors
                             hit = node
                             label = text
                         }
@@ -382,14 +422,23 @@ private struct PinnedButton {
                 }
                 if let raw = state[kAXChildrenAttribute] {
                     guard let children = raw as? [AXUIElement], children.count + todo.count <= left else { return nil }
-                    let wrapper = depth == 0 || (depth == 1 && (role == kAXGroupRole || role == kAXScrollAreaRole))
-                    for child in children { todo.append((child,depth+1,wrapper,role == "AXWebArea")) }
+                    // Stop retaining deep or non-layout paths, but still
+                    // inspect every descendant for duplicates and dialogs.
+                    var chain:[AXUIElement]?
+                    if root { chain = [] }
+                    else if let ancestors, ancestors.count < maxHostDepth + 1 + maxPageDepth,
+                            role == kAXGroupRole || role == kAXScrollAreaRole || role == "AXWebArea" {
+                        chain = ancestors + [node]
+                    }
+                    for child in children { todo.append((child,chain)) }
                 }
+                root = false
             }
-            guard let page, let hit, let label,
+            guard let page, let hit, let label, let path, let container = path.last,
+                  validPath(path,page:page,hit:hit),
                   let attrs = fields(hit,site + names + [kAXEnabledAttribute,kAXParentAttribute,kAXRoleAttribute],deadline),
                   visible(attrs), attrs[kAXEnabledAttribute] as? Bool == true, attrs[kAXRoleAttribute] as? String == kAXButtonRole,
-                  let parent = attrs[kAXParentAttribute], CFEqual(parent as CFTypeRef,page),
+                  let parent = attrs[kAXParentAttribute], CFEqual(parent as CFTypeRef,container),
                   name(attrs) == label, let rect = bounds(attrs), area.contains(rect),
                   rect.width >= 4, rect.height >= 4,
                   abs(rect.midX-target.frame.midX) <= 0.000001, abs(rect.midY-target.frame.midY) <= 0.000001,

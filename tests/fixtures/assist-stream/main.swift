@@ -63,6 +63,33 @@ for width in [1,3,1153] {
 }
 
 if #available(macOS 14.2,*) {
+    do {
+        let area = CGRect(x:100,y:80,width:900,height:600)
+        let header = CGRect(x:100,y:80,width:900,height:70)
+        let center = CGPoint(x:180,y:120)
+        func accepts(_ role:String,_ frame:CGRect,inside:Bool,subrole:String? = nil,children:Int = 1) -> Bool {
+            AssistStream.disclosureContainer(role:role,subrole:subrole,frame:frame,area:area,
+                                             center:center,inside:inside,childCount:children)
+        }
+        for role in ["AXGroup","AXScrollArea"] {
+            precondition(accepts(role,area,inside:false))
+            precondition(accepts(role,area,inside:false,subrole:""))
+            precondition(!accepts(role,area,inside:false,subrole:"AXLandmarkBanner"))
+            precondition(!accepts(role,area,inside:false,children:0))
+            precondition(!accepts(role,area,inside:false,children:2))
+            precondition(!accepts(role,header,inside:false))
+            precondition(!accepts(role,area.offsetBy(dx:20,dy:0),inside:false))
+        }
+        precondition(!accepts("AXButton",area,inside:false))
+        precondition(accepts("AXGroup",header,inside:true))
+        precondition(accepts("AXGroup",header,inside:true,subrole:""))
+        precondition(accepts("AXGroup",header,inside:true,subrole:"AXLandmarkBanner",children:3))
+        precondition(!accepts("AXScrollArea",area,inside:true))
+        precondition(!accepts("AXButton",header,inside:true,subrole:"AXLandmarkBanner"))
+        precondition(!accepts("AXGroup",header,inside:true,subrole:"AXLandmarkNavigation"))
+        precondition(!accepts("AXGroup",header,inside:true,children:0))
+        precondition(!accepts("AXGroup",header.offsetBy(dx:0,dy:100),inside:true,subrole:"AXLandmarkBanner"))
+    }
     func disclosure(_ first:Bool?,_ next:Bool?,_ stale:Int,_ budget:TimeInterval = 0.08) -> [Int] {
         var reads = 0, waits = 0, left = budget
         let ok = AssistStream.verifyDisclosure(scan:{
