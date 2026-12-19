@@ -34,6 +34,46 @@ Try “Show the sidebar, then hide it.” KTeam checks controls and nearby scree
 
 [Full 0.15.0 release notes](release-notes/0.15.0.md)
 
+## Voice control performance and open-source benchmarks
+
+**KTeam passed two consecutive 27-turn runs on the first attempt. It verified all 58 actions within 400 ms of dispatch.** For “hide the sidebar, then show it,” the timer starts when each action goes out. KTeam checks that the sidebar actually changed in the original window before continuing.
+
+On December 19, 2026, we tested a pre-release build of 0.15.0 ([voice changes in #414](https://github.com/kaisersong/KTeam/pull/414)) on an M5 Pro Mac. We used loaded Chrome, Safari and desktop chat windows, live screen sharing and `deepseek-v4-flash-vision-exp`. The harness supplied fixed Chinese transcripts and scripted approvals and refusals. Each turn allowed 2.25 s for screen observation before transcript submission. Timings from submission exclude wake-up, recording, speech recognition and human deliberation.
+
+| Same pages, two consecutive runs per build | Before | After |
+| --- | ---: | ---: |
+| First-attempt passes | 54/54 | 54/54 |
+| First action verification P95, turns 1–19 (A / B, ms) | 370.4 / 370.7 | 314.0 / 276.7 |
+| Verification P95 across all 29 actions (A / B, ms) | 370.4 / 364.1 | 305.2 / 326.8 |
+| Turn 19, second action (A / B, ms) | 411.9 / 364.1 | 273.7 / 368.0 |
+| Pooled verification P50 / P95, 58 actions (ms) | 156.5 / 370.4 | 165.8 / 314.0 |
+| Model calls / total input and output tokens | 87 / 28,149 | 87 / 28,275 |
+
+After a window switch, a stale focus hint no longer rules out a native control check. The slowest sidebar step across the two runs fell from 411.9 to 368.0 ms. Pooled P95 fell **15.2%**, while the median rose 9.3 ms. Safari P95 across 16 actions rose from 285.4 to 326.8 ms. Token use rose 0.45%. Two earlier runs used 33,951 tokens on different page content. A separate first expansion in a new tab took 616.5 ms on an earlier build. We did not repeat that cold test on the final build.
+
+<details>
+<summary>Open-source comparisons · What starts and stops each timer?</summary>
+
+All times are in milliseconds. Only KTeam ran on this Mac. Other rows use published measurements. The elreco and BOT-HARI-01 repositories are separate projects with similar names. The workloads, models, clocks and acceptance criteria differ, so these results cannot establish a cross-product speedup.
+
+| Project and setup | Timing boundary and task | Result | P50 / P95 |
+| --- | --- | ---: | ---: |
+| KTeam · macOS, live screen | Transcript submission → first dispatch, including scripted approvals | 48 action turns | 302.6 / 622.6 |
+| KTeam · same runs | Transcript submission → first verified effect | Same 48 turns | 490.8 / 859.1 |
+| KTeam · same runs | Transcript submission → end of reply, including read-only turns, interruptions and refusals | 54/54 | 631.9 / 2,092.9 |
+| [OpenDive · elreco 1.3.0](https://github.com/elreco/opendive/blob/f2fa6fec568f5e8ff7b3aefbe6675c783d4c64b9/docs/latency.md#opendive-130-measurements) | Windows, connected Gemini Live, text → first proposed action. Two static images simulated navigation. No clicks | 10 trials | 719 / 892 |
+| [OpenDive · elreco 1.6.0](https://github.com/elreco/opendive/blob/f2fa6fec568f5e8ff7b3aefbe6675c783d4c64b9/docs/benchmarks/desktop-1.6.0-win-x64.json) · [method](https://github.com/elreco/opendive/blob/f2fa6fec568f5e8ff7b3aefbe6675c783d4c64b9/docs/latency.md#isolated-tasks) | Windows, Gemini 4 Live, two choices and a code in a synthetic window. Includes model startup, excludes native input | 48/50 | First click 1,664.5 / 3,023<br>Total 5,625.5 / 7,814 |
+| [Opendive · BOT-HARI-01](https://github.com/BOT-HARI-01/opendive/blob/83a6d0b8f60ea847ab7febfd25c73bd1b34aee1d/docs/BENCHMARKS.md#local-model-evaluation-qwen3-vl-4b-instruct-2026-12-19) | RTX 3050 laptop, local Qwen3-VL-4B, synthetic pointing and planning, including screenshot prefill and generation, excluding execution | 54/57 | 1,908 / 2,689 |
+| [Opensky](https://github.com/saadkamal/opensky/blob/4c1b65e199a25457c8016cfb10d27100ceb5aba6/docs/fast-voice.md) · [samples](https://github.com/saadkamal/opensky/blob/4c1b65e199a25457c8016cfb10d27100ceb5aba6/docs/benchmarks/scroll-local.jsonl) | M3 Max Mac, local Whisper, last voiced block of synthetic audio → matching offscreen scroll paint, warm runs | 10/10 | 267.15 / 270.9 |
+| [Freefall](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/BENCHMARKS.md) · [samples](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/benchmarks/models/partial.json) | GPT-6 Luna, 10 synthetic tasks repeated three times, full task duration | 26/30 | 3,840.5 / 9,898 |
+| [DeskDive](https://github.com/lymvista/DeskDive/blob/0c58d3993193a3b31cdcbb5d3b8a0e425cb9b5a1/docs/benchmarks.md) | Linux X11, one 1080p screen capture only | 20 samples | 5.74 / 8.71 |
+
+**What changed when control data was available?** In [OpenDive 1.8.0’s six recovery tasks](https://github.com/elreco/opendive/blob/f2fa6fec568f5e8ff7b3aefbe6675c783d4c64b9/docs/benchmarks/recovery-1.8.0-win-x64.json), GPT-6.2 Sol passed 2/6 with screenshots and 6/6 with screenshots plus controls. Median task time rose from 14.39 to 15.67 s. [Each configuration ran once](https://github.com/elreco/opendive/blob/f2fa6fec568f5e8ff7b3aefbe6675c783d4c64b9/docs/latency.md#recovery-tests), so the difference cannot isolate the cost of reading controls. KTeam first checks controls in the original window. If that evidence is inconclusive, it reads the window again. Turn 7 needed that fallback in both runs and dispatched exactly one click each time.
+
+Each run had 24 action turns, including five two-step turns, plus two read-only turns and one refusal. P50 is the median. For KTeam and sources with individual timings, we recomputed P95 as the value at rank `ceil(0.95 × n)` in ascending order, retaining failed samples. Other rows use published summaries. For ten samples P95 is the maximum. None of these sources provides comparable token counts for the same 27 turns.
+
+</details>
+
 ## Working in chats and teams
 
 ### Start a private follow-up in chat

@@ -34,6 +34,46 @@ KTeam 的协作建立在 **AIMP（Agent Intent Messaging Protocol，智能体意
 
 [查看 0.15.0 完整发布说明](release-notes/0.15.0.md)
 
+## 语音协作实测与开源项目对照
+
+**两批各 27 轮全部一次通过，58 次实际操作都在派发后 400 毫秒内确认了结果。** 这个时间从发出操作算起。以「先隐藏侧栏，再显示」为例，只有在原窗口里确认侧栏状态真的改变，才会继续下一步。
+
+2026-12-19，Mac M5 Pro 上的 0.15.0 发布前构建（语音代码见 [#414](https://github.com/kaisersong/KTeam/pull/414)）使用已加载的 Chrome、Safari 和桌面聊天窗口。实时看屏开启，模型为 `deepseek-v4-flash-vision-exp`。测试注入固定中文转写，按脚本处理确认和拒绝。每轮预留 2.25 秒看屏，转写计时从提交文字开始，不含唤醒、录音、识别或人工思考。
+
+| 同页前后，各连续两批 | 修复前 | 修复后 |
+| --- | ---: | ---: |
+| 功能一次通过 | 54/54 | 54/54 |
+| 前 19 轮首步复核 P95（A / B，毫秒） | 370.4 / 370.7 | 314.0 / 276.7 |
+| 全部 29 步复核 P95（A / B，毫秒） | 370.4 / 364.1 | 305.2 / 326.8 |
+| 第 19 轮第二步（A / B，毫秒） | 411.9 / 364.1 | 273.7 / 368.0 |
+| 58 步合并复核 P50 / P95（毫秒） | 156.5 / 370.4 | 165.8 / 314.0 |
+| 模型调用次数 / 输入与输出 token 总量 | 87 / 28,149 | 87 / 28,275 |
+
+切窗后，过期的前台标记不再阻止原生控件复核。两批最慢的侧栏步骤从 411.9 降至 368.0 毫秒。合并 P95 降低 **15.2%**。中位数增加 9.3 毫秒，Safari 的 16 步 P95 从 285.4 升至 326.8 毫秒，token 增加 0.45%。更早两批用量为 33,951，页面内容不同。旧版新标签首次展开另测为 616.5 毫秒，新版没有重测冷启动。
+
+<details>
+<summary>开源项目对照 · 从收到指令、首次动作到结果，分别测了什么？</summary>
+
+以下时间均为毫秒。KTeam 数据来自本机，其余来自各项目公开记录，未在同一台机器上重跑。elreco 和 BOT-HARI-01 维护的是两个同名项目。任务、模型、起点和判定条件不同，表中数字不能用来计算跨产品的加速倍数。
+
+| 项目与测试环境 | 计时区间和任务 | 结果 | P50 / P95 |
+| --- | --- | ---: | ---: |
+| KTeam · macOS，实时看屏 | 提交转写 → 首次派发，含脚本确认 | 48 个操作轮 | 302.6 / 622.6 |
+| KTeam · 同上 | 提交转写 → 首次效果核实 | 同 48 轮 | 490.8 / 859.1 |
+| KTeam · 同上 | 提交转写 → 该轮答复结束，含只读、打断和拒绝 | 54/54 | 631.9 / 2,092.9 |
+| [OpenDive · elreco 1.3.0](https://github.com/elreco/opendive/blob/f2fa6fec568f5e8ff7b3aefbe6675c783d4c64b9/docs/latency.md#opendive-130-measurements) | Windows，已连接 Gemini Live，文字 → 首个动作建议。两张静态图模拟换页，未点击 | 10 次 | 719 / 892 |
+| [OpenDive · elreco 1.6.0](https://github.com/elreco/opendive/blob/f2fa6fec568f5e8ff7b3aefbe6675c783d4c64b9/docs/benchmarks/desktop-1.6.0-win-x64.json) · [方法](https://github.com/elreco/opendive/blob/f2fa6fec568f5e8ff7b3aefbe6675c783d4c64b9/docs/latency.md#isolated-tasks) | Windows，Gemini 4 Live，合成窗口中两次选择并读码，含模型启动，未派发原生输入 | 48/50 | 首击 1,664.5 / 3,023<br>全程 5,625.5 / 7,814 |
+| [Opendive · BOT-HARI-01](https://github.com/BOT-HARI-01/opendive/blob/83a6d0b8f60ea847ab7febfd25c73bd1b34aee1d/docs/BENCHMARKS.md#local-model-evaluation-qwen3-vl-4b-instruct-2026-12-19) | RTX 3050 笔记本，本地 Qwen3-VL-4B，合成截图上的坐标预测与规划，含图像预填和生成，不含实际执行 | 54/57 | 1,908 / 2,689 |
+| [Opensky](https://github.com/saadkamal/opensky/blob/4c1b65e199a25457c8016cfb10d27100ceb5aba6/docs/fast-voice.md) · [原始样本](https://github.com/saadkamal/opensky/blob/4c1b65e199a25457c8016cfb10d27100ceb5aba6/docs/benchmarks/scroll-local.jsonl) | Mac M3 Max，本地 Whisper，合成语音末段 → 离屏窗口滚动绘制，已预热 | 10/10 | 267.15 / 270.9 |
+| [Freefall](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/BENCHMARKS.md) · [原始样本](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/benchmarks/models/partial.json) | GPT-6 Luna，10 类合成任务各跑 3 次，整题耗时 | 26/30 | 3,840.5 / 9,898 |
+| [DeskDive](https://github.com/lymvista/DeskDive/blob/0c58d3993193a3b31cdcbb5d3b8a0e425cb9b5a1/docs/benchmarks.md) | Linux X11，1080p 单次抓屏，仅采集 | 20 次 | 5.74 / 8.71 |
+
+**读取控件后观察到了什么？** [OpenDive 1.8.0 的六题恢复测试](https://github.com/elreco/opendive/blob/f2fa6fec568f5e8ff7b3aefbe6675c783d4c64b9/docs/benchmarks/recovery-1.8.0-win-x64.json)中，GPT-6.2 Sol 只看画面通过 2/6，同时读取控件后通过 6/6。整题中位耗时从 14.39 秒升至 15.67 秒。[每种配置只跑一遍](https://github.com/elreco/opendive/blob/f2fa6fec568f5e8ff7b3aefbe6675c783d4c64b9/docs/latency.md#recovery-tests)，无法据此估算读取控件的额外耗时。KTeam 在原窗口先读控件，读不准时通过驱动只读补查。两批第 7 轮均走了补读，每轮只点击一次。
+
+每批有 24 轮需要操作，其中 5 轮各两步，另有 2 轮只答、1 轮拒绝。P50 取中位数，KTeam 和可取得逐样本记录的项目按从小到大第 `ceil(0.95 × n)` 项重算 P95，保留失败样本。其余采用上游汇总。10 次样本的 P95 就是最大值。所列项目没有同一套 27 轮的可比 token 账单。
+
+</details>
+
 ## 会话与团队协作
 
 ### 从一句话开始跟进
