@@ -301,6 +301,10 @@ export class ScreenAssistHost{
    const start=input.packet.action==='start'||input.packet.action==='transcribe';
    if((!!l.control&&start)!==(input.sequence!==undefined)||input.tentative&&(!start||!l.control))throw invalid();
    const recording=l.control?.audio(input.packet,l.sequence,input.sequence,input.tentative);
+   // The desktop pauses video during a tentative interruption. The previous
+   // clip is already sealed, but its last admitted observation can still
+   // return usage. Silence must not replace that observer or abort its reply.
+   const probing=l.sampled&&recording?.tentative;
    const revoke=()=>{
     if(l.turn?.kind==='controlStep'&&l.busy){
      l.turn.controller.abort();
@@ -333,13 +337,13 @@ export class ScreenAssistHost{
     if(l.control&&(input.packet.action==='finish'||input.packet.action==='transcribe')&&
        'text' in result&&typeof result.text==='string'&&silentControlTranscript(result.text,!!recording?.tentative)){
      l.realtime?.endSpeech(false);
-     l.observer?.close();
+     if(!probing)l.observer?.close();
      recording?.finish({text:''});
      return {ok:true,text:''};
     }
     const controlId=recording?.finish(result);
-    if(opened&&(l.sampled||l.realtime))l.visionSequence=input.sequence;
-    if(l.sampled&&opened&&current){
+    if(opened&&!probing&&(l.sampled||l.realtime))l.visionSequence=input.sequence;
+    if(l.sampled&&!probing&&opened&&current){
      const visionStartMs=Date.now();
      l.observer?.close();
      l.observer=new VoiceObserver({root:this.store.root,start:visionStartMs,signal:l.controller.signal,
@@ -357,7 +361,14 @@ export class ScreenAssistHost{
      l.frames?.close();l.frames=new VoiceFrames();l.liveClip=opened;
     }
     if(input.packet.action==='finish')l.realtime?.endSpeech(!!controlId);
-    if(controlId&&recording?.tentative)revoke();
+    if(controlId&&recording?.tentative){
+     if(probing){
+      l.observer?.close();
+      l.observer=undefined;
+      l.visionSequence=undefined;
+     }
+     revoke();
+    }
     return controlId?{...result,controlId}:result;
    }catch(error){
     if('id'in packet&&(packet.id===l.liveClip||finishing&&!l.liveClip)){

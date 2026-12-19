@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import {randomUUID} from 'node:crypto';
 import {WebSocketServer} from 'ws';
 import assert from 'node:assert/strict';
-import {mkdirSync,writeFileSync} from 'node:fs';
+import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {join,resolve} from 'node:path';
 import sharp from 'sharp';
@@ -829,13 +829,13 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    await api.saveIntegrationSettings({section:'voice',expectedRevision:(await api.integrationSettings()).revision,
     value:{...integrationDefaults().voice,asrEnabled:true,defaultProfileId:'live',profiles:{live:{name:'测试',provider:'volcengine',
      model:'bigmodel',resourceId:'fixture',apiKey:'FICTIONAL_VOICE_KEY',baseUrl:endpoint+'/private'}}}});
-   let holdFinal=false,emptyFinal=false,received!:()=>void;
+   let holdFinal=false,emptyFinal=false,finalSpeech='最终修改',received!:()=>void;
    const held=new Promise<void>(done=>{received=done;});
    server.on('connection',socket=>socket.on('message',(data:Buffer)=>{
     if(data[1]!>>4!==2)return;
     const final=!!(data[1]!&2);
     if(final&&holdFinal){received();return;}
-    const payload=Buffer.from(JSON.stringify({result:{text:final?(emptyFinal?'':'最终修改'):'提早起草'}})),header=Buffer.alloc(8);
+    const payload=Buffer.from(JSON.stringify({result:{text:final?(emptyFinal?'':finalSpeech):'提早起草'}})),header=Buffer.alloc(8);
     header.set([0x11,final?0x92:0x90,0x10,0]);header.writeUInt32BE(payload.length,4);
     socket.send(Buffer.concat([header,payload]));
    }));
@@ -931,6 +931,58 @@ test('isolated screen and voice turns refuse the other client, discard late resu
       assert.equal((await invoke({...frame,clip:first.id})).skipped,true);
      }finally{await invoke({action:'stop'});}
      await assert.rejects(invoke(frame),/assist_expired/);
+    });
+    await streams.test('试探录音保留上句在途看屏回执，只有确认改口才清除摘要',async()=>{
+     const db=new TeamStore(root);
+     const local=new ScreenAssistHost(f.upstream,db,new TeamCoordinator(f.upstream,db,host!.epoch),()=>{});
+     const auth=authorize();
+     const invoke=(body:object):Promise<Record<string,unknown>>=>local.invoke({...auth,...body});
+     const probe=()=>invoke({action:'voiceAudio',packet:{action:'start'},sequence:2,tentative:true});
+     const finish=(id:unknown)=>invoke({action:'voiceAudio',packet:{...chunk,action:'finish',id}});
+     let resume!:()=>void,ready!:()=>void;
+     const pending=new Promise<void>(done=>{resume=done;}),started=new Promise<void>(done=>{ready=done;});
+     try{
+      await invoke({...target,action:'beginVoice',control:true,realtime:true,confirmed:true,stamp:info.stamp});
+      const first=await invoke({action:'voiceAudio',packet:{action:'start'},sequence:1});
+      const lease=local['current']!,observer=lease.observer!;
+      const initial=calls.length;
+      controlReply='仅属于上一句的画面';
+      beforeReply=async()=>{ready();await pending;};
+      const picture={bytes:await sharp(png).jpeg().toBuffer(),media:'image/jpeg' as const,position:'整帧'};
+      assert.ok(await observer.enqueue(picture));
+      await started;
+      const original=await finish(first.id);
+      assert.ok(original.controlId);
+      const candidate=await probe();
+      assert.equal(candidate.visionStartMs,undefined);
+      assert.equal(lease.liveClip,undefined);
+      assert.equal((await invoke({...frame,clip:candidate.id})).skipped,true);
+      await assert.rejects(probe(),/assist_stale/);
+      finalSpeech='嗯';
+      assert.deepEqual(await finish(candidate.id),{ok:true,text:''});
+      assert.equal(lease.observer,observer);
+      assert.equal(lease.visionSequence,1);
+      assert.equal(await observer.enqueue(picture),false);
+      resume();
+      const end=Date.now()+2000;
+      while(!observer.summary&&!observer.unavailable&&Date.now()<end)await new Promise(r=>setTimeout(r,10));
+      assert.equal(observer.summary,controlReply);
+      const rows=readFileSync(join(root,'voice-vision.jsonl'),'utf8').trim().split('\n')
+       .map(line=>JSON.parse(line)).filter(row=>row.visionStartMs===first.visionStartMs);
+      assert.equal(rows.length,1);
+      assert.deepEqual([rows[0].visionCalls,rows[0].visionFailed,rows[0].visionUsageReported,
+       rows[0].visionInputTokens,rows[0].visionOutputTokens],[1,0,1,13,4]);
+      finalSpeech='最终修改';
+      const next=await finish((await probe()).id);
+      assert.ok(next.controlId&&next.controlId!==original.controlId);
+      assert.equal(observer.summary,undefined);
+      assert.equal(lease.observer,undefined);
+      assert.equal(lease.visionSequence,undefined);
+      assert.equal(calls.length,initial+1);
+     }finally{
+      resume();beforeReply=async()=>{};controlReply=undefined;finalSpeech='最终修改';
+      local.close();db.close();
+     }
     });
     await streams.test('打断尚未交付流编号的改口后，下一句可立即开始并完成识别',async()=>{
      const db=new TeamStore(root);
