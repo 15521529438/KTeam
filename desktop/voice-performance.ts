@@ -3,8 +3,8 @@ import {appendVoiceMetrics} from '../src/service/voice-diagnostics.js';
 const fields=[
  'effect1Ms','effect2Ms','effect3Ms','effect4Ms','effect5Ms','effect6Ms','effect7Ms',
  'webInverse1','webInverse2','webInverse3','webInverse4','webInverse5','webInverse6','webInverse7',
- 'driverAckMs','repaintWaitMs','axReadMs','receiptCheckMs','nativePinned','nativeProven',
- ...[2,3,4,5,6,7].flatMap(i=>['driverAck'+i+'Ms','repaintWait'+i+'Ms','axRead'+i+'Ms','receiptCheck'+i+'Ms','nativePinned'+i,'nativeProven'+i]),
+ 'driverAckMs','repaintWaitMs','axReadMs','receiptCheckMs','nativePinned','nativeProven','earlyReceipt',
+ ...[2,3,4,5,6,7].flatMap(i=>['driverAck'+i+'Ms','repaintWait'+i+'Ms','axRead'+i+'Ms','receiptCheck'+i+'Ms','nativePinned'+i,'nativeProven'+i,'earlyReceipt'+i]),
  'videoReason1','videoReason2','videoReason3','videoReason4',
  'videoReused','videoDeferred','videoInitial','videoWindow','videoGeometry','videoDepth','videoSpread','videoAx','videoOversize','videoDelta','videoMulti','videoRegions',
  'visionStartMs','videoKeyFrames','videoMoving','videoTiles','videoDuplicates','videoSimilar','videoSkipped','videoKeyBytes','videoTileBytes',

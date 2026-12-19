@@ -15,7 +15,7 @@ type Observation=Awaited<ReturnType<Capture['observe']>>;
 type Selection={windowId:string;identity:string};
 type Warm={selected:Selection;reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
  probing?:boolean;invalid?:boolean;probe?:Promise<{error:unknown}|undefined>};
-export type StepEvent='plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan'|'driverAck'|'repaintWait'|'axRead'|'receiptCheck'|'nativePinned'|'nativeProven'|'webInverse';
+export type StepEvent='plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan'|'driverAck'|'repaintWait'|'axRead'|'receiptCheck'|'nativePinned'|'nativeProven'|'earlyReceipt'|'webInverse';
 export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
 type Turn={generation:number;held?:Promise<void>;controller:AbortController;progress:Progress;decide?:(allow:boolean)=>void};
 type Input={

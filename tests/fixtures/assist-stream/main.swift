@@ -131,6 +131,42 @@ if #available(macOS 14.2,*) {
     }
     CVPixelBufferUnlockBaseAddress(first,.readOnly)
     CVPixelBufferUnlockBaseAddress(next,[])
+    do {
+        let local = WindowFrames()
+        let window = CGRect(x:-200,y:-100,width:200,height:200)
+        let target = CGRect(x:-190.5,y:-85.5,width:28,height:25)
+        func stamp() -> (full:UInt64,local:UInt64?) { local.disclosureStamp(target,window:window) }
+        local.offer(.complete,at:1,image:first)
+        precondition(stamp().local == nil)
+        local.observingWindow(true)
+        let baseline = stamp()
+        precondition(baseline.local != nil)
+        precondition(CVPixelBufferLockBaseAddress(next,[]) == kCVReturnSuccess)
+        copy[nextStride+4] ^= 1
+        CVPixelBufferUnlockBaseAddress(next,[])
+        local.offer(.complete,at:2,image:next)
+        let animated = stamp()
+        precondition(animated.full != baseline.full && animated.local == baseline.local)
+        local.offer(.complete,at:3,image:first)
+        precondition(CVPixelBufferLockBaseAddress(next,[]) == kCVReturnSuccess)
+        copy[nextStride+4] ^= 1
+        copy[0] ^= 1
+        CVPixelBufferUnlockBaseAddress(next,[])
+        local.offer(.complete,at:4,image:next)
+        local.offer(.complete,at:5,image:first)
+        let reverted = stamp()
+        precondition(reverted.local != baseline.local)
+        local.notifyChange()
+        let changed = stamp()
+        precondition(changed.local != nil && changed.local != reverted.local)
+        precondition(local.disclosureStamp(target.offsetBy(dx:60,dy:0),window:window).local != changed.local)
+        precondition(local.disclosureStamp(target.offsetBy(dx:-100,dy:0),window:window).local == nil)
+        local.observingWindow(false)
+        precondition(stamp().local == nil)
+        precondition(CVPixelBufferLockBaseAddress(next,[]) == kCVReturnSuccess)
+        copy[0] ^= 1
+        CVPixelBufferUnlockBaseAddress(next,[])
+    }
     precondition(AssistStream.freshFrameBudget >= AssistStream.cadence.seconds * 2)
     precondition(AssistStream.freshFrameBudget < 0.15)
     for video in [false,true] {

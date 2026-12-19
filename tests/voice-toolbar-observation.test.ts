@@ -367,6 +367,29 @@ test('预读只在确认投递和权限后核对末次版本，拒绝失焦、�
  }
 });
 
+test('晚一帧的重绘可唤醒一次原窗核验，仅容许按钮区域与辅助功能状态全程不变的远处动画',async()=>{
+ for(const mode of ['animation','late','changed','reverted','unbound','focus','unchanged','recovered']){
+  let resolve!:()=>void;
+  const ack=new Promise<void>(done=>{resolve=done;});
+  let probes=0,reads=0;
+  const result=overlapDisclosureRead(ack,new AbortController().signal,async(claim,baseline)=>{
+   if(baseline)return '1';
+   probes++;
+   if(probes===(mode==='late'?3:2))resolve();
+   if(mode==='unchanged')return {full:'1',region:'x'};
+   if(mode==='late'&&probes===1)return {full:'1',region:'old'};
+   if(claim&&mode==='focus')return;
+   if(claim&&mode==='unbound')return '2';
+   const changed=mode==='changed'&&claim||mode==='reverted'&&probes===2;
+   return {full:mode==='reverted'?'2':String(probes+1),region:changed?'changed':'same'};
+  },async()=>{reads++;return true;},0);
+  const {candidate}=await result;
+  assert.equal(candidate,['animation','late','recovered'].includes(mode)?true:undefined);
+  assert.equal(reads,mode==='unchanged'?0:1);
+  assert.equal(probes,mode==='unchanged'||mode==='reverted'?2:mode==='late'?4:3);
+ }
+});
+
 test('后台工具栏只取独立连接的新反向控件，过早按下态必须在成功投递后回读，禁止重复投递',async()=>{
  const site=toolbarReceipt(ref,await readAssistTree(ref,async()=>state(previous,'old')),button.element_token)!;
  const good={...state(current,'fresh'),max_depth:2};

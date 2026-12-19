@@ -77,8 +77,9 @@ enum AssistStream {
             let reference = try videoReference(command)
             let video = command == "video\n" || reference != nil, prewarm = command == "prewarm\n"
             let pin = command.hasPrefix("pin "), prove = command == "prove\n", web = command.hasPrefix("web ")
+            let region = command.hasPrefix("roi ")
             guard command == "check\n" || command == "frame\n" || ((video || prewarm) && owner != nil) ||
-                  ((wait != nil || pin || prove || web) && owner != nil && source != nil) else { throw Failure.invalid }
+                  ((wait != nil || pin || prove || web || region) && owner != nil && source != nil) else { throw Failure.invalid }
             // Missing permission before binding means this transport is
             // unavailable. Losing it after binding invalidates the session.
             if owner == nil && !CGPreflightScreenCaptureAccess() { throw Failure.invalid }
@@ -147,16 +148,23 @@ enum AssistStream {
             if let feed = source {
                 // A notification is just a wakeup. Check the original
                 // target again after a blocking read or wait.
-                if command != "check\n" {
+                if command != "check\n" && !region {
                     _ = try current()
                 }
                 if let reason = feed.invalidation { throw reason }
-                if command != "frame\n" && !video { row["revision"] = String(feed.frames.revision) }
+                if region {
+                    guard let target = PinnedButton.Target.parse(command),
+                          let x = row["x"] as? CGFloat, let y = row["y"] as? CGFloat,
+                          let w = row["width"] as? CGFloat, let h = row["height"] as? CGFloat else { throw Failure.invalid }
+                    let stamp = feed.frames.disclosureStamp(target.frame,window:CGRect(x:x,y:y,width:w,height:h))
+                    row["revision"] = String(stamp.full)
+                    if let local = stamp.local { row["regionRevision"] = String(local) }
+                } else if command != "frame\n" && !video { row["revision"] = String(feed.frames.revision) }
             }
-            if command == "check\n" { row["webReader"] = AXIsProcessTrusted() }
+            if command == "check\n" || region { row["webReader"] = AXIsProcessTrusted() }
             // A display hint only. Keep foreground outside the immutable
             // binding so background control remains scoped to the same window.
-            if command == "check\n" || pin || prove || web {
+            if command == "check\n" || region || pin || prove || web {
                 row["frontmost"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
             }
             var header = try JSONSerialization.data(withJSONObject:row,options:.withoutEscapingSlashes)
@@ -215,7 +223,8 @@ private struct PinnedButton {
         var frame:CGRect { CGRect(x:x,y:y,width:w,height:h) }
 
         static func parse(_ command:String) -> Target? {
-            guard command.hasPrefix("pin ") || command.hasPrefix("web "), command.hasSuffix("\n"), command.utf8.count <= 1029 else { return nil }
+            guard command.hasPrefix("pin ") || command.hasPrefix("web ") || command.hasPrefix("roi "),
+                  command.hasSuffix("\n"), command.utf8.count <= 1029 else { return nil }
             let encoded = String(command.dropFirst(4).dropLast())
             guard let data = Data(base64Encoded:encoded), data.base64EncodedString() == encoded,
                   let object = try? JSONSerialization.jsonObject(with:data) as? [String:Any], object.count == 6,
@@ -566,6 +575,60 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
     private var generation = UInt64.random(in:0...UInt64.max)
     private var dirty = false
     private var digest:SHA256.Digest?
+    // A short-lived fence for a speculative AX read only. Compare every
+    // delivered frame, including a transient change that then reverts. No
+    // pixels, hashes or AX handles leave the helper for this check.
+    private struct Region {
+        let target,window,rect:CGRect
+        let size:CGSize
+        let digest:SHA256.Digest
+        let expires:TimeInterval
+        let id = UInt64.random(in:0...UInt64.max)
+    }
+    private var region:Region?
+    private var observing = false
+
+    func observingWindow(_ active:Bool) {
+        lock.lock()
+        observing = active
+        region = nil
+        lock.unlock()
+    }
+
+    func disclosureStamp(_ target:CGRect,window:CGRect) -> (full:UInt64,local:UInt64?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if dirty { compare(image) }
+        guard observing, !closed, let image, window.width > 0, window.height > 0,
+              !target.isEmpty, window.contains(target) else { region = nil; return (generation,nil) }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let region, region.target == target, region.window == window, region.expires > now {
+            return (generation,region.id)
+        }
+        region = nil
+        let size = CGSize(width:CVPixelBufferGetWidth(image),height:CVPixelBufferGetHeight(image))
+        // Include the entire button and the adjacent eight points. Round
+        // outward on all displays, including windows with negative origins.
+        let box = target.insetBy(dx:-8,dy:-8).intersection(window)
+        let sx = size.width / window.width, sy = size.height / window.height
+        let rect = CGRect(x:(box.minX-window.minX)*sx,y:(box.minY-window.minY)*sy,
+                          width:box.width*sx,height:box.height*sy).integral.intersection(CGRect(origin:.zero,size:size))
+        guard let hash = WindowPixels.digest(image,in:rect) else { return (generation,nil) }
+        let fresh = Region(target:target,window:window,rect:rect,size:size,digest:hash,expires:now+0.19)
+        region = fresh
+        return (generation,fresh.id)
+    }
+
+    private func checkRegion(_ buffer:CVPixelBuffer?) {
+        guard let region else { return }
+        guard let buffer, ProcessInfo.processInfo.systemUptime < region.expires,
+              CVPixelBufferGetWidth(buffer) == Int(region.size.width),
+              CVPixelBufferGetHeight(buffer) == Int(region.size.height),
+              WindowPixels.digest(buffer,in:region.rect) == region.digest else {
+            self.region = nil
+            return
+        }
+    }
 
     // Compare only on demand. Idle callbacks, row padding and duplicate
     // complete frames must not keep a static window busy.
@@ -592,6 +655,7 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
             // stamp the older image with a newer event's generation.
             guard image == nil || observed < requested else { return nil }
             image = nil
+            region = nil
             compare(buffer)
         } else if dirty { compare(image) }
         return generation
@@ -601,6 +665,7 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
         lock.lock()
         defer { lock.unlock() }
         guard !closed else { return }
+        region = nil
         generation &+= 1
         lock.broadcast()
     }
@@ -630,6 +695,7 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
 
     private func discard(_ reason:AssistStream.Change) {
         image = nil
+        region = nil
         dirty = false
         digest = nil
         stopped = reason
@@ -642,7 +708,8 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
         switch status {
         case .complete,.started:
             dirty = true
-            guard time >= observed, time != 0 else { image = nil; return }
+            guard time >= observed, time != 0 else { image = nil; region = nil; return }
+            checkRegion(buffer)
             image = buffer
             observed = time
         case .idle:
@@ -814,16 +881,20 @@ private final class WindowFeed {
         let events = [kAXValueChangedNotification,kAXSelectedChildrenChangedNotification,
                       kAXSelectedRowsChangedNotification,kAXLayoutChangedNotification,
                       kAXUIElementDestroyedNotification,kAXTitleChangedNotification]
-        var registered = false
+        var registered = 0
         for name in events {
             guard frames.active else { return }
-            if AXObserverAddNotification(observer,window,name as CFString,context) == .success { registered = true }
+            if AXObserverAddNotification(observer,window,name as CFString,context) == .success { registered += 1 }
         }
-        guard registered else { return }
+        guard registered > 0 else { return }
         let source = AXObserverGetRunLoopSource(observer)
         CFRunLoopAddSource(CFRunLoopGetCurrent(),source,.defaultMode)
         withExtendedLifetime((observer,observation)) {
-            defer { CFRunLoopRemoveSource(CFRunLoopGetCurrent(),source,.defaultMode) }
+            frames.observingWindow(registered == events.count)
+            defer {
+                frames.observingWindow(false)
+                CFRunLoopRemoveSource(CFRunLoopGetCurrent(),source,.defaultMode)
+            }
             while frames.active {
                 if CFRunLoopRunInMode(.defaultMode,0.5,false) == .finished { break }
             }
@@ -882,16 +953,22 @@ private final class WindowFeed {
 
 enum WindowPixels {
     static func digest(_ buffer:CVPixelBuffer) -> SHA256.Digest? {
+        digest(buffer,in:CGRect(x:0,y:0,width:CVPixelBufferGetWidth(buffer),height:CVPixelBufferGetHeight(buffer)))
+    }
+
+    static func digest(_ buffer:CVPixelBuffer,in rect:CGRect) -> SHA256.Digest? {
         let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
         guard (1...1152).contains(width), (1...1152).contains(height),
+              !rect.isEmpty, rect == rect.integral, CGRect(x:0,y:0,width:width,height:height).contains(rect),
               CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
               CVPixelBufferLockBaseAddress(buffer,.readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer,.readOnly) }
         let stride = CVPixelBufferGetBytesPerRow(buffer)
         guard let base = CVPixelBufferGetBaseAddress(buffer), stride >= width*4 else { return nil }
         var hash = SHA256()
-        for y in 0..<height {
-            hash.update(bufferPointer:UnsafeRawBufferPointer(start:base.advanced(by:y*stride),count:width*4))
+        let start = Int(rect.minX)*4, bytes = Int(rect.width)*4
+        for y in Int(rect.minY)..<Int(rect.maxY) {
+            hash.update(bufferPointer:UnsafeRawBufferPointer(start:base.advanced(by:y*stride+start),count:bytes))
         }
         return hash.finalize()
     }

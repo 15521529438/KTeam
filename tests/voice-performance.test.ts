@@ -131,7 +131,7 @@ test('首次派发与生效之间的并行耗时单独累计，下一步和下�
  now+=92;
  first.metric('verified');
  first.metric('dispatch');first.metric('driverAck',800);first.metric('nativeProven',1);
- first.metric('axRead',233);first.metric('receiptCheck',9);
+ first.metric('earlyReceipt',1);first.metric('axRead',233);first.metric('receiptCheck',9);
  now+=810;first.metric('verified');first.metric('axRead',13);
  first.finish();
  timing.start();timing.end(0);timing.turn(2).finish();timing.close();
@@ -141,6 +141,7 @@ test('首次派发与生效之间的并行耗时单独累计，下一步和下�
  assert.deepEqual([a.effect1Ms,a.effect2Ms,a.effect3Ms,b.effect1Ms],[92,810,undefined,undefined]);
  assert.deepEqual([a.axReadMs,a.repaintWaitMs,a.driverAckMs,a.receiptCheckMs],[41,50,64,54]);
  assert.deepEqual([a.driverAck2Ms,a.axRead2Ms,a.receiptCheck2Ms,a.nativeProven2,b.driverAck2Ms],[800,233,9,1,undefined]);
+ assert.deepEqual([a.earlyReceipt,a.earlyReceipt2,b.earlyReceipt2],[undefined,1,undefined]);
  assert.equal(a.nativePinned,1);assert.equal(a.nativeProven,undefined);
  assert.deepEqual([a.videoKeyFrames,a.videoDuplicates,a.videoTiles,a.videoKeyBytes,a.videoTileBytes],[1,1,1,5200,100]);
  assert.equal(b.driverAckMs,undefined);assert.equal(b.videoKeyFrames,undefined);

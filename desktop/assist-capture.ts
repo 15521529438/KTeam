@@ -301,7 +301,7 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
 }
 
 type ReceiptStage='driverAck'|'repaintWait'|'axRead'|'receiptCheck';
-type ReceiptMetric=(event:ReceiptStage|'nativePinned'|'nativeProven'|'webInverse',value:number)=>void;
+type ReceiptMetric=(event:ReceiptStage|'nativePinned'|'nativeProven'|'webInverse'|'earlyReceipt',value:number)=>void;
 
 // Concurrent waits overlap. Each span belongs to one action and records no
 // text, control identity, coordinates or pixels. Never shift a dispatch mark.
@@ -461,10 +461,10 @@ class ControlStream{
   check(signal);
   if(!(error instanceof Error)||error.message!=='assist_stream_unavailable')throw error;
  }
- async check(signal:AbortSignal,title?:string){
+ async check(signal:AbortSignal,title?:string,target?:Parameters<WindowStream['webInverse']>[0]){
   if(this.stream){
    try{
-    const state=await this.stream.check(signal);
+    const state=await this.stream.check(signal,target);
     if(title!==undefined&&state.title!==title)fail('assist_changed');
     this.frontmost=state.frontmost;
     this.webReader=state.webReader===true;
@@ -616,12 +616,21 @@ export function webExpansionDelay(sent:number,at:number,now:number){
  return Math.max(0,Math.min(at+24,sent+275)-now);
 }
 
+type DisclosureStamp=string|{full:string;region:string};
+const globalRevision=(stamp:DisclosureStamp)=>typeof stamp==='string'?stamp:stamp.full;
+function sameDisclosure(a:DisclosureStamp,b:DisclosureStamp|undefined){
+ if(typeof a==='string')return a===b;
+ // The native region fence is retired by any subscribed window AX event
+ // or by a single changed frame at the target, even if it reverts.
+ return typeof b==='object'&&a.region===b.region;
+}
+
 // A slow click may overlap a read on a separate, read-only channel.
 // The first paint could be the pressed state. Require a changed revision,
 // fence the result after ACK and authorization, then validate the inverse.
 // Keep fast replies on the original path without waiting for a paint.
 export async function overlapDisclosureRead<T>(ack:Promise<T>,signal:AbortSignal,
- revision:(claim:boolean)=>Promise<string|undefined>,read:()=>Promise<boolean|Item|undefined>,waitMs=165){
+ revision:(claim:boolean,baseline:boolean)=>Promise<DisclosureStamp|undefined>,read:()=>Promise<boolean|Item|undefined>,waitMs=165){
  let pending=true;
  const timer=new AbortController();
  const reply=ack.finally(()=>{pending=false;timer.abort();});
@@ -629,21 +638,28 @@ export async function overlapDisclosureRead<T>(ack:Promise<T>,signal:AbortSignal
   // Take a new baseline on this side of the dispatch fence. A change
   // during the pre-click permission checks cannot wake this reader.
   check(signal);
-  const baseline=await revision(false);
+  const baseline=await revision(false,true);
   check(signal);
   if(!pending||baseline===undefined)return;
-  try{await delay(waitMs,undefined,{signal:timer.signal});}catch{if(!pending)return;fail();}
-  check(signal);
-  if(!pending)return;
-  const current=await revision(false);
-  check(signal);
-  if(!pending||current===undefined||current===baseline)return;
+  // A single late display tick can miss the first probe. Check again
+  // without blocking an ACK on a full repaint wait or reading AX twice.
+  let current:DisclosureStamp;
+  for(let i=0;;i++){
+   try{await delay(i?28:waitMs,undefined,{signal:timer.signal});}catch{if(!pending)return;fail();}
+   check(signal);
+   if(!pending)return;
+   const state=await revision(false,false);
+   check(signal);
+   if(!pending||state===undefined)return;
+   if(globalRevision(state)!==globalRevision(baseline)){current=state;break;}
+   if(i===1)return;
+  }
   const started=performance.now();
   const candidate=await read();
   check(signal);
   if(!candidate)return;
-  const observed=await revision(false);
-  if(observed===current)return {candidate,observed,started};
+  const observed=await revision(false,false);
+  if(sameDisclosure(current,observed))return {candidate,current,started};
  };
  // Drain the reader on failure or cancellation as well. No future request
  // may share a pipe with an unfinished speculative observation.
@@ -652,7 +668,7 @@ export async function overlapDisclosureRead<T>(ack:Promise<T>,signal:AbortSignal
  // A quiet stream can keep its last revision indefinitely. A slow reply
  // must not turn an old transient state into proof of the current effect.
  let candidate;
- if(early&&await revision(true)===early.observed){
+ if(early&&sameDisclosure(early.current,await revision(true,false))){
   const age=performance.now()-early.started;
   if(age>=0&&age<=165)candidate=early.candidate;
  }
@@ -1065,7 +1081,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
        readToolbar?()=>readToolbar(ref.pid,ref.window,signal,2):undefined;
       const front=stream.frontmost;
       const received=readEarly&&revision!==undefined?
-       overlapDisclosureRead(ack,signal,async claim=>{
+       overlapDisclosureRead(ack,signal,async(claim,baseline)=>{
         if(claim){
          // Do the final revision comparison *after* the post-ACK checks.
          // A change during a slow permission check invalidates the pre-read.
@@ -1073,8 +1089,9 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
          await review.watch?.check();
          check(signal);
         }
-        const state=await measure(metric,'receiptCheck',()=>stream.check(signal,title));
-        return front!==undefined&&stream.frontmost===front?state.revision:undefined;
+        const state=await measure(metric,'receiptCheck',()=>stream.check(signal,title,baseline?undefined:direct));
+        if(front===undefined||stream.frontmost!==front||!state.revision||direct&&!stream.webReader)return;
+        return direct&&state.regionRevision?{full:state.revision,region:state.regionRevision}:state.revision;
        },
         async()=>{
          await review.watch?.check();
@@ -1102,7 +1119,10 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
        if(!verified)return;
        // Only a successfully consumed pre-read already passed the last
        // fence. A replacement snapshot has its own window and input checks.
-       if(early&&!refreshed)return {at,native,checked:true};
+       if(early&&!refreshed){
+        metric?.('earlyReceipt',1);
+        return {at,native,checked:true};
+       }
        if(!native){
         const state=await measure(metric,'receiptCheck',()=>stream.check(signal,title));
         if(state.revision===undefined)return;

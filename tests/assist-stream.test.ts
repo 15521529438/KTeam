@@ -41,7 +41,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',comman
   ...(frame.length?{videoHardware:true,videoBytes:frame.length}:{}),
   ...(mode==='button'?{revision:prove?'3':'2',frontmost:false}:{}),
   ...(mode==='codec'&&!video?command==='prewarm'?{videoHardware:!patch.videoUnavailable}:{}:
-      mode==='button'?command.startsWith('web ')?patch.web??{webInverse:true}:pin?patch.pin??{pinned:true}:prove?patch.prove??{proven:true}:{}:
+      mode==='button'?command.startsWith('roi ')?{webReader:true,...patch.region}:command.startsWith('web ')?patch.web??{webInverse:true}:pin?patch.pin??{pinned:true}:prove?patch.prove??{proven:true}:{}:
       mode==='wait'&&command==='check'?{revision:'2'}:mode==='cached'?{}:patch)};
  const line=Buffer.from(JSON.stringify(header)+'\\n');
  const packet=Buffer.concat([line,pixels,frame]);
@@ -296,6 +296,26 @@ test('事件等待拒绝窗口和权限变化、缺失或伪造的序号，取�
 });
 
 const button={x:-180.5,y:48,w:28,h:24,label:'显示侧边栏',inverse:'隐藏侧边栏'};
+test('按钮区域版本只随绑定窗口的局部检查返回，拒绝跨窗、伪造证据和未授权目标',posix,async t=>{
+ const create=fixture(t);
+ const {stream,log}=create('button',{region:{regionRevision:'7'}});
+ await assert.rejects(stream.check(signal,button),/assist_changed/);
+ assert.equal((await stream.check(signal)).regionRevision,undefined);
+ for(const patch of [{inverse:'发送'},{y:3},{token:'other'}])
+  await assert.rejects(stream.check(signal,{...button,...patch}),/assist_changed/);
+ const stamp=await stream.check(signal,button);
+ assert.equal(stamp.regionRevision,'7');
+ assert.equal(stamp.revision,'2');
+ assert.equal(stamp.frontmost,false);
+ assert.equal(readFileSync(log,'utf8').split(' roi ').length,2);
+ for(const region of [{regionRevision:'-1'},{regionRevision:7},{webReader:null},{window:99},{webInverse:true},{frontmost:'yes'}]){
+  const other=create('button',{region}).stream;
+  await other.check(signal);
+  await assert.rejects(other.check(signal,button),/assist_changed/);
+ }
+ const fake=create('reply',{regionRevision:'5'}).stream;
+ await assert.rejects(fake.check(signal),/assist_changed/);
+});
 test('网页反向状态只接收绑定原窗的独立布尔结果，拒绝额外字段、越界、重复和取消',posix,async t=>{
  const create=fixture(t);
  const {stream}=create('button');

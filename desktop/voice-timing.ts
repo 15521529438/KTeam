@@ -93,11 +93,11 @@ export class VoiceTiming{
     case 'native':values.nativeObservations=(values.nativeObservations??0)+1;break;
     case 'localPlan':values.localPlans=(values.localPlans??0)+1;break;
     case 'localReceipt':values.localReceiptMs??=ms;break;
-    case 'driverAck':case 'repaintWait':case 'axRead':case 'receiptCheck':case 'nativePinned':case 'nativeProven':{
+    case 'driverAck':case 'repaintWait':case 'axRead':case 'receiptCheck':case 'nativePinned':case 'nativeProven':case 'earlyReceipt':{
      // These intervals may overlap. Keep the original keys for step one
      // and attribute subsequent probes only to their active dispatch.
      if(dispatch===undefined||n.verified>=7)break;
-     const count=event==='nativePinned'||event==='nativeProven';
+     const count=event==='nativePinned'||event==='nativeProven'||event==='earlyReceipt';
      const key=event+(n.verified?String(n.verified+1):'')+(count?'':'Ms');
      values[key]=(values[key]??0)+(count?1:ms);
      break;
