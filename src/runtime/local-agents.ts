@@ -1,4 +1,5 @@
 import{accessSync,constants,existsSync,lstatSync,readFileSync,realpathSync,statSync,createReadStream,readdirSync}from'node:fs';import{join,delimiter,dirname}from'node:path';import{homedir,hostname}from'node:os';import{createHash}from'node:crypto';import{KTeamError}from'../errors.js';import{runLocal,type ProcessResult,nativeFailure}from'./local-process.js';import{findWindowsCommand}from'./platform-process.js';
+import {signedCodex,assertSignedCodexCurrent,type SignedCodex} from './codex-signed-installation.js';
 import{codeBuddyArgs,parseCodeBuddyOutput}from'./codebuddy-cli.js';
 // Verbatim KSwarm discovery/probe contracts. KTeam supplies local process/session ownership.
 // @ts-ignore Existing upstream JavaScript is source-pinned in sources.lock.json.
@@ -9,9 +10,13 @@ export const LOCAL_AGENTS=[{id:'xiaok-cli',label:'xiaok CLI',bins:['xiaok','xiao
 export type LocalAgentId=typeof LOCAL_AGENTS[number]['id'];
 export const isLocalAgent=(value:unknown):value is LocalAgentId=>LOCAL_AGENTS.some(a=>a.id===value);
 export const isNativeModel=(id:string)=>id.startsWith('local-agent:');
-export interface LocalInstallation{id:LocalAgentId;label:string;path:string;target?:string;version:string;fingerprint:string;machine:string}
+export interface LocalInstallation{id:LocalAgentId;label:string;path:string;target?:string;version:string;fingerprint:string;machine:string; signed?:SignedCodex; installationScope?:string; legacyFingerprint?:string; entryHash?:string; entryStamp?:string; configStamp?:string}
 const binaryHashes=new Map<string,{stamp:string;hash:string}>();
-async function binaryHash(path:string){const s=statSync(path),stamp=[s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs].join(':');const cached=binaryHashes.get(path);if(cached?.stamp===stamp)return cached.hash;const hash=createHash('sha256');for await(const chunk of createReadStream(path))hash.update(chunk);const value=hash.digest('hex');binaryHashes.set(path,{stamp,hash:value});return value;}
+function fileIdentity(path:string){
+ const info=statSync(path,{bigint:true});
+ return [info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs].join(':');
+}
+async function binaryHash(path:string){const stamp=fileIdentity(path);const cached=binaryHashes.get(path);if(cached?.stamp===stamp)return cached.hash;const hash=createHash('sha256');for await(const chunk of createReadStream(path))hash.update(chunk);const value=hash.digest('hex');if(stamp!==fileIdentity(path))throw new KTeamError('native_installation_changed',409);binaryHashes.set(path,{stamp,hash:value});return value;}
 const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 function directories(){const home=homedir();let nvm:string[]=[];try{const root=join(process.env.NVM_DIR??join(home,'.nvm'),'versions/node');nvm=readdirSync(root).sort((a,b)=>b.localeCompare(a,undefined,{numeric:true})).map(v=>join(root,v,'bin'));}catch{}return [...new Set([...(process.env.PATH??'').split(delimiter),join(home,'.local/bin'),join(home,'.npm-global/bin'),join(home,'.kimi-code/bin'),join(home,'.local/node/bin'),'/opt/homebrew/bin','/usr/local/bin','/usr/bin','/bin',...nvm,...(process.platform==='win32'&&process.env.APPDATA?[join(process.env.APPDATA,'npm')]:[])].filter(Boolean))];}
 export function findLocalAgent(id:LocalAgentId){const spec=LOCAL_AGENTS.find(a=>a.id===id)!;if(process.platform==='win32'){/* where.exe order (PATHEXT); npm .cmd shims resolve to their JS entry. */for(const directory of directories())for(const name of spec.bins){const path=findWindowsCommand(directory,name);if(path)try{const target=realpathSync(path);if(statSync(target).isFile())return {path,target};}catch{/* Next known installation. */}}throw new KTeamError('native_not_installed',404);}for(const directory of directories())for(const name of spec.bins){const path=join(directory,name);try{accessSync(path,constants.X_OK);const target=realpathSync(path);if(statSync(target).isFile())return {path,target};}catch{/* Next known installation. */}}throw new KTeamError('native_not_installed',404);}
@@ -32,16 +37,59 @@ export function localAgentConfigPaths(id:LocalAgentId,home=homedir()){
  return [];
 }
 
-/** Keep the discovered launcher for binding identity while using the verified executable on macOS. */
-export function localAgentExecutable(installation:Pick<LocalInstallation,'id'|'path'|'target'>){
- if(process.platform!=='darwin'||!['codex','antigravity','codebuddy'].includes(installation.id)||!installation.target)return installation.path;
- try{
-  if(realpathSync(installation.path)===installation.target&&realpathSync(installation.target)===installation.target)return installation.target;
- }catch{/* Missing or replaced launcher. */}
- throw new KTeamError('native_installation_changed',409);
+function configHashes(id:LocalAgentId){
+ return localAgentConfigPaths(id).map(path=>{
+  try{return {path,hash:createHash('sha256').update(readFileSync(path)).digest('hex')};}
+  catch{return {path,hash:null};}
+ });
 }
 
-export async function inspectLocalAgent(id:LocalAgentId,signal=AbortSignal.timeout(15000)):Promise<LocalInstallation>{if(!isLocalAgent(id))throw new KTeamError('native_unknown_agent');const spec=LOCAL_AGENTS.find(a=>a.id===id)!,found=findLocalAgent(id);const result=await runLocal(localAgentExecutable({id,...found}),['--version'],{cwd:homedir(),env:nativeEnvironment(id),signal,timeoutMs:10000});if(result.code!==0)throw new KTeamError('native_version_failed',503);const version=(result.stdout||result.stderr).trim().split('\n')[0]!.replace(/\x1b\[[0-9;]*m/g,'').slice(0,160);if(!version)throw new KTeamError('native_version_failed',503);const stat=statSync(found.target),entryHash=await binaryHash(found.target),configs=localAgentConfigPaths(id).map(path=>{try{return {path,hash:createHash('sha256').update(readFileSync(path)).digest('hex')};}catch{return {path,hash:null};}});localAgentExecutable({id,...found});return {id,label:spec.label,...found,version,fingerprint:digest({id,path:found.path,target:found.target,size:stat.size,entryHash,version,configs}),machine:hostname()};}
+type Executable=Pick<LocalInstallation,'id'|'path'|'target'|'entryStamp'|'configStamp'|'signed'>;
+
+/** The launcher identifies the installation, not the program allowed to read the task. */
+export function localAgentExecutable(installation:Executable){
+ const {id,path,target,signed,entryStamp,configStamp}=installation;
+ if(process.platform!=='darwin'||!['codex','antigravity','codebuddy'].includes(id)||!target)return path;
+ try{
+  if(realpathSync(path)!==target||realpathSync(target)!==target||
+    (entryStamp&&fileIdentity(target)!==entryStamp)||
+    (configStamp&&digest(configHashes(id))!==configStamp))throw Error();
+  if(signed)assertSignedCodexCurrent(target,signed);
+  return signed?.binary??target;
+ }catch{throw new KTeamError('native_installation_changed',409);}
+}
+
+export async function inspectLocalAgent(id:LocalAgentId,signal=AbortSignal.timeout(15000),
+ trustedCodex?:readonly LocalInstallation[]):Promise<LocalInstallation>{
+ if(!isLocalAgent(id))throw new KTeamError('native_unknown_agent');
+ const spec=LOCAL_AGENTS.find(a=>a.id===id)!,found=findLocalAgent(id);
+ const macCodex=id==='codex'&&process.platform==='darwin';
+ const entryStamp=macCodex?fileIdentity(found.target):undefined;
+ const signed=macCodex?await signedCodex(found.target,signal):undefined;
+ const configs=configHashes(id),configStamp=macCodex?digest(configs):undefined;
+ const candidate={id,...found,entryStamp,signed,configStamp};
+ const executable=localAgentExecutable(candidate);
+ const size=statSync(found.target).size,entryHash=await binaryHash(found.target);
+ const binary=signed?{path:signed.binary,sha256:await binaryHash(signed.binary)}:undefined;
+ const legacy=(version:string)=>({id,path:found.path,target:found.target,size,entryHash,version,configs});
+ const fingerprint=(version:string)=>digest({...legacy(version),binary});
+ // A new PATH entry is executable code even for --version. Existing custom
+ // launchers may keep running their verified bytes, never a replacement.
+ if(macCodex&&!signed){
+  const approved=trustedCodex?.some(old=>!old.signed&&old.id===id&&old.path===found.path&&old.target===found.target&&
+   (old.entryHash?old.entryHash===entryHash:old.fingerprint===fingerprint(old.version)));
+  if(found.target.endsWith('/@openai/codex/bin/codex.js')||approved===false)
+   throw new KTeamError('native_installation_changed',409);
+ }
+ const result=await runLocal(executable,['--version'],{cwd:homedir(),env:nativeEnvironment(id),signal,timeoutMs:10000,
+  onSpawn:()=>{localAgentExecutable(candidate);}});
+ localAgentExecutable(candidate);
+ if(result.code!==0)throw new KTeamError('native_version_failed',503);
+ const version=(result.stdout||result.stderr).trim().split('\n')[0]!.replace(/\x1b\[[0-9;]*m/g,'').slice(0,160);
+ if(!version)throw new KTeamError('native_version_failed',503);
+ return {id,label:spec.label,...found,version,fingerprint:fingerprint(version),machine:hostname(),
+  ...(macCodex?{signed,entryHash,entryStamp,configStamp,legacyFingerprint:signed?digest(legacy(version)):undefined}:{})};
+}
 // Grok's native X search is supplied with the default toolset. Using --tools
 // drops X search on the local CLI route, so remove the local tools and verify the resulting inventory.
 const grokRoutineDeniedTools=[
