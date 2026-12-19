@@ -229,7 +229,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
     const {issue,verifiedSteps}=result.partial;
     if(!control||!turn.final||result.ok!==true||result.answer||
        !Number.isSafeInteger(verifiedSteps)||verifiedSteps<1||verifiedSteps>=controlStepLimit||
-       (issue!=='protocol'&&issue!=='provider'))throw Error('assist_model');
+       (issue!=='protocol'&&issue!=='provider'&&issue!=='capture'))throw Error('assist_model');
     current=undefined;
     update({phase:'unanswered',text:turn.text,issue,verifiedSteps});
     return;

@@ -1,3 +1,4 @@
+import {remoteTextMoved} from './voice-passive-text.js';
 import {createHash} from 'node:crypto';
 import {canVerifyLocally,describeAction,localGuideTarget,quickNavigationTarget,remoteCounterChanged,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
@@ -61,8 +62,11 @@ export function canWaitForRepaint(before:VoiceSurface,action:VoiceAction,current
 export function sameControlRegion(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
  if(action.action!=='click'||before.identity!==current.identity)return false;
  const a=fingerprints.get(before)?.get(action.id);
- return a!==undefined&&a.digest===fingerprints.get(current)?.get(action.id)?.digest&&
-  (before.axRevision===current.axRevision||remoteCounterChanged(before,action.id,current));
+ if(!a||a.digest!==fingerprints.get(current)?.get(action.id)?.digest)return false;
+ if(before.axRevision===current.axRevision||remoteCounterChanged(before,action.id,current))return true;
+ const box=localGuideTarget(current,action);
+ return !!box&&quickNavigationTarget(before,action)&&quickNavigationTarget(current,action)&&
+  remoteTextMoved(before,current,box);
 }
 
 

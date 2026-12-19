@@ -10,11 +10,27 @@ import VideoToolbox
 // One helper per authorized window. It has no window-switch command and
 // starts streaming only when the first frame is requested.
 enum AssistStream {
-    enum Failure:Error { case invalid, changed }
+    typealias Change = AssistCapture.StreamChange
+    enum Failure:Error { case invalid }
+
+    static func difference(_ owner:NSDictionary,_ row:[String:Any]) -> Change? {
+        guard !owner.isEqual(to:row) else { return nil }
+        if owner["title"] as? String != row["title"] as? String { return .title }
+        if owner["document"] as? String != row["document"] as? String { return .document }
+        if ["x","y","width","height"].contains(where:{ owner[$0] as? NSNumber != row[$0] as? NSNumber }) {
+            return .geometry
+        }
+        return .owner
+    }
     static let cadence = CMTime(value:1,timescale:20)
     // A read can start just after a callback. Permit a full interval and
     // one delayed update before switching to a different rasterizer.
     static var freshFrameBudget:TimeInterval { 2 * cadence.seconds + 0.010 }
+    // Occluded windows may not deliver a display tick for a pending
+    // action. Use the same filter's still capture immediately in that case.
+    static func frameWait(video:Bool,frontmost:Bool) -> TimeInterval {
+        video || frontmost ? freshFrameBudget : 0
+    }
     static func run(_ arguments:[String]) -> Never {
         guard #available(macOS 14.2,*), arguments.count == 2,
               let pid = pid_t(arguments[0]), pid > 0,
@@ -23,14 +39,14 @@ enum AssistStream {
             do {
                 try await serve(pid:pid,id:id)
                 exit(0)
-            } catch Failure.changed { fail(changed:true) }
+            } catch let reason as Change { fail(reason) }
             catch { fail() }
         }
         dispatchMain()
     }
 
-    private static func fail(changed:Bool = false) -> Never {
-        let reply = changed ? "{\"failed\":true,\"changed\":true}\n" : "{\"failed\":true}\n"
+    private static func fail(_ reason:Change? = nil) -> Never {
+        let reply = reason.map { "{\"failed\":true,\"changed\":true,\"reason\":\"\($0.rawValue)\"}\n" } ?? "{\"failed\":true}\n"
         try? FileHandle.standardOutput.write(contentsOf:Data(reply.utf8))
         exit(1)
     }
@@ -44,22 +60,31 @@ enum AssistStream {
             let requested = mach_absolute_time()
             let wait = waitRevision(command)
             let video = command == "video\n", prewarm = command == "prewarm\n"
-            let pin = command.hasPrefix("pin "), prove = command == "prove\n"
+            let pin = command.hasPrefix("pin "), prove = command == "prove\n", web = command.hasPrefix("web ")
             guard command == "check\n" || command == "frame\n" || ((video || prewarm) && owner != nil) ||
-                  ((wait != nil || pin || prove) && owner != nil && source != nil) else { throw Failure.invalid }
+                  ((wait != nil || pin || prove || web) && owner != nil && source != nil) else { throw Failure.invalid }
             // Missing permission before binding means this transport is
             // unavailable. Losing it after binding invalidates the session.
             if owner == nil && !CGPreflightScreenCaptureAccess() { throw Failure.invalid }
-            guard source?.active != false,
-                  var row = AssistCapture.streamTarget(pid:pid,id:id) else { throw Failure.changed }
+            func current() throws -> [String:Any] {
+                if let reason = source?.invalidation { throw reason }
+                let row = try AssistCapture.checkedTarget(pid:pid,id:id,original:owner).get()
+                if let owner, let reason = difference(owner,row) { throw reason }
+                return row
+            }
+            var row = try current()
             if owner == nil { owner = row as NSDictionary }
-            guard let original = owner, original.isEqual(to:row) else { throw Failure.changed }
             var bytes = Data(), videoBytes = Data()
             defer {
                 bytes.resetBytes(in:bytes.indices)
                 videoBytes.resetBytes(in:videoBytes.indices)
             }
-            if pin {
+            if web {
+                pinned = nil
+                row["webInverse"] = PinnedButton.Target.parse(command).map {
+                    PinnedButton.webInverse($0,pid:pid,row:row)
+                } ?? false
+            } else if pin {
                 pinned = nil
                 if let target = PinnedButton.Target.parse(command) {
                     pinned = PinnedButton.match(target,pid:pid,row:row)
@@ -77,7 +102,8 @@ enum AssistStream {
                     if prewarm {
                         row["videoHardware"] = feed.prepareVideo()
                     } else {
-                        let capture = try await feed.read(since:requested)
+                        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                        let capture = try await feed.read(since:requested,wait:frameWait(video:video,frontmost:front))
                         bytes = capture.bytes
                         if let revision = capture.revision { row["revision"] = String(revision) }
                         row["pixelWidth"] = feed.config.width
@@ -93,8 +119,7 @@ enum AssistStream {
                         }
                     }
                 } catch {
-                    guard source?.active != false, let after = AssistCapture.streamTarget(pid:pid,id:id),
-                          original.isEqual(to:after) else { throw Failure.changed }
+                    _ = try current()
                     throw error
                 }
             } else if let wait, let feed = source {
@@ -104,15 +129,15 @@ enum AssistStream {
                 // A notification is just a wakeup. Check the original
                 // target again after a blocking read or wait.
                 if command != "check\n" {
-                    guard let after = AssistCapture.streamTarget(pid:pid,id:id),
-                          original.isEqual(to:after) else { throw Failure.changed }
+                    _ = try current()
                 }
-                guard feed.active else { throw Failure.changed }
+                if let reason = feed.invalidation { throw reason }
                 if command != "frame\n" && !video { row["revision"] = String(feed.frames.revision) }
             }
+            if command == "check\n" { row["webReader"] = AXIsProcessTrusted() }
             // A display hint only. Keep foreground outside the immutable
             // binding so background control remains scoped to the same window.
-            if command == "check\n" || pin || prove {
+            if command == "check\n" || pin || prove || web {
                 row["frontmost"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
             }
             var header = try JSONSerialization.data(withJSONObject:row,options:.withoutEscapingSlashes)
@@ -123,6 +148,34 @@ enum AssistStream {
             if !videoBytes.isEmpty { try FileHandle.standardOutput.write(contentsOf:videoBytes) }
         }
         if let feed = source { await feed.stop() }
+    }
+
+    // Some AX clients flatten layout groups. The native reader only
+    // traverses a single full-window host and groups covering the button.
+    static func disclosureContainer(role:String,subrole:String?,frame:CGRect,area:CGRect,
+                                    center:CGPoint,inside:Bool,childCount:Int) -> Bool {
+        let plain = subrole == nil || subrole == ""
+        if inside {
+            return role == kAXGroupRole && (plain || subrole == "AXLandmarkBanner") &&
+                   childCount > 0 && frame.contains(center)
+        }
+        return (role == kAXGroupRole || role == kAXScrollAreaRole) && plain &&
+               childCount == 1 && frame == area
+    }
+
+    // Only a complete scan can prove a disclosure. When the first scan
+    // sees the old control, wait on that button's label before walking
+    // a potentially much larger tree. Replacement is just a wakeup.
+    static func verifyDisclosure(scan:() -> Bool?, unchanged:() -> Bool, remaining:() -> TimeInterval,
+                                 pause:(TimeInterval) -> Void) -> Bool {
+        guard let first = scan() else { return false }
+        if first { return true }
+        for _ in 0..<5 {
+            guard remaining() > 0.012 else { return false }
+            if remaining() <= 0.036 || !unchanged() { break }
+            pause(0.004)
+        }
+        return remaining() > 0.012 && scan() == true
     }
 
     static func waitRevision(_ command:String) -> UInt64? {
@@ -143,7 +196,7 @@ private struct PinnedButton {
         var frame:CGRect { CGRect(x:x,y:y,width:w,height:h) }
 
         static func parse(_ command:String) -> Target? {
-            guard command.hasPrefix("pin "), command.hasSuffix("\n"), command.utf8.count <= 1029 else { return nil }
+            guard command.hasPrefix("pin ") || command.hasPrefix("web "), command.hasSuffix("\n"), command.utf8.count <= 1029 else { return nil }
             let encoded = String(command.dropFirst(4).dropLast())
             guard let data = Data(base64Encoded:encoded), data.base64EncodedString() == encoded,
                   let object = try? JSONSerialization.jsonObject(with:data) as? [String:Any], object.count == 6,
@@ -271,6 +324,142 @@ private struct PinnedButton {
         return matched
     }
 
+    // A full-window web view may replace the button when toggled. Resolve
+    // the exact inverse from a fresh walk, without hit-testing another app
+    // above this window or retaining handles for subsequent input.
+    static func webInverse(_ target:Target,pid:pid_t,row:[String:Any]) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.080
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              let x = row["x"] as? CGFloat, let y = row["y"] as? CGFloat,
+              let w = row["width"] as? CGFloat, let h = row["height"] as? CGFloat,
+              let title = row["title"] as? String else { return false }
+        let area = CGRect(x:x,y:y,width:w,height:h)
+        let app = AXUIElementCreateApplication(pid)
+        guard area.insetBy(dx:-0.000001,dy:-0.000001).contains(target.frame),
+              let windows = fields(app,[kAXWindowsAttribute],deadline)?[kAXWindowsAttribute] as? [AXUIElement],
+              !windows.isEmpty, windows.count <= 16 else { return false }
+        let position = [kAXPositionAttribute,kAXSizeAttribute]
+        var match:AXUIElement?, owner:pid_t = 0
+        for candidate in windows {
+            guard let info = fields(candidate,position + [kAXRoleAttribute,kAXSubroleAttribute,kAXTitleAttribute,
+                                                          kAXModalAttribute,kAXMinimizedAttribute],deadline),
+                  info[kAXModalAttribute] as? Bool == false, let rect = bounds(info) else { return false }
+            if rect == area {
+                guard match == nil, info[kAXTitleAttribute] as? String == title,
+                      info[kAXRoleAttribute] as? String == kAXWindowRole, info[kAXSubroleAttribute] as? String == kAXStandardWindowSubrole,
+                      info[kAXMinimizedAttribute] as? Bool == false else { return false }
+                match = candidate
+            }
+        }
+        guard let window = match, AXUIElementGetPid(window,&owner) == .success, owner == pid else { return false }
+        let old = target.label.filter { !$0.isWhitespace }, new = target.inverse.filter { !$0.isWhitespace }
+        let structure = [kAXRoleAttribute,kAXSubroleAttribute,kAXChildrenAttribute]
+        let names = [kAXTitleAttribute,"AXLabel",kAXDescriptionAttribute]
+        let site = position + [kAXWindowAttribute,kAXIdentifierAttribute,kAXSubroleAttribute,"AXHidden","AXVisible"]
+        func visible(_ attrs:[String:Any],container:Bool = false) -> Bool {
+            guard let parent = attrs[kAXWindowAttribute], CFEqual(parent as CFTypeRef,window),
+                  attrs["AXHidden"] as? Bool != true, attrs["AXVisible"] as? Bool != false else { return false }
+            guard attrs[kAXIdentifierAttribute] == nil || attrs[kAXIdentifierAttribute] as? String == "" else { return false }
+            return container || attrs[kAXSubroleAttribute] == nil || attrs[kAXSubroleAttribute] as? String == ""
+        }
+        let maxHostDepth = 8, maxPageDepth = 12
+        // Re-read only the selected ancestry, in both directions. A
+        // replaced wrapper or a sibling page cannot prove the change.
+        func validPath(_ path:[AXUIElement],page:AXUIElement,hit:AXUIElement) -> Bool {
+            guard let index = path.firstIndex(where:{ CFEqual($0,page) }),
+                  index <= maxHostDepth, path.count - index - 1 <= maxPageDepth else { return false }
+            var previous = window
+            let center = CGPoint(x:target.frame.midX,y:target.frame.midY)
+            for (i,node) in path.enumerated() {
+                let next = i+1 < path.count ? path[i+1] : hit
+                guard let info = fields(node,site+[kAXParentAttribute,kAXRoleAttribute,kAXChildrenAttribute],deadline),
+                      let role = info[kAXRoleAttribute] as? String,
+                      let parent = info[kAXParentAttribute], CFEqual(parent as CFTypeRef,previous),
+                      let children = info[kAXChildrenAttribute] as? [AXUIElement],
+                      children.contains(where:{ CFEqual($0,next) }),
+                      visible(info,container:i != index), let frame = bounds(info) else { return false }
+                if i == index {
+                    guard role == "AXWebArea", frame == area else { return false }
+                } else {
+                    guard info[kAXSubroleAttribute] == nil || info[kAXSubroleAttribute] is String,
+                          AssistStream.disclosureContainer(role:role,subrole:info[kAXSubroleAttribute] as? String,
+                            frame:frame,area:area,center:center,inside:i > index,childCount:children.count) else { return false }
+                }
+                previous = node
+            }
+            return true
+        }
+        var previous:AXUIElement?
+        var left = 512
+        // Only a complete walk with the original, unchanged control may
+        // request one further read. A failed or ambiguous walk returns nil.
+        func scan() -> Bool? {
+            guard AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
+            var todo:[(AXUIElement,[AXUIElement]?)] = [(window,[])]
+            var root = true
+            var page:AXUIElement?, hit:AXUIElement?, label:String?, path:[AXUIElement]?
+            while let (node,ancestors) = todo.popLast() {
+                left -= 1
+                guard left >= 0, AXUIElementGetPid(node,&owner) == .success, owner == pid,
+                      let state = fields(node,structure,deadline), let role = state[kAXRoleAttribute] as? String,
+                      !["AXSheet","AXDialog","AXPopover","AXDrawer","AXSystemDialog","AXMenu"].contains(role),
+                      !["AXSecureTextField","AXDialog","AXSystemDialog"].contains(state[kAXSubroleAttribute] as? String ?? "")
+                else { return nil }
+                if role == "AXWebArea" {
+                    guard page == nil, let ancestors, ancestors.count <= maxHostDepth else { return nil }
+                    page = node
+                } else if role == kAXButtonRole {
+                    guard let info = fields(node,names,deadline) else { return nil }
+                    if let text = name(info) {
+                        let normalized = text.filter { !$0.isWhitespace }
+                        if normalized == old || normalized == new {
+                            guard let ancestors, hit == nil, text == target.label || text == target.inverse else { return nil }
+                            path = ancestors
+                            hit = node
+                            label = text
+                        }
+                    }
+                }
+                if let raw = state[kAXChildrenAttribute] {
+                    guard let children = raw as? [AXUIElement], children.count + todo.count <= left else { return nil }
+                    // Stop retaining deep or non-layout paths, but still
+                    // inspect every descendant for duplicates and dialogs.
+                    var chain:[AXUIElement]?
+                    if root { chain = [] }
+                    else if let ancestors, ancestors.count < maxHostDepth + 1 + maxPageDepth,
+                            role == kAXGroupRole || role == kAXScrollAreaRole || role == "AXWebArea" {
+                        chain = ancestors + [node]
+                    }
+                    for child in children { todo.append((child,chain)) }
+                }
+                root = false
+            }
+            guard let page, let hit, let label, let path, let container = path.last,
+                  validPath(path,page:page,hit:hit),
+                  let attrs = fields(hit,site + names + [kAXEnabledAttribute,kAXParentAttribute,kAXRoleAttribute],deadline),
+                  visible(attrs), attrs[kAXEnabledAttribute] as? Bool == true, attrs[kAXRoleAttribute] as? String == kAXButtonRole,
+                  let parent = attrs[kAXParentAttribute], CFEqual(parent as CFTypeRef,container),
+                  name(attrs) == label, let rect = bounds(attrs), area.contains(rect),
+                  rect.width >= 4, rect.height >= 4,
+                  abs(rect.midX-target.frame.midX) <= 0.000001, abs(rect.midY-target.frame.midY) <= 0.000001,
+                  abs(rect.width*target.h-rect.height*target.w) <= 0.000001,
+                  max(abs(rect.width-target.w),abs(rect.height-target.h)) <= 4.000001,
+                  min(rect.width,target.w)*8 + 0.000001 >= max(rect.width,target.w)*7 else { return nil }
+            var raw:CFArray?
+            guard AXUIElementCopyActionNames(hit,&raw) == .success,
+                  let actions = raw as? [String], actions.contains(kAXPressAction),
+                  AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+                  ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            if label == target.label { previous = hit }
+            return label == target.inverse
+        }
+        return AssistStream.verifyDisclosure(scan:scan,unchanged:{
+            guard let previous, AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+                  let attrs = fields(previous,names,deadline) else { return false }
+            return name(attrs) == target.label
+        },remaining:{ deadline - ProcessInfo.processInfo.systemUptime },pause:{ Thread.sleep(forTimeInterval:$0) })
+    }
+
     static func match(_ target:Target,pid:pid_t,row:[String:Any],prior:PinnedButton? = nil) -> PinnedButton? {
         let now = ProcessInfo.processInfo.systemUptime, deadline = now + 0.065
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(), prior.map({now < $0.expires}) ?? true,
@@ -348,7 +537,13 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
     private let lock = NSCondition()
     private var image:CVPixelBuffer?
     private var observed:UInt64 = 0
-    private var closed = false
+    private var stopped:AssistStream.Change?
+    private var closed:Bool { stopped != nil }
+    var invalidation:AssistStream.Change? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
     private var generation = UInt64.random(in:0...UInt64.max)
     private var dirty = false
     private var digest:SHA256.Digest?
@@ -372,7 +567,7 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
     func sampled(_ buffer:CVPixelBuffer,since requested:UInt64) throws -> UInt64? {
         lock.lock()
         defer { lock.unlock() }
-        guard !closed else { throw AssistStream.Failure.changed }
+        if let stopped { throw stopped }
         if buffer !== image {
             // A fresh stream frame may have raced a still capture. Don't
             // stamp the older image with a newer event's generation.
@@ -399,13 +594,26 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
             if dirty { compare(image) }
             if generation != revision || !lock.wait(until:deadline) { break }
         }
-        guard !closed else { throw AssistStream.Failure.changed }
+        if let stopped { throw stopped }
     }
 
     var active:Bool {
         lock.lock()
         defer { lock.unlock() }
         return !closed
+    }
+
+    func invalidate(_ reason:AssistStream.Change) {
+        lock.lock()
+        defer { lock.broadcast(); lock.unlock() }
+        if !closed { discard(reason) }
+    }
+
+    private func discard(_ reason:AssistStream.Change) {
+        image = nil
+        dirty = false
+        digest = nil
+        stopped = reason
     }
 
     func offer(_ status:SCFrameStatus, at time:UInt64, image buffer:CVPixelBuffer?) {
@@ -420,11 +628,9 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
             observed = time
         case .idle:
             if time > observed { observed = time }
-        default:
-            image = nil
-            dirty = false
-            digest = nil
-            closed = true
+        case .blank: discard(.blank)
+        case .suspended: discard(.suspended)
+        default: discard(.stopped)
         }
     }
 
@@ -434,18 +640,18 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
         while !closed && (image == nil || observed < time) {
             if !lock.wait(until:deadline) { break }
         }
-        guard !closed else { throw AssistStream.Failure.changed }
+        if let stopped { throw stopped }
         return observed >= time ? image : nil
     }
 
     func stream(_ stream:SCStream,didStopWithError error:Error) {
-        offer(.stopped,at:0,image:nil)
+        invalidate(.streamError)
     }
     func stream(_ stream:SCStream,didOutputSampleBuffer sample:CMSampleBuffer,of type:SCStreamOutputType) {
         guard type == .screen, !IsSecureEventInputEnabled(), sample.isValid,
               let entries = CMSampleBufferGetSampleAttachmentsArray(sample,createIfNecessary:false) as? [[SCStreamFrameInfo:Any]],
               let info = entries.first, let raw = info[.status] as? Int, let status = SCFrameStatus(rawValue:raw) else {
-            offer(.stopped,at:0,image:nil)
+            invalidate(.badSample)
             return
         }
         let timestamp = (info[.displayTime] as? NSNumber)?.uint64Value ?? 0
@@ -453,11 +659,31 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
     }
 }
 
+// A notification arriving via a window subscription may identify a
+// descendant. Only destruction of the bound window invalidates this feed.
+// A descendant change still retires the revision used for prefetch.
+@available(macOS 14.2,*)
+final class WindowObservation {
+    let frames:WindowFrames
+    let window:AXUIElement
+    init(_ window:AXUIElement,_ frames:WindowFrames) {
+        self.window = window
+        self.frames = frames
+    }
+    func receive(_ element:AXUIElement,_ event:String) {
+        if event == kAXUIElementDestroyedNotification && CFEqual(element,window) {
+            frames.invalidate(.destroyed)
+        } else { frames.notifyChange() }
+    }
+}
+
 @available(macOS 14.2,*)
 private final class WindowFeed {
     let frames = WindowFrames()
     private let hadAccessibility = AXIsProcessTrusted()
-    var active:Bool { frames.active && (!hadAccessibility || AXIsProcessTrusted()) }
+    var invalidation:AssistStream.Change? {
+        frames.invalidation ?? (hadAccessibility && !AXIsProcessTrusted() ? .access : nil)
+    }
     let config = SCStreamConfiguration()
     private let filter:SCContentFilter
     private let stream:SCStream
@@ -492,7 +718,7 @@ private final class WindowFeed {
               let bundle = row["bundle"] as? String, window.owningApplication?.bundleIdentifier == bundle,
               let x = row["x"] as? CGFloat, let y = row["y"] as? CGFloat,
               let width = row["width"] as? CGFloat, let height = row["height"] as? CGFloat,
-              window.frame == CGRect(x:x,y:y,width:width,height:height) else { throw AssistStream.Failure.changed }
+              window.frame == CGRect(x:x,y:y,width:width,height:height) else { throw AssistStream.Change.owner }
         let feed = try WindowFeed(window)
         try await feed.stream.startCapture()
         feed.monitor(pid:pid,id:id,original:row as NSDictionary)
@@ -544,14 +770,13 @@ private final class WindowFeed {
               AXValueGetValue(position as! AXValue,.cgPoint,&point), AXValueGetValue(extent as! AXValue,.cgSize,&size),
               CGRect(origin:point,size:size) == bounds else { return }
         var observer:AXObserver?
-        guard AXObserverCreate(pid,{ _,_,event,context in
+        let observation = WindowObservation(window,frames)
+        guard AXObserverCreate(pid,{ _,element,event,context in
             guard let context else { return }
-            let frames = Unmanaged<WindowFrames>.fromOpaque(context).takeUnretainedValue()
-            if event as String == kAXUIElementDestroyedNotification {
-                frames.offer(.stopped,at:0,image:nil)
-            } else { frames.notifyChange() }
+            let target = Unmanaged<WindowObservation>.fromOpaque(context).takeUnretainedValue()
+            target.receive(element,event as String)
         },&observer) == .success, let observer else { return }
-        let context = Unmanaged.passUnretained(frames).toOpaque()
+        let context = Unmanaged.passUnretained(observation).toOpaque()
         let events = [kAXValueChangedNotification,kAXSelectedChildrenChangedNotification,
                       kAXSelectedRowsChangedNotification,kAXLayoutChangedNotification,
                       kAXUIElementDestroyedNotification,kAXTitleChangedNotification]
@@ -563,8 +788,8 @@ private final class WindowFeed {
         guard registered else { return }
         let source = AXObserverGetRunLoopSource(observer)
         CFRunLoopAddSource(CFRunLoopGetCurrent(),source,.defaultMode)
-        defer { CFRunLoopRemoveSource(CFRunLoopGetCurrent(),source,.defaultMode) }
-        withExtendedLifetime(observer) {
+        withExtendedLifetime((observer,observation)) {
+            defer { CFRunLoopRemoveSource(CFRunLoopGetCurrent(),source,.defaultMode) }
             while frames.active {
                 if CFRunLoopRunInMode(.defaultMode,0.5,false) == .finished { break }
             }
@@ -580,9 +805,14 @@ private final class WindowFeed {
         timer.schedule(deadline:.now() + .milliseconds(500),repeating:.milliseconds(500),leeway:.milliseconds(40))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            guard self.active, let row = AssistCapture.streamTarget(pid:pid,id:id),
-                  original.isEqual(to:row) else {
-                self.frames.offer(.stopped,at:0,image:nil)
+            let reason = self.invalidation ?? {
+                switch AssistCapture.checkedTarget(pid:pid,id:id,original:original) {
+                case .failure(let reason): return reason
+                case .success(let row): return AssistStream.difference(original,row)
+                }
+            }()
+            if let reason {
+                self.frames.invalidate(reason)
                 self.watch?.cancel()
                 self.stream.stopCapture(completionHandler:nil)
                 return
@@ -597,9 +827,9 @@ private final class WindowFeed {
         try? await stream.stopCapture()
     }
 
-    func read(since requested:UInt64) async throws -> (bytes:Data,revision:UInt64?) {
+    func read(since requested:UInt64,wait:TimeInterval) async throws -> (bytes:Data,revision:UInt64?) {
         let buffer:CVPixelBuffer
-        if let updated = try frames.next(since:requested,until:Date(timeIntervalSinceNow:AssistStream.freshFrameBudget)) {
+        if let updated = try frames.next(since:requested,until:Date(timeIntervalSinceNow:wait)) {
             buffer = updated
         } else {
             // A static window need not send callbacks. Take a fresh sample

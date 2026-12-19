@@ -17,9 +17,9 @@ enum AssistCapture {
               SecCodeCopyGuestWithAttributes(nil,[kSecGuestAttributePid:pid] as CFDictionary,flags,&guest) == errSecSuccess,
               let guest, SecCodeCheckValidity(guest,flags,nil) == errSecSuccess,
               SecCodeCopyStaticCode(guest,flags,&code) == errSecSuccess, let code,
-              SecCodeCopySigningInformation(code,SecCSFlags(rawValue:kSecCSSigningInformation),&info) == errSecSuccess,
-              let dict = info as? [String:Any], let hash = dict[kSecCodeInfoUnique as String] as? Data,
-              dict[kSecCodeInfoIdentifier as String] as? String == bundle else { return nil }
+              SecCodeCopySigningInformation(code,flags,&info) == errSecSuccess,
+              let info, let hash = (info as NSDictionary)[kSecCodeInfoUnique] as? Data,
+              (info as NSDictionary)[kSecCodeInfoIdentifier] as? String == bundle else { return nil }
         return "\(state.pbi_start_tvsec).\(state.pbi_start_tvusec)-\(hash.base64EncodedString())"
     }
 
@@ -77,38 +77,112 @@ enum AssistCapture {
         return ["windows":choices]
     }
 
-    private static func windows(target:CGWindowID?, pid:pid_t?, bind:Bool, includeTitle:Bool = false) -> [[String:Any]] {
-        // Never request an AX tree or read kCGWindowName during enumeration.
-        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+    // Failure data crossing the stream pipe is restricted to these fixed
+    // codes. Never include window metadata, pixels or OS error strings.
+    enum StreamChange:String,Error {
+        case target, owner, title, geometry, document, access, destroyed
+        case blank, suspended, stopped, streamError, badSample
+        case secureInput, screenAccess, offscreen, sharing, appearance, app, appExited, appPolicy, appMissing, appMetadata, processIdentity
+    }
+
+    // A missing Launch Services record is distinct from a denied application.
+    // Never discard a conflicting field just because a different field is absent.
+    static func incompleteApp(original:NSDictionary?, observed:[String:Any],
+                              bundle:String?, name:String?, missing:Bool) -> StreamChange {
+        guard let original, original["document"] == nil,
+              let expectedBundle = original["bundle"] as? String, let expectedName = original["app"] as? String,
+              allowedApp(expectedBundle,expectedName),
+              bundle == nil || bundle == expectedBundle, name == nil || name == expectedName,
+              ["pid","window","title","x","y","width","height"].allSatisfy({ key in
+                  guard let value = observed[key] as? NSObject else { return false }
+                  return value.isEqual(original[key])
+              }) else { return .app }
+        return missing ? .appMissing : .appMetadata
+    }
+
+    private static func windows(target:CGWindowID?, pid:pid_t?, bind:Bool, includeTitle:Bool = false,
+                                original:NSDictionary? = nil, rejected:(StreamChange)->Void = { _ in }) -> [[String:Any]] {
+        // Avoid enumerating every other app during each selected-window check.
+        // Including a window by ID can also return off-screen windows. If the
+        // on-screen flag is unavailable, retain the original visibility filter.
+        let rows:[[String:Any]]
+        if let target, target > 0, pid != nil,
+           let subset = CGWindowListCopyWindowInfo([.optionIncludingWindow,.excludeDesktopElements],target) as? [[String:Any]],
+           subset.count == 1, let row = subset.first, let visible = row[kCGWindowIsOnscreen as String] as? Bool {
+            guard visible else { rejected(.offscreen); return [] }
+            rows = subset
+        } else {
+            rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+        }
         var identities = [pid_t:String]()
         var results = [[String:Any]]()
         for row in rows {
             guard let id = row[kCGWindowNumber as String] as? CGWindowID, id > 0, target == nil || id == target,
-                  let owner = row[kCGWindowOwnerPID as String] as? pid_t, owner > 0, pid == nil || pid == owner,
-                  row[kCGWindowLayer as String] as? Int == 0, row[kCGWindowSharingState as String] as? Int == 1,
-                  let alpha = row[kCGWindowAlpha as String] as? Double, alpha > 0.99,
+                  let owner = row[kCGWindowOwnerPID as String] as? pid_t, owner > 0, pid == nil || pid == owner else { continue }
+            guard row[kCGWindowLayer as String] as? Int == 0,
+                  row[kCGWindowSharingState as String] as? Int == 1 else { rejected(.sharing); continue }
+            guard let alpha = row[kCGWindowAlpha as String] as? Double, alpha > 0.99,
                   let bounds = row[kCGWindowBounds as String] as? NSDictionary,
-                  let frame = CGRect(dictionaryRepresentation:bounds), frame.width >= 100, frame.height >= 64,
-                  let app = NSRunningApplication(processIdentifier:owner), app.activationPolicy == .regular,
-                  let bundle = app.bundleIdentifier, let name = app.localizedName, !name.isEmpty,
-                  allowedApp(bundle,name),
-                  let stamp = identities[owner] ?? identity(owner,bundle) else { continue }
-            identities[owner] = stamp
-            var entry:[String:Any] = ["pid":owner,"window":id,"app":name,"bundle":bundle,"stamp":stamp,
+                  let frame = CGRect(dictionaryRepresentation:bounds), frame.width >= 100, frame.height >= 64
+                  else { rejected(.appearance); continue }
+            var entry:[String:Any] = ["pid":owner,"window":id,
                "x":frame.minX,"y":frame.minY,"width":frame.width,"height":frame.height]
             if includeTitle, target != nil, pid != nil {
                 entry["title"] = row[kCGWindowName as String] as? String ?? ""
             }
+            let application = NSRunningApplication(processIdentifier:owner)
+            if let app = application {
+                guard !app.isTerminated else { rejected(.appExited); continue }
+                guard app.activationPolicy == .regular else { rejected(.appPolicy); continue }
+            }
+            let identifier = application?.bundleIdentifier, label = application?.localizedName
+            guard let app = application, let bundle = identifier, let name = label else {
+                rejected(incompleteApp(original:original,observed:entry,bundle:identifier,name:label,missing:application == nil))
+                continue
+            }
+            guard !name.isEmpty, !bundle.isEmpty, allowedApp(bundle,name) else { rejected(.app); continue }
+            guard let stamp = identities[owner] ?? identity(owner,bundle) else { rejected(.processIdentity); continue }
+            identities[owner] = stamp
+            entry["app"] = name
+            entry["bundle"] = bundle
+            entry["stamp"] = stamp
             if bind, let doc = document(app,bundle) { entry["document"] = doc }
             results.append(entry)
         }
         return results
     }
 
+    // The idle monitor and the command pipe can query the same app at
+    // the same instant. Serialize lookup only, never reuse a previous
+    // identity, title or permission result across the two checks.
+    private static let targetLock = NSLock()
     static func streamTarget(pid:pid_t, id:CGWindowID) -> [String:Any]? {
-        guard !IsSecureEventInputEnabled(), CGPreflightScreenCaptureAccess() else { return nil }
-        let found = windows(target:id,pid:pid,bind:true,includeTitle:true)
-        return found.count == 1 ? found.first : nil
+        try? checkedTarget(pid:pid,id:id).get()
+    }
+    typealias TargetResult = Result<[String:Any],StreamChange>
+
+    static func checkedTarget(pid:pid_t, id:CGWindowID, original:NSDictionary? = nil) -> TargetResult {
+        targetLock.lock()
+        defer { targetLock.unlock() }
+        return readTarget(original:original) {
+            guard !IsSecureEventInputEnabled() else { return .failure(.secureInput) }
+            guard CGPreflightScreenCaptureAccess() else { return .failure(.screenAccess) }
+            var reason = StreamChange.target
+            let found = windows(target:id,pid:pid,bind:true,includeTitle:true,original:original) { reason = $0 }
+            guard found.count == 1, let row = found.first else { return .failure(reason) }
+            return .success(row)
+        }
+    }
+
+    // One fresh query inside the same check, never a cached identity or a
+    // second action. The caller also checks the stream's invalidation state.
+    static func readTarget(original:NSDictionary?, query:() -> TargetResult) -> TargetResult {
+        let first = query()
+        guard let original, case .failure(let reason) = first,
+              reason == .appMissing || reason == .appMetadata else { return first }
+        let second = query()
+        if case .success(let row) = second, !original.isEqual(to:row) { return .failure(.owner) }
+        return second
     }
 
     private static func recognize(_ data:Data) -> [String:Any]? {

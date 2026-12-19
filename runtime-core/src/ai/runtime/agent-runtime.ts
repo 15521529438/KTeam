@@ -75,6 +75,9 @@ export interface AgentRuntimeOptions {
   systemPrompt: string;
   promptSnapshot?: PromptSnapshot;
   maxIterations?: number;
+  /** Opt in only for a single tool-free invocation on supported adapters. */
+  reasoningMode?: StreamOptions['reasoningMode'];
+  responseFormat?: StreamOptions['responseFormat'];
   /** Reserve the last model iteration for a response using completed work. */
   finalAnswerInstruction?: string;
   /** Validate a tool-free closing answer before publishing or checkpointing it. */
@@ -118,6 +121,8 @@ export class AgentRuntime {
   private readonly controller: AgentRunController;
   private systemPrompt: string;
   private readonly maxIterations?: number;
+  private readonly reasoningMode?: StreamOptions['reasoningMode'];
+  private readonly responseFormat?: StreamOptions['responseFormat'];
   private readonly finalAnswerInstruction?: string;
   private readonly finalAnswerRecovery?: AgentRuntimeOptions['finalAnswerRecovery'];
   private readonly contextLimitOverride?: number;
@@ -157,6 +162,8 @@ export class AgentRuntime {
     this.systemPrompt = options.systemPrompt;
     this.promptSnapshot = options.promptSnapshot;
     this.maxIterations = options.maxIterations;
+    this.reasoningMode = options.reasoningMode;
+    this.responseFormat = options.responseFormat;
     this.finalAnswerInstruction = options.finalAnswerInstruction;
     this.finalAnswerRecovery = options.finalAnswerRecovery;
     this.contextLimitOverride = options.contextLimit;
@@ -827,6 +834,10 @@ export class AgentRuntime {
     extraSystemInstruction?: string,
   ): StreamOptions | undefined {
     const options: StreamOptions = {
+      ...(this.reasoningMode === 'disabled' && this.maxIterations === 1 && !tools.length
+        ? { reasoningMode: this.reasoningMode } : {}),
+      ...(this.responseFormat === 'json_object' && this.maxIterations === 1 && !tools.length
+        ? { responseFormat: this.responseFormat } : {}),
       ...(signal ? { signal } : {}),
       ...(invocationContext?.cacheKey
         ? { cacheKey: invocationContext.cacheKey }

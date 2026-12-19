@@ -38,6 +38,7 @@ export interface StreamOptions extends ModelInvocationOptions {
   requireCompleteResponse?: boolean;
   maxOutputTokens?: number;
   reasoningMode?: 'disabled';
+  responseFormat?: 'json_object';
   signal?: AbortSignal;
 }
 

@@ -1,3 +1,4 @@
+import type {CheckedPicture} from './voice-frames.js';
 import WebSocket from 'ws';
 import {randomUUID} from 'node:crypto';
 import {KTeamError} from '../errors.js';
@@ -45,6 +46,7 @@ export class LiveVoiceSession{
  private closed=false;
  private audioBytes=0;
  private pending?:Pending;
+ private staged?:{id:string;complete:(accepted:boolean)=>void};
  private previous?:{app:string;controls:unknown[];anchor:string};
  private timeout:NodeJS.Timeout;
  private count=0;
@@ -69,6 +71,11 @@ export class LiveVoiceSession{
      if(event.session?.audio?.input?.turn_detection!==null||event.session?.tools?.length||
         !event.session?.output_modalities?.includes('text'))throw unavailable();
      clearTimeout(this.timeout);this.active=true;
+    }
+    if(event.type==='conversation.item.added'||event.type==='conversation.item.created'){
+     const ref=this.staged;
+     if(ref&&event.item?.id===ref.id&&event.item.role==='user')ref.complete(true);
+     return;
     }
     if(event.type!=='response.created'&&event.type!=='response.done')return;
     const pending=this.pending,r=event.response;
@@ -106,9 +113,25 @@ export class LiveVoiceSession{
   this.send({type:accept&&this.audioBytes>=4800?'input_audio_buffer.commit':'input_audio_buffer.clear'});
   this.audioBytes=0;
  }
- picture(jpeg:Buffer){
-  if(!this.ready||this.pending||jpeg.length<4||jpeg.length>1024*1024||jpeg.readUInt16BE(0)!==0xffd8)return false;
-  return this.item([{type:'input_image',image_url:'data:image/jpeg;base64,'+jpeg.toString('base64')}]);
+ // Transport write completion alone does not prove that the server
+ // accepted a frame. Bind the receipt to this item before using a delta.
+ async observe(frame:CheckedPicture){
+  if(!this.ready||this.pending||this.staged||!frame.bytes.length||frame.bytes.length>1024*1024)return false;
+  if(++this.count>120){this.close();return false;}
+  const id='pic_'+randomUUID().replaceAll('-','').slice(0,24);
+  return new Promise<boolean>(resolve=>{
+   const timer=setTimeout(()=>complete(false),2000).unref();
+   const complete=(accepted:boolean)=>{
+    clearTimeout(timer);
+    if(this.staged?.id===id)this.staged=undefined;
+    resolve(accepted);
+   };
+   this.staged={id,complete};
+   if(!this.send({type:'conversation.item.create',item:{type:'message',id,role:'user',content:[
+    {type:'input_image',image_url:'data:'+frame.media+';base64,'+frame.bytes.toString('base64')},
+    {type:'input_text',text:frame.position+'只用于了解讲话期间的画面，不能用于确认操作。'}
+   ]}}))complete(false);
+  });
  }
  private item(content:unknown[],written?:()=>void){
   if(++this.count>120){this.close();return false;}
@@ -153,6 +176,7 @@ export class LiveVoiceSession{
   this.closed=true;this.active=false;
   clearTimeout(this.timeout);this.previous=undefined;
   this.lifetime.removeEventListener('abort',this.close);
+  this.staged?.complete(false);
   this.pending?.finish();
   this.socket.terminate();
  };

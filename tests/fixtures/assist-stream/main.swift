@@ -63,6 +63,49 @@ for width in [1,3,1153] {
 }
 
 if #available(macOS 14.2,*) {
+    do {
+        let area = CGRect(x:100,y:80,width:900,height:600)
+        let header = CGRect(x:100,y:80,width:900,height:70)
+        let center = CGPoint(x:180,y:120)
+        func accepts(_ role:String,_ frame:CGRect,inside:Bool,subrole:String? = nil,children:Int = 1) -> Bool {
+            AssistStream.disclosureContainer(role:role,subrole:subrole,frame:frame,area:area,
+                                             center:center,inside:inside,childCount:children)
+        }
+        for role in ["AXGroup","AXScrollArea"] {
+            precondition(accepts(role,area,inside:false))
+            precondition(accepts(role,area,inside:false,subrole:""))
+            precondition(!accepts(role,area,inside:false,subrole:"AXLandmarkBanner"))
+            precondition(!accepts(role,area,inside:false,children:0))
+            precondition(!accepts(role,area,inside:false,children:2))
+            precondition(!accepts(role,header,inside:false))
+            precondition(!accepts(role,area.offsetBy(dx:20,dy:0),inside:false))
+        }
+        precondition(!accepts("AXButton",area,inside:false))
+        precondition(accepts("AXGroup",header,inside:true))
+        precondition(accepts("AXGroup",header,inside:true,subrole:""))
+        precondition(accepts("AXGroup",header,inside:true,subrole:"AXLandmarkBanner",children:3))
+        precondition(!accepts("AXScrollArea",area,inside:true))
+        precondition(!accepts("AXButton",header,inside:true,subrole:"AXLandmarkBanner"))
+        precondition(!accepts("AXGroup",header,inside:true,subrole:"AXLandmarkNavigation"))
+        precondition(!accepts("AXGroup",header,inside:true,children:0))
+        precondition(!accepts("AXGroup",header.offsetBy(dx:0,dy:100),inside:true,subrole:"AXLandmarkBanner"))
+    }
+    func disclosure(_ first:Bool?,_ next:Bool?,_ stale:Int,_ budget:TimeInterval = 0.08) -> [Int] {
+        var reads = 0, waits = 0, left = budget
+        let ok = AssistStream.verifyDisclosure(scan:{
+            reads += 1
+            return reads == 1 ? first : next
+        },unchanged:{ waits < stale },remaining:{ left },pause:{ waits += 1; left -= $0 })
+        return [ok ? 1 : 0, reads, waits]
+    }
+    precondition(disclosure(true,nil,10) == [1,1,0])
+    precondition(disclosure(nil,true,0) == [0,1,0])
+    precondition(disclosure(false,true,0) == [1,2,0])
+    precondition(disclosure(false,true,3) == [1,2,3])
+    precondition(disclosure(false,nil,1) == [0,2,1])
+    precondition(disclosure(false,false,20) == [0,2,5])
+    precondition(disclosure(false,true,2,0.011) == [0,1,0])
+    precondition(disclosure(false,false,4,0.030) == [0,2,0])
     precondition(AssistStream.waitRevision("wait \(UInt64.max)\n") == UInt64.max)
     for command in ["wait -1\n","wait 1","wait 01\n","wait +1\n","wait 1\nframe\n"] {
         precondition(AssistStream.waitRevision(command) == nil)
@@ -80,6 +123,12 @@ if #available(macOS 14.2,*) {
     CVPixelBufferUnlockBaseAddress(next,[])
     precondition(AssistStream.freshFrameBudget >= AssistStream.cadence.seconds * 2)
     precondition(AssistStream.freshFrameBudget < 0.15)
+    for video in [false,true] {
+        for front in [false,true] {
+            let expected = video || front ? AssistStream.freshFrameBudget : 0
+            precondition(AssistStream.frameWait(video:video,frontmost:front) == expected)
+        }
+    }
     let frames = WindowFrames()
     func image(since time:UInt64) -> CVPixelBuffer? {
         try! frames.next(since:time,until:.distantPast)
@@ -114,6 +163,73 @@ if #available(macOS 14.2,*) {
     precondition(image(since:9) == nil)
     frames.offer(.complete,at:10,image:first)
     precondition(image(since:10) === first)
+    let target = AXUIElementCreateApplication(getpid())
+    let other = AXUIElementCreateSystemWide()
+    let streamFrames = WindowFrames()
+    let observer = WindowObservation(target,streamFrames)
+    let prior = streamFrames.revision
+    observer.receive(other,kAXUIElementDestroyedNotification)
+    precondition(streamFrames.active && streamFrames.revision != prior)
+    observer.receive(target,kAXTitleChangedNotification)
+    precondition(streamFrames.active)
+    observer.receive(target,kAXUIElementDestroyedNotification)
+    streamFrames.invalidate(.target)
+    precondition(!streamFrames.active && streamFrames.invalidation == .destroyed)
+    let original:[String:Any] = ["title":"sample","x":1,"document":"doc","pid":1]
+    precondition(AssistStream.difference(original as NSDictionary,original) == nil)
+    for (field,reason) in [("title",AssistStream.Change.title),("document",.document),("x",.geometry),("pid",.owner)] {
+        var changed = original
+        changed[field] = nil
+        precondition(AssistStream.difference(original as NSDictionary,changed) == reason)
+    }
+    let bound:[String:Any] = ["pid":1,"window":7,"title":"test","x":2,"y":0,"width":400,"height":200,
+                              "bundle":"test.editor","app":"Editor","stamp":"a"]
+    let expected = bound as NSDictionary
+    func missing(_ fields:[String:Any],_ bundle:String? = nil,_ name:String? = nil) -> AssistStream.Change {
+        AssistCapture.incompleteApp(original:expected,observed:fields,bundle:bundle,name:name,missing:bundle == nil && name == nil)
+    }
+    precondition(missing(bound) == .appMissing && missing(bound,"test.editor") == .appMetadata)
+    precondition(missing(bound,"test.other") == .app && missing(bound,nil,"钥匙串") == .app)
+    for key in ["pid","window","title","x","y","width","height"] {
+        var altered = bound
+        altered[key] = "changed"
+        precondition(missing(altered) == .app)
+    }
+    var document = bound
+    document["document"] = "doc"
+    precondition(AssistCapture.incompleteApp(original:document as NSDictionary,observed:bound,
+                                              bundle:nil,name:nil,missing:true) == .app)
+    func probe(_ owner:NSDictionary?,_ first:AssistStream.Change,_ next:AssistCapture.TargetResult,
+               _ expectedCalls:Int) -> AssistStream.Change? {
+        var count = 0
+        let result = AssistCapture.readTarget(original:owner) {
+            count += 1
+            return count == 1 ? .failure(first) : next
+        }
+        precondition(count == expectedCalls)
+        if case .failure(let reason) = result { return reason }
+        precondition(expected.isEqual(to:try! result.get()))
+        return nil
+    }
+    for unavailable in [AssistStream.Change.appMissing,.appMetadata] {
+        precondition(probe(nil,unavailable,.success(bound),1) == unavailable)
+        precondition(probe(expected,unavailable,.success(bound),2) == nil)
+        precondition(probe(expected,unavailable,.failure(unavailable),2) == unavailable)
+        precondition(probe(expected,unavailable,.failure(.screenAccess),2) == .screenAccess)
+        var replaced = bound
+        replaced["stamp"] = "b"
+        precondition(probe(expected,unavailable,.success(replaced),2) == .owner)
+    }
+    for failure in [AssistStream.Change.secureInput,.screenAccess,.target,.offscreen,.sharing,.appearance,.app,.appPolicy,.appExited,.processIdentity] {
+        precondition(probe(expected,failure,.success(bound),1) == failure)
+        let stopped = WindowFrames()
+        stopped.invalidate(failure)
+        stopped.offer(.complete,at:1,image:first)
+        stopped.invalidate(.stopped)
+        precondition(!stopped.active && stopped.invalidation == failure)
+        do { _ = try stopped.next(since:0,until:.distantPast); fatalError("unexpected recovery") }
+        catch let reason as AssistStream.Change { precondition(reason == failure) }
+    }
     for status in [SCFrameStatus.blank,.suspended,.stopped] {
         let closed = WindowFrames()
         closed.offer(.started,at:14,image:first)
@@ -121,9 +237,9 @@ if #available(macOS 14.2,*) {
         closed.offer(.complete,at:16,image:next)
         precondition(!closed.active)
         do { _ = try closed.next(since:10,until:.distantPast); fatalError("unexpected recovery") }
-        catch AssistStream.Failure.changed {}
+        catch let reason as AssistStream.Change { precondition(reason == closed.invalidation) }
         do { try closed.waitForChange(since:0); fatalError("unexpected change") }
-        catch AssistStream.Failure.changed {}
+        catch let reason as AssistStream.Change { precondition(reason == closed.invalidation) }
     }
 }
 print("passed")
