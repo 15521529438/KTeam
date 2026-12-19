@@ -193,8 +193,13 @@ export class VoiceControlSession{
   };
   return {budget:item.budget,local:!!local,readOnly,
    get prompt(){
-    const controls=input.controls.map(c=>c.actions.includes('setText')?
-     {...c,value:undefined,requiresConfirmation:true}:c);
+    // A read-only answer needs visible context, never a dispatch handle.
+    // Keep duplicate labels in order. Editable values stay out of both forms.
+    const controls=input.controls.map(c=>{
+     const editable=c.actions.includes('setText');
+     if(readOnly)return {role:c.role,label:c.label,value:editable?undefined:c.value};
+     return editable?{...c,value:undefined,requiresConfirmation:true}:c;
+    });
     return JSON.stringify({question:item.question,app:input.app,controls,results:input.results,previous:input.previous,readOnly});
    },
    finalAction:local?.action==='setText'||local?.action==='click'&&item.navigation?.targets.length===input.step,

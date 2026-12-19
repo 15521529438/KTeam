@@ -39,7 +39,7 @@ export class VoiceObserver{
   const source=sharp(bytes,{limitInputPixels:1152*1152,failOn:'error'});
   const {format,width,height}=await source.metadata();
   if(!this.open||format!=='jpeg'||width>1152||height>1152)return;
-  const edge=768;
+  const edge=640;
   if(Math.max(width,height)<=edge)return this.input.prepare(bytes,media);
   const overview=await source.resize(edge,edge,{fit:'inside',withoutEnlargement:true})
    .jpeg({quality:90,chromaSubsampling:'4:4:4'}).toBuffer();
