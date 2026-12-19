@@ -161,6 +161,37 @@ test('网页按下动画只允许同位置补读一次，缺少新快照、原�
  await assert.rejects(verify(press,{...after,truncated:true}),/assist_capture/);
 });
 
+test('后台整窗按钮仅在一次有效投递后采信原生反向状态，否则只读复核，取消不得接纳晚到结果',async()=>{
+ const area={...bar,role:'AXWebArea',depth:2,frame:{x:0,y:0,w:640,h:480}};
+ const target={...button,depth:3,label:'隐藏边栏'};
+ const entries=[root,area,target];
+ const surface=voiceSurface(ref.app,'单窗',ref,entries,Buffer.from('first')).surface;
+ const tree=await readAssistTree(ref,async()=>state(entries,'old'));
+ const site=webButtonReceipt(ref,tree,target.element_token)!;
+ const ack={ok:true,executed:1,total:1};
+ const stop=new AbortController();
+ let calls=0,reads=0;
+ const verify=(reply:Record<string,unknown>,proven:boolean,abort=false)=>verifiedNavigationObservation(
+  reply,ref,surface,click,site,async()=>{
+   reads++;
+   return state([root,area,{...target,label:'显示边栏',element_token:'new:2'}],'new');
+  },{sent:1,at:2,signal:stop.signal,webInverse:async()=>{
+   calls++;
+   if(abort)stop.abort();
+   return proven;
+  }});
+ for(const bad of [{executed:2},{failed_step:0},{error:true},{observation:{}},{window_state:{}}])
+  assert.equal(await verify({...ack,...bad},true),false);
+ assert.equal(calls,0);
+ assert.equal(await verify(ack,true),true);
+ assert.equal(reads,0);
+ assert.equal(await verify(ack,false),true);
+ assert.equal(reads,1);
+ await assert.rejects(verify(ack,true,true),/assist_cancelled/);
+ assert.equal(calls,3);
+ assert.equal(reads,1);
+});
+
 test('网页展开仅在投递预算内等待绘制，已耗时和慢回执不重复等待',()=>{
  assert.equal(webExpansionDelay(100,320,320),24);
  assert.equal(webExpansionDelay(100,320,333),11);

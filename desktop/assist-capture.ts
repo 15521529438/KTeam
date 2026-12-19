@@ -401,6 +401,7 @@ class ControlStream{
  private pending?:string;
  private title?:string;
  frontmost?:boolean;
+ webReader=false;
  get boundTitle(){return this.stream?this.title:undefined;}
  private animated=false;
  dispatched(revision:string|undefined,animated:boolean){
@@ -409,6 +410,10 @@ class ControlStream{
  }
  async pin(target:Parameters<WindowStream['pin']>[0],signal:AbortSignal){
   try{return !!await this.stream?.pin(target,signal);}
+  catch(error){this.fallback(error,signal);return false;}
+ }
+ async webInverse(target:Parameters<WindowStream['webInverse']>[0],signal:AbortSignal){
+  try{return !!await this.stream?.webInverse(target,signal);}
   catch(error){this.fallback(error,signal);return false;}
  }
  async prove(signal:AbortSignal){
@@ -457,6 +462,7 @@ class ControlStream{
     const state=await this.stream.check(signal);
     if(title!==undefined&&state.title!==title)fail('assist_changed');
     this.frontmost=state.frontmost;
+    this.webReader=state.webReader===true;
     this.title=state.title;
     return state;
    }catch(error){this.fallback(error,signal);}
@@ -553,7 +559,8 @@ function webButtonSite(nodes:unknown[],token:string|undefined,snapshot:string,re
  if(area.frame.x!==ref.x||area.frame.y!==ref.y||area.frame.w!==ref.width||area.frame.h!==ref.height||
     typeof x!=='number'||typeof y!=='number'||typeof w!=='number'||typeof h!=='number'||
     ![x,y,w,h].every(Number.isFinite)||w<4||h<4||x<ref.x||y<ref.y||x+w>ref.x+ref.width||y+h>ref.y+ref.height)return;
- return {key:JSON.stringify([area.identifier,area.subrole,button.identifier,button.subrole]),x,y,w,h};
+ const metadata=[area.identifier,area.subrole,button.identifier,button.subrole];
+ return {key:JSON.stringify(metadata),anonymous:metadata.every(v=>v==null||v===''),x,y,w,h};
 }
 
 type WebButtonSite=NonNullable<ReturnType<typeof webButtonSite>>;
@@ -598,16 +605,23 @@ export function webExpansionDelay(sent:number,at:number,now:number){
 }
 
 export async function verifiedNavigationObservation(response:Item,ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,
- prior:NavigationSite,refresh?:(args:Item)=>Promise<Item>,afterAck?:{sent:number;at:number;signal:AbortSignal}){
+ prior:NavigationSite,refresh?:(args:Item)=>Promise<Item>,afterAck?:{sent:number;at:number;signal:AbortSignal;webInverse?:()=>Promise<boolean>}){
  const packet=response.observation;
  if(response.ok!==true||response.executed!==1||response.failed_step!=null||response.total!==undefined&&response.total!==1||
     response.observe!=null||response.window_state!=null||response.error||response.isError||response.screenshot_file_path)return false;
  const read=refresh&&(()=>refresh({pid:ref.pid,window_id:ref.window,tree_format:'elements',max_elements:2000,
   include_screenshot:false,timeout_ms:treeBudget}));
  if(afterAck){
-  if(packet!=null||!read||!webExpansionAfterAck(prior,navigationReceiptTarget(before,action,ref)?.label))return false;
-  const {signal,sent,at}=afterAck;
+  const target=navigationReceiptTarget(before,action,ref);
+  if(packet!=null||!read||!target||!('web' in prior))return false;
+  const {signal,sent,at,webInverse}=afterAck;
   check(signal);
+  if(webInverse&&prior.site.anonymous){
+   const proven=await webInverse();
+   check(signal);
+   return proven||verifySnapshot(await read());
+  }
+  if(!webExpansionAfterAck(prior,target.label))return false;
   const remaining=webExpansionDelay(sent,at,performance.now());
   if(remaining>0){
    try{await delay(remaining,undefined,{signal});}catch(error){check(signal);throw error;}
@@ -937,7 +951,8 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       step.tool==='click'&&matchesReceiptTarget(candidate,surface,action,ref);
      const toolbar=reversible&&call.toolbarObservation?toolbarReceipt(ref,last,step.args.element_token):undefined;
      const site=toolbar??(reversible?webButtonReceipt(ref,last,step.args.element_token):undefined);
-     const afterAck=webExpansionAfterAck(site,candidate?.label);
+     const direct=site&&'web' in site&&site.site.anonymous&&stream?.webReader&&stream.frontmost===false?candidate:undefined;
+     const afterAck=!!direct||webExpansionAfterAck(site,candidate?.label);
      const observe=(site?!afterAck:!pinned&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action))?
       {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget,...(toolbar?{max_depth:2}:{})}:undefined;
      const isolated=candidate&&!pinned&&!site&&!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
@@ -974,10 +989,19 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
         check(signal);
         return (await read('get_window_state',args)).data;
        };
+       let native=false;
+       const webInverse=direct?async()=>{
+        native=await stream.webInverse(direct,signal);
+        return native;
+       }:undefined;
        const [verified,current]=await together(measure(metric,'axRead',
-        ()=>verifiedNavigationObservation(response,ref,surface,action,site,refresh,afterAck?{sent:started,at,signal}:undefined)),currentDriver);
+        ()=>verifiedNavigationObservation(response,ref,surface,action,site,refresh,
+         afterAck?{sent:started,at,signal,webInverse}:undefined)),currentDriver);
        if(current.command!==command||current.version!==version)fail('assist_changed');
        if(!verified)return;
+       // The native reply already binds the window before and after its walk.
+       // Driver observations still need a fresh check on the signed pipe.
+       if(native){metric?.('nativeProven',1);return at;}
        const state=await measure(metric,'receiptCheck',()=>stream.check(signal,title));
        if(state.revision!==undefined)return at;
       });

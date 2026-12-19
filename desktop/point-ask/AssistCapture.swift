@@ -17,9 +17,9 @@ enum AssistCapture {
               SecCodeCopyGuestWithAttributes(nil,[kSecGuestAttributePid:pid] as CFDictionary,flags,&guest) == errSecSuccess,
               let guest, SecCodeCheckValidity(guest,flags,nil) == errSecSuccess,
               SecCodeCopyStaticCode(guest,flags,&code) == errSecSuccess, let code,
-              SecCodeCopySigningInformation(code,SecCSFlags(rawValue:kSecCSSigningInformation),&info) == errSecSuccess,
-              let dict = info as? [String:Any], let hash = dict[kSecCodeInfoUnique as String] as? Data,
-              dict[kSecCodeInfoIdentifier as String] as? String == bundle else { return nil }
+              SecCodeCopySigningInformation(code,flags,&info) == errSecSuccess,
+              let info, let hash = (info as NSDictionary)[kSecCodeInfoUnique] as? Data,
+              (info as NSDictionary)[kSecCodeInfoIdentifier] as? String == bundle else { return nil }
         return "\(state.pbi_start_tvsec).\(state.pbi_start_tvusec)-\(hash.base64EncodedString())"
     }
 

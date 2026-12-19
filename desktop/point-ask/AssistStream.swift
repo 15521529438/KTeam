@@ -60,9 +60,9 @@ enum AssistStream {
             let requested = mach_absolute_time()
             let wait = waitRevision(command)
             let video = command == "video\n", prewarm = command == "prewarm\n"
-            let pin = command.hasPrefix("pin "), prove = command == "prove\n"
+            let pin = command.hasPrefix("pin "), prove = command == "prove\n", web = command.hasPrefix("web ")
             guard command == "check\n" || command == "frame\n" || ((video || prewarm) && owner != nil) ||
-                  ((wait != nil || pin || prove) && owner != nil && source != nil) else { throw Failure.invalid }
+                  ((wait != nil || pin || prove || web) && owner != nil && source != nil) else { throw Failure.invalid }
             // Missing permission before binding means this transport is
             // unavailable. Losing it after binding invalidates the session.
             if owner == nil && !CGPreflightScreenCaptureAccess() { throw Failure.invalid }
@@ -79,7 +79,12 @@ enum AssistStream {
                 bytes.resetBytes(in:bytes.indices)
                 videoBytes.resetBytes(in:videoBytes.indices)
             }
-            if pin {
+            if web {
+                pinned = nil
+                row["webInverse"] = PinnedButton.Target.parse(command).map {
+                    PinnedButton.webInverse($0,pid:pid,row:row)
+                } ?? false
+            } else if pin {
                 pinned = nil
                 if let target = PinnedButton.Target.parse(command) {
                     pinned = PinnedButton.match(target,pid:pid,row:row)
@@ -129,9 +134,10 @@ enum AssistStream {
                 if let reason = feed.invalidation { throw reason }
                 if command != "frame\n" && !video { row["revision"] = String(feed.frames.revision) }
             }
+            if command == "check\n" { row["webReader"] = AXIsProcessTrusted() }
             // A display hint only. Keep foreground outside the immutable
             // binding so background control remains scoped to the same window.
-            if command == "check\n" || pin || prove {
+            if command == "check\n" || pin || prove || web {
                 row["frontmost"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
             }
             var header = try JSONSerialization.data(withJSONObject:row,options:.withoutEscapingSlashes)
@@ -162,7 +168,7 @@ private struct PinnedButton {
         var frame:CGRect { CGRect(x:x,y:y,width:w,height:h) }
 
         static func parse(_ command:String) -> Target? {
-            guard command.hasPrefix("pin "), command.hasSuffix("\n"), command.utf8.count <= 1029 else { return nil }
+            guard command.hasPrefix("pin ") || command.hasPrefix("web "), command.hasSuffix("\n"), command.utf8.count <= 1029 else { return nil }
             let encoded = String(command.dropFirst(4).dropLast())
             guard let data = Data(base64Encoded:encoded), data.base64EncodedString() == encoded,
                   let object = try? JSONSerialization.jsonObject(with:data) as? [String:Any], object.count == 6,
@@ -288,6 +294,103 @@ private struct PinnedButton {
             guard pages == 1, pageDigest(page.element,window,deadline) == page.digest else { return false }
         }
         return matched
+    }
+
+    // A full-window web view may replace the button when toggled. Resolve
+    // the exact inverse from a fresh walk, without hit-testing another app
+    // above this window or retaining handles for subsequent input.
+    static func webInverse(_ target:Target,pid:pid_t,row:[String:Any]) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.080
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              let x = row["x"] as? CGFloat, let y = row["y"] as? CGFloat,
+              let w = row["width"] as? CGFloat, let h = row["height"] as? CGFloat,
+              let title = row["title"] as? String else { return false }
+        let area = CGRect(x:x,y:y,width:w,height:h)
+        let app = AXUIElementCreateApplication(pid)
+        guard area.insetBy(dx:-0.000001,dy:-0.000001).contains(target.frame),
+              let windows = fields(app,[kAXWindowsAttribute],deadline)?[kAXWindowsAttribute] as? [AXUIElement],
+              !windows.isEmpty, windows.count <= 16 else { return false }
+        let position = [kAXPositionAttribute,kAXSizeAttribute]
+        var match:AXUIElement?, owner:pid_t = 0
+        for candidate in windows {
+            guard let info = fields(candidate,position + [kAXRoleAttribute,kAXSubroleAttribute,kAXTitleAttribute,
+                                                          kAXModalAttribute,kAXMinimizedAttribute],deadline),
+                  info[kAXModalAttribute] as? Bool == false, let rect = bounds(info) else { return false }
+            if rect == area {
+                guard match == nil, info[kAXTitleAttribute] as? String == title,
+                      info[kAXRoleAttribute] as? String == kAXWindowRole, info[kAXSubroleAttribute] as? String == kAXStandardWindowSubrole,
+                      info[kAXMinimizedAttribute] as? Bool == false else { return false }
+                match = candidate
+            }
+        }
+        guard let window = match, AXUIElementGetPid(window,&owner) == .success, owner == pid else { return false }
+        let old = target.label.filter { !$0.isWhitespace }, new = target.inverse.filter { !$0.isWhitespace }
+        let structure = [kAXRoleAttribute,kAXSubroleAttribute,kAXChildrenAttribute]
+        let names = [kAXTitleAttribute,"AXLabel",kAXDescriptionAttribute]
+        let site = position + [kAXWindowAttribute,kAXIdentifierAttribute,kAXSubroleAttribute,"AXHidden","AXVisible"]
+        func visible(_ attrs:[String:Any]) -> Bool {
+            guard let parent = attrs[kAXWindowAttribute], CFEqual(parent as CFTypeRef,window),
+                  attrs["AXHidden"] as? Bool != true, attrs["AXVisible"] as? Bool != false else { return false }
+            return [kAXIdentifierAttribute,kAXSubroleAttribute].allSatisfy {
+                attrs[$0] == nil || attrs[$0] as? String == ""
+            }
+        }
+        var left = 512
+        // Only a complete walk with the original, unchanged control may
+        // request one further read. A failed or ambiguous walk returns nil.
+        func scan() -> Bool? {
+            var todo:[(AXUIElement,Int,Bool,Bool)] = [(window,0,true,false)]
+            var page:AXUIElement?, hit:AXUIElement?, label:String?
+            while let (node,depth,allowed,direct) = todo.popLast() {
+                left -= 1
+                guard left >= 0, AXUIElementGetPid(node,&owner) == .success, owner == pid,
+                      let state = fields(node,structure,deadline), let role = state[kAXRoleAttribute] as? String,
+                      !["AXSheet","AXDialog","AXPopover","AXDrawer","AXSystemDialog","AXMenu"].contains(role),
+                      !["AXSecureTextField","AXDialog","AXSystemDialog"].contains(state[kAXSubroleAttribute] as? String ?? "")
+                else { return nil }
+                if role == "AXWebArea" {
+                    guard allowed, page == nil, let info = fields(node,site,deadline),
+                          visible(info), bounds(info) == area else { return nil }
+                    page = node
+                } else if role == kAXButtonRole {
+                    guard let info = fields(node,names,deadline) else { return nil }
+                    if let text = name(info) {
+                        let normalized = text.filter { !$0.isWhitespace }
+                        if normalized == old || normalized == new {
+                            guard direct, hit == nil, text == target.label || text == target.inverse else { return nil }
+                            hit = node
+                            label = text
+                        }
+                    }
+                }
+                if let raw = state[kAXChildrenAttribute] {
+                    guard let children = raw as? [AXUIElement], children.count + todo.count <= left else { return nil }
+                    let wrapper = depth == 0 || (depth == 1 && (role == kAXGroupRole || role == kAXScrollAreaRole))
+                    for child in children { todo.append((child,depth+1,wrapper,role == "AXWebArea")) }
+                }
+            }
+            guard let page, let hit, let label,
+                  let attrs = fields(hit,site + names + [kAXEnabledAttribute,kAXParentAttribute,kAXRoleAttribute],deadline),
+                  visible(attrs), attrs[kAXEnabledAttribute] as? Bool == true, attrs[kAXRoleAttribute] as? String == kAXButtonRole,
+                  let parent = attrs[kAXParentAttribute], CFEqual(parent as CFTypeRef,page),
+                  name(attrs) == label, let rect = bounds(attrs), area.contains(rect),
+                  rect.width >= 4, rect.height >= 4,
+                  abs(rect.midX-target.frame.midX) <= 0.000001, abs(rect.midY-target.frame.midY) <= 0.000001,
+                  abs(rect.width*target.h-rect.height*target.w) <= 0.000001,
+                  max(abs(rect.width-target.w),abs(rect.height-target.h)) <= 4.000001,
+                  min(rect.width,target.w)*8 + 0.000001 >= max(rect.width,target.w)*7 else { return nil }
+            var raw:CFArray?
+            guard AXUIElementCopyActionNames(hit,&raw) == .success,
+                  let actions = raw as? [String], actions.contains(kAXPressAction),
+                  AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+                  ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            return label == target.inverse
+        }
+        guard let first = scan() else { return false }
+        if first { return true }
+        guard deadline - ProcessInfo.processInfo.systemUptime > 0.012 else { return false }
+        Thread.sleep(forTimeInterval:0.008)
+        return scan() == true
     }
 
     static func match(_ target:Target,pid:pid_t,row:[String:Any],prior:PinnedButton? = nil) -> PinnedButton? {
