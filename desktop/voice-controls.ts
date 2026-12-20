@@ -1,4 +1,4 @@
-import {webPanel,openedWebPanel,changedSection,type PanelStage} from './voice-panel.js';
+import {samePanelEntry,webPanel,openedWebPanel,changedSection,type PanelStage} from './voice-panel.js';
 import {recordPassiveText,recordRemoteClock} from './voice-passive-text.js';
 import {createHash} from 'node:crypto';
 import {clickLabel,entryLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
@@ -444,6 +444,11 @@ export function disclosureControl(surface:VoiceSurface,action:VoiceAction){
  const guide=guides.get(surface);
  return !!guide&&surface.controls.some(c=>c.id===action.id&&c.role==='AXButton')&&
   (guide.states.get(action.id)?.kind==='expanded'||!!guide.panel?.sections.has(action.id));
+}
+
+export function samePanelLauncher(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
+ return plan.action==='click'&&before.identity===after.identity&&webPanelTarget(before,plan)&&webPanelTarget(after,plan)&&
+  samePanelEntry(guides.get(before)?.panel,guides.get(after)?.panel,plan.id);
 }
 
 export function webPanelTarget(before:VoiceSurface,plan:VoiceAction){

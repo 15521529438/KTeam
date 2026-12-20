@@ -138,6 +138,17 @@ function connected(anchor:Box,back:Box,peer:Box,body:Box){
   body.x+body.w>=Math.max(center(back),center(peer));
 }
 
+// This comparison is only a reason to collect a new pre-approval view.
+// Both trees must still describe the same unique, actionable launcher and
+// its independent link on the same page. Never carry a token across reads.
+export function samePanelEntry(before:Panel|undefined,after:Panel|undefined,id:number){
+ const a=before?.launcher,b=after?.launcher;
+ if(!a||!b||a.id!==id||b.id!==id||a.key!==b.key||a.expanded!==b.expanded||
+    !same(a.box,b.box)||before.scope!==after.scope||!same(before.area,after.area))return false;
+ const l=before.links.get(a.name),r=after.links.get(b.name);
+ return !!l&&!!r&&l.key===r.key&&same(l.box,r.box);
+}
+
 export type PanelStage='panelLauncherGone'|'panelInverse'|'panelBody';
 export function openedWebPanel(before:Panel|undefined,after:Panel|undefined,target:number,progress?:(stage:PanelStage)=>void){
  const old=before?.launcher;

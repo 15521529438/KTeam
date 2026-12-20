@@ -1,7 +1,7 @@
 import {remoteClockTicked,remoteTextMoved} from './voice-passive-text.js';
 import {isDeepStrictEqual} from 'node:util';
 import {createHash} from 'node:crypto';
-import {canVerifyLocally,describeAction,disclosureControl,localGuideTarget,quickNavigationTarget,remoteCounterChanged,webPanelTarget,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyLocally,describeAction,disclosureControl,localGuideTarget,quickNavigationTarget,remoteCounterChanged,samePanelLauncher,webPanelTarget,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 // Geometry and digests are never serialized to the planner.
 type Frame={width:number;height:number;png:Buffer};
@@ -87,7 +87,15 @@ export async function choiceForConfirmation(plan:VoiceSurface,action:VoiceAction
   signal.throwIfAborted();
   const current=await read();
   signal.throwIfAborted();
-  if(!eligible(current))break;
+  if(!eligible(current)){
+   // Unrelated content may change before the user has seen a prompt.
+   // For a uniquely bound launcher with unchanged surrounding pixels
+   // collect a second complete view. A torn or moving tree cannot pass.
+   if(!panel||visual||!samePanelLauncher(plan,action,current)||!canResampleNavigation(plan,action,current))break;
+   if(i>0&&current.revision===previous.revision)return current;
+   previous=current;
+   continue;
+  }
   // A visual plan can be older than the animation. Compare two post-plan
   // reads. A changed target must settle on two identical complete frames.
   if((!visual||i>0)&&(current.revision===previous.revision||

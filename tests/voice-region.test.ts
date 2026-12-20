@@ -92,8 +92,8 @@ test('仅已确认的网页面板入口可容忍远处同组倒计时递减，�
    role,element_index:index,parent_index:parent,depth,enabled:true,in_web_content:true,
    element_token:pixel+':'+index,actions:['AXPress']
   });
-  const page={...row('AXWebArea',1,0,1),label:'视图',title:'视图',frame:root.frame};
-  const link={...row('AXLink',2,1,2),label:'Atlas',title:'Atlas',frame:{x:-593,y:50,w:38,h:19}};
+  const page={...row('AXWebArea',1,0,1),label:'视图',title:'视图',frame:root.frame,...(mode==='page'?{url:'https://example.test/other'}:{})};
+  const link={...row('AXLink',2,1,2),label:'Atlas',title:'Atlas',frame:{x:-593,y:50,w:38,h:19},...(mode==='destination'?{url:'https://example.test/other'}:{})};
   const name=mode==='ordinary'?button.label:'Atlas';
   const target={...row('AXButton',3,1,2),label:name,title:name,frame:button.frame};
   const x=mode==='near'?-468:-560;
@@ -115,6 +115,15 @@ test('仅已确认的网页面板入口可容忍远处同组倒计时递减，�
  const repaint=await picture('0:19',399);
  assert.equal(await settle(repaint,repaint),repaint);
  assert.equal(await settle(after),after);
+ const fresh=await picture('0:05',106);
+ assert.equal(await settle(fresh,await picture('0:05',106)).then(x=>x.revision),fresh.revision);
+ await assert.rejects(settle(fresh,await picture('0:01',108),fresh),/assist_changed/);
+ for(const mode of ['page','destination']){
+  const changed=await picture('0:05',106,mode);
+  await assert.rejects(settle(changed,changed),/assist_changed/);
+ }
+ // Rebinding is for the initial prompt only. It cannot transfer approval.
+ await assert.rejects(read(before,fresh),/assist_changed/);
  await assert.rejects(settle(repaint,await picture('0:19',398),repaint),/assist_changed/);
  await assert.rejects(settle(await picture('0:18',399)),/assist_changed/);
  await assert.rejects(settle(await picture('0:19',100,'ordinary')),/assist_changed/);
