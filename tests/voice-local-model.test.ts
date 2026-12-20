@@ -41,6 +41,8 @@ test('本地模型禁止重定向、工具、重复 ID 和任意动作，拒绝�
   const invalid:Record<string,unknown>={
    tools:{tool_calls:[{function:{name:'click'}}]},broken:{tool_calls:{}},function:{function_call:false},
    extra:{content:'{"id":2,"action":"click"}'},duplicate:{content:'{"id":3,"id":2}'},markdown:{content:'```{"id":2}```'},
+   number:{content:'  2\n'},abstain:{content:'0'},unknown:{content:'23'},padded:{content:'02'},
+   multiple:{content:'2\n2'},prose:{content:'2 click'},unsafe:{content:'9007199254740993'},decimal:{content:'2.0'},
    missing:{content:'{"id":404}'},zero:{content:'{"id":0}'}
   };
   const choice={finish_reason:next==='cut'?'length':'stop',message:Object.assign(message,invalid[next])};
@@ -64,7 +66,9 @@ test('本地模型禁止重定向、工具、重复 ID 和任意动作，拒绝�
  assert.equal(requests,0);
  assert.equal((await query('ok')).id,2);
  assert.equal((await query('zero')).id,0);
- for(const bad of ['tools','broken','function','duplicate','extra','markdown','cut','missing','multi','redirect','down','large']){
+ assert.equal((await query('number')).id,2);
+ assert.equal((await query('abstain')).id,0);
+ for(const bad of ['unknown','padded','multiple','prose','unsafe','decimal','tools','broken','function','duplicate','extra','markdown','cut','missing','multi','redirect','down','large']){
   const result=await query(bad);
   assert.equal(result.error,'local_model_unavailable',bad);assert.equal(result.id,undefined);
  }

@@ -545,7 +545,7 @@ export class ScreenAssistHost{
         const fresh=await this.revalidate(l);signal.throwIfAborted();
         this.store.reserveCall(budget,fresh.settings,false,witness);
         metrics.calls++;
-       },500);
+       });
        // A fallback still goes through the member planner's fresh admission.
        // A local answer needs its own validation before leaving the host.
        if(result.id)await this.revalidate(l);
