@@ -90,6 +90,13 @@ test('real host shutdown and restart expose recovery and complete one linked run
   const core=await sharedRuntime(),settings=await core.loadConfig();settings.providers={fixture:{protocol:'openai_legacy',baseUrl:'http://127.0.0.1:'+(model.address() as any).port+'/v1',apiKey:'FICTIONAL_RECOVERY_FIXTURE'}};settings.models={fixture:{provider:'fixture',model:'fixture-model'}};settings.defaultModelId='fixture';settings.defaultProvider='fixture';await core.saveConfig(settings);
   initConfig(root,{version:1,brokerUrl:f.upstream.options.brokerUrl,kswarmUrl:f.upstream.options.kswarmUrl});host=await startHost({root,upstream:f.upstream.options});const api=createDesktopAPI((route,value)=>hostRequest(root,'kteam-main',route,value));
   const bot=await api.createBot({name:'真实恢复验证员',modelId:'fixture',requestId:'real-recovery'});await api.send({roomId:bot.roomId,text:'完成测试答复'});await waiting;await host.close();host=undefined;
+  // Simulate the original budget expiring while the host is offline.
+  const offline=new TeamStore(root);
+  try{
+   const original=offline.jobs(bot.roomId)[0],key='root-work-budget:'+original.id;
+   const budget=offline.state(key);assert.ok(budget?.calls);
+   offline.setState(key,{...budget,deadline:Date.now()-1000});
+  }finally{offline.close();}
   host=await startHost({root,upstream:f.upstream.options});await api.reconcile(bot.roomId);const before=await api.work(bot.roomId),source=before.jobs[0];assert.equal(source.state,'stopped');assert.equal(source.failure.message,'host_shutdown');assert.equal(before.recovery.canContinue,true);assert.equal(before.recovery.hostInterrupted,true);assert.equal(source.interruption.reason,'host_shutdown');
   const visibleBefore=(await api.messages({roomId:bot.roomId,after:1})).messages;assert.deepEqual(visibleBefore.map((m:any)=>m.text),['完成测试答复']);
   assert.equal((await api.teams()).rooms.find((room:any)=>room.roomId===bot.roomId).lastMessage.text,'完成测试答复');

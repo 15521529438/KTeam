@@ -51,6 +51,23 @@ test('A01 A03 A04 A05 无模型读取、跨分支预留、隔离旧工作和撤�
   store.enqueueFollowup({id:'late',roomId:room,originId:'first',trigger:'recovery',recoveryContext:{sourceJobId:'expired'}});
   const late=store.job('late');late.task={terms:{deadline:new Date(Date.now()+50000).toISOString()}};store.save(late);
   assert.throws(()=>store.reserveCall(late,team),/execution_deadline_expired/);
+  late.recoveryOf=prior.id;late.recoveryAutomatic=false;late.task.taskRef='replacement';store.save(late);
+  assert.throws(()=>store.reserveCall(late,team),/execution_deadline_expired/);
+  store.saveOperation({id:'work-recovery:'+prior.id,sourceJobId:prior.id,jobId:late.id,status:'queued'},0);
+  late.recoveryAutomatic=true;store.save(late);
+  assert.throws(()=>store.reserveCall(late,team),/execution_deadline_expired/);
+  late.recoveryAutomatic=false;store.save(late);
+  store.reserveCall(late,team);
+  const renewedAt=Date.parse(late.task.terms.deadline);
+  late.task.terms.deadline=new Date(renewedAt+60000).toISOString();store.save(late);
+  chargeWork(store,late,team,'tool');
+  assert.equal(rootBudgetView(store,late)?.deadline,renewedAt);
+  assert.equal(rootBudgetView(store,prior)?.deadline,Date.parse(prior.task.terms.deadline));
+  assert.equal(rootBudgetView(store,prior)?.calls,1);
+  assert.equal(rootBudgetView(store,prior)?.tools,1);
+  assert.throws(()=>store.reserveCall(prior,team),/execution_deadline_expired/);
+  late.task.terms.deadline=prior.task.terms.deadline;store.save(late);
+  assert.throws(()=>store.reserveCall(late,team),/execution_deadline_expired/);
   store.setState('deleted-conversation:'+room,true);root.state='blocked';store.save(root);
   assert.equal((await facts.list()).items.length,0);
  }finally{store.close();await f.close();}

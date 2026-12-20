@@ -16,12 +16,27 @@ function rootFor(store:TeamStore,job:any,execution=false){
  }
  return root;
 }
+// Only a user continuation with a distinct contract may outlive the original
+// deadline. Its siblings still use the original deadline and share all charges.
+function continuationDeadline(store:TeamStore,owner:any){
+ if(owner.trigger!=='recovery'||owner.recoveryAutomatic!==false||!owner.recoveryOf||
+    owner.recoveryOf!==owner.recoveryContext?.sourceJobId||!owner.task?.taskRef)return;
+ const deadline=Date.parse(owner.task.terms?.deadline);
+ if(!Number.isFinite(deadline))return;
+ const receipt=store.operation('work-recovery:'+owner.recoveryOf);
+ if(receipt?.jobId!==owner.id||receipt.sourceJobId!==owner.recoveryOf)return;
+ const prior=store.job(owner.recoveryOf);
+ if(!prior||prior.roomId!==owner.roomId||prior.originId!==owner.originId||prior.task?.taskRef===owner.task.taskRef)return;
+ const key='recovery-deadline:'+owner.id,previous=store.state<number>(key);
+ return {key,previous,at:Math.min(previous??Infinity,deadline)};
+}
 const remaining=(v:Ledger)=>Math.max(0,v.final-v.inReview);
 export function rootBudgetView(store:TeamStore,job:any){
  const root=rootFor(store,job),entry=store.state<Ledger>(key(root.id));
  if(!entry)return;
  const {rootId:_,...view}=entry;
- return {...view,held:remaining(entry),available:Math.max(0,entry.limit-entry.calls-remaining(entry))};
+ const renewed=continuationDeadline(store,rootFor(store,job,true));
+ return {...view,...(renewed?{deadline:renewed.at}:{}),held:remaining(entry),available:Math.max(0,entry.limit-entry.calls-remaining(entry))};
 }
 // Caller holds the same immediate transaction as the durable request witness.
 export function chargeWork(store:TeamStore,job:any,team:TeamSettings,kind:'call'|'tool',pending=false){
@@ -34,8 +49,10 @@ export function chargeWork(store:TeamStore,job:any,team:TeamSettings,kind:'call'
  const owner=rootFor(store,persisted,true);
  const deadline=(work:any)=>Date.parse(work.task?.terms?.deadline);
  const earliest=(values:number[])=>Math.min(...values.filter(Number.isFinite));
- const limitAt=earliest([entry.deadline??Infinity,deadline(root)]);
+ let limitAt=earliest([entry.deadline??Infinity,deadline(root)]);
  if(Number.isFinite(limitAt))entry.deadline=limitAt;
+ const renewed=continuationDeadline(store,owner);
+ if(renewed)limitAt=renewed.at;
  if(Date.now()>=earliest([limitAt,deadline(owner),deadline(persisted),deadline(job)]))throw new KTeamError('execution_deadline_expired',409);
  if(store.workPaused()||settings.paused||[job,persisted,owner].some(w=>w.stopCause||['stopped','cancelled','stopping'].includes(w.state)))
   throw new KTeamError('team_paused',409);
@@ -54,6 +71,7 @@ export function chargeWork(store:TeamStore,job:any,team:TeamSettings,kind:'call'
   if(entry.tools>=entry.limit*8)throw new KTeamError('team_budget_exhausted',409);
   entry.tools++;
  }
+ if(renewed&&renewed.at!==renewed.previous)store.setState(renewed.key,renewed.at);
  entry.revision++;store.setState(key(root.id),entry);return root.id;
 }
 export function settleWork(store:TeamStore,id:string,prior:string,phase:string){
