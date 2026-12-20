@@ -30,3 +30,39 @@ test('视觉选项只在首次确认之前绑定稳定画面，拒绝跨窗、�
  }
  await assert.rejects(choiceForConfirmation(plan,action,async()=>{stop.abort();return plan;},stop.signal),/abort/i);
 });
+
+test('视觉单选的首次确认绑定稳定图，只有真正的重批才传递被替代的图像摘要',async()=>{
+ const {VoiceComputer}=await import('../desktop/voice-computer.js');
+ const {VoiceSelectionChanged}=await import('../desktop/assist-capture.js');
+ const {randomUUID}=await import('node:crypto');
+ const bounds={x:0,y:0,width:160,height:120},id=randomUUID();
+ const choice={role:'AXRadioButton',label:'分组',value:'0',enabled:true,actions:['AXPress'],element_token:'t:0',
+  frame:{x:10,y:10,w:120,h:40}};
+ async function snapshot(r:number){
+  const png=await sharp({create:{width:160,height:120,channels:3,background:{r,g:32,b:80}}}).png().toBuffer();
+  const {surface}=voiceSurface('应用','项目',bounds,[choice],png);
+  await recordControlRegions(surface,{width:160,height:120,png},bounds,new AbortController().signal);
+  return {app:'应用',surface,frame:{width:160,height:120,png}};
+ }
+ const plan=await snapshot(18),stable=await snapshot(20),next=await snapshot(24);
+ const rows=[plan,plan,stable,stable],seen:string[]=[],calls:(string|undefined)[]=[];
+ const c=new VoiceComputer({
+  async controlList(){return [{id,label:'应用',app:'应用',frontmost:true}];},
+  async observe(){const v=rows.shift()!;return {...v,frame:{...v.frame,png:Buffer.from(v.frame.png)}};},
+  async perform(_id,before,_action,_signal,_pre,prior){
+   calls.push(prior);seen.push(before.image);
+   if(calls.length===1)throw new VoiceSelectionChanged(next.surface);
+   throw Error('assist_changed');
+  },close(){}
+ });
+ try{
+  await c.preview();
+  let count=0;
+  await assert.rejects(c.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},localNavigation:true,
+   notify({approval}){if(approval){count++;c.decide(1,approval.id,true);}},
+   async request(_payload,local){local!(true,true);return {action:'click',id:1};}}),/assist_changed/);
+  assert.equal(count,2);
+  assert.deepEqual(calls,[undefined,stable.surface.image]);
+  assert.deepEqual(seen,[stable.surface.image,next.surface.image]);
+ }finally{c.close();}
+});

@@ -606,11 +606,11 @@ export class VoiceComputer{
          return this.capture.observe(windowId,signal,!last&&target.role==='AXButton');
         }).catch((error:unknown)=>({error}));
        }
-      },approved===surface?undefined:surface.image,watch,
+      },approved===basis?undefined:basis.image,watch,
       checkReceipt?elapsed=>{
        if(passedDispatchCheck&&pending===current&&generation===turn.generation&&!signal.aborted)
         current.receipt={generation,elapsed};
-      }:undefined,input.metric,quick&&approved===surface);
+      }:undefined,input.metric,quick&&approved===basis);
       guard();
       this.capture.guide?.(windowId);
       break;
