@@ -1,4 +1,5 @@
 import {setTimeout as delay} from 'node:timers/promises';
+import {hasVoiceChoices} from '../src/service/voice-focus.js';
 import {canWaitForRepaint,recordControlRegions,sameControlRegion} from './voice-region.js';
 import {prepareDisclosure} from './voice-disclosure.js';
 import {AssistGuide} from './assist-guide.js';
@@ -14,8 +15,11 @@ import {join} from 'node:path';
 import type {AssistBox} from '../src/protocol/screen-assist.js';
 
 export type AssistFrame={png:Buffer;width:number;height:number};
-export type VideoSink=((frame:HardwareVideoFrame&{stableHash:string;identity:string;axRevision:string;moving?:true;source:AssistFrame})=>void)&
+export type VideoSink=((frame:HardwareVideoFrame&{stableHash:string;identity:string;axRevision:string;moving?:true;choiceReady?:true;source:AssistFrame})=>void)&
  {encoding?:VideoEncodingCache};
+export function videoChoiceHint(frontmost:boolean|undefined,controls:VoiceSurface['controls']):{choiceReady?:true}{
+ return frontmost===true&&hasVoiceChoices(controls)?{choiceReady:true}:{};
+}
 type Region={crop?:AssistBox;masks?:AssistBox[]};
 type WindowRef={
  pid:number;window:number;bundle:string;stamp:string;app:string;frontmost?:boolean;
@@ -1068,7 +1072,8 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
        const moving=revision!==shot.revision;
        if(!moving||first&&checkedMotionFrame(ref,first,last,surface,performance.now()-capturedAt))
         sink({...shot.video,stableHash:surface.image,identity:surface.identity,
-         axRevision:surface.axRevision,source:frame,...(moving?{moving:true}:{})});
+         axRevision:surface.axRevision,source:frame,...(moving?{moving:true}:{}),
+         ...videoChoiceHint(stream?.frontmost,surface.controls)});
       }
      }catch{/* Optional transport failure keeps the verified PNG path. */}
     }

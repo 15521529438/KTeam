@@ -203,7 +203,7 @@ export class VoiceBar{
     if(!current())return;
     const ref=await media.send('screen',bytes);
     if(!ref||!current())return;
-    const reply=await this.remote(s,'voiceVideo',{clip,frame:ref,...area});
+    const reply=await this.remote(s,'voiceVideo',{clip,frame:ref,...area,...(frame.choiceReady===true?{choiceReady:true}:{})});
     if(!current())return;
     const refusal=refusedVideo.safeParse(reply).data;
     if(refusal?.clip===clip)return {retained:refusal.retained};

@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {dirname,join} from 'node:path';
+import {VoicePreparation} from '../src/service/voice-preparation.js';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
 import {test} from 'node:test';
 import {KTeamError} from '../src/errors.js';
-import {isLocalVoiceModel,localVoiceChoice,resolveLocalVoiceTarget} from '../src/service/voice-local-model.js';
+import {isLocalVoiceModel,localVoiceChoice,prepareLocalVoiceModel,resolveLocalVoiceTarget} from '../src/service/voice-local-model.js';
 import {isolateRuntimeProfile} from './helpers/private-temp.js';
 
 const protocol='openai_legacy';
@@ -69,4 +72,84 @@ test('本地模型禁止重定向、工具、重复 ID 和任意动作，拒绝�
  assert.equal(requests,attempts.size);
  assert.equal((await query('hang')).error,'local_model_timeout');
  assert.equal((await query('ok')).id,2);
+});
+
+test('本地模型预热只发一次固定单 token 请求，不解析动作，预算拒绝及取消立即停止',async t=>{
+ isolateRuntimeProfile(t);
+ let next='stop',requests=0,admissions=0;
+ const usage={prompt_tokens:8,completion_tokens:1,total_tokens:9};
+ const abort=new AbortController();
+ const server=createServer(async(req,res)=>{
+  requests++;
+  assert.equal(req.method,'POST');
+  assert.equal(req.url,'/v1/chat/completions');
+  assert.equal(req.headers.authorization,undefined);
+  let raw='';for await(const chunk of req)raw+=chunk;
+  assert.deepEqual(JSON.parse(raw),{model:'demo',messages:[{role:'user',content:'.'}],stream:false,temperature:0,max_tokens:1});
+  if(next==='hang')return;
+  if(next==='cancel'){abort.abort(new Error('cancelled'));return;}
+  if(next==='redirect'){res.writeHead(307,{location:'/other'});res.end();return;}
+  if(next==='bad'){res.end('{');return;}
+  if(next==='down'){res.writeHead(503);res.end();return;}
+  const message={role:'assistant',content:next==='length'?'':'{"id":1}',
+   ...(next==='tool'?{tool_calls:[{function:{name:'click'}}]}:{})};
+  res.end(JSON.stringify({choices:[{finish_reason:next==='tool'?'stop':next,message}],usage}));
+ });
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ t.after(()=>{server.closeAllConnections();server.close();});
+ const target=resolveLocalVoiceTarget({protocol,model:'demo',baseUrl:'http://localhost:'+(server.address() as {port:number}).port+'/v1'})!;
+ const reserve=async(witness:unknown)=>{
+  assert.partialDeepStrictEqual(witness,{phase:'reserved',kind:'routing',adapter:'voice-local'});
+  admissions++;
+ };
+ const query=(kind:string,signal=new AbortController().signal)=>{
+  next=kind;
+  return prepareLocalVoiceModel(target,signal,reserve,kind==='hang'?150:3000);
+ };
+ await assert.rejects(query('stop',AbortSignal.abort(new Error('stopped'))),/stopped/);
+ await assert.rejects(prepareLocalVoiceModel(target,abort.signal,async()=>{
+  throw new KTeamError('team_budget_exhausted',409);
+ }),/team_budget_exhausted/);
+ assert.equal((await prepareLocalVoiceModel({...target,url:'http://192.0.2.1/v1/chat/completions'},abort.signal,reserve)).error,
+  'local_model_unavailable');
+ assert.equal(admissions,0);assert.equal(requests,0);
+ for(const reason of ['stop','length'])assert.deepEqual(await query(reason),{usage});
+ for(const bad of ['redirect','bad','down','tool','content_filter']){
+  const result=await query(bad);
+  assert.equal(result.error,'local_model_unavailable',bad);
+  assert.ok(!('id' in result));
+ }
+ await assert.rejects(query('cancel',abort.signal),/cancelled/);
+ assert.equal((await query('hang')).error,'local_model_timeout');
+ assert.equal(requests,9);assert.equal(admissions,9);
+ assert.deepEqual(await query('stop'),{usage});
+ assert.equal(requests,10);assert.equal(admissions,10);
+});
+
+test('同一次准备不重复调用，也不把准备回复作为选择或计入看屏',async t=>{
+ isolateRuntimeProfile(t);
+ const root=dirname(process.env.KTEAM_MODEL_CONFIG_DIR!);
+ let count=0;
+ const server=createServer((req,res)=>{
+  count++;
+  req.resume();
+  res.end(JSON.stringify({choices:[{finish_reason:'length',message:{role:'assistant',content:'x'}}],
+   usage:{prompt_tokens:9,completion_tokens:1}}));
+ });
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ t.after(()=>{server.closeAllConnections();server.close();});
+ const target=resolveLocalVoiceTarget({protocol,model:'local-test',baseUrl:'http://localhost:'+(server.address() as {port:number}).port+'/v1'})!;
+ const signal=new AbortController().signal;
+ const blocked=new VoicePreparation(target,root,101,signal,async()=>{throw new KTeamError('team_budget_exhausted',409);});
+ assert.equal(await blocked.ready(signal),false);
+ assert.equal(count,0);
+ const work=new VoicePreparation(target,root,102,signal,async()=>{});
+ assert.deepEqual(await Promise.all([work.ready(signal),work.ready(signal)]),[true,true]);
+ await assert.rejects(work.ready(AbortSignal.abort()),/abort/i);
+ const lines=readFileSync(join(root,'voice-preparation.jsonl'),'utf8').trim().split('\n');
+ assert.equal(count,1);assert.equal(lines.length,1);
+ const row=JSON.parse(lines[0]!);
+ assert.partialDeepStrictEqual(row,{visionStartMs:102,prepareCalls:1,prepareInputTokens:9,prepareOutputTokens:1,
+  prepareUsageReported:1,prepareFailed:0});
+ assert.ok(Object.values(row).every(Number.isFinite));
 });

@@ -26,6 +26,7 @@ export class VoiceObserver{
  private get open(){return !this.input.signal.aborted&&!this.failed&&!this.ended&&!this.controller.signal.aborted&&this.budget.calls<4;}
  get ready(){return this.open&&!this.active&&performance.now()-this.lastSent>=900;}
  get backpressured(){return this.open&&(this.active||performance.now()-this.lastSent<900);}
+ get start(){return this.input.start;}
  get unavailable(){return this.failed;}
  get summary(){return this.input.signal.aborted||this.controller.signal.aborted?undefined:this.last;}
  finish(){this.ended=true;}

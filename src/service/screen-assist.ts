@@ -1,5 +1,6 @@
 import {LiveVoiceSession,liveRoute} from './voice-live.js';
 import {appDigest,recallWindow,rememberWindow} from './voice-preferences.js';
+import {VoicePreparation} from './voice-preparation.js';
 import {VoiceObserver} from './voice-observer.js';
 import {VoiceFrames,voiceFrameFields} from './voice-frames.js';
 import {mediaSignal,VoiceMedia} from './voice-media.js';
@@ -41,7 +42,7 @@ const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.literal('inspectVoice'),...target,control:z.literal(true).optional()}),
  z.strictObject({action:z.literal('beginVoice'),...target,...authorize,stamp:id,confirmed:z.literal(true),control:z.literal(true).optional(),
   realtime:z.literal(true).optional(),brief:z.literal(true).optional(),remember:appDigest.nullable().optional()}),
- z.strictObject({action:z.literal('voiceVideo'),...authorize,...voiceFrameFields,frame:z.string().max(112)}),
+ z.strictObject({action:z.literal('voiceVideo'),...authorize,...voiceFrameFields,choiceReady:z.literal(true).optional(),frame:z.string().max(112)}),
  z.strictObject({action:z.literal('controlStep'),...authorize,sequence:seq,step:seq.max(controlStepLimit),controlId:z.string().uuid(),
   app:z.string().trim().min(1).max(128),png:z.string().min(1).max(5592408).optional(),navigationOnly:z.literal(true).optional(),
   controls:z.array(voiceControl).max(100).refine(items=>new Set(items.map(c=>c.id)).size===items.length&&
@@ -81,7 +82,7 @@ const local=(url?:string)=>{
 };
 type Target={roomId:string;botId:string};
 type Lease=Target&{assistId:string;key:string;stamp:string;continuous:boolean;liveStarted:boolean;controller:AbortController;
- realtime?:LiveVoiceSession;sampled?:boolean;observer?:VoiceObserver;liveClip?:string;visionSequence?:number;frames?:VoiceFrames;brief?:boolean;
+ realtime?:LiveVoiceSession;sampled?:boolean;observer?:VoiceObserver;preparation?:VoicePreparation;liveClip?:string;visionSequence?:number;frames?:VoiceFrames;brief?:boolean;
  voice?:AssistVoiceAudio;media?:VoiceMedia;control?:VoiceControlSession;turn?:{kind:z.infer<typeof turnKind>;controller:AbortController};
  hard:number;idle:number;beat:number;sequence:number;busy:boolean;sent:boolean;binding:number;roomRevision:number};
 export function parseAssistAnswer(text:string,hasImage:boolean){
@@ -99,6 +100,7 @@ export class ScreenAssistHost{
  constructor(private upstream:Upstreams,private store:TeamStore,private coordinator:TeamCoordinator,
   private onStop:(assistId:string)=>void,private now=()=>performance.now()){}
  private models=new ModelSettings();
+ private lastPreparation=-Infinity;
  private unavailable?:{key:string;until:number};
  private settings(){
   const result=preferences.safeParse(this.store.state(preferencesKey));
@@ -296,9 +298,26 @@ export class ScreenAssistHost{
    const packet=Buffer.from(data,'base64'),at=this.now();
    try{
     const base=await frames.deliver(input,packet,l.controller.signal,async picture=>{
-     await this.revalidate(l);
+     const context=await this.revalidate(l);
      if(l.busy||l.frames!==frames||input.clip!==l.liveClip||this.now()-at>=900)return false;
-     return live instanceof VoiceObserver?live.enqueue(picture):live.observe(picture);
+     if(!(live instanceof VoiceObserver))return live.observe(picture);
+     const accepted=await live.enqueue(picture);
+     // Only a checked frame in an active utterance may suggest preparation.
+     // Neither the frame nor its controls are supplied to the local endpoint.
+     const target=context.localTarget;
+     if(accepted&&input.choiceReady&&target&&!l.preparation&&this.now()-this.lastPreparation>=30000&&
+        (this.unavailable?.key!==JSON.stringify(target)||this.unavailable.until<=this.now())&&
+        l.observer===live&&input.clip===l.liveClip&&!l.busy&&!l.controller.signal.aborted){
+      this.lastPreparation=this.now();
+      const budget={id:'assist:'+randomUUID(),calls:0};
+      l.preparation=new VoicePreparation(target,this.store.root,live.start,l.controller.signal,async witness=>{
+       const fresh=await this.revalidate(l);
+       if(l.observer!==live||input.clip!==l.liveClip||l.busy||!fresh.localTarget)throw changed();
+       // Keep capacity for the real request and its possible fallback.
+       this.store.reserveCall(budget,{...fresh.settings,dailyCalls:fresh.settings.dailyCalls-2},false,witness);
+      });
+     }
+     return accepted;
     });
     return base?{ok:true,base}:skipped;
    }finally{packet.fill(0);}
@@ -508,13 +527,15 @@ export class ScreenAssistHost{
     try{
      if(!hint&&step?.textChoice&&s.localTarget&&images?.length===1){
       const key=JSON.stringify(s.localTarget);
-      if(this.unavailable?.key!==key||this.unavailable.until<=this.now()){
+      if((this.unavailable?.key!==key||this.unavailable.until<=this.now())&&
+         (!l.preparation||await l.preparation.ready(signal))){
+       signal.throwIfAborted();
        const {question,controls}=step.textChoice;
        const result=await localVoiceChoice(s.localTarget,question,controls,signal,async witness=>{
         const fresh=await this.revalidate(l);signal.throwIfAborted();
         this.store.reserveCall(budget,fresh.settings,false,witness);
         metrics.calls++;
-       });
+       },Math.max(1,900-Math.ceil(this.now()-started)));
        // A fallback still goes through the member planner's fresh admission.
        // A local answer needs its own validation before leaving the host.
        if(result.id)await this.revalidate(l);

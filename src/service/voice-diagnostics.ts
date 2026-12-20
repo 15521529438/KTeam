@@ -2,7 +2,7 @@ import {closeSync,constants,fchmodSync,fstatSync,ftruncateSync,lstatSync,openSyn
 import {join} from 'node:path';
 
 const limit=512*1024;
-export function appendVoiceMetrics(root:string,name:'voice-performance.jsonl'|'voice-vision.jsonl',row:Record<string,number>){
+export function appendVoiceMetrics(root:string,name:'voice-performance.jsonl'|'voice-vision.jsonl'|'voice-preparation.jsonl',row:Record<string,number>){
  const line=Buffer.from(JSON.stringify(row)+'\n');
  if(line.length>limit||!lstatSync(root).isDirectory())return;
  const path=join(root,name);

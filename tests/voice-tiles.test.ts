@@ -3,7 +3,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import {setTimeout as wait} from 'node:timers/promises';
 import sharp from 'sharp';
-import type {VideoSink} from '../desktop/assist-capture.js';
+import {videoChoiceHint,type VideoSink} from '../desktop/assist-capture.js';
 import {VoiceObservationPolicy} from '../desktop/voice-observation-policy.js';
 import {VoiceBar} from '../desktop/voice-bar.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
@@ -217,12 +217,26 @@ test('一帧在途，关闭后迟到回执不会恢复旧画面，传输缓存�
  assert.equal(await tiles.offer(first,async()=>assert.fail()),undefined);
 });
 
+test('只有前台窗口的安全可选项才生成准备提示，提示不包含控件数据',()=>{
+ const choice=(id:number)=>({id,role:'AXRadioButton',value:'未选中',label:'视图'+id,actions:['click' as const]});
+ const pair=[choice(1),choice(2)];
+ assert.deepEqual(videoChoiceHint(true,pair),{choiceReady:true});
+ for(const front of [false,undefined])assert.deepEqual(videoChoiceHint(front,pair),{});
+ for(const extra of [{label:'视图1'},{label:'删除'},{value:'已选中'},{role:'AXButton'},{actions:[]}]){
+  assert.deepEqual(videoChoiceHint(true,[choice(1),{...choice(2),...extra}]),{});
+ }
+ assert.deepEqual(videoChoiceHint(true,Array.from({length:9},(_,i)=>choice(i+1))),{});
+ const others=Array.from({length:98},(_,i)=>({...choice(i+3),role:'AXButton'}));
+ assert.deepEqual(videoChoiceHint(true,[...pair,...others]),{});
+});
+
 test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不可复用旧局部帧',async t=>{
  const host=new VoiceMedia(),first=await frame(),next=await frame(96,rgb=>{rgb[2000]=196;});
  let sink:VideoSink|undefined,frames=new VoiceFrames(),refused=false;
  const signal=new AbortController().signal;
  let release!:()=>void;
  const stalled=new Promise<void>(resolve=>{release=resolve;});
+ const hints:unknown[]=[];
  const uploads:{clip:string;bytes:Buffer;tile?:{base:string};base:string}[]=[];
  const bar=new VoiceBar(async(_route,raw)=>{
   const body=raw as any;
@@ -235,6 +249,8 @@ test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不
    return {ok:true,id:randomUUID()};
   }
   if(body.action==='voiceVideo'){
+   hints.push(Object.hasOwn(body,'choiceReady')?body.choiceReady:'absent');
+   assert.ok(!('controls' in body));
    if(!refused&&uploads.length===1){
     assert.equal(host.discardScreen(body.frame+'0'),false);
     assert.equal(host.discardScreen(body.frame),true);
@@ -278,12 +294,12 @@ test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不
  old(first);
  const clip=(await call({action:'audio',id,packet:{action:'start'}})).id;
  assert.equal(uploads.length,0);
- old(first);await until(()=>uploads.length===1&&!session.video?.busy);
+ old({...first,choiceReady:true});await until(()=>uploads.length===1&&!session.video?.busy);
  assert.equal(uploads[0]!.clip,clip);
  assert.deepEqual(uploads[0]!.bytes,first.data);
  old(next);await until(()=>refused&&!session.video?.busy);
  assert.equal(uploads.length,1);
- old(next);await until(()=>uploads.length===2&&!session.video?.busy);
+ old({...next,choiceReady:true});await until(()=>uploads.length===2&&!session.video?.busy);
  assert.equal(uploads[1]!.tile?.base,uploads[0]!.base);
  assert.equal((await sharp(uploads[1]!.bytes).metadata()).format,'png');
  old(first);await until(()=>uploads.length===3&&!!session.video?.busy);
@@ -303,6 +319,7 @@ test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不
  current(first);
  assert.equal(sink,undefined);
  assert.equal(uploads.length,5);
+ assert.deepEqual(hints,[true,'absent',true,'absent','absent','absent']);
 });
 
 

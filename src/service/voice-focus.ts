@@ -5,6 +5,16 @@ import {narrationOnly,visualOperationRequested} from './spoken-navigation.js';
 const canonical=(s:string)=>s.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu,' ');
 const refusal=/停止|拒绝|取消|禁止|不要|别|不|暂停|勿|等等|或|以及|然后|接着|再|并|改为|而是|先|[,。、;:!?“”"']|\b(?:and|or|then|stop|deny|cancel|no|never|pause|skip|undo|not)\b/iu;
 
+const choice=(c:VoiceControl)=>c.role==='AXRadioButton'&&c.value==='未选中';
+const safe=(c:VoiceControl,controls:VoiceControl[])=>c.actions.length===1&&c.actions[0]==='click'&&!!c.label.trim()&&
+ controls.filter(v=>canonical(v.label)===canonical(c.label)).length===1&&
+ !dangerousVoiceControl.test(canonical(c.label))&&!refusal.test(canonical(c.label))&&!c.panelLauncher;
+export function hasVoiceChoices(controls:VoiceControl[]){
+ if(controls.length>=100||new Set(controls.map(c=>c.id)).size!==controls.length)return false;
+ const options=controls.filter(choice);
+ return options.length>=2&&options.length<=8&&options.every(c=>safe(c,controls));
+}
+
 // Scope a *single* positive selection when an exact name was not spoken.
 // A noun fragment has to occur in one unique label. A description of a
 // choice may refer to the meaning of a tab, so offer the complete bounded
@@ -26,13 +36,9 @@ export function resolveSelection(speech:string,controls:VoiceControl[]){
  if(!/^(?:[\p{Script=Han}]{2,24}|[\p{L}][\p{L}\p{M} -]{2,38})$/u.test(fragment)||
   /^(?:操作|这个|那个|某个|当前|任意|一个|按钮|选项|标签|控件|目标|点击|选择|选中|切换|展开|收起|打开|隐藏|关闭)/u.test(fragment)||
   /(?:点击|按下|切换|输入|搜索|打开|展开|收起|隐藏|选择|选中|勾选)/u.test(fragment))return;
- const unique=(c:VoiceControl)=>controls.filter(v=>canonical(v.label)===canonical(c.label)).length===1;
- const safe=(c:VoiceControl)=>c.actions.length===1&&c.actions[0]==='click'&&!!c.label.trim()&&unique(c)&&
-   !dangerousVoiceControl.test(canonical(c.label))&&!refusal.test(canonical(c.label))&&!c.panelLauncher;
- const choice=(c:VoiceControl)=>c.role==='AXRadioButton'&&c.value==='未选中';
  if(descriptor&&kind&&kind!=='按钮'){
   const options=controls.filter(choice);
-  if(options.length<2||options.length>8||!options.every(safe))return;
+  if(!hasVoiceChoices(controls))return;
   return {focus:{ids:options.map(c=>c.id)}};
  }
  const visible=controls.filter(c=>{
@@ -48,7 +54,7 @@ export function resolveSelection(speech:string,controls:VoiceControl[]){
   visible.filter(c=>c.role==='AXButton'):kind&&kind!=='按钮'?
    visible.filter(c=>c.role==='AXTab'||c.role==='AXRadioButton'):visible;
  const target=match[0];
- if(match.length!==1||!target||!safe(target)||(!choice(target)&&target.role!=='AXButton'&&target.role!=='AXTab'))return;
+ if(match.length!==1||!target||!safe(target,controls)||(!choice(target)&&target.role!=='AXButton'&&target.role!=='AXTab'))return;
  if(kind&&kind!=='按钮'&&target.role==='AXButton')return;
  // An explicit role and a standalone first word may name a unique
  // control. Keep the full label for the ordinary approval and receipt path.
