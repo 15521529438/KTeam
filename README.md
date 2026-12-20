@@ -10,31 +10,42 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Current version 0.15.0** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.15.0](#whats-new-in-0150) or [Earlier versions (brief)](#earlier-versions-brief).
+**Current version 0.16.0** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.16.0](#whats-new-in-0160) or [Earlier versions (brief)](#earlier-versions-brief).
 
 ---
 
-## What's new in 0.15.0
+## What's new in 0.16.0
 
-### Review the same work with several members
+### Choose a local model for voice control on Mac
 
-In **项目协作与验收** (Project review), the group owner sets the goal and acceptance criteria, then chooses a lead and separate reviewers. Split the checks, ask for independent assessments, have reviewers challenge one another or compare written proposals. Once you freeze the material, reviewers submit their first answers without seeing anyone else's.
+1. Open **Settings → 模型设置** (Models). Add a model with the **本地模型** (local model) preset. Enter the local service URL, choose or enter a model ID, save and test the connection.
+2. In **Settings → 语音 → 语音协作** (Voice control), select that model and enable **优先使用本地模型** (Prefer a local model). It can help choose controls and answer simple read-only questions. Members keep their existing model assignments.
+3. If your model accepts images, you can also enable **本地看屏摘要** (Local screen summaries). On the voice bar, choose **看屏并操作**, select a window and turn on **实时看屏** (live screen sharing). KTeam sends a thumbnail of that window to the local model first.
 
-For a monthly client report, link the group's existing acceptance records and check the original goal and designated reviewer for each item. Confirm receipt with the client directly. In the assistant's **协作进展** view, see which replies are outstanding, check when KTeam will look again and return to the original work.
+Both local options are off by default. For complex questions, changed screen regions or local service failures, the member’s original model may still receive text or images and incur charges. The configured speech service continues to handle transcription.
 
-### Check a text file on another computer
+### Check each step before continuing
 
-Pair the computers in **Settings → 跨机器共享群** and register the other computer for checks. In a delivered text file, open **产物审阅 → 跨设备检查** and send a copy to the selected computer to check for conflict markers, placeholders and formatting issues. For a standalone check, you can also request a copy with trailing whitespace removed. Review it and choose **接收为新产物** to save it separately. The original stays intact.
+Try “Open the sidebar, then close it.” KTeam checks the control state and nearby changes in the original window. If a page is still loading or several controls could match, KTeam waits for evidence or stops. You can interrupt the sequence. KTeam never automatically repeats a click whose outcome is unclear.
 
-### Check each voice action on your Mac
-
-Choose **看屏并操作** on the voice bar and select a window. Compatible vision models offer **实时看屏** (live screen sharing). In sampled mode, KTeam sends the selected window or changed regions to the displayed model up to four times per utterance. Image charges may apply. Your speech service still handles transcription.
-
-Try “Show the sidebar, then hide it.” KTeam checks controls and nearby screen changes in the original window. If it cannot confirm the result, it pauses so you can check before continuing. An arrow can point to Send. You still send the message yourself.
-
-[Full 0.15.0 release notes](release-notes/0.15.0.md)
+[Full 0.16.0 release notes](release-notes/0.16.0.md)
 
 ## Voice control performance and open-source benchmarks
+
+### Pre-release results for 0.16.0
+
+We enabled live screen sharing on a Mac and supplied fixed transcripts to control real windows. Each run included the original 27 turns and 10 new ones. In cloud-only mode, build [`c8e38385`](https://github.com/kaisersong/KTeam/commit/c8e38385c06c79311f149f9a5839e6850feb4235) passed **37/37** in each of two consecutive runs. Together they used 23,967 tokens. P95 was 2,552 ms from transcript submission to reply and 697 ms from dispatch to verified effect across 74 steps. Fifteen steps exceeded 300 ms.
+
+**Local-first mode completed only the first 15 turns.** Turn 16 stopped before transcript submission because the first screen frame never arrived. The table compares only the same 15 turns, averaging the two cloud-only runs. Timings exclude wake-up, recording, transcription and page setup.
+
+| Mode | Mean time to reply | Cloud tokens | Local tokens | Total tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Cloud only | 854 ms | 4,923 | 0 | 4,923 |
+| Local first | 911 ms | 759 | 2,144 | 2,903 |
+
+The local model summarized the screen on all 15 turns and helped select a control on one. Total tokens fell 41.0% and mean time to reply increased 6.7%. Models count and price tokens differently. These observations cannot predict latency or cost for two complete runs.
+
+### Historical results for 0.15.0 · Loaded pages, 27 turns per run
 
 **KTeam passed two consecutive 27-turn runs on the first attempt. It verified all 58 actions within 400 ms of dispatch.** For “hide the sidebar, then show it,” the timer starts when each action goes out. KTeam checks that the sidebar actually changed in the original window before continuing.
 
@@ -75,6 +86,16 @@ Each run had 24 action turns, including five two-step turns, plus two read-only 
 </details>
 
 ## Working in chats and teams
+
+### Review the same work with several members
+
+In **项目协作与验收** (Project review), the group owner sets the goal and acceptance criteria, then chooses a lead and separate reviewers. Split the checks, ask for independent assessments, have reviewers challenge one another or compare written proposals. Once you freeze the material, reviewers submit their first answers without seeing anyone else's.
+
+For a monthly client report, link the group's existing acceptance records and check the original goal and designated reviewer for each item. Confirm receipt with the client directly. In the assistant's **协作进展** view, see which replies are outstanding, check when KTeam will look again and return to the original work.
+
+### Check a text file on another computer
+
+Pair the computers in **Settings → 跨机器共享群** and register the other computer for checks. In a delivered text file, open **产物审阅 → 跨设备检查** and send a copy to the selected computer to check for conflict markers, placeholders and formatting issues. For a standalone check, you can also request a copy with trailing whitespace removed. Review it and choose **接收为新产物** to save it separately. The original stays intact.
 
 ### Start a private follow-up in chat
 
@@ -254,6 +275,7 @@ Official releases publish automatically after GitHub Actions passes Mac/Windows 
 
 See [release notes](release-notes/) for the full history.
 
+- **0.15.0** — [Project review, cross-device text checks and voice control on Mac](release-notes/0.15.0.md)
 - **0.14.2** — [Reply-To for drafts and recipient details on send approvals](release-notes/0.14.2.md)
 - **0.14.1** — [Voice window control, KTeam Space lookups and HTML previews](release-notes/0.14.1.md)
 - **0.13.0** — [Chat follow-ups, HTML previews, team progress and connectors](release-notes/0.13.0.md)
