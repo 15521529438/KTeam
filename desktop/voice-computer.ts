@@ -493,7 +493,8 @@ export class VoiceComputer{
       // matching pair can still precede a delayed accessibility update.
       // Check the next paint too, before planning the inverse. The receipt
       // already verified the first click and never authorizes another one.
-      const earlyPair=attempt===1&&confirmed&&input.quickNavigation&&quickNavigationTarget(pending.before,pending.action);
+      const quickReverse=confirmed&&input.quickNavigation&&quickNavigationTarget(pending.before,pending.action);
+      const earlyPair=attempt===1&&quickReverse;
       if(!earlyPair&&stableTree&&previousEffect&&(previousEffect.image===current.image||
          sameControlRegion(previousEffect,{action:'click',id:inverse},current))){
        settledInverse=inverse;
@@ -522,7 +523,10 @@ export class VoiceComputer{
       // pixels arrived. Do not sleep that time a second time. Keep the
       // full delay for a missing effect or an unbound timestamp.
       let wait=changed?60:180;
-      if(changed&&settle&&observation.native&&observation.revision!==undefined&&observation.frameReadyAt!==undefined){
+      // For automatic reversals allow AX to catch up *after* the
+      // complete read. The same pixels can precede a delayed layout
+      // commit. No previous or tentative sample can authorize a click.
+      if(changed&&settle&&!quickReverse&&observation.native&&observation.revision!==undefined&&observation.frameReadyAt!==undefined){
        const elapsed=performance.now()-observation.frameReadyAt;
        if(Number.isFinite(elapsed)&&elapsed>0)wait-=elapsed;
       }

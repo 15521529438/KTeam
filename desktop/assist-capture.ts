@@ -1223,7 +1223,10 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
          await review.watch?.check();
          check(signal);
          return measure<boolean|Item|undefined>(metric,'axRead',readEarly);
-        }):ack.then(value=>({value,candidate:undefined}));
+        // A shallow, background toolbar walk uses an independent
+        // read-only channel. Start it while the driver is still waiting.
+        // The post-ack permission, full revision and age fences still apply.
+        },readToolbar?75:undefined):ack.then(value=>({value,candidate:undefined}));
       const proof=received.then(async({value:{response,at},candidate:early})=>{
        let refreshed=false;
        const refresh=async(args:Item)=>{
@@ -1315,7 +1318,15 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       // wait before checking the same pipe again.
       const wake=isolated&&baseline!==undefined?
        measure(metric,'repaintWait',()=>stream.receiptWindow(baseline,signal)):undefined;
-      const redraw:Promise<unknown>=wake??measure(metric,'repaintWait',()=>stream.afterDispatch(signal,true));
+      // A press can generate an AX notification before it expands the
+      // section. Only on expansion, start the single bounded wait from
+      // the acknowledged window. This does not consume the pre-click
+      // revision used by later visual checks or prove a layout change.
+      const expanding=!wake&&step.tool==='click'&&sectionReceiptTarget(surface,action)?.expanded===false;
+      const redraw:Promise<unknown>=wake??(expanding?ack.then(()=>measure(metric,'repaintWait',async()=>{
+       const current=await stream.check(signal,title);
+       if(current.revision!==undefined)await stream.receiptWindow(current.revision,signal);
+      })):measure(metric,'repaintWait',()=>stream.afterDispatch(signal,true)));
       // Text is read only after a successful write and fresh permissions.
       // Its native repaint may overlap the read but must finish before proof.
       const panel=!wake&&last.entrySnapshot&&opensNamedPanel(surface,action)?

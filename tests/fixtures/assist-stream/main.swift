@@ -156,6 +156,21 @@ if #available(macOS 14.2,*) {
         precondition(!accepts("AXGroup",header,inside:true,children:0))
         precondition(!accepts("AXGroup",header.offsetBy(dx:0,dy:100),inside:true,subrole:"AXLandmarkBanner"))
     }
+    // Budget applies to the entire scan, never to each element.
+    precondition(AssistStream.buttonBudget(section:false) == 0.065)
+    let sectionBudget = AssistStream.buttonBudget(section:true)
+    precondition(sectionBudget > 0.065 && sectionBudget <= 0.125)
+    for initial in [true,false] {
+        for after in [true,false] {
+            let expected = after ? !initial : initial
+            precondition(AssistStream.expansionMatches(expected,initial:initial,after:after))
+            precondition(!AssistStream.expansionMatches(!expected,initial:initial,after:after))
+            let invalid:[Any?] = [nil,NSNull(),0,1,NSNumber(value:1),"true","false"]
+            for value in invalid {
+                precondition(!AssistStream.expansionMatches(value,initial:initial,after:after))
+            }
+        }
+    }
     func disclosure(_ first:Bool?,_ next:Bool?,_ stale:Int,_ budget:TimeInterval = 0.08) -> [Int] {
         var reads = 0, waits = 0, left = budget
         let ok = AssistStream.verifyDisclosure(scan:{

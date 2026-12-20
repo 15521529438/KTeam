@@ -145,7 +145,7 @@ test('打断只复用已完成复读的空闲连接，在途读撤销并擦除�
  }
 });
 
-test('原生帧到达后检查已覆盖等待间隔时直接复读，快速反向操作仍需第三张独立画面',async t=>{
+test('快速反向操作给延迟的辅助功能树保留检查后的等待，仍需第三张独立画面',async t=>{
  let now=100,actions=0,reviews=0;
  t.mock.method(performance,'now',()=>now);
  const id=randomUUID(),samples:VoiceSurface[]=[];
@@ -180,11 +180,13 @@ test('原生帧到达后检查已覆盖等待间隔时直接复读，快速反�
     local!(payload.step===2);
     return click;
    }});
-  // All reads and driver checks above resolve without timers. Sleeping
-  // again would leave the inverse pending at the next event loop turn.
+  // Even when reading the image took a full interval, do not immediately
+  // dispatch the inverse while the accessibility tree can still update.
   await new Promise<void>(resolve=>setImmediate(resolve));
-  assert.equal(actions,2);
+  assert.equal(actions,1);
+  assert.equal(reviews,1);
   await run;
+  assert.equal(actions,2);
   assert.equal(new Set(samples).size,3);
  }finally{computer.close();}
 });
