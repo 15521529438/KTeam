@@ -1,5 +1,5 @@
 import {webPanel,openedWebPanel,changedSection} from './voice-panel.js';
-import {recordPassiveText} from './voice-passive-text.js';
+import {recordPassiveText,recordRemoteClock} from './voice-passive-text.js';
 import {createHash} from 'node:crypto';
 import {clickLabel,entryLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
 
@@ -363,6 +363,9 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  if(png.length&&controls.some(c=>c.role==='AXButton'&&navigationInverse(c.label))){
   recordPassiveText(surface,bounds,elements,observations);
  }
+ const launcher=controls.find(c=>c.panelLauncher);
+ const target=launcher&&guide.actions.get(launcher.id);
+ if(png.length&&target)recordRemoteClock(surface,bounds,target,elements,observations);
  guides.set(surface,guide);
  return {surface,tokens};
 }

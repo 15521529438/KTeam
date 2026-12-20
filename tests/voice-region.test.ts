@@ -85,6 +85,51 @@ test('远处链接和内部静态文字同步刷新计数，仅首批且目标�
  }
 });
 
+test('仅已确认的网页面板入口可容忍远处同组倒计时递减，动作仍需另行核验',async()=>{
+ const root={role:'AXWindow',element_index:0,depth:0,frame:{x:bounds.x,y:bounds.y,w:bounds.width,h:bounds.height}};
+ const picture=(time:string,pixel:number,mode='normal')=>{
+  const row=(role:string,index:number,parent:number,depth:number)=>({
+   role,element_index:index,parent_index:parent,depth,enabled:true,in_web_content:true,
+   element_token:pixel+':'+index,actions:['AXPress']
+  });
+  const page={...row('AXWebArea',1,0,1),label:'视图',title:'视图',frame:root.frame};
+  const link={...row('AXLink',2,1,2),label:'Atlas',title:'Atlas',frame:{x:-593,y:50,w:38,h:19}};
+  const name=mode==='ordinary'?button.label:'Atlas';
+  const target={...row('AXButton',3,1,2),label:name,title:name,frame:button.frame};
+  const x=mode==='near'?-468:-560;
+  const label=(mode==='rename'?'另一场':'本场')+' '+time+' 剩余';
+  const group={...row('AXGroup',4,1,2),label,title:label,actions:['AXPress','AXShowMenu','AXScrollToVisible'],
+   frame:{x,y:100,w:mode==='groupResize'?104:103,h:62}};
+  const caption={...row('AXStaticText',5,mode==='detached'?1:4,3),label:time,value:mode==='stale'?'0:19':time,
+   actions:mode==='press'?['AXPress','AXShowMenu','AXScrollToVisible']:['AXShowMenu','AXScrollToVisible'],
+   frame:{x:x+22,y:112,w:mode==='textResize'?35:34,h:16}};
+  return scene(pixel,120,[root,page,link,target,group,caption]);
+ };
+ const before=await picture('0:19',100),after=await picture('0:18',101);
+ assert.equal(before.controls[0]?.panelLauncher,true);
+ assert.equal(after.controls[0]?.panelLauncher,true);
+ assert.notEqual(before.axRevision,after.axRevision);
+ assert.deepEqual(await read(before,after),{reads:1,sends:1});
+ assert.equal(verifyLocalChange(before,click,after),false);
+ assert.doesNotMatch(JSON.stringify(after),/0:18|本场|element_token/);
+ await assert.rejects(read(before,after,click,'previous'),/assist_changed/);
+ await assert.rejects(read(before,await picture('0:18',399)),/assist_changed/);
+ await assert.rejects(read(before,await picture('0:18',100)),/assist_changed/);
+ for(const time of ['0:20','0:15','0:60','0:1','文字']){
+  await assert.rejects(read(before,await picture(time,101)),/assist_changed/,time);
+ }
+ for(const mode of ['rename','groupResize','textResize','stale']){
+  await assert.rejects(read(before,await picture('0:18',101,mode)),/assist_changed/,mode);
+ }
+ // Hold the disqualifying feature fixed so failure cannot come from an
+ // unrelated difference between the two observations.
+ for(const mode of ['ordinary','press','near','detached']){
+  const old=await picture('0:19',100,mode),fresh=await picture('0:18',101,mode);
+  assert.equal(!!old.controls[0]?.panelLauncher,mode!=='ordinary');
+  await assert.rejects(read(old,fresh),/assist_changed/,mode);
+ }
+});
+
 test('目标或边界的单像素变化、缩放改变和重批都不能沿用原确认',async()=>{
  const before=await scene(1,1);
  for(const scenePromise of [scene(399,138),scene(363,113),scene(446,170),scene(13,100,[button],512)]){

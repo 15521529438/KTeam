@@ -1,6 +1,6 @@
-import {remoteTextMoved} from './voice-passive-text.js';
+import {remoteClockTicked,remoteTextMoved} from './voice-passive-text.js';
 import {createHash} from 'node:crypto';
-import {canVerifyLocally,describeAction,localGuideTarget,quickNavigationTarget,remoteCounterChanged,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyLocally,describeAction,localGuideTarget,quickNavigationTarget,remoteCounterChanged,webPanelTarget,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 // Geometry and digests are never serialized to the planner.
 type Frame={width:number;height:number;png:Buffer};
@@ -64,6 +64,7 @@ export function sameControlRegion(before:VoiceSurface,action:VoiceAction,current
  const a=fingerprints.get(before)?.get(action.id);
  if(!a||a.digest!==fingerprints.get(current)?.get(action.id)?.digest)return false;
  if(before.axRevision===current.axRevision||remoteCounterChanged(before,action.id,current))return true;
+ if(webPanelTarget(before,action)&&webPanelTarget(current,action)&&remoteClockTicked(before,current))return true;
  const box=localGuideTarget(current,action);
  return !!box&&quickNavigationTarget(before,action)&&quickNavigationTarget(current,action)&&
   remoteTextMoved(before,current,box);
