@@ -32,7 +32,8 @@ function normal(value:unknown){
 type Box={x:number;y:number;w:number;h:number};
 // Keep geometry off the serializable surface. Static text is used only for
 // exact local matches; the index retains no text, tokens or node references.
-type State={key:string;kind:'selected'|'expanded';value:boolean};
+type Choice={key:string;index:number;rows:{y:number;h:number;selected:boolean}[]};
+type State={key:string;kind:'selected'|'expanded';value:boolean;choice?:Choice};
 type Guides={panel?:ReturnType<typeof webPanel>;states:Map<number,State>;actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
 function selected(node:Data){
  const raw=node.value;
@@ -44,6 +45,73 @@ function selected(node:Data){
  if(node.role==='AXCheckBox'&&checked===undefined)return;
  if(typeof node.selected!=='boolean'||raw!=null&&raw!==''&&checked!==node.selected)return;
  return node.selected;
+}
+
+// Keep only a digest of the complete sibling set, ancestry and horizontal
+// sites. Eligibility requires an independently actionable item for every
+// member, including siblings omitted by the visible-control projection.
+function recordChoices(tree:Data[],guide:Guides,tokens:Map<number,string>,bounds:Rect,offset:number){
+ const groups=new Map<number,Data[]>(),parents=new Map<unknown,Data|null>();
+ for(const node of tree){
+  const index=node.element_index;
+  parents.set(index,parents.has(index)?null:node);
+  if((node.role!=='AXRadioButton'&&node.role!=='AXTab')||typeof node.parent_index!=='number')continue;
+  const siblings=groups.get(node.parent_index)??[];
+  siblings.push(node);
+  groups.set(node.parent_index,siblings);
+ }
+ const ids=new Map<string,number>();
+ for(const [id,token] of tokens)ids.set(token,ids.has(token)?0:id);
+ group:for(const [parent,siblings] of groups){
+  if(siblings.length<2||siblings.length>tokens.size)continue;
+  const path:unknown[]=[],seen=new Set<unknown>();
+  let cursor:unknown=parent;
+  while(cursor!=null){
+   const node=parents.get(cursor);
+   if(!node||typeof cursor!=='number'||seen.has(cursor)||node.hidden===true||node.visible===false)continue group;
+   seen.add(cursor);
+   // Accessibility adapters can flatten decorative containers at any
+   // time. Bind the complete chain of parent edges, not its displayed depth.
+   path.push([cursor-offset,node.role,node.subrole,node.identifier,node.title,node.label,node.url,node.frame]);
+   cursor=node.parent_index;
+  }
+  const rows:Choice['rows']=[],identities:unknown[]=[],states:State[]=[];
+  let right=-Infinity,source:string|undefined;
+  for(const node of siblings){
+   const token=node.element_token,id=typeof token==='string'?ids.get(token):undefined;
+   const state=id?guide.states.get(id):undefined;
+   if(!id||!state||!guide.actions.has(id)||typeof token!=='string'||!Number.isSafeInteger(node.element_index)||
+      parents.get(node.element_index)!==node||node.role!==siblings[0]!.role||node.depth!==siblings[0]!.depth)continue group;
+   const snapshot=token.slice(0,-(':'+node.element_index).length);
+   if(!snapshot||source&&source!==snapshot)continue group;
+   source=snapshot;
+   const {x,y,w,h}=node.frame as Box;
+   if(x<right)continue group;
+   right=x+w;
+   identities.push([node.role,node.subrole,node.identifier,node.title,node.label,node.description,
+    node.help,node.actions,node.in_web_content,node.url,typeof node.value,typeof node.selected,x,w]);
+   rows.push({y,h,selected:state.value});
+   states.push(state);
+  }
+  if(rows.filter(row=>row.selected).length!==1)continue;
+  const key=hash(JSON.stringify([bounds,path,identities]));
+  states.forEach((state,index)=>{state.choice={key,index,rows};});
+ }
+}
+
+// A selected tab can grow into its own top padding. Accept only a reciprocal
+// exchange of selection and geometry with the previous item on the same row.
+function exchangedChoice(start:Choice|undefined,end:Choice|undefined){
+ if(!start||!end||start.key!==end.key||start.index!==end.index)return false;
+ const target=start.index,prior=start.rows.findIndex(row=>row.selected);
+ const a=start.rows[target]!,b=end.rows[target]!,c=start.rows[prior]!,d=end.rows[prior]!;
+ if(prior===target||!b.selected||d.selected)return false;
+ const dh=b.h-a.h,dy=b.y-a.y;
+ const limit=Math.min(a.h,b.h,c.h,d.h)/4;
+ if(dh*dy>=0||dh!==c.h-d.h||dy!==c.y-d.y||Math.max(Math.abs(dh),Math.abs(dy))>limit||
+    Math.abs(dh+dy)>Math.abs(dh)/4||Math.abs(a.y+a.h-c.y-c.h)>limit||Math.abs(b.y+b.h-d.y-d.h)>limit)return false;
+ return start.rows.every((row,i)=>i===target||i===prior||
+  row.selected===end.rows[i]!.selected&&row.y===end.rows[i]!.y&&row.h===end.rows[i]!.h);
 }
 // A live number can appear both in a link's accessible name and in a
 // read-only caption. Only those two fields may vary, outside the target.
@@ -119,7 +187,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  const links=new Map<number,{row:number;node:Data}>();
  const variants:{parent:number;child:number;name:string;link:Box;width:number}[]=[];
  const targets=new Map<string,number>();
- const nodes:Data[]=[];
+ const nodes:Data[]=[],tree:Data[]=[];
  // readAssistTree validated the leading tooltip and checked all of its text.
  // Shift only the indexes used for comparison. Driver tokens stay untouched.
  const first=elements[0];
@@ -130,6 +198,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  for(const item of elements.slice(offset)){
   if(!record(item))continue;
   if(item.role==='AXMenuBar')break;
+  tree.push(item);
   if(inside(item.frame,bounds))nodes.push(item);
  }
  const staticText=(node:Data)=>{
@@ -250,6 +319,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  // Duplicates found past the inventory limit also invalidate the receipt.
  for(const field of fields)if(field.anchor&&!tokens.has(field.id))delete field.anchor;
  if(controls.length<100){
+  if(controls.some(c=>c.role==='AXRadioButton'||c.role==='AXTab'))recordChoices(tree,guide,tokens,bounds,offset);
   guide.panel=webPanel(nodes,controls,tokens,panelGroups);
   const launcher=guide.panel?.launcher;
   if(launcher&&guide.actions.has(launcher.id)&&!safeNavigation.test(launcher.name)){
@@ -435,7 +505,8 @@ export function verifiedLocalTarget(before:VoiceSurface,plan:VoiceAction,after:V
   const panel=guides.get(before)?.panel;
   if(panel?.sections.has(plan.id))return changedSection(panel,guides.get(after)?.panel,plan.id,id)?id:undefined;
   const start=guides.get(before)?.states.get(plan.id),end=guides.get(after)?.states.get(id);
-  if(!start||!end||start.key!==end.key||start.kind!==end.kind||start.value===end.value||field.role==='AXTab'&&!end.value)return;
+  if(!start||!end||start.kind!==end.kind||start.value===end.value||field.role==='AXTab'&&!end.value)return;
+  if(start.key!==end.key)return exchangedChoice(start.choice,end.choice)?id:undefined;
   const verb=field.role==='AXButton'?reversedButton.exec(field.label)?.[1]:undefined;
   if(verb&&(end.kind!=='expanded'||end.value!==(verb==='展开'||verb==='显示')))return;
   return id;

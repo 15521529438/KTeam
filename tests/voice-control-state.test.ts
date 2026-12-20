@@ -174,3 +174,67 @@ test('复选框的开关均须本次确认，原位同名同角色且选中值�
   assert.equal(surface.controls[0]?.value,undefined);
  }
 });
+
+test('单选项与页签允许选中样式整体交换，拒绝单点位移、换位、越界、混组或其他项改变',()=>{
+ const target={action:'click',id:2} as const;
+ const group={role:'AXGroup',element_index:1,parent_index:0,depth:1,identifier:'topics',
+  frame:{x:24,y:46,w:580,h:88}};
+ const view=(role:string,next:boolean,edit?:(nodes:Record<string,unknown>[])=>void)=>{
+  const rows:Record<string,unknown>[]=[group];
+  for(const [i,label] of ['季度','年度','月度','全部'].entries()){
+   const active=i===(next?1:0),height=44+i*6;
+   rows.push({...button,role,label,title:label,identifier:'tab-'+i,selected:active,value:active?'1':'0',
+    depth:2,element_index:i+2,parent_index:1,element_token:(next?'end:':'begin:')+(i+2),
+    frame:{x:32+i*132,y:123-height-(active?7:0),w:120,h:height+(active?8:0)}});
+  }
+  edit?.(rows);
+  return read(rows,next?'after':'before');
+ };
+ for(const role of ['AXRadioButton','AXTab']){
+  const start=view(role,false),end=view(role,true);
+  assert.equal(verifiedLocalTarget(start,target,end),2);
+  assert.ok(verifyAction(start,target,end));
+  assert.ok(verifyAction(end,click,start));
+  assert.ok(verifyAction(start,target,view(role,true,rows=>{
+   rows[0]!.depth=2;
+   for(const child of rows.slice(1))child.depth=3;
+  })));
+  assert.equal(verifiedLocalTarget(start,click,end),undefined);
+  for(const edit of [
+   rows=>{rows[1]!.selected=true;rows[1]!.value='1';},
+   rows=>{rows[4]!.selected=true;rows[4]!.value='1';},
+   rows=>{rows[4]!.label='不同';},
+   rows=>{rows[3]!.identifier='other';},
+   rows=>{rows[1]!.role='AXCheckBox';},
+   rows=>{rows[0]={...group,identifier:'unrelated'};},
+   rows=>{rows[3]!.depth=3;},
+   rows=>{rows[2]!.parent_index=0;},
+   rows=>{rows[2]!.value='0';},
+   rows=>{rows[3]!.element_token='prior:4';},
+   rows=>{rows[3]!.enabled=false;},
+   rows=>{rows.pop();},
+   rows=>{rows.splice(0,1);},
+   rows=>{[rows[1],rows[2]]=[rows[2]!,rows[1]!];},
+   rows=>{(rows[2]!.frame as typeof button.frame).x++;},
+   rows=>{(rows[1]!.frame as typeof button.frame).h--;},
+   rows=>{(rows[3]!.frame as typeof button.frame).y++;},
+   rows=>{(rows[2]!.frame as typeof button.frame).w++;},
+   rows=>{(rows[2]!.frame as typeof button.frame).y--;},
+   rows=>{for(const [index,delta] of [[1,-15],[2,15]] as const){
+    const box=rows[index]!.frame as typeof button.frame;box.h+=delta;box.y-=delta;
+   }}
+  ] satisfies ((nodes:Record<string,unknown>[])=>void)[]){
+   const invalid=view(role,true,edit);
+   assert.equal(verifyAction(start,target,invalid),false,String(edit));
+  }
+ }
+});
+
+test('另一列标题不影响当前区域边界，穿过本列的其他标题会阻断推断',()=>{
+ const view=(open:boolean,x:number)=>section(open,4,rows=>{
+  rows.push({...rows[1]!,label:'文档目录',title:'文档目录',element_index:70,element_token:'first:70',
+   frame:{x,y:96,w:120,h:30}});
+ });
+ assert.ok(verifyAction(view(true,400),click,view(false,400)));
+ assert.ok(!verifyAction(view(true,300),click,view(false,300)));
+});

@@ -30,13 +30,18 @@ export function visualSelection(speech:string,controls:VoiceControl[]):VoiceFocu
   if(options.length<2||options.length>8||!options.every(safe))return;
   return {ids:options.map(c=>c.id)};
  }
- const match=controls.filter(c=>{
+ const visible=controls.filter(c=>{
   const label=canonical(c.label);
   // Never manufacture a match by joining a split word or truncating it.
   if(label===fragment)return raw!==fragment;
   if(/\p{Script=Han}/u.test(fragment))return label.includes(fragment);
   return label.split(/[^\p{L}\p{M}\p{N}-]+/u).includes(fragment);
  });
+ // An explicit role can distinguish a page button from a similarly
+ // worded tab. A match on text alone cannot resolve two same-role sites.
+ const match=kind==='按钮'&&visible.some(c=>c.role==='AXButton')?
+  visible.filter(c=>c.role==='AXButton'):kind&&kind!=='按钮'?
+   visible.filter(c=>c.role==='AXTab'||c.role==='AXRadioButton'):visible;
  const target=match[0];
  if(match.length!==1||!target||!safe(target)||(!choice(target)&&target.role!=='AXButton'&&target.role!=='AXTab'))return;
  if(kind&&kind!=='按钮'&&target.role==='AXButton')return;

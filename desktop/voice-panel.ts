@@ -194,9 +194,22 @@ function recordSections(panel:Panel,headings:Map<unknown,Node>,actions:Map<unkno
  };
  const verified=rows.map(proof);
  for(let i=0;i<rows.length-1;i++){
-  const first=verified[i],next=verified[i+1],following=verified[i+2];
-  if(!first||!next||!aligned(first.box,next.box)||next.box.y<bottom(first.box)-1)continue;
-  if(rows[i+2]&&(!following||!aligned(next.box,following.box)||following.box.y<bottom(next.box)-1))continue;
+  const first=verified[i];
+  if(!first)continue;
+  // A separate column may have a heading at the same height. Only
+  // headings intersecting this column can delimit or invalidate its body.
+  const nextInColumn=(start:number)=>{
+   let j=start;
+   for(;j<rows.length;j++){
+    const rect=box(rows[j]!);
+    if(rect.x<first.box.x+first.box.w&&first.box.x<rect.x+rect.w)break;
+   }
+   return j;
+  };
+  const j=nextInColumn(i+1),next=verified[j];
+  if(!next||!aligned(first.box,next.box)||next.box.y<bottom(first.box)-1)continue;
+  const k=nextInColumn(j+1),following=verified[k];
+  if(rows[k]&&(!following||!aligned(next.box,following.box)||following.box.y<bottom(next.box)-1))continue;
   const band={...first.box,y:bottom(first.box),h:Math.max(0,next.box.y-bottom(first.box))};
   const body=panel.sites.filter(s=>s.role!=='AXScrollArea'&&overlap(s.box,band));
   if(body.some((s,j)=>!contains(band,s.box)||body.some((other,k)=>k<j&&overlap(s.box,other.box))))continue;

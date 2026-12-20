@@ -153,3 +153,12 @@ test('裁图期间暂停不会传图，视觉选择的导航按钮禁止快速�
   assert.ok('suggestion' in result);assert.match(result.suggestion,/未执行/);
  }finally{computer.close();}
 });
+
+test('明确说出控件角色时排除异类同词目标，同类冲突或未说出角色仍拒绝',()=>{
+ const first={...option(1,'年度快照'),role:'AXButton'};
+ const choices=[first,option(2,'年度财报')];
+ assert.deepEqual(visualSelection('请点击年度对应的按钮。',choices),{ids:[1]});
+ assert.deepEqual(visualSelection('请点击年度对应的标签页。',choices),{ids:[2]});
+ assert.equal(visualSelection('请点击年度。',choices),undefined);
+ assert.equal(visualSelection('请点击年度对应的按钮。',[...choices,{...first,label:'年度设置',id:3}]),undefined);
+});
