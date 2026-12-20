@@ -33,7 +33,9 @@ export class VoicePreparation{
   signal.throwIfAborted();
   if(this.lastSuccess===undefined)return false;
   const age=this.now()-this.lastSuccess;
-  return age>=0&&age<30000;
+  // The inference engine may already be paging idle weights back out.
+  // This freshness window does not control how often probes are billed.
+  return age>=0&&age<2000;
  }
  selected(ok:boolean){
   this.lastSuccess=ok?this.now():undefined;

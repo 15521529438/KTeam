@@ -64,6 +64,9 @@ test('本地模型禁止重定向、工具、重复 ID 和任意动作，拒绝�
  await assert.rejects(query('ok',reserve,stopped.signal),/stopped/);
  await assert.rejects(query('ok',async()=>{throw new KTeamError('team_budget_exhausted',409);}),/team_budget_exhausted/);
  assert.equal(requests,0);
+ const expired=new Error('expired-before-admission');
+ await assert.rejects(query('ok',async()=>{throw expired;}),error=>error===expired);
+ assert.equal(requests,0);
  assert.equal((await query('ok')).id,2);
  assert.equal((await query('zero')).id,0);
  assert.equal((await query('number')).id,2);
@@ -154,10 +157,10 @@ test('同一次准备不重复调用，也不把准备回复作为选择或计�
  assert.equal(await work.completed,true);
  assert.equal(work.ready(signal),true);
  assert.throws(()=>work.ready(AbortSignal.abort()),/abort/i);
- now+=29999;
+ now+=1999;
  assert.equal(work.ready(signal),true);
  work.selected(true);
- now+=29999;
+ now+=1999;
  assert.equal(work.ready(signal),true);
  now++;
  assert.equal(work.ready(signal),false);

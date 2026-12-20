@@ -533,29 +533,38 @@ export class ScreenAssistHost{
     try{
      if(!hint&&step?.textChoice&&s.localTarget&&images?.length===1){
       const key=JSON.stringify(s.localTarget);
-      // Without sampled video the first eligible selection is the earliest
-      // safe preparation signal. Keep its text out of the probe. Never join
-      // a cold request onto this turn or race two actionable planners.
-      if(!l.sampled&&!l.realtime)this.prepare(l,s.localTarget,0,()=>l.turn===turn&&!signal.aborted);
+      // Native video and missed samples may not have provided a preparation
+      // hint. Only a bound choice can start the same rate-limited probe here.
+      const start=l.visionSequence===input.sequence?l.observer?.start:undefined;
+      this.prepare(l,s.localTarget,start??0,()=>l.turn===turn&&!signal.aborted);
       const prepared=this.prepared?.stamp===l.stamp?this.prepared.work:undefined;
       if(prepared?.ready(signal)&&(this.unavailable?.key!==key||this.unavailable.until<=this.now())){
        signal.throwIfAborted();
        const {question,controls}=step.textChoice;
+       const expired=new Error('voice_preparation_expired');
        const result=await localVoiceChoice(s.localTarget,question,controls,signal,async witness=>{
         const fresh=await this.revalidate(l);signal.throwIfAborted();
+        if(!prepared.ready(signal))throw expired;
         this.store.reserveCall(budget,fresh.settings,false,witness);
         metrics.calls++;
+       }).catch(error=>{
+        // Only the unbilled freshness miss may fall through. A denial or
+        // revocation must propagate and stop the turn.
+        if(error!==expired)throw error;
+        return undefined;
        });
-       // A fallback still goes through the member planner's fresh admission.
-       // A local answer needs its own validation before leaving the host.
-       if(result.id)await this.revalidate(l);
-       signal.throwIfAborted();
-       recordUsage(result.usage?.prompt_tokens,result.usage?.completion_tokens);
-       Object.assign(metrics,{localModelCalls:1,localModelMs:Math.round(this.now()-started),
-        localModelFallbacks:result.id?0:1,localInputTokens:metrics.inputTokens,localOutputTokens:metrics.outputTokens});
-       prepared.selected(!result.error);
-       this.unavailable=result.error?{key,until:this.now()+15000}:undefined;
-       if(result.id)return JSON.stringify({action:'click',id:result.id});
+       if(result){
+        // A fallback still goes through the member planner's fresh admission.
+        // A local answer needs its own validation before leaving the host.
+        if(result.id)await this.revalidate(l);
+        signal.throwIfAborted();
+        recordUsage(result.usage?.prompt_tokens,result.usage?.completion_tokens);
+        Object.assign(metrics,{localModelCalls:1,localModelMs:Math.round(this.now()-started),
+         localModelFallbacks:result.id?0:1,localInputTokens:metrics.inputTokens,localOutputTokens:metrics.outputTokens});
+        prepared.selected(!result.error);
+        this.unavailable=result.error?{key,until:this.now()+15000}:undefined;
+        if(result.id)return JSON.stringify({action:'click',id:result.id});
+       }else Object.assign(metrics,{localModelSkipped:1});
       }else Object.assign(metrics,{localModelSkipped:1});
      }
      // No action has left this host. Admit the original planner separately, once.
