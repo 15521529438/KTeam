@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readAssistTree,verifyOpeningPanel} from '../desktop/assist-capture.js';
-import {canVerifyLocally,describeAction,verifiedLocalTarget,verifyAction,voiceSurface} from '../desktop/voice-controls.js';
+import {canVerifyLocally,describeAction,sectionReceiptTarget,verifiedLocalTarget,verifyAction,voiceSurface} from '../desktop/voice-controls.js';
 
 const click={action:'click',id:1} as const;
 const bounds={x:0,y:0,width:720,height:540};
@@ -124,6 +124,19 @@ test('未知网页无展开标记时，固定标题下多个可操作目标整�
  assert.equal(verifyAction(expanded,click,section(true,2)),false);
  assert.equal(verifyAction(expanded,click,section(true,0)),false);
  assert.equal(verifyAction(expanded,click,section(true,4,rows=>{rows[2]!.selected=true;})),false);
+});
+
+test('原生分节复核只绑定边界清楚的同名按钮，缺失内容、标题或令牌时保持完整回读',()=>{
+ const target={x:75,y:82,w:235,h:52,label:'运输条件'};
+ assert.deepEqual(sectionReceiptTarget(section(true),click),{...target,expanded:true});
+ assert.deepEqual(sectionReceiptTarget(section(false),click),{...target,expanded:false});
+ for(const invalid of [section(true,1),section(true,0),section(false,0,rows=>{rows[2]!.parent_index=1;}),
+  section(true,3,rows=>{rows[2]!.element_token='bad:5';}),
+  section(true,3,rows=>{rows[2]!.enabled=false;}),
+  section(false,0,rows=>{rows[1]!.title='不同标题';}),read([button])]){
+  assert.equal(sectionReceiptTarget(invalid,click),undefined);
+ }
+ assert.equal(sectionReceiptTarget(section(false),{action:'click',id:8}),undefined);
 });
 
 test('标题缺失、局部随机位移、字段残留、作用域改变或回执冲突不能伪造整段收放',()=>{

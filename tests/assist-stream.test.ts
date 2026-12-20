@@ -33,7 +33,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',comman
  const pixels=image?Buffer.from([30,20,10,255,90,80,70,mode==='alpha'?254:255]):Buffer.alloc(0);
  if(video&&++number>=(patch.changeAt??Infinity))pixels[4]++;
  const cached=requested&&(patch.forge||require('node:crypto').createHash('sha256').update(pixels).digest('base64')===command.slice(6));
- const pin=command.startsWith('pin '),prove=command==='prove';
+ const pin=command.startsWith('pin ')||command.startsWith('exp '),prove=command==='prove';
  const frame=video&&!cached&&!patch.videoUnavailable?Buffer.from(patch.hex??'${packet.toString("hex")}','hex'):Buffer.alloc(0);
  const header={...${JSON.stringify(ref)},title:${JSON.stringify(title)},
   ...(image?{pixelWidth:2,pixelHeight:1,bytes:8}:{}),
@@ -363,6 +363,40 @@ test('仅绑定且已启动的窗口流可核验可逆按钮，等待和检查�
  const encoded=Buffer.from(JSON.stringify(button)).toString('base64');
  assert.deepEqual(readFileSync(log,'utf8').trimEnd().split('\n').map(line=>line.replace(/^\d+ /u,'')),
   ['check','pin '+encoded,'wait 2','check','prove']);
+});
+
+test('分节展开只发送同窗按钮和预期布尔状态，不能混用逆操作协议、复用或跨窗消费',posix,async t=>{
+ const create=fixture(t);
+ const {stream,log}=create('button');
+ const section={x:-180.5,y:48,w:280,h:24,label:'地区安排',expanded:false};
+ await assert.rejects(stream.pinSection(section,signal),/assist_changed/);
+ await stream.check(signal);
+ assert.equal(await stream.pinSection(section,signal),true);
+ assert.equal(await stream.waitForChange('2',signal),false);
+ assert.equal(await stream.prove(signal),true);
+ await assert.rejects(stream.prove(signal),/assist_changed/);
+ const encoded=Buffer.from(JSON.stringify(section)).toString('base64');
+ assert.deepEqual(readFileSync(log,'utf8').trimEnd().split('\n').map(line=>line.replace(/^\d+ /u,'')),
+  ['check','exp '+encoded,'wait 2','prove']);
+ for(const change of [{x:2},{w:0},{expanded:0},{expanded:'0'},{inverse:'折叠'},{label:'保存'},{label:'标题\n'}]){
+  await stream.pinSection({...section,expanded:true},signal);
+  await assert.rejects(stream.pinSection({...section,...change} as typeof section,signal),/assist_changed/);
+  await assert.rejects(stream.prove(signal),/assist_changed/);
+ }
+ const cancel=new AbortController();
+ assert.equal(await stream.pinSection(section,cancel.signal),true);
+ cancel.abort();
+ await assert.rejects(stream.prove(signal),/assist_cancelled/);
+ for(const pin of [{pinned:true,proven:true},{pinned:true,window:99},{pinned:1},{pinned:true,revision:-1}]){
+  const other=create('button',{pin}).stream;
+  await other.check(signal);
+  await assert.rejects(other.pinSection(section,signal),/assist_changed/);
+  await assert.rejects(other.prove(signal),/assist_changed/);
+ }
+ const lost=create('button',{pin:{pinned:false}}).stream;
+ await lost.check(signal);
+ assert.equal(await lost.pinSection(section,signal),false);
+ await assert.rejects(lost.prove(signal),/assist_changed/);
 });
 
 test('拒绝越界、任意命令、非反向按钮及附带属性，失败或取新帧立即作废旧绑定',posix,async t=>{

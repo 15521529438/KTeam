@@ -59,8 +59,11 @@ export function AssistLocalModel({preference,catalog,pending,change,test,openMod
   <h3>语音协作</h3>
   <div className="settings-connection-card">
    <SettingToggle label="优先使用本地模型" checked={enabled} disabled={!!pending||!enabled&&!selected}
-    description="仅用于简单的控件文字匹配。复杂任务或本地模型不可用时，自动使用该成员的原模型。实时看屏仍可能向原模型发送画面。"
+    description="本地处理控件选择和简单的只读问题。复杂任务或本地不可用时使用成员原模型。实时看屏仍可能向原模型发送画面。"
     onChange={next=>{const modelId=selected?.id||saved;if(modelId)change({enabled:next,modelId});}}/>
+   {enabled&&selected&&<SettingToggle label="本地看屏摘要" checked={preference?.vision===true} disabled={!!pending}
+    description="实时看屏时，先把所选窗口的缩略图交给本地视觉模型。局部变化、复杂问题或本地失败时仍会使用成员原模型。"
+    onChange={vision=>change({enabled,modelId:selected.id,vision})}/>}
    {missing&&<p className="settings-description" role="status">之前选择的本地模型已不可用，当前使用成员原模型。{options.length>0?'请重新选择。':''}</p>}
    {catalog&&options.length===0&&<p className="settings-description">请先在「模型设置」中添加本地模型。{openModels&&<button type="button" className="text-link" onClick={openModels}>打开模型设置</button>}</p>}
    {catalog&&options.length>0&&<>

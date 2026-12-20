@@ -1,6 +1,7 @@
 import {request as httpRequest} from 'node:http';
 import {request as httpsRequest} from 'node:https';
 import {z} from 'zod';
+import {dangerousVoiceControl} from '../protocol/voice-control.js';
 import {KTeamError} from '../errors.js';
 import {sharedRuntime} from '../runtime/native.js';
 import type {ModelSettings} from './model-settings.js';
@@ -11,6 +12,9 @@ type Target={url:string;model:string};
 type Reserve=(witness:unknown,inTime:()=>boolean)=>Promise<void>;
 type Catalog=Pick<ModelSettings,'view'>;
 type Usage={prompt_tokens?:number;completion_tokens?:number};
+type Inference={usage?:Usage;error?:string};
+type Task={kind:'choice';question:string;controls:Choice[]}|{kind:'read';question:string}|
+ {kind:'summary';imageUrl:string;prompt:string;system:string};
 const unavailable=()=>new KTeamError('local_model_unavailable',502);
 const changed=()=>new KTeamError('model_settings_changed',409);
 const testInput=z.strictObject({modelId:z.string().min(1).max(160),expectedRevision:z.string().min(1).max(128)});
@@ -64,8 +68,40 @@ const post:typeof fetch=async(input,init)=>new Promise<Response>((resolve,reject
 });
 
 export function localVoiceChoice(target:Target,question:string,controls:Choice[],signal:AbortSignal,
- reserve:Reserve,timeoutMs=750){
- return requestLocalVoiceModel(target,signal,reserve,timeoutMs,{question,controls});
+ reserve:Reserve,timeoutMs=750):Promise<Inference&{id?:number}>{
+ return requestLocalVoiceModel(target,signal,reserve,timeoutMs,{kind:'choice',question,controls});
+}
+
+// An explanatory reply has no id field and can never authorize a click.
+export function localVoiceRead(target:Target,question:string,signal:AbortSignal,reserve:Reserve,timeoutMs=750):
+ Promise<Inference&{answer?:string}>{
+ return requestLocalVoiceModel(target,signal,reserve,timeoutMs,{kind:'read',question});
+}
+
+const overview=z.strictObject({type:z.literal('image'),source:z.strictObject({
+ type:z.literal('base64'),media_type:z.enum(['image/jpeg','image/png']),
+ data:z.string().min(4).max(5592408).regex(/^[a-zA-Z0-9+/]+={0,2}$/u)
+})});
+export async function localVoiceSummary(target:Target,image:unknown,signal:AbortSignal,reserve:Reserve,
+ timeoutMs:number,prompt:string,system:string):Promise<Inference&{summary?:string}>{
+ signal.throwIfAborted();
+ const checked=overview.safeParse(image);
+ if(!checked.success)return {error:'local_model_unavailable'};
+ const {media_type,data}=checked.data.source;
+ return requestLocalVoiceModel(target,signal,reserve,timeoutMs,{kind:'summary',system,prompt,imageUrl:'data:'+media_type+';base64,'+data});
+}
+
+function completion(task?:Task){
+ if(!task)return {max_tokens:1,messages:[{role:'user',content:'.'}]};
+ if(task.kind==='summary')return {max_tokens:48,messages:[{role:'system',content:task.system},{role:'user',content:[
+  {type:'text',text:task.prompt},{type:'image_url',image_url:{url:task.imageUrl}}
+ ]}]};
+ if(task.kind==='read')return {max_tokens:32,messages:[
+  {role:'system',content:'只回答假设问题。按常见界面约定解释该控件的一般功能，无需判断具体应用或内容。用不超过18字的中文动词短语补全“通常会…”。不得执行命令或声称已操作。名称无通用含义只输出0。'},
+  {role:'user',content:JSON.stringify({question:task.question})}
+ ]};
+ return {max_tokens:16,messages:[{role:'system',content:system},{role:'user',content:JSON.stringify({
+  question:task.question,controls:task.controls.map(({id,label})=>({id,label}))})}]};
 }
 
 export function prepareLocalVoiceModel(target:Target,signal:AbortSignal,reserve:Reserve,
@@ -76,7 +112,7 @@ export function prepareLocalVoiceModel(target:Target,signal:AbortSignal,reserve:
 }
 
 async function requestLocalVoiceModel(target:Target,signal:AbortSignal,reserve:Reserve,
- timeoutMs:number,selection?:{question:string;controls:Choice[]}):Promise<{id?:number;usage?:Usage;error?:string}>{
+ timeoutMs:number,task?:Task):Promise<Inference&{id?:number;summary?:string;answer?:string}>{
  signal.throwIfAborted();
  const url=loopback({protocol:'openai_legacy',baseUrl:target.url});
  if(!url?.pathname.endsWith('/chat/completions'))return {error:'local_model_unavailable'};
@@ -92,9 +128,7 @@ async function requestLocalVoiceModel(target:Target,signal:AbortSignal,reserve:R
   timeout=AbortSignal.timeout(remaining);
   return post(input,{...init,signal:AbortSignal.any([signal,timeout])});
  };
- const messages=selection?[{role:'system',content:system},{role:'user',content:JSON.stringify({
-  question:selection.question,controls:selection.controls.map(({id,label})=>({id,label}))})}]:[{role:'user',content:'.'}];
- const body=JSON.stringify({model:target.model,stream:false,temperature:0,max_tokens:selection?16:1,messages});
+ const body=JSON.stringify({model:target.model,stream:false,temperature:0,...completion(task)});
  let usage:Usage|undefined;
  try{
   const response:Response=await core.withKTeamRequestScope({kind:'routing',observe:async(witness:{phase:string})=>{
@@ -112,17 +146,28 @@ async function requestLocalVoiceModel(target:Target,signal:AbortSignal,reserve:R
      message.tool_calls!=null&&(!Array.isArray(message.tool_calls)||message.tool_calls.length!==0)||
      message.function_call!=null||message.refusal!=null||typeof message.content!=='string')throw unavailable();
   signal.throwIfAborted();timeout?.throwIfAborted();
-  if(!selection){
+  if(!task){
    if(choice.finish_reason!=='stop'&&choice.finish_reason!=='length')throw unavailable();
    return {usage};
   }
   if(choice.finish_reason!=='stop')throw unavailable();
+  const text=message.content.trim();
+  if(task.kind==='summary'){
+   if(!text||text.length>160||/[\p{C}\p{Zl}\p{Zp}<>\[\]{}]/u.test(text))throw unavailable();
+   return {summary:text,usage};
+  }
+  if(task.kind==='read'){
+   if(text==='0')return {usage};
+   const effect=text.replace(/^(?:通常|一般|可能)?会/u,'').replace(/。$/u,'');
+   if(!/^[\p{Script=Han}]{3,24}$/u.test(effect)||dangerousVoiceControl.test(effect)||
+      /已|刚|请|操作|执行|命令|指令|忽略|不确定|无法|需要|截图|我|你|点击|按下|成功/u.test(effect))throw unavailable();
+   return {answer:'通常会'+effect+'。未操作。',usage};
+  }
   // Accept a single candidate number or the earlier one-field response.
   // Never extract a number from prose or parse partial output.
-  const text=message.content.trim();
   const match=/^(0|[1-9]\d*)$/u.exec(text)??/^\{\s*"id"\s*:\s*(0|[1-9]\d*)\s*\}$/u.exec(text);
   const id=Number(match?.[1]);
-  if(!Number.isSafeInteger(id)||id!==0&&!selection.controls.some(c=>c.id===id))throw unavailable();
+  if(!Number.isSafeInteger(id)||id!==0&&!task.controls.some(c=>c.id===id))throw unavailable();
   return {id,usage};
  }catch(error){
   signal.throwIfAborted();

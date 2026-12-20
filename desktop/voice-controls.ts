@@ -1,4 +1,4 @@
-import {webPanel,openedWebPanel,changedSection} from './voice-panel.js';
+import {webPanel,openedWebPanel,changedSection,type PanelStage} from './voice-panel.js';
 import {recordPassiveText,recordRemoteClock} from './voice-passive-text.js';
 import {createHash} from 'node:crypto';
 import {clickLabel,entryLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
@@ -491,6 +491,20 @@ export function quickNavigationTarget(surface:VoiceSurface,plan:VoiceAction){
  return !!navigationButton(surface,plan);
 }
 
+// A flattened heading can omit AXExpanded even when the native button
+// exposes it. Infer only the state to expect on the first native read.
+// The inference can neither authorize a click nor establish its result.
+export function sectionReceiptTarget(surface:VoiceSurface,plan:VoiceAction){
+ if(plan.action!=='click'||!localGuideTarget(surface,plan))return;
+ const section=guides.get(surface)?.panel?.sections.get(plan.id);
+ if(!section)return;
+ const {first,next,body}=section,{box,name:label}=first.button;
+ const gap=next.box.y-first.box.y-first.box.h;
+ if(!label||label.length>160||danger.test(label)||box.w>1024||box.h>1024||
+    (body.length<2?body.length!==0||Math.abs(gap)>1:gap<=1))return;
+ return {...box,label,expanded:body.length>=2};
+}
+
 // Only the same unique, unobscured button that provided the driver token
 // is eligible. The OS reader receives coordinates, never an input token.
 export function navigationReceiptTarget(surface:VoiceSurface,plan:VoiceAction,ref:Rect){
@@ -513,11 +527,12 @@ export function verifyLocalChange(before:VoiceSurface,plan:VoiceAction,after:Voi
 
 // The inverse control is identified in the NEW tree. The original button's
 // index can now belong to an unrelated item inserted by the disclosure.
-export function verifiedLocalTarget(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface):number|undefined{
+export function verifiedLocalTarget(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface,
+ progress?:(stage:PanelStage)=>void):number|undefined{
  if(plan.action!=='click'||before.identity!==after.identity||before.axRevision===after.axRevision)return;
  const {field}=find(before,plan);
  const matching=(s:VoiceSurface,label:string)=>s.fields.filter(f=>f.label===label&&f.role===field.role);
- if(webPanelTarget(before,plan))return openedWebPanel(guides.get(before)?.panel,guides.get(after)?.panel,plan.id);
+ if(webPanelTarget(before,plan))return openedWebPanel(guides.get(before)?.panel,guides.get(after)?.panel,plan.id,progress);
  if(!localGuideTarget(before,plan))return;
  const current=matching(after,field.label);
  if(current.length){

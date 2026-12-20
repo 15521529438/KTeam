@@ -138,7 +138,8 @@ function connected(anchor:Box,back:Box,peer:Box,body:Box){
   body.x+body.w>=Math.max(center(back),center(peer));
 }
 
-export function openedWebPanel(before:Panel|undefined,after:Panel|undefined,target:number){
+export type PanelStage='panelLauncherGone'|'panelInverse'|'panelBody';
+export function openedWebPanel(before:Panel|undefined,after:Panel|undefined,target:number,progress?:(stage:PanelStage)=>void){
  const old=before?.launcher;
  if(!old||!after||old.id!==target||before.scope!==after.scope||!same(before.area,after.area))return;
  const link=before.links.get(old.name),updated=after.links.get(old.name);
@@ -147,13 +148,19 @@ export function openedWebPanel(before:Panel|undefined,after:Panel|undefined,targ
   return after.sites.find(s=>s.key===old.key&&same(old.box,s.box)&&s.expanded===true)?.id;
  }
  if(!link||after.buttons.has(old.name))return;
+ // Intermediate signals are diagnostics, never proof. They can arrive
+ // in different frames and must not be combined across snapshots.
+ progress?.('panelLauncherGone');
  const inverses=[...after.buttons.keys()].filter(name=>inverse.test(name));
- if(inverses.length!==1)return;
+ if(inverses.length!==1&&!progress)return;
  const moved=new Set(before.sites.filter(b=>!after.sites.some(a=>a.key===b.key&&same(a.box,b.box))).map(b=>b.key));
  const fresh=after.sites.filter(s=>!moved.has(s.key)&&!before.sites.some(b=>same(b.box,s.box)));
+ const bodies=fresh.filter(s=>['AXTextArea','AXTextField','AXSearchField','AXCheckBox','AXRadioButton'].includes(s.role));
+ if(bodies.length)progress?.('panelBody');
+ if(inverses.length!==1)return;
  const back=fresh.find(s=>s.role==='AXButton'&&s.name===inverses[0]);
  if(!back||back.expanded===false)return;
- const bodies=fresh.filter(s=>['AXTextArea','AXTextField','AXSearchField','AXCheckBox','AXRadioButton'].includes(s.role));
+ progress?.('panelInverse');
  // Prefer an explicit, newly named scope when present. Conflicting group
  // evidence cannot fall back to a geometric match in a flattened tree.
  if(after.groups.has(old.name)||before.groups.has(old.name)){

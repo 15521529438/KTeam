@@ -3,11 +3,27 @@ import {appendVoiceMetrics} from './voice-diagnostics.js';
 
 // Readiness is evidence of recent local inference, never permission to act.
 // A pending, expired or failed probe cannot delay the member's planner.
-export class VoicePreparation{
- readonly completed:Promise<boolean>;
+export class VoiceReadiness{
  private lastSuccess?:number;
+ constructor(protected now=()=>performance.now(),private freshness=2000){}
+ ready(signal:AbortSignal){
+  signal.throwIfAborted();
+  if(this.lastSuccess===undefined)return false;
+  const age=this.now()-this.lastSuccess;
+  // The inference engine may already be paging idle weights back out.
+  // This freshness window does not control how often probes are billed.
+  return age>=0&&age<this.freshness;
+ }
+ selected(ok:boolean){
+  this.lastSuccess=ok?this.now():undefined;
+ }
+}
+
+export class VoicePreparation extends VoiceReadiness{
+ readonly completed:Promise<boolean>;
  constructor(target:Parameters<typeof prepareLocalVoiceModel>[0],root:string,visionStartMs:number,
-  signal:AbortSignal,reserve:Parameters<typeof prepareLocalVoiceModel>[2],private now=()=>performance.now()){
+  signal:AbortSignal,reserve:Parameters<typeof prepareLocalVoiceModel>[2],now=()=>performance.now()){
+  super(now);
   const started=performance.now(),prepareStartMs=Date.now();
   let admitted=false;
   this.completed=prepareLocalVoiceModel(target,signal,async(witness,inTime)=>{
@@ -15,7 +31,7 @@ export class VoicePreparation{
    admitted=true;
   }).catch(()=>({error:'aborted',usage:undefined})).then(result=>{
    const failed=!!result.error||signal.aborted;
-   if(!failed)this.lastSuccess=this.now();
+   this.selected(!failed);
    if(admitted){
     const input=result.usage?.prompt_tokens,output=result.usage?.completion_tokens;
     const reported=Number.isSafeInteger(input)&&input!>0&&Number.isSafeInteger(output)&&output!>=0;
@@ -28,16 +44,5 @@ export class VoicePreparation{
    }
    return !failed;
   });
- }
- ready(signal:AbortSignal){
-  signal.throwIfAborted();
-  if(this.lastSuccess===undefined)return false;
-  const age=this.now()-this.lastSuccess;
-  // The inference engine may already be paging idle weights back out.
-  // This freshness window does not control how often probes are billed.
-  return age>=0&&age<2000;
- }
- selected(ok:boolean){
-  this.lastSuccess=ok?this.now():undefined;
  }
 }

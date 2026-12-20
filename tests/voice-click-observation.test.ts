@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import {AssistTreeText,keepPrefetchStream,opensNamedPanel,panelReadStart,verifyOpeningPanel,checkedMotionFrame,dispatchVoiceStep,readAssistTree,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
+import type {PanelStage} from '../desktop/voice-panel.js';
 import {matchesReceiptTarget,navigationReceiptTarget,voiceSurface} from '../desktop/voice-controls.js';
 
 const ref={pid:5,window:7,app:'测试',x:0,y:0,width:640,height:480};
@@ -444,4 +445,42 @@ test('面板复核延续首读进度，只跳过已到达的重绘等待，拒�
  assert.deepEqual(await run('quiet'),{valid:true,calls:2,waits:['p1']});
  for(const old of ['first','old'])assert.deepEqual(await run(old),{valid:false,calls:1,waits:[]});
  await assert.rejects(run('cancel'),/assist_cancelled/);
+});
+
+test('仅已开始加载的新面板可在耗时首读后再核一次，首现计时不放行半成品、旧快照或取消',async t=>{
+ let now=0;
+ t.mock.method(performance,'now',()=>now);
+ const item=(role:string,label:string,index:number,x:number,y:number,w:number,h:number)=>({
+  role,label,enabled:true,element_index:index,element_token:'old:'+index,actions:['AXPress'],frame:{x,y,w,h},
+  in_web_content:true,parent_index:1
+ });
+ const page={...item('AXWebArea','单窗',1,0,40,640,440),parent_index:0};
+ const link=item('AXLink','图集',2,15,60,80,40);
+ const button=item('AXButton','图集',3,597,435,34,32);
+ const back=item('AXButton','收起',3,597,120,34,34);
+ const menu=item('AXButton','分组',4,563,120,34,34);
+ const body=item('AXTextArea','描述',5,400,230,230,32);
+ const source=voiceSurface(ref.app,'单窗',ref,[root,page,link,button],Buffer.from('before')).surface;
+ const run=async(mode:string)=>{
+  now=0;
+  const cancel=new AbortController(),marks:string[]=[];
+  let reads=0;
+  const miss={source:'old',observed:'first',paint:'p0',timing:{start:0,seen:new Set<PanelStage>()}};
+  const verified=await verifyOpeningPanel(ref,source,click,cancel.signal,async()=>{
+   now+=++reads===1?560:90;
+   const snapshot=reads===2&&mode==='stale'?'first':'snap'+reads;
+   const controls=mode==='stalled'?[button]:reads===2&&mode!=='partial'?[back,menu,body]:[back,menu];
+   const elements=[root,...[page,link,...controls].map(n=>({...n,element_token:snapshot+':'+n.element_index}))];
+   const tree=await readAssistTree(ref,async()=>({...full,elements,tree_format:'elements',element_count:elements.length,
+    returned_element_count:elements.length,total_element_count:elements.length,snapshot_id:snapshot}));
+   if(reads===2&&mode==='abort')cancel.abort();
+   return {tree,revision:'p'+reads};
+  },async()=>true,miss,(event,elapsed)=>marks.push(event+'-'+elapsed));
+  return {verified,reads,marks};
+ };
+ const initial=['panelLauncherGone-560','panelInverse-560'];
+ assert.deepEqual(await run('ready'),{verified:true,reads:2,marks:[...initial,'panelBody-650']});
+ assert.deepEqual(await run('stalled'),{verified:false,reads:1,marks:[]});
+ for(const mode of ['partial','stale'])assert.deepEqual(await run(mode),{verified:false,reads:2,marks:initial});
+ await assert.rejects(run('abort'),/assist_cancelled/);
 });

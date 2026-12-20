@@ -105,6 +105,9 @@ export class VoiceTiming{
     case 'approval':n.approvalMs+=ms;if(values.stopToDispatchMs===undefined)values.firstApprovalMs=n.approvalMs;break;
     case 'native':values.nativeObservations=(values.nativeObservations??0)+1;break;
     case 'localPlan':values.localPlans=(values.localPlans??0)+1;break;
+    case 'panelLauncherGone':case 'panelInverse':case 'panelBody':
+     if(dispatch!==undefined)values[event+'Ms']??=ms;
+     break;
     case 'localReceipt':values.localReceiptMs??=ms;break;
     case 'driverAck':case 'repaintWait':case 'axRead':case 'receiptCheck':case 'nativePinned':case 'nativeProven':case 'earlyReceipt':case 'nativeDispatch':{
      // These intervals may overlap. Keep the original keys for step one
@@ -124,7 +127,7 @@ export class VoiceTiming{
     case 'prefetched':n.prefetched++;break;
    }
   };
-  const localFields=['localModelCalls','localModelMs','localModelFallbacks','localModelSkipped','localInputTokens','localOutputTokens'] as const;
+  const localFields=['localModelCalls','localReadCalls','localModelMs','localModelFallbacks','localModelSkipped','localInputTokens','localOutputTokens'] as const;
   const usage=(m?:Partial<Record<typeof localFields[number],number>>&{calls:number;inputTokens:number;outputTokens:number;modelMs:number;corrected:boolean;usageReported:boolean})=>{
    if(!m){n.usageReported=0;return;}
    for(const k of ['calls','inputTokens','outputTokens','modelMs'] as const)if(Number.isFinite(m[k]))n[k]+=m[k];

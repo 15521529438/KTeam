@@ -9,10 +9,10 @@ const fields=[
  'videoReason1','videoReason2','videoReason3','videoReason4',
  'videoReused','videoDeferred','videoInitial','videoWindow','videoGeometry','videoDepth','videoSpread','videoAx','videoOversize','videoDelta','videoMulti','videoRegions',
  'visionStartMs','videoKeyFrames','videoMoving','videoTiles','videoDuplicates','videoSimilar','videoSkipped','videoKeyBytes','videoTileBytes',
- 'stopToTurnMs','tailHintLeadMs','quietMs','boundaryKind','nativeObservations','localPlans','localReceiptMs','sequence','spokenMs','stopToPlanMs','stopToDispatchMs','stopToEffectMs','stopToAnswerMs','elapsedMs','approvalMs','firstApprovalMs',
+ 'stopToTurnMs','tailHintLeadMs','quietMs','boundaryKind','nativeObservations','localPlans','localReceiptMs','panelLauncherGoneMs','panelInverseMs','panelBodyMs','sequence','spokenMs','stopToPlanMs','stopToDispatchMs','stopToEffectMs','stopToAnswerMs','elapsedMs','approvalMs','firstApprovalMs',
  'stopToTargetMs','stopToAcceptedMs','stopToVerifiedMs',
  'verified','interruptions','observations','observeMs','prefetched','calls','inputTokens','outputTokens','usageReported',
- 'localModelCalls','localModelMs','localModelFallbacks','localModelSkipped','localInputTokens','localOutputTokens',
+ 'localModelCalls','localReadCalls','localModelMs','localModelFallbacks','localModelSkipped','localInputTokens','localOutputTokens',
  'corrected','modelMs','audioBytes','screenBytes','audioPackets','screenFrames','fallbacks','rtc','failed',
 ] as const;
 const valid=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=Number.MAX_SAFE_INTEGER;

@@ -702,17 +702,44 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      try{
       pickerContent='{"id":7}';
       await warm(cancel,1);
+      const priorCalls=calls.length,priorPicks=picks.length;
+      const selection=recognizedSpeech;
+      recognizedSpeech='有人问假如我按下筛选按钮会怎样？';
+      controlReply=reply;
+      pickerContent='仅显示满足条件的条目';
+      const read=await pick(cancel,2);
+      assert.deepEqual(read.plan,{action:'answer',text:'通常会仅显示满足条件的条目。未操作。'});
+      assert.partialDeepStrictEqual(read.metrics,{calls:1,localModelCalls:1,localReadCalls:1,localModelFallbacks:0,
+       inputTokens:15,outputTokens:5,usageReported:true});
+      assert.equal(calls.length,priorCalls);
+      assert.equal(picks.length,priorPicks+1);
+      assert.deepEqual(JSON.parse(picks.at(-1).messages[1].content),{question:'如果按下筛选按钮会怎样？'});
+      assert.doesNotMatch(JSON.stringify(picks.at(-1)),/上轮|已有正文|内部备注|年度统计|image_url|fixture-key/);
+      pickerContent='0';
+      const uncertain=await pick(cancel,3);
+      assert.deepEqual(uncertain.plan,JSON.parse(reply));
+      assert.partialDeepStrictEqual(uncertain.metrics,{calls:2,localModelCalls:1,localReadCalls:1,localModelFallbacks:1,
+       inputTokens:28,outputTokens:9,usageReported:true});
+      assert.equal(calls.length,priorCalls+1);
+      recognizedSpeech='客户姓名李四问如果点击筛选按钮会怎样？';
+      const visualRead=await pick(cancel,4);
+      assert.deepEqual(visualRead.plan,JSON.parse(reply));
+      assert.equal(calls.length,priorCalls+2);
+      assert.equal(picks.length,priorPicks+2);
+      recognizedSpeech=selection;
+      pickerContent='{"id":7}';
+      controlReply=click;
       const sent=calls.length,count=picks.length;
       let unblock!:()=>void,ready!:()=>void;
       const started=new Promise<void>(resolve=>{ready=resolve;});
       const block=new Promise<void>(resolve=>{unblock=resolve;});
       beforePick=async()=>{ready();await block;};
-      const pending=assert.rejects(pick(cancel,2),/assist_cancelled|assist_changed|assist_expired/);
+      const pending=assert.rejects(pick(cancel,5),/assist_cancelled|assist_changed|assist_expired/);
       try{
        await Promise.race([started,pending.then(()=>assert.fail('未收到本地选择请求'))]);
        assert.equal(picks.length,count+1);
        assert.equal(JSON.parse(picks[count].messages[1].content).question,recognizedSpeech);
-       await cancel({...stopTurn,sequence:2});
+       await cancel({...stopTurn,sequence:5});
        await pending;
        assert.equal(calls.length,sent);
       }finally{unblock();beforePick=async()=>{};}

@@ -388,3 +388,15 @@ test('转述、否定、多步、重名、同音异字、无字段资格和取�
  host.interrupt(1);
  assert.throws(()=>claim.finish(),/assist_stale/);
 });
+
+test('按角色询问时仅压缩无关控件，保留同类重名项、混合问题和后续复核的上下文',()=>{
+ const scene={readOnly:true,controls:[...controls,{...controls[0],id:18}],results:[]};
+ const compact=(question:string,extra={})=>JSON.parse(compactVoiceReadPrompt(JSON.stringify({...scene,question,...extra}))).controls;
+ assert.deepEqual(compact('这个按钮叫什么？'),[['AXButton','明细'],['AXButton','明细']]);
+ assert.deepEqual(compact('文中的超链接写的是什么？'),[['AXButton','明细'],['AXButton','明细']]);
+ for(const text of ['链接和按钮的文字相同吗？','输入框旁边的按钮叫什么？','列出所有控件']){
+  assert.equal(compact(text).length,4);
+ }
+ for(const extra of [{results:['已核对']},{previous:{question:'有输入框吗？'}}])
+  assert.equal(compact('按钮显示什么？',extra).length,4);
+});

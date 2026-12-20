@@ -1,6 +1,6 @@
 import {planningImage} from './voice-focus.js';
 import type {VoiceFocus} from '../src/protocol/voice-focus.js';
-import {choiceForConfirmation,disclosureSample,sameControlRegion} from './voice-region.js';
+import {canWaitForRepaint,choiceForConfirmation,disclosureSample,sameControlRegion} from './voice-region.js';
 import {actionGuide,answerGuide,type Guide} from './voice-guidance.js';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as pause} from 'node:timers/promises';
@@ -18,7 +18,7 @@ type Observation=Awaited<ReturnType<Capture['observe']>>;
 type Selection={windowId:string;identity:string;app:string};
 type Warm={selected:Selection;reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
  probing?:boolean;invalid?:boolean;probe?:Promise<{error:unknown}|undefined>};
-export type StepEvent='target'|'accepted'|'plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan'|'driverAck'|'repaintWait'|'axRead'|'receiptCheck'|'nativePinned'|'nativeProven'|'earlyReceipt'|'nativeDispatch'|'webInverse';
+export type StepEvent='target'|'accepted'|'plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan'|'driverAck'|'repaintWait'|'axRead'|'receiptCheck'|'nativePinned'|'nativeProven'|'earlyReceipt'|'nativeDispatch'|'webInverse'|'panelLauncherGone'|'panelInverse'|'panelBody';
 export type Progress={sequence:number;step:number;message:string;pulse?:true;approval?:{id:string;label:string}};
 type Turn={generation:number;held?:Promise<void>;controller:AbortController;progress:Progress;decide?:(allow:boolean)=>void};
 type Input={
@@ -370,6 +370,21 @@ export class VoiceComputer{
   let navigating=false,completed=false;
   let ahead:Promise<Observation|{error:unknown}|undefined>|undefined;
   let reusable:Observation|undefined;
+  // A read-only review owns cancellation only while it is in flight. At
+  // an approval prompt, an interruption must revoke the action, not kill
+  // the idle connection of an already finished read. The next turn still
+  // needs its own window, permission and takeover checks.
+  const review=async (previous:VoiceSurface)=>{
+   guard();
+   const active=new AbortController();
+   const abort=()=>active.abort();
+   signal.addEventListener('abort',abort,{once:true});
+   try{
+    const fresh=await this.capture.observe(windowId,active.signal,false,false,previous);
+    if(signal.aborted){fresh.frame.png.fill(0);throw failure('assist_cancelled');}
+    return fresh;
+   }finally{signal.removeEventListener('abort',abort);}
+  };
   const read=async(settleDisclosure=false)=>{
    const next=ahead;
    ahead=undefined;
@@ -502,12 +517,20 @@ export class VoiceComputer{
       previousEffect=changed?current:undefined;
       observation.frame.png.fill(0);
       guard();
-      // All retries are read-only. Never resend an uncertain action.
-      await pause(changed?60:180,undefined,{signal});
+      // Require the same interval between independent pictures. For a
+      // bound native inverse, AX and image checks already run after the
+      // pixels arrived. Do not sleep that time a second time. Keep the
+      // full delay for a missing effect or an unbound timestamp.
+      let wait=changed?60:180;
+      if(changed&&settle&&observation.native&&observation.revision!==undefined&&observation.frameReadyAt!==undefined){
+       const elapsed=performance.now()-observation.frameReadyAt;
+       if(Number.isFinite(elapsed)&&elapsed>0)wait-=elapsed;
+      }
+      if(wait>0)await pause(wait,undefined,{signal});
       while(turn.held)await turn.held;
       guard();
       const retry=performance.now();
-      observation=await this.capture.observe(windowId,signal);
+      observation=settle?await review(current):await this.capture.observe(windowId,signal);
       input.metric?.('observe',performance.now()-retry);
      }
     }finally{sample?.clear();}
@@ -590,15 +613,17 @@ export class VoiceComputer{
     const justSettled=localStep&&action.action==='click'&&settledInverse===action.id;
     const settleApproval=confirm&&!quick&&!justSettled&&
      (visualClick||quickNavigationTarget(surface,action)||webPanelTarget(surface,action));
+    let compared=surface;
     const basis=settleApproval?await choiceForConfirmation(surface,action,async()=>{
      while(turn.held)await turn.held;
      guard();
      const start=performance.now();
-     const latest=await this.capture.observe(windowId,signal);
+     const latest=await review(compared);
      try{
       guard();
       input.metric?.('observe',performance.now()-start);
-      return latest.surface;
+      compared=latest.surface;
+      return compared;
      }finally{latest.frame.png.fill(0);}
     },signal,visualClick):surface;
     while(turn.held)await turn.held;
@@ -623,8 +648,13 @@ export class VoiceComputer{
      if(generation!==turn.generation)continue;
      const held=new Error('assist_held');
      let passedDispatchCheck=false;
-     const checkReceipt=localStep&&!!this.capture.localReceipt&&(canVerifyLocally(approved,action)||
-      last&&confirm&&!quick&&canVerifyEntry(approved,action));
+     // A focused visual choice is terminal and always explicitly approved.
+     // Require the original and approved images to bind the same unique,
+     // unchecked radio and region. A model suggestion alone is not proof.
+     const visualChoice=visualClick&&last&&confirm&&!quick&&target.role==='AXRadioButton'&&
+      canWaitForRepaint(surface,action,approved);
+     const checkReceipt=!!this.capture.localReceipt&&(visualChoice||localStep&&(canVerifyLocally(approved,action)||
+      last&&confirm&&!quick&&canVerifyEntry(approved,action)));
      pending={before:approved,action,label,app,last,checkReceipt};
      const current=pending;
      try{

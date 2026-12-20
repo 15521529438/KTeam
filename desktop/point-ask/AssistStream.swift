@@ -76,7 +76,7 @@ enum AssistStream {
             let wait = waitRevision(command)
             let reference = try videoReference(command)
             let video = command == "video\n" || reference != nil, prewarm = command == "prewarm\n"
-            let pin = command.hasPrefix("pin "), prove = command == "prove\n", web = command.hasPrefix("web ")
+            let pin = command.hasPrefix("pin ") || command.hasPrefix("exp "), prove = command == "prove\n", web = command.hasPrefix("web ")
             let region = command.hasPrefix("roi ")
             guard command == "check\n" || command == "frame\n" || ((video || prewarm) && owner != nil) ||
                   ((wait != nil || pin || prove || web || region) && owner != nil && source != nil) else { throw Failure.invalid }
@@ -103,7 +103,7 @@ enum AssistStream {
                 } ?? false
             } else if pin {
                 pinned = nil
-                if let target = PinnedButton.Target.parse(command) {
+                if let target = command.hasPrefix("exp ") ? PinnedButton.Target.section(command) : PinnedButton.Target.parse(command) {
                     pinned = PinnedButton.match(target,pid:pid,row:row)
                 }
                 row["pinned"] = pinned != nil
@@ -350,7 +350,30 @@ private struct PinnedButton {
     struct Target:Decodable {
         let x,y,w,h:Double
         let label,inverse:String
+        var expanded:Bool?
         var frame:CGRect { CGRect(x:x,y:y,width:w,height:h) }
+
+        // Read-only. A heading button must expose a real boolean
+        // AXExpanded both before and after the authorized driver click.
+        // This command never enters the host disclosure/input protocol.
+        static func section(_ command:String) -> Target? {
+            struct Expansion:Decodable {
+                let x,y,w,h:Double
+                let label:String
+                let expanded:Bool
+            }
+            guard command.hasPrefix("exp "), command.hasSuffix("\n"), command.utf8.count <= 1029 else { return nil }
+            let encoded = String(command.dropFirst(4).dropLast())
+            guard let data = Data(base64Encoded:encoded), data.base64EncodedString() == encoded,
+                  let object = try? JSONSerialization.jsonObject(with:data) as? [String:Any], object.count == 6,
+                  let t = try? JSONDecoder().decode(Expansion.self,from:data),
+                  [t.x,t.y,t.w,t.h].allSatisfy({ $0.isFinite }),
+                  (4...1024).contains(t.w), (4...1024).contains(t.h),
+                  !t.label.isEmpty, t.label.utf16.count <= 160,
+                  t.label == t.label.trimmingCharacters(in:.whitespacesAndNewlines),
+                  t.label.rangeOfCharacter(from:.controlCharacters) == nil else { return nil }
+            return Target(x:t.x,y:t.y,w:t.w,h:t.h,label:t.label,inverse:t.label,expanded:t.expanded)
+        }
 
         static func parse(_ command:String) -> Target? {
             guard command.hasPrefix("pin ") || command.hasPrefix("web ") || command.hasPrefix("roi "),
@@ -377,6 +400,7 @@ private struct PinnedButton {
     let target:Target
     let page:Page?
     let button,window:AXUIElement
+    let heading:AXUIElement?
     let frame:CGRect
     let actions:[String]
     let expires:TimeInterval
@@ -762,6 +786,24 @@ private struct PinnedButton {
               abs(frame.width-target.w) <= 0.000001, abs(frame.height-target.h) <= 0.000001,
               let raw = attrs[kAXWindowAttribute], CFGetTypeID(raw as CFTypeRef) == AXUIElementGetTypeID() else { return nil }
         let window = raw as! AXUIElement
+        var heading:AXUIElement?
+        if let initial = target.expanded {
+            let keys = [kAXParentAttribute,kAXExpandedAttribute]
+            guard let state = fields(button,keys,deadline), let value = state[kAXExpandedAttribute],
+                  CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID(),
+                  value as? Bool == (prior == nil ? initial : !initial),
+                  let parent = state[kAXParentAttribute], CFGetTypeID(parent as CFTypeRef) == AXUIElementGetTypeID() else { return nil }
+            let node = parent as! AXUIElement
+            guard AXUIElementGetPid(node,&owner) == .success, owner == pid,
+                  let row = fields(node,[kAXRoleAttribute,kAXChildrenAttribute,kAXWindowAttribute],deadline),
+                  row[kAXRoleAttribute] as? String == "AXHeading", let host = row[kAXWindowAttribute],
+                  CFEqual(host as CFTypeRef,window), let children = row[kAXChildrenAttribute] as? [AXUIElement],
+                  children.filter({ CFEqual($0,button) }).count == 1 else { return nil }
+            if let prior {
+                guard let previous = prior.heading, CFEqual(node,previous) else { return nil }
+            }
+            heading = node
+        }
         var names:CFArray?
         guard AXUIElementCopyActionNames(button,&names) == .success, let actions = names as? [String], actions.contains(kAXPressAction),
               AXUIElementGetPid(window,&owner) == .success, owner == pid else { return nil }
@@ -784,7 +826,8 @@ private struct PinnedButton {
             }
         }
         var page:Page?
-        guard bound, unique(window,button,target,label,deadline,&page), AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+        guard bound, unique(window,button,target,label,deadline,&page), (heading == nil || page != nil),
+              AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
               ProcessInfo.processInfo.systemUptime < deadline else { return nil }
         if let prior {
             switch (prior.page,page) {
@@ -793,7 +836,7 @@ private struct PinnedButton {
             default: return nil
             }
         }
-        return PinnedButton(target:target,page:page,button:button,window:window,frame:frame,actions:actions,expires:now+5)
+        return PinnedButton(target:target,page:page,button:button,window:window,heading:heading,frame:frame,actions:actions,expires:now+5)
     }
 }
 

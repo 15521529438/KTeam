@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import type {Readable,Writable} from 'node:stream';
 import {isWindowVideo,maxVideoBytes} from '../src/protocol/window-video.js';
 import {navigationInverse} from './voice-controls.js';
+import {dangerousVoiceControl} from '../src/protocol/voice-control.js';
 
 export type StreamWindow={
  pid:number;window:number;stamp:string;bundle:string;app:string;document?:string;
@@ -18,7 +19,9 @@ type WindowFrame={
  video?:HardwareVideoFrame;videoUnavailable?:'hardware'|'encoding'
 };
 type Reply={header:Record<string,unknown>;pixels:Buffer;video:Buffer};
-type ButtonTarget={x:number;y:number;w:number;h:number;label:string;inverse:string};
+type ButtonBox={x:number;y:number;w:number;h:number;label:string};
+type ButtonTarget=ButtonBox&{inverse:string};
+type SectionTarget=ButtonBox&{expanded:boolean};
 const invalid=()=>Error('assist_changed');
 const unavailable=()=>Error('assist_stream_unavailable');
 const maxHeader=16*1024;
@@ -28,16 +31,26 @@ const isRevision=(value:unknown):value is string=>typeof value==='string'&&
 
 // The helper independently resolves a single AXButton in this window.
 // Never forward arbitrary AX attributes, caller-supplied JSON or commands.
-function encodeButton(target:ButtonTarget,ref:StreamWindow){
+function encodeButton(target:ButtonTarget|SectionTarget,ref:StreamWindow,section=false){
  if(!target||typeof target!=='object'||Reflect.ownKeys(target).length!==6||
-    !['x','y','w','h','label','inverse'].every(key=>Object.hasOwn(target,key)))throw invalid();
- const {x,y,w,h,label,inverse}=target;
- const expected=typeof label==='string'&&navigationInverse(label);
+    !['x','y','w','h','label',section?'expanded':'inverse'].every(key=>Object.hasOwn(target,key)))throw invalid();
+ const {x,y,w,h,label}=target;
  const epsilon=1e-6;
- if(!expected||inverse!==expected||
-    ![x,y,w,h].every(Number.isFinite)||w<4||h<4||w>1024||h>1024||
+ if(typeof label!=='string'||![x,y,w,h].every(Number.isFinite)||w<4||h<4||w>1024||h>1024||
     x<ref.x-epsilon||y<ref.y-epsilon||x+w>ref.x+ref.width+epsilon||y+h>ref.y+ref.height+epsilon)throw invalid();
- return Buffer.from(JSON.stringify({x,y,w,h,label,inverse})).toString('base64');
+ let state:{expanded:boolean}|{inverse:string};
+ if(section){
+  if(!('expanded' in target)||typeof target.expanded!=='boolean'||!label||label!==label.trim()||
+     label.length>160||/[\p{C}]/u.test(label)||dangerousVoiceControl.test(label))throw invalid();
+  state={expanded:target.expanded};
+ }else{
+  const inverse=navigationInverse(label);
+  if(!('inverse' in target)||!inverse||inverse!==target.inverse)throw invalid();
+  state={inverse};
+ }
+ const encoded=Buffer.from(JSON.stringify({x,y,w,h,label,...state})).toString('base64');
+ if(encoded.length>1024)throw invalid();
+ return encoded;
 }
 const proofFields=new Set(['pid','window','stamp','bundle','app','x','y','width','height','title','document','revision','frontmost']);
 
@@ -139,7 +152,7 @@ export class WindowStream{
    if(child.exitCode===null&&child.signalCode===null)child.kill();
   }
  }
- private async request(command:'check'|'frame'|'wait'|'video'|'prewarm'|'pin'|'prove'|'web'|'roi',signal:AbortSignal,argument?:string){
+ private async request(command:'check'|'frame'|'wait'|'video'|'prewarm'|'pin'|'exp'|'prove'|'web'|'roi',signal:AbortSignal,argument?:string){
   if(signal.aborted)throw Error('assist_cancelled');
   if(this.reject)throw invalid();
   if(command==='frame'||command==='video'||command==='prewarm')this.pinned=undefined;
@@ -178,14 +191,14 @@ export class WindowStream{
       if(typeof h.title!=='string'||this.ref.document&&this.ref.document!==h.document||
          h.document!==undefined&&typeof h.document!=='string')throw invalid();
       if(this.binding&&(this.binding.title!==h.title||this.binding.document!==h.document))throw invalid();
-      if((command==='wait'||command==='pin'||command==='prove'||command==='web'||h.revision!==undefined)&&!isRevision(h.revision))throw invalid();
+      if((command==='wait'||command==='pin'||command==='exp'||command==='prove'||command==='web'||h.revision!==undefined)&&!isRevision(h.revision))throw invalid();
       if(command==='roi'){
        if(!isRevision(h.revision)||typeof h.frontmost!=='boolean'||typeof h.webReader!=='boolean'||
           h.regionRevision!==undefined&&!isRevision(h.regionRevision)||
           Object.keys(h).some(k=>k!=='regionRevision'&&k!=='webReader'&&!proofFields.has(k)))throw invalid();
       }else if(h.regionRevision!==undefined)throw invalid();
-      if(command==='pin'||command==='prove'||command==='web'){
-       const key=command==='web'?'webInverse':command==='pin'?'pinned':'proven';
+      if(command==='pin'||command==='exp'||command==='prove'||command==='web'){
+       const key=command==='web'?'webInverse':command==='prove'?'proven':'pinned';
        if(typeof h[key]!=='boolean'||h.frontmost!==undefined&&typeof h.frontmost!=='boolean'||
           Object.keys(h).some(k=>k!==key&&!proofFields.has(k)))throw invalid();
       }else if(h.pinned!==undefined||h.proven!==undefined||h.webInverse!==undefined)throw invalid();
@@ -237,11 +250,17 @@ export class WindowStream{
  }
  // Invalidate before validation or I/O. Even a rejected replacement must
  // prevent a late acknowledgement from restoring the previous target.
- async pin(target:ButtonTarget,signal:AbortSignal):Promise<boolean>{
+ pin(target:ButtonTarget,signal:AbortSignal){
+  return this.bindButton(target,signal,false);
+ }
+ pinSection(target:SectionTarget,signal:AbortSignal){
+  return this.bindButton(target,signal,true);
+ }
+ private async bindButton(target:ButtonTarget|SectionTarget,signal:AbortSignal,section:boolean):Promise<boolean>{
   const sequence=++this.pinSequence;
   this.pinned=undefined;
   if(!this.binding?.active)throw invalid();
-  const {header}=await this.request('pin',signal,encodeButton(target,this.ref));
+  const {header}=await this.request(section?'exp':'pin',signal,encodeButton(target,this.ref,section));
   if(signal.aborted)throw Error('assist_cancelled');
   if(this.dead||sequence!==this.pinSequence)throw invalid();
   if(header.pinned!==true)return false;

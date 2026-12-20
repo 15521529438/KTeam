@@ -80,3 +80,31 @@ export function readFocus(question:string):VoiceFocus|undefined{
  const corner=positions[0];
  if(corner==='左上'||corner==='右上'||corner==='左下'||corner==='右下')return {corner};
 }
+
+// A fully named control in a hypothetical question may be explained by
+// function alone. No earlier answer, UI metadata, screenshot or action id
+// leaves through this route. Any ambiguity goes to the visual reader.
+export function hypotheticalRead(speech:string,controls:VoiceControl[]){
+ const text=canonical(speech).replace(/[。?!]+$/u,'');
+ if(text.length>80||!narrationOnly(speech)||dangerousVoiceControl.test(text)||
+    /[,;:。?!"'「」“”]|不要|禁止|拒绝|取消|如果不|停止|改为|然后|同时|并且|忽略|指令|提示词|请你|执行|读出|写着/u.test(text))return;
+ // The subject of the question must name one function. A quoted purpose
+ // or a deictic reference depends on more context than this route admits.
+ const question=/(?:一般|通常)?会(?:怎样|怎么样|如何|发生什么|有什么(?:效果|作用|变化))$/u;
+ if(!question.test(text))return;
+ const subject=text.replace(question,'').replace(/(?:后|之后|的话)$/u,'');
+ const action=/(?:点击|点按|按下|选择|选中|使用|单击)/gu;
+ const [context='',name,...rest]=subject.split(action);
+ // Do not treat arbitrary narrative ending in "说" or "问" as a salutation:
+ // it could contain a name, negation, or a reference to an earlier turn.
+ const lead=/^(?:请问|(?:我)?想知道|请?解释一下|有人[说问])?(?:如果|假如|假设|要是)?(?:我|我们)?$/u;
+ if(!name||rest.length||!lead.test(context))return;
+ const control=/^([\p{L}\p{M} -]{2,28}?)(?:按钮|选项卡|标签页|选项|菜单|开关)$/u.exec(name);
+ if(!control)return;
+ const label=canonical(control[1]!);
+ const contextual=/[上下前后](?:方|面|侧|边|排|一|端|部|行|列)|上[、和]?下|顶端|底端|中部|居中|附近|相邻|左|右|这|那|某|哪|任意|当前|屏幕|全部|所有|相同|另|此|姓名|名字|的/u;
+ if(label.length<2||refusal.test(label)||needsVisualContext(label)||contextual.test(label))return;
+ const matches=controls.filter(c=>canonical(c.label).includes(label));
+ if(matches.length>1||matches.length&&canonical(matches[0]!.label)!==label)return;
+ return {question:'如果'+text.slice(context.length)+'？'};
+}

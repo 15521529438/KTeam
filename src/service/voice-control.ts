@@ -1,4 +1,4 @@
-import {resolveSelection,needsVisualContext,readFocus} from './voice-focus.js';
+import {hypotheticalRead,resolveSelection,needsVisualContext,readFocus} from './voice-focus.js';
 import type {VoiceFocus} from '../protocol/voice-focus.js';
 import {asksToSend,manualSendHint} from '../protocol/manual-send.js';
 import {createHash,randomUUID} from 'node:crypto';
@@ -42,6 +42,18 @@ export function compactVoiceReadPrompt(prompt:string){
  const scene=JSON.parse(prompt);
  if(scene.readOnly!==true||!Array.isArray(scene.controls))return prompt;
  if(!scene.results?.length)delete scene.results;
+ // For a single type of control in a self-contained question, the current
+ // image remains authoritative. Avoid disclosing unrelated labels and fields.
+ const q=scene.question;
+ if(!scene.previous&&!scene.results&&!/或|以及|分别|比较|所有|哪个控件|附近|旁边|其他|其它|输入框|单选|复选|勾选|滚动|文本框/u.test(q)){
+  // A web link can be exposed as a button by the accessibility bridge.
+  const roles=[[/链接/u,'AXLink','AXButton'],[/按钮/u,'AXButton'],[/选项卡|标签页/u,'AXTab','AXRadioButton']] as const;
+  const matches=roles.filter(([pattern])=>pattern.test(q));
+  if(matches.length===1){
+   const [,...allowed]=matches[0]!;
+   scene.controls=scene.controls.filter(({role}:VoiceControl)=>allowed.some(r=>r===role));
+  }
+ }
  if(scene.controls.length){
   scene.columns=['role','label','value?'];
   scene.controls=scene.controls.map(({role,label,value}:Pick<VoiceControl,'role'|'label'|'value'>)=>
@@ -223,6 +235,8 @@ export class VoiceControlSession{
   const textChoice=boundChoice&&!needsVisualContext(item.question)&&
    offered.every(c=>c.label.length<=64&&!/[\r\n]/u.test(c.label))?
    {question:item.question,controls:offered.map(({id,label})=>({id,label}))}:undefined;
+  const textRead=bound&&readOnly&&!local&&!focus&&input.step===1&&!input.results.length?
+   hypotheticalRead(item.question,offered):undefined;
   // Only a functional description can bind several choices. Share the
   // common state once, without renaming, sorting or inventing control IDs.
   const byPurpose=!!textChoice&&offered.length>1&&offered.every(c=>c.role==='AXRadioButton'&&c.value==='未选中');
@@ -259,7 +273,7 @@ export class VoiceControlSession{
    }
    return plan;
   };
-  return {budget:item.budget,local:!!local,readOnly,selection,textChoice,
+  return {budget:item.budget,local:!!local,readOnly,selection,textChoice,textRead,
    get prompt(){
     // A read-only answer needs visible context, never a dispatch handle.
     // Keep duplicate labels in order. Editable values stay out of both forms.

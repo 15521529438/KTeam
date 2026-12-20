@@ -2,11 +2,12 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {hasVoiceChoices} from '../src/service/voice-focus.js';
 import {canResampleNavigation,canWaitForRepaint,recordControlRegions,sameControlRegion} from './voice-region.js';
 import {prepareDisclosure} from './voice-disclosure.js';
+import type {PanelStage} from './voice-panel.js';
 import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame,type VideoEncodingCache} from './assist-stream.js';
 import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
-import {actionStep,webPanelTarget,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,webPanelTarget,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,sectionReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
@@ -306,7 +307,7 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
 }
 
 type ReceiptStage='driverAck'|'repaintWait'|'axRead'|'receiptCheck';
-type ReceiptMetric=(event:ReceiptStage|'accepted'|'nativePinned'|'nativeProven'|'webInverse'|'earlyReceipt'|'nativeDispatch',value:number)=>void;
+type ReceiptMetric=(event:ReceiptStage|PanelStage|'accepted'|'nativePinned'|'nativeProven'|'webInverse'|'earlyReceipt'|'nativeDispatch',value:number)=>void;
 
 // Concurrent waits overlap. Each span belongs to one action and records no
 // text, control identity, coordinates or pixels. Never shift a dispatch mark.
@@ -327,7 +328,7 @@ async function measure<T>(report:ReceiptMetric|undefined,event:ReceiptStage,star
 }
 
 type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>,preceding?:VoiceSurface)=>Promise<void>;
-type Review={observe:(surface:VoiceSurface)=>void;video?:VideoSink;unavailable?:()=>void;settleDisclosure?:boolean}|
+type Review={observe:(surface:VoiceSurface)=>void;previous?:VoiceSurface;video?:VideoSink;unavailable?:()=>void;settleDisclosure?:boolean}|
  {inspect:Inspect;before:VoiceSurface;intent:VoiceAction;quick?:boolean;beforeDispatch?:()=>void;watch?:InputWatch;receipt?:(elapsed:number)=>void;metric?:ReceiptMetric};
 
 // Keep a failed read serialized until both local tasks are finished. In
@@ -442,6 +443,10 @@ class ControlStream{
  }
  async pin(target:Parameters<WindowStream['pin']>[0],signal:AbortSignal){
   try{return !!await this.stream?.pin(target,signal);}
+  catch(error){this.fallback(error,signal);return false;}
+ }
+ async pinSection(target:Parameters<WindowStream['pinSection']>[0],signal:AbortSignal){
+  try{return !!await this.stream?.pinSection(target,signal);}
   catch(error){this.fallback(error,signal);return false;}
  }
  async webInverse(target:Parameters<WindowStream['webInverse']>[0],signal:AbortSignal){
@@ -833,15 +838,29 @@ function panelToken(tree:ToolbarTree,token:string|undefined){
  return rows.length===1&&token===tree.entrySnapshot+':'+rows[0]!.element_index;
 }
 
-type PanelMiss={source:string;observed:string;paint:string};
+type PanelTiming={start:number;seen:Set<PanelStage>};
+type PanelMiss={source:string;observed:string;paint:string;timing?:PanelTiming};
+function panelProgress(timing?:PanelTiming,metric?:ReceiptMetric){
+ if(!timing)return;
+ return (event:PanelStage)=>{
+  if(timing.seen.has(event))return;
+  timing.seen.add(event);
+  metric?.(event,performance.now()-timing.start);
+ };
+}
 
 // A lazy disclosure can publish its group and inverse in separate paints.
 // After the first miss, follow the bound window for a short time. Only a
 // fresh semantic match proves the result. Never redispatch the input here.
 export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,
- read:()=>Promise<{tree:ToolbarTree;revision?:string}>,wait:(revision:string)=>Promise<boolean>,miss?:PanelMiss){
+ read:()=>Promise<{tree:ToolbarTree;revision?:string}>,wait:(revision:string)=>Promise<boolean>,miss?:PanelMiss,metric?:ReceiptMetric){
  if(!opensNamedPanel(before,action))return false;
  const seen=new Set<string>(miss?[miss.source,miss.observed]:[]),end=performance.now()+550,maxReads=6;
+ const progress=panelProgress(miss?.timing,metric);
+ // A launcher can disappear just as the web view starts mounting.
+ // Permit one final bounded AX walk instead of immediately switching to
+ // a much more expensive full capture. Never extend a stalled old state.
+ const mounting=()=>miss?.timing?.seen.has('panelLauncherGone')===true;
  let lastTree=before.axRevision,lastPaint=miss?.paint;
  for(let attempt=1;attempt<=maxReads;attempt++){
   check(signal);
@@ -854,9 +873,13 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
   const id=tree.entrySnapshot;
   if(!id||seen.has(id))return false;
   seen.add(id);
-  const target=verifiedLocalTarget(before,action,surface);
+  const target=verifiedLocalTarget(before,action,surface,progress);
   if(target!==undefined)return panelToken(tree,tokens.get(target));
-  if(!revision||attempt===maxReads||performance.now()>=end)return false;
+  if(!revision||attempt===maxReads)return false;
+  if(performance.now()>=end){
+   if(!mounting()||start>=end||performance.now()>=end+160)return false;
+   continue;
+  }
   // A lazy page may remove the launcher long before the panel arrives.
   // Back off on a repeated intermediate tree too. If a new frame already
   // arrived during a slow walk, sample it now without waiting for another.
@@ -873,7 +896,7 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
    }
   }else if(!slow||attempt>2&&!changedPaint)await wait(revision);
   check(signal);
-  if(performance.now()>=end)return false;
+  if(performance.now()>=end&&!mounting())return false;
  }
  return false;
 }
@@ -882,7 +905,7 @@ async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:Abor
  before:VoiceSurface,action:VoiceAction,treeText:AssistTreeText,metric:ReceiptMetric|undefined,
  ready:Promise<Awaited<ReturnType<typeof guardTools>>|undefined>,
  repaint:Promise<unknown>=Promise.resolve(),isolated?:()=>Promise<Item|undefined>|undefined,
- remember?:(revision?:string)=>void,path?:ReturnType<typeof receiptPath>,entrySnapshot?:string,panel?:{snapshot:string;plan:VoiceSurface}){
+ remember?:(revision?:string)=>void,path?:ReturnType<typeof receiptPath>,entrySnapshot?:string,panel?:{snapshot:string;plan:VoiceSurface;timing:PanelTiming}){
  let projection=false;
  const [tree]=await together(ready.then(call=>measure(metric,'axRead',async()=>{
   const pending=isolated?.();
@@ -903,14 +926,15 @@ async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:Abor
  }
  const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
  if(surface.identity!==before.identity)fail('assist_changed');
- const target=verifiedLocalTarget(before,action,surface);
  if(panel){
   if(projection||!current.revision||!tree.entrySnapshot||tree.entrySnapshot===panel.snapshot||
      tree.bounds!=null&&!sameFrame(tree.bounds,ref))return false;
+  const target=verifiedLocalTarget(before,action,surface,panelProgress(panel.timing,metric));
   if(target!==undefined)return panelToken(tree,tokens.get(target));
-  stream.missed(panel.plan,action,{source:panel.snapshot,observed:tree.entrySnapshot,paint:current.revision});
+  stream.missed(panel.plan,action,{source:panel.snapshot,observed:tree.entrySnapshot,paint:current.revision,timing:panel.timing});
   return false;
  }
+ const target=verifiedLocalTarget(before,action,surface);
  if(target===undefined||!tokens.has(target))return false;
  if(!projection)return true;
  if(current.revision===undefined||path&&receiptPath(tree.nodes,tokens.get(target))?.key!==path.key)return false;
@@ -1013,7 +1037,9 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
   // supplies a comparison digest. The token always comes from a fresh tree
   // taken after the latest image and OCR, never from this earlier observation.
   if(review&&'inspect' in review)images.rechecking(review.before);
-  const prior=images.takeBaseline(review&&'inspect' in review?review.before:undefined);
+  // Consecutive observations may reuse region hashes for identical pixels
+  // only. A fresh frame, full tree, OCR guard and stream binding still run.
+  const prior=images.takeBaseline(review&&'inspect' in review?review.before:review?.previous);
   // A bound, read-only observation never issues input. Inspect its entire
   // tree alongside the local OCR pass. Actions still compare both revisions.
   const observed=review&&'observe' in review;
@@ -1037,6 +1063,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
    png=Buffer.from(image.data,'base64');
    frame=await redactAssistFrame({png,width:Number(data.screenshot_width),height:Number(data.screenshot_height)},{},signal);
   }
+  const frameReadyAt=shot?.revision!==undefined?performance.now():undefined;
   const checkedFrame=frame,normalized=frame.png;
   let revision:string|undefined;
   try{
@@ -1047,6 +1074,9 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
     navigationReceiptTarget(review.before,review.intent,ref):undefined;
    const toolbarHint=review&&'inspect' in review&&images.preferToolbar(call.toolbarObservation,review.before,review.intent);
    const bound=candidate&&stream&&stream.frontmost===true&&!toolbarHint&&await stream.pin(candidate,signal)?candidate:undefined;
+   const section=!candidate&&review&&'inspect' in review&&review.receipt&&stream?.webReader&&
+    stream.frontmost===true&&shot?.revision!==undefined?sectionReceiptTarget(review.before,review.intent):undefined;
+   const pinnedSection=section&&stream&&await stream.pinSection(section,signal);
    const last=await guard((get,active)=>images.review(checkedFrame,active,!!review&&'inspect' in review,async()=>{
     const tree=await get();
     if(tree.title!==title)fail('assist_changed');
@@ -1076,7 +1106,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
          ...videoChoiceHint(stream?.frontmost,surface.controls)});
       }
      }catch{/* Optional transport failure keeps the verified PNG path. */}
-     return {frame,capturedAt,native,revision:shot?.revision};
+     return {frame,capturedAt,frameReadyAt,native,revision:shot?.revision};
     }
     // Never expose a sender for an inconsistent sample. Discard its
     // baseline so a second read obtains two fresh trees around the image.
@@ -1087,7 +1117,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      images.takeBaseline();
      if(first)await recordControlRegions(earlier,frame,ref,signal);
      await review.inspect(surface,async()=>fail('assist_changed'),earlier);
-     return {frame,capturedAt,native,revision:shot?.revision};
+     return {frame,capturedAt,frameReadyAt,native,revision:shot?.revision};
     }
     await review.inspect(surface,async action=>{
      if((await call('get_recording_state',{})).data.enabled!==false)fail();
@@ -1100,7 +1130,13 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       Object.assign(step.args,{post_action_wait:'none'});
      }
      const snapshot=sameFrame(last.bounds,ref)?last.snapshot:undefined;
-     const pinned=bound!==undefined&&revision!==undefined&&matchesReceiptTarget(bound,surface,action,ref);
+     // The native reader is read-only. This binding never supplies an
+     // input token and only survives an identical, fresh pre-click tree.
+     const sectionBound=!!pinnedSection&&revision!==undefined&&stream?.webReader&&stream.frontmost===true&&
+      action.action==='click'&&review.intent.action==='click'&&review.intent.id===action.id&&
+      surface.axRevision===review.before.axRevision&&surface.identity===review.before.identity&&
+      sectionReceiptTarget(surface,action)!==undefined;
+     const pinned=sectionBound||bound!==undefined&&revision!==undefined&&matchesReceiptTarget(bound,surface,action,ref);
      const reversible=!pinned&&review.receipt&&stream&&revision!==undefined&&candidate&&call.fullObservation&&
       step.tool==='click'&&matchesReceiptTarget(candidate,surface,action,ref);
      const toolbar=reversible&&call.toolbarObservation?toolbarReceipt(ref,last,step.args.element_token):undefined;
@@ -1233,6 +1269,9 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       images.takeBaseline();
       const ack=dispatch.then(()=>performance.now());
       const proof=ack.then(async sentAt=>{
+       // AXExpanded can lag the short driver ACK. A paint only wakes
+       // the native re-read. A miss still needs full structural evidence.
+       if(sectionBound)await measure(metric,'repaintWait',()=>stream.afterDispatch(signal,true));
        const [proven,current]=await together(measure(metric,'axRead',()=>stream.prove(signal)),driver(signal));
        if(current.command!==command||current.version!==version)fail('assist_changed');
        return {proven,sentAt};
@@ -1280,7 +1319,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       // Text is read only after a successful write and fresh permissions.
       // Its native repaint may overlap the read but must finish before proof.
       const panel=!wake&&last.entrySnapshot&&opensNamedPanel(surface,action)?
-       {snapshot:last.entrySnapshot,plan:review.before}:undefined;
+       {snapshot:last.entrySnapshot,plan:review.before,timing:{start:started,seen:new Set<PanelStage>()}}:undefined;
       const gate:Promise<unknown>=wake?receiptReadStart(ack,wake,path,stream.frontmost):
        panel?panelReadStart(ack,redraw,signal):entrySnapshot?ack:together(ack,redraw);
       const bind=async()=>{
@@ -1335,7 +1374,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      }
     });
    }
-   return {frame,capturedAt,native,revision:shot?.revision};
+   return {frame,capturedAt,frameReadyAt,native,revision:shot?.revision};
   }catch(error){frame.png.fill(0);throw error;}
   finally{shot?.video?.data.fill(0);shot?.video?.rgb?.fill(0);}
  }catch(error){
@@ -1525,7 +1564,7 @@ export function createAssistCapture(){
        async args=>(await call('get_window_state',args)).data,treeText));
       const {revision}=await measure(metric,'receiptCheck',()=>stream.check(active,tree.title));
       return {tree,revision};
-     },revision=>measure(metric,'repaintWait',()=>stream.receiptWindow(revision,active)),stream.consumeMiss(before,action));
+     },revision=>measure(metric,'repaintWait',()=>stream.receiptWindow(revision,active)),stream.consumeMiss(before,action),metric);
      return {frame:undefined,verified};
     }
     const repaint=measure(metric,'repaintWait',()=>stream.afterDispatch(active,true));
@@ -1547,19 +1586,19 @@ export function createAssistCapture(){
    return result.current;
 
   },
-  async observe(id:string,signal:AbortSignal,settleDisclosure=false,prefetch=false):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;native?:boolean;revision?:string}>{
+  async observe(id:string,signal:AbortSignal,settleDisclosure=false,prefetch=false,previous?:VoiceSurface):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;frameReadyAt?:number;native?:boolean;revision?:string}>{
    const ref=controlled(id),active=signalFor(signal);
    let surface:VoiceSurface|undefined;
    const sink=videoSink;
    const activeFeed=feed;
-   const {frame,capturedAt,native,revision}=await readControl(id,ref,active,{settleDisclosure,observe:current=>{surface=current;},
+   const {frame,capturedAt,frameReadyAt,native,revision}=await readControl(id,ref,active,{settleDisclosure,previous:sink?undefined:previous,observe:current=>{surface=current;},
     video:sink&&activeFeed?.ref===ref?Object.assign((video:Parameters<VideoSink>[0])=>{
      if(!active.aborted&&videoSink===sink&&refs.get(id)===ref&&feed===activeFeed)sink(video);
     },{encoding:sink.encoding}):undefined,
     unavailable:()=>{if(sink&&!active.aborted&&sink===videoSink&&feed===activeFeed)videoUnavailable?.();}
    },prefetch);
    if(!surface||active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
-   return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt,native,revision};
+   return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt,frameReadyAt,native,revision};
   },
   async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,beforeDispatch?:()=>void,supersededImage?:string,watch?:InputWatch,
    receipt?: (elapsed:number)=>void,metric?:ReceiptMetric,quick=false){

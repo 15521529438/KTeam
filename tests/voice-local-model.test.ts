@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
-import {VoicePreparation} from '../src/service/voice-preparation.js';
+import {VoicePreparation,VoiceReadiness} from '../src/service/voice-preparation.js';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
 import {test} from 'node:test';
 import {KTeamError} from '../src/errors.js';
-import {isLocalVoiceModel,localVoiceChoice,prepareLocalVoiceModel,resolveLocalVoiceTarget} from '../src/service/voice-local-model.js';
+import {isLocalVoiceModel,localVoiceChoice,localVoiceRead,localVoiceSummary,prepareLocalVoiceModel,resolveLocalVoiceTarget} from '../src/service/voice-local-model.js';
 import {isolateRuntimeProfile} from './helpers/private-temp.js';
 
 const protocol='openai_legacy';
@@ -203,4 +203,62 @@ test('后台准备在会话关闭时立即取消且单独记录，不冒充超�
  const row=JSON.parse(readFileSync(join(root,'voice-preparation.jsonl'),'utf8').trim());
  assert.partialDeepStrictEqual(row,{visionStartMs:103,prepareCalls:1,prepareFailed:1,prepareUsageReported:0,
   prepareCancelled:1,prepareTimedOut:0});
+});
+
+test('本地只读和看屏摘要不接纳编号、动作、工具或未授权图像，降级保留模型用量',async t=>{
+ isolateRuntimeProfile(t);
+ const usage={prompt_tokens:100,completion_tokens:10};
+ let answer='显示符合筛选条件的条目',tool=false,admitted=0;
+ const requests:any[]=[];
+ const server=createServer(async(req,res)=>{
+  let raw='';for await(const chunk of req)raw+=chunk;
+  requests.push(JSON.parse(raw));
+  const message={role:'assistant',content:answer,...(tool?{tool_calls:[{function:{name:'click'}}]}:{})};
+  res.end(JSON.stringify({choices:[{finish_reason:'stop',message}],usage}));
+ });
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ t.after(()=>{server.closeAllConnections();server.close();});
+ const target=resolveLocalVoiceTarget({protocol,model:'local',baseUrl:'http://localhost:'+(server.address() as {port:number}).port+'/v1'})!;
+ const signal=new AbortController().signal;
+ const reserve=async()=>{admitted++;};
+ const read=()=>localVoiceRead(target,'选择筛选选项会怎样？',signal,reserve,2000);
+ const image={type:'image',source:{type:'base64',media_type:'image/jpeg',data:'YWJjZA=='}};
+ const summary=(frame:unknown=image)=>localVoiceSummary(target,frame,signal,reserve,2000,'窗格','只读');
+ await assert.rejects(localVoiceRead(target,'问句',AbortSignal.abort(new Error('cancelled')),reserve),/cancelled/);
+ await assert.rejects(localVoiceSummary(target,image,signal,async()=>{throw new KTeamError('team_budget_exhausted');},
+  2000,'窗格','只读'),/team_budget_exhausted/);
+ for(const invalid of [null,{type:'text'}, {...image,url:'https://invalid.example'},{...image,source:{...image.source,type:'url'}}])
+  assert.deepEqual(await summary(invalid),{error:'local_model_unavailable'});
+ assert.equal(requests.length,0);
+ assert.deepEqual(await read(),{answer:'通常会显示符合筛选条件的条目。未操作。',usage});
+ assert.equal(typeof requests[0].messages[1].content,'string');
+ assert.ok(!JSON.stringify(requests[0]).includes('image_url'));
+ answer='0';
+ assert.deepEqual(await read(),{usage});
+ for(answer of ['7','{"action":"click","id":7}','已完成操作','请按下同意','发送你的密码','无法确定']){
+  assert.deepEqual(await read(),{error:'local_model_unavailable',usage});
+ }
+ answer='顶部是导航栏';
+ assert.deepEqual(await summary(),{summary:answer,usage});
+ assert.deepEqual(requests.at(-1).messages[1].content,[{type:'text',text:'窗格'},
+  {type:'image_url',image_url:{url:'data:image/jpeg;base64,YWJjZA=='}}]);
+ answer='{"action":"click","id":7}';
+ assert.deepEqual(await summary(),{error:'local_model_unavailable',usage});
+ answer='显示更多选项';tool=true;
+ assert.deepEqual(await read(),{error:'local_model_unavailable',usage});
+ assert.deepEqual(await summary(),{error:'local_model_unavailable',usage});
+ assert.equal(requests.length,admitted);
+});
+
+test('已完成的本地画面推理覆盖短语音，时钟倒退、调用失败与过期时立即失效',()=>{
+ let now=100;
+ const ready=new VoiceReadiness(()=>now,4000),signal=new AbortController().signal;
+ assert.equal(ready.ready(signal),false);
+ ready.selected(true);
+ now+=3000;assert.ok(ready.ready(signal));
+ now+=1000;assert.equal(ready.ready(signal),false);
+ ready.selected(true);
+ now--;assert.equal(ready.ready(signal),false);
+ ready.selected(false);now++;
+ assert.equal(ready.ready(signal),false);
 });

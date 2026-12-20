@@ -6,8 +6,8 @@ import {voiceSurface} from '../desktop/voice-controls.js';
 import {VoiceControlSession} from '../src/service/voice-control.js';
 import {pureNavigationStop} from '../src/service/spoken-navigation.js';
 
-const stops=['先停！','请停止执行。','等一下，保持原样。','停，不要继续操作。','改一下，保持现在这样，不要再操作。','改口，请保持现状，别再执行。'];
-const others=['停了吗？','请解释停止的意思','不要点击下一项','停，不要点下一项','请停，别继续点击。',
+const stops=['请不要选择路线，保持当前界面。','别按下录制，保持现状。','先停！','请停止执行。','等一下，保持原样。','停，不要继续操作。','改一下，保持现在这样，不要再操作。','改口，请保持现状，别再执行。'];
+const others=['不要点击播放，保持当前窗口吗？','请不要按下暂停，保持现状，然后继续。','转述不要关闭窗口，保持现状','停了吗？','请解释停止的意思','不要点击下一项','停，不要点下一项','请停，别继续点击。',
  '改口，保持现状，请换回上一页。','停，不要切换到下一页。请换回上一页。','“停”','点击暂停按钮'];
 
 function fixture(){

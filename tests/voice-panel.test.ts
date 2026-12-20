@@ -35,6 +35,24 @@ test('网页悬浮入口需要同名链接与唯一明确的按钮，必须确�
  assert.equal(webPanelTarget({...before},click),false);
 });
 
+test('入口消失、反向按钮和主体可分别计时，跨帧拼接和仅单项出现都不能证明展开',()=>{
+ const steps:string[]=[];
+ const progress=(key:string)=>{steps.push(key);};
+ const check=(rows:Parameters<typeof surface>[0],expected:string[])=>{
+  steps.length=0;
+  const proof=verifiedLocalTarget(before,click,surface(rows),progress);
+  assert.equal(proof,undefined);
+  assert.deepEqual(steps,expected);
+ };
+ check([page,link,button],[]);
+ check([page,link],['panelLauncherGone']);
+ check([page,link,close],['panelLauncherGone','panelInverse']);
+ check([page,link,field],['panelLauncherGone','panelBody']);
+ check([page,link,close,field],['panelLauncherGone','panelBody','panelInverse']);
+ check([page,{...link,frame:{...link.frame,x:20}},close,start,field],[]);
+ assert.equal(verifiedLocalTarget(before,click,after,progress),1);
+});
+
 test('缺名、位置不符、危险、重复或跨窗口的浮动入口不能用于操作确认',()=>{
  for(const rows of [[page,button],[page,link,link,button],[page,link,button,button],
   [page,link,{...button,enabled:false}],[page,link,{...button,label:'',title:''}],

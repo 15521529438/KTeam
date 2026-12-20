@@ -50,7 +50,7 @@ test('窗口协作的预览、录音与本人跟进边界',async t=>{
   assert.throws(()=>ui.assistLocalCatalog({revision:'r',models:[local,local]}));
   const model=(preference?:unknown,pending?:string)=>render('AssistLocalModel',{catalog,preference,pending});
   assert.match(model(),/优先使用本地模型.*aria-checked="false"/);
-  assert.match(model(),/仅用于简单的控件文字匹配.*原模型.*实时看屏/);
+  assert.match(model(),/本地处理控件选择和简单的只读问题.*原模型.*实时看屏/);
   assert.match(model(),/本地 A.*测试连接.*固定文字/);
   assert.doesNotMatch(model(),/远程模型|private-|<input/);
   const deleted=model({enabled:true,modelId:'removed'});
@@ -95,6 +95,9 @@ test('窗口协作的预览、录音与本人跟进边界',async t=>{
    assert.equal(writes.length,0);
    await dom.click('优先使用本地模型');
    assert.deepEqual(writes,[{expectedRevision:6,enabled:true,continuous:false,notes:false,localModel:{enabled:true,modelId:local.id}}]);
+   assert.match(dom.markup(),/本地看屏摘要.*aria-checked="false"/);
+   await dom.click('本地看屏摘要');
+   assert.deepEqual(writes[1],{expectedRevision:7,enabled:true,continuous:false,notes:false,localModel:{enabled:true,modelId:local.id,vision:true}});
    await dom.click('测试连接');
    await dom.click('正在测试');
    assert.deepEqual(tests,[{modelId:local.id,expectedRevision:'catalog-1'}]);
@@ -107,7 +110,7 @@ test('窗口协作的预览、录音与本人跟进边界',async t=>{
    assert.match(dom.markup(),/之前选择的本地模型已不可用/);
    assert.doesNotMatch(dom.markup(),/连接成功|测试连接/);
    await dom.click('优先使用本地模型');
-   assert.deepEqual(writes[1],{expectedRevision:7,enabled:true,continuous:false,notes:false,localModel:{enabled:false,modelId:local.id}});
+   assert.deepEqual(writes[2],{expectedRevision:8,enabled:true,continuous:false,notes:false,localModel:{enabled:false,modelId:local.id}});
    models=[local,remote];
    await act(async()=>{focus();});
    for(const [code,hint] of [['local_model_timeout',/测试超时/],['local_model_unavailable',/暂不可用/],
@@ -122,7 +125,7 @@ test('窗口协作的预览、录音与本人跟进边界',async t=>{
    ui.api.testLocalModel=async()=>({ok:true,elapsedMs:12.4});
    await dom.click('测试连接');
    assert.match(dom.markup(),/连接成功，耗时 12 毫秒/);
-   assert.equal(writes.length,2);
+   assert.equal(writes.length,3);
    ui.api.modelSettings=async()=>{throw Error('private-error');};
    await act(async()=>{focus();});
    assert.match(dom.markup(),/窗口协作.*无法读取本地模型列表/);
