@@ -437,6 +437,7 @@ export class VoiceComputer{
      dispatched.before.controls.some(c=>c.id===dispatched.action.id&&c.role==='AXButton');
     let observation=step===1?await this.firstObservation(windowId,signal,input.metric):await read(!!settle);
     input.metric?.('observe',performance.now()-observed);
+    let settledInverse:number|undefined;
     let previousEffect:VoiceSurface|undefined;
     let extraReads=false;
     let sample:Awaited<ReturnType<typeof disclosureSample>>;
@@ -453,9 +454,15 @@ export class VoiceComputer{
       if(changed&&!settle)break;
       const stableTree=inverse!==undefined&&previousEffect?.axRevision===current.axRevision;
       if(stableTree&&previousEffect&&(previousEffect.image===current.image||
-         sameControlRegion(previousEffect,{action:'click',id:inverse},current)))break;
+         sameControlRegion(previousEffect,{action:'click',id:inverse},current))){
+       settledInverse=inverse;
+       break;
+      }
       if(stableTree&&attempt===2)sample=await disclosureSample(current,inverse,observation.frame,signal);
-      if(stableTree&&attempt===3&&await sample?.stable(current,inverse,observation.frame))break;
+      if(stableTree&&attempt===3&&await sample?.stable(current,inverse,observation.frame)){
+       settledInverse=inverse;
+       break;
+      }
       // The OS may acknowledge a sidebar before the window completes its
       // layout. Allow at most two extra reads of a unique inverse, never a
       // second click. Require the same two stable observations to proceed.
@@ -552,7 +559,10 @@ export class VoiceComputer{
     input.metric?.('target');
     const visualClick=action.action==='click'&&!localStep&&input.localNavigation;
     const quick=input.quickNavigation===true&&localStep&&quickNavigationTarget(surface,action);
-    const settleApproval=confirm&&!quick&&(visualClick||quickNavigationTarget(surface,action));
+    // The local inverse was just observed twice. Keep the last checked frame
+    // for its first prompt. The driver still revalidates before dispatch.
+    const justSettled=localStep&&action.action==='click'&&settledInverse===action.id;
+    const settleApproval=confirm&&!quick&&!justSettled&&(visualClick||quickNavigationTarget(surface,action));
     const basis=settleApproval?await choiceForConfirmation(surface,action,async()=>{
      while(turn.held)await turn.held;
      guard();
