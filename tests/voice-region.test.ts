@@ -260,3 +260,30 @@ test('可逆栏重绘后只在连续两次完整回到批准图时派发，读�
   assert.ok(buffers.length<=4&&buffers.every(x=>x.every(b=>b===0)));
  }
 });
+
+test('未选中单选项发生短暂重绘，仅完整回到原图两次才派发，改选和取消立即停止，稳定新图重新确认',async t=>{
+ const radio={...button,role:'AXRadioButton',label:'年度',value:'0',selected:false};
+ const before=await scene(1,1,[radio]),flash=await scene(399,137,[radio]);
+ const restored=await scene(1,1,[{...radio,element_token:'fresh'}]);
+ const changed=await scene(1,1,[{...radio,value:'1',selected:true}]);
+ let clock=0;
+ t.mock.method(performance,'now',()=>clock);
+ for(const mode of ['recover','selection','cancel','new'] as const){
+  const controller=new AbortController(),sent:number[]=[];
+  let reads=0;
+  clock=0;
+  const task=performWithRecheck(before,click,controller.signal,async inspect=>{
+   const i=reads++;
+   const surface=i===0||mode==='new'?flash:mode==='selection'&&i===2?changed:restored;
+   if(i)clock+=mode==='new'?1450:300;
+   await inspect(surface,async action=>{assert.deepEqual(action,click);sent.push(i);});
+   if(mode==='cancel'&&i===1)controller.abort();
+   return {png:Buffer.alloc(3),width:1,height:1};
+  });
+  if(mode==='recover')await task;
+  else if(mode==='new')await assert.rejects(task,e=>e instanceof VoiceSelectionChanged&&e.surface===flash);
+  else await assert.rejects(task,mode==='cancel'?/assist_cancelled/:/assist_changed/);
+  assert.deepEqual(sent,mode==='recover'?[2]:[],mode);
+  assert.equal(reads,mode==='recover'||mode==='selection'?3:2,mode);
+ }
+});

@@ -50,13 +50,37 @@ export async function recordControlRegions(surface:VoiceSurface,frame:Frame,
  }finally{data.fill(0);}
 }
 
-// Eligibility for extra read-only observations. Matching geometry alone
-// never authorizes input, even for a previously approved disclosure.
+// Only an unselected, uniquely bound choice with an independently
+// verifiable state can use the read-only settling path.
+function boundChoice(surface:VoiceSurface,action:VoiceAction){
+ return action.action==='click'&&!!fingerprints.get(surface)?.has(action.id)&&
+  surface.controls.some(c=>c.id===action.id&&c.role==='AXRadioButton')&&canVerifyLocally(surface,action);
+}
+
 export function canWaitForRepaint(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
  if(action.action!=='click'||before.identity!==current.identity||before.axRevision!==current.axRevision)return false;
  const region=fingerprints.get(before)?.get(action.id);
  return !!region&&region.geometry===fingerprints.get(current)?.get(action.id)?.geometry&&
-  quickNavigationTarget(before,action)&&quickNavigationTarget(current,action);
+  (quickNavigationTarget(before,action)&&quickNavigationTarget(current,action)||
+   boundChoice(before,action)&&boundChoice(current,action));
+}
+
+// Before asking the user, a visual plan can outlive a transient frame. Bind
+// its first approval to the stable image. Never refresh an approval already
+// granted, transfer a token, change the target, or issue input from here.
+export async function choiceForConfirmation(plan:VoiceSurface,action:VoiceAction,
+ read:()=>Promise<VoiceSurface>,signal:AbortSignal){
+ if(!boundChoice(plan,action))return plan;
+ let previous=plan;
+ for(let i=0;i<3;i++){
+  signal.throwIfAborted();
+  const current=await read();
+  signal.throwIfAborted();
+  if(!canWaitForRepaint(plan,action,current))break;
+  if(current.revision===previous.revision||!i&&sameControlRegion(plan,action,current))return current;
+  previous=current;
+ }
+ throw Error('assist_changed');
 }
 
 export function sameControlRegion(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){

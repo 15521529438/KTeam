@@ -1,6 +1,6 @@
 import {planningImage} from './voice-focus.js';
 import type {VoiceFocus} from '../src/protocol/voice-focus.js';
-import {disclosureSample,sameControlRegion} from './voice-region.js';
+import {choiceForConfirmation,disclosureSample,sameControlRegion} from './voice-region.js';
 import {actionGuide,answerGuide,type Guide} from './voice-guidance.js';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as pause} from 'node:timers/promises';
@@ -550,9 +550,22 @@ export class VoiceComputer{
     if(step===controlStepLimit||used.has(controlKey(target)))return answer('已停止重复操作，请核对当前窗口。');
     used.add(controlKey(target));
     input.metric?.('target');
-    this.capture.guide?.(windowId,actionGuide(surface,action));
     const visualClick=action.action==='click'&&!localStep&&input.localNavigation;
     const quick=input.quickNavigation===true&&localStep&&quickNavigationTarget(surface,action);
+    const basis=visualClick&&confirm?await choiceForConfirmation(surface,action,async()=>{
+     while(turn.held)await turn.held;
+     guard();
+     const start=performance.now();
+     const latest=await this.capture.observe(windowId,signal);
+     try{
+      guard();
+      input.metric?.('observe',performance.now()-start);
+      return latest.surface;
+     }finally{latest.frame.png.fill(0);}
+    },signal):surface;
+    while(turn.held)await turn.held;
+    guard();
+    this.capture.guide?.(windowId,actionGuide(basis,action));
     if((confirm||visualClick)&&!quick){
      turn.progress.message='等待确认';
      const allowed=await this.confirm(turn,label,input);
@@ -561,7 +574,7 @@ export class VoiceComputer{
      if(!allowed)return answer('未执行这一步，后续操作已取消。');
     }
     turn.progress.message=label;
-    let approved=surface;
+    let approved=basis;
     // A hold can arrive inside either permission or driver checks. Only
     // our own pre-dispatch exception proves the action was never sent.
     for(;;){
@@ -606,9 +619,9 @@ export class VoiceComputer{
        if(passedDispatchCheck)throw failure('assist_effect_unknown');
        pending=undefined;
        const fresh=error.surface;
-       if(approved!==surface||!confirm||!canVerifyLocally(approved,action)||
+       if(approved!==basis||!confirm||!canVerifyLocally(approved,action)||
           action.action!=='click'||fresh.identity!==surface.identity||fresh.axRevision!==surface.axRevision||
-          fresh.image===surface.image||describeAction(fresh,action).label!==label)throw failure('assist_changed');
+          fresh.image===basis.image||describeAction(fresh,action).label!==label)throw failure('assist_changed');
        while(turn.held)await turn.held;
        guard();
        // The old decision authorized a different image. A new approval ID
