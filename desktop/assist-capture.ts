@@ -420,7 +420,19 @@ class ControlStream{
  webReader=false;
  get boundTitle(){return this.stream?this.title:undefined;}
  private animated=false;
+ // A miss is a timing hint and a list of snapshot IDs to reject. No tree,
+ // image, input capability or positive result survives the first check.
+ private panelMiss?:{plan:string;id:number;sample:PanelMiss};
+ missed(plan:VoiceSurface,action:VoiceAction,sample:PanelMiss){
+  if(action.action==='click')this.panelMiss={plan:plan.revision,id:action.id,sample};
+ }
+ consumeMiss(plan:VoiceSurface,action:VoiceAction){
+  const miss=this.panelMiss;
+  this.panelMiss=undefined;
+  return action.action==='click'&&miss?.plan===plan.revision&&miss.id===action.id?miss.sample:undefined;
+ }
  dispatched(revision:string|undefined,animated:boolean){
+  this.panelMiss=undefined;
   this.pending=revision;
   this.animated=animated;
  }
@@ -817,14 +829,16 @@ function panelToken(tree:ToolbarTree,token:string|undefined){
  return rows.length===1&&token===tree.entrySnapshot+':'+rows[0]!.element_index;
 }
 
+type PanelMiss={source:string;observed:string;paint:string};
+
 // A lazy disclosure can publish its group and inverse in separate paints.
 // After the first miss, follow the bound window for a short time. Only a
 // fresh semantic match proves the result. Never redispatch the input here.
 export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,
- read:()=>Promise<{tree:ToolbarTree;revision?:string}>,wait:(revision:string)=>Promise<boolean>){
+ read:()=>Promise<{tree:ToolbarTree;revision?:string}>,wait:(revision:string)=>Promise<boolean>,miss?:PanelMiss){
  if(!opensNamedPanel(before,action))return false;
- const seen=new Set<string>(),end=performance.now()+550,maxReads=6;
- let lastTree=before.axRevision,lastPaint:string|undefined;
+ const seen=new Set<string>(miss?[miss.source,miss.observed]:[]),end=performance.now()+550,maxReads=6;
+ let lastTree=before.axRevision,lastPaint=miss?.paint;
  for(let attempt=1;attempt<=maxReads;attempt++){
   check(signal);
   const start=performance.now();
@@ -864,7 +878,7 @@ async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:Abor
  before:VoiceSurface,action:VoiceAction,treeText:AssistTreeText,metric:ReceiptMetric|undefined,
  ready:Promise<Awaited<ReturnType<typeof guardTools>>|undefined>,
  repaint:Promise<unknown>=Promise.resolve(),isolated?:()=>Promise<Item|undefined>|undefined,
- remember?:(revision?:string)=>void,path?:ReturnType<typeof receiptPath>,entrySnapshot?:string,panelSnapshot?:string){
+ remember?:(revision?:string)=>void,path?:ReturnType<typeof receiptPath>,entrySnapshot?:string,panel?:{snapshot:string;plan:VoiceSurface}){
  let projection=false;
  const [tree]=await together(ready.then(call=>measure(metric,'axRead',async()=>{
   const pending=isolated?.();
@@ -886,9 +900,14 @@ async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:Abor
  const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
  if(surface.identity!==before.identity)fail('assist_changed');
  const target=verifiedLocalTarget(before,action,surface);
+ if(panel){
+  if(projection||!current.revision||!tree.entrySnapshot||tree.entrySnapshot===panel.snapshot||
+     tree.bounds!=null&&!sameFrame(tree.bounds,ref))return false;
+  if(target!==undefined)return panelToken(tree,tokens.get(target));
+  stream.missed(panel.plan,action,{source:panel.snapshot,observed:tree.entrySnapshot,paint:current.revision});
+  return false;
+ }
  if(target===undefined||!tokens.has(target))return false;
- if(panelSnapshot)return !projection&&current.revision!==undefined&&tree.entrySnapshot!==panelSnapshot&&
-  (tree.bounds==null||sameFrame(tree.bounds,ref))&&panelToken(tree,tokens.get(target));
  if(!projection)return true;
  if(current.revision===undefined||path&&receiptPath(tree.nodes,tokens.get(target))?.key!==path.key)return false;
  // The standalone projection cannot establish absence or panel creation.
@@ -1250,8 +1269,8 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       const redraw:Promise<unknown>=wake??measure(metric,'repaintWait',()=>stream.afterDispatch(signal,true));
       // Text is read only after a successful write and fresh permissions.
       // Its native repaint may overlap the read but must finish before proof.
-      const panel=!wake&&revision!==undefined&&stream.frontmost===true&&opensNamedPanel(surface,action)?
-       last.entrySnapshot:undefined;
+      const panel=!wake&&last.entrySnapshot&&opensNamedPanel(surface,action)?
+       {snapshot:last.entrySnapshot,plan:review.before}:undefined;
       const gate:Promise<unknown>=wake?receiptReadStart(ack,wake,path,stream.frontmost):
        panel?panelReadStart(ack,redraw,signal):entrySnapshot?ack:together(ack,redraw);
       const bind=async()=>{
@@ -1488,7 +1507,7 @@ export function createAssistCapture(){
        async args=>(await call('get_window_state',args)).data,treeText));
       const {revision}=await measure(metric,'receiptCheck',()=>stream.check(active,tree.title));
       return {tree,revision};
-     },revision=>measure(metric,'repaintWait',()=>stream.receiptWindow(revision,active)));
+     },revision=>measure(metric,'repaintWait',()=>stream.receiptWindow(revision,active)),stream.consumeMiss(before,action));
      return {frame:undefined,verified};
     }
     const repaint=measure(metric,'repaintWait',()=>stream.afterDispatch(active,true));

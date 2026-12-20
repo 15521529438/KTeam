@@ -141,6 +141,8 @@ test('首次派发与生效之间的并行耗时单独累计，下一步和下�
  assert.deepEqual([a.effect1Ms,a.effect2Ms,a.effect3Ms,b.effect1Ms],[92,810,undefined,undefined]);
  assert.deepEqual([a.axReadMs,a.repaintWaitMs,a.driverAckMs,a.receiptCheckMs],[41,50,64,54]);
  assert.deepEqual([a.driverAck2Ms,a.axRead2Ms,a.receiptCheck2Ms,a.nativeProven2,b.driverAck2Ms],[800,233,9,1,undefined]);
+ assert.deepEqual([a.axReads,a.axFirstMs,a.axLastMs],[2,25,16]);
+ assert.deepEqual([a.axReads2,a.axFirst2Ms,a.axLast2Ms,b.axReads],[1,233,233,undefined]);
  assert.deepEqual([a.earlyReceipt,a.earlyReceipt2,b.earlyReceipt2],[undefined,1,undefined]);
  assert.equal(a.nativePinned,1);assert.equal(a.nativeProven,undefined);
  assert.deepEqual([a.videoKeyFrames,a.videoDuplicates,a.videoTiles,a.videoKeyBytes,a.videoTileBytes],[1,1,1,5200,100]);

@@ -416,3 +416,31 @@ test('中间步骤以正向变化核验一次，继续前仍要两次稳定复�
   }finally{computer.close();}
  }
 });
+
+test('面板复核延续首读进度，只跳过已到达的重绘等待，拒绝点击前或首读的旧快照',async t=>{
+ const open={...show,label:'展开详情'};
+ const source=voiceSurface(ref.app,'单窗',ref,[root,open],Buffer.from('sample')).surface;
+ const miss={source:'old',observed:'first',paint:'p1'};
+ let now=0;
+ t.mock.method(performance,'now',()=>now);
+ async function run(mode:string){
+  const waits:string[]=[];
+  let calls=0;
+  const stop=new AbortController();
+  const valid=await verifyOpeningPanel(ref,source,click,stop.signal,async()=>{
+   now+=80;
+   const n=++calls;
+   const id=mode==='first'||mode==='old'?mode:String(n);
+   const node=n===1&&mode!=='first'&&mode!=='old'?open:{...open,label:'收起详情'};
+   const tree=await readAssistTree(ref,async()=>({...full,tree_format:'elements',element_count:2,returned_element_count:2,
+    snapshot_id:id,window_title:'单窗',elements:[root,{...node,element_token:id+':1'}]}));
+   if(mode==='cancel')stop.abort();
+   return {tree,revision:mode==='quiet'?'p1':'p2'};
+  },async revision=>{waits.push(revision);return true;},miss);
+  return {valid,calls,waits};
+ }
+ assert.deepEqual(await run('advance'),{valid:true,calls:2,waits:[]});
+ assert.deepEqual(await run('quiet'),{valid:true,calls:2,waits:['p1']});
+ for(const old of ['first','old'])assert.deepEqual(await run(old),{valid:false,calls:1,waits:[]});
+ await assert.rejects(run('cancel'),/assist_cancelled/);
+});

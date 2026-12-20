@@ -502,10 +502,15 @@ export class ScreenAssistHost{
       if(hint)metrics.corrected=true;
       return reply.text;
      }
+     // Only the bound first-step selection can omit the general planning
+     // protocol. A live session keeps its original instructions and history.
+     const selection=images?.length===1?step?.selection:undefined;
+     const system=selection?.system??instructions;
+     const reading=step?.readOnly&&images?.length===1;
      const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,
-      system:hint?instructions+'\n'+hint:instructions,
-      prompt:step?.readOnly&&images?.length===1?compactVoiceReadPrompt(prompt):prompt,images,
-      ...(step?.readOnly&&images?.length===1?{voiceVision:'answer' as const}:{}),
+      system:hint?system+'\n'+hint:system,
+      prompt:selection?.prompt??(reading?compactVoiceReadPrompt(prompt):prompt),images,
+      voiceVision:selection?.voiceVision??(reading?'answer':undefined),
       tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',onRequest:async witness=>{
        await this.revalidate(l);signal.throwIfAborted();
        if(budget.calls!==priorCalls)throw step?new KTeamError('assist_control_provider',502):new KTeamError('assist_sent',409);

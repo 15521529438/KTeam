@@ -111,7 +111,13 @@ export class VoiceTiming{
      // and attribute subsequent probes only to their active dispatch.
      if(dispatch===undefined||n.verified>=7)break;
      const count=event==='nativePinned'||event==='nativeProven'||event==='earlyReceipt'||event==='nativeDispatch';
-     const key=event+(n.verified?String(n.verified+1):'')+(count?'':'Ms');
+     const suffix=n.verified?String(n.verified+1):'';
+     if(event==='axRead'){
+      values['axReads'+suffix]=(values['axReads'+suffix]??0)+1;
+      values['axFirst'+suffix+'Ms']??=ms;
+      values['axLast'+suffix+'Ms']=ms;
+     }
+     const key=event+suffix+(count?'':'Ms');
      values[key]=(values[key]??0)+(count?1:ms);
      break;
     }
