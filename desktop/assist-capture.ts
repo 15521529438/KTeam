@@ -1,6 +1,6 @@
 import {setTimeout as delay} from 'node:timers/promises';
 import {hasVoiceChoices} from '../src/service/voice-focus.js';
-import {canWaitForRepaint,recordControlRegions,sameControlRegion} from './voice-region.js';
+import {canResampleNavigation,canWaitForRepaint,recordControlRegions,sameControlRegion} from './voice-region.js';
 import {prepareDisclosure} from './voice-disclosure.js';
 import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
@@ -326,7 +326,7 @@ async function measure<T>(report:ReceiptMetric|undefined,event:ReceiptStage,star
  }
 }
 
-type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>)=>Promise<void>;
+type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>,preceding?:VoiceSurface)=>Promise<void>;
 type Review={observe:(surface:VoiceSurface)=>void;video?:VideoSink;unavailable?:()=>void;settleDisclosure?:boolean}|
  {inspect:Inspect;before:VoiceSurface;intent:VoiceAction;quick?:boolean;beforeDispatch?:()=>void;watch?:InputWatch;receipt?:(elapsed:number)=>void;metric?:ReceiptMetric};
 
@@ -1076,15 +1076,20 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
          ...videoChoiceHint(stream?.frontmost,surface.controls)});
       }
      }catch{/* Optional transport failure keeps the verified PNG path. */}
+     return {frame,capturedAt,native,revision:shot?.revision};
     }
-    else await review.inspect(surface,async action=>{
-     // Compare complete trees straddling the image. For actions the second
-     // tree is always read after image validation, so only it can issue input.
-     if(first){
-      const before=voiceSurface(ref.app,title,ref,first.nodes,normalized,first.observations);
-      if(before.surface.revision!==surface.revision)fail('assist_changed');
-     }else if(!prior||prior.axRevision!==surface.axRevision&&
-       !(prior===review.before&&sameControlRegion(prior,action,surface)))fail('assist_changed');
+    // Never expose a sender for an inconsistent sample. Discard its
+    // baseline so a second read obtains two fresh trees around the image.
+    const earlier=first?voiceSurface(ref.app,title,ref,first.nodes,normalized,first.observations).surface:prior;
+    if(!earlier)return fail('assist_changed');
+    if(earlier.axRevision!==surface.axRevision&&
+       (first||prior!==review.before||!sameControlRegion(prior,review.intent,surface))){
+     images.takeBaseline();
+     if(first)await recordControlRegions(earlier,frame,ref,signal);
+     await review.inspect(surface,async()=>fail('assist_changed'),earlier);
+     return {frame,capturedAt,native,revision:shot?.revision};
+    }
+    await review.inspect(surface,async action=>{
      if((await call('get_recording_state',{})).data.enabled!==false)fail();
      const step=actionStep(surface,tokens,action);
      // Only verified navigation and a terminal, explicitly approved entry
@@ -1359,9 +1364,9 @@ async function waitForRepaint(before:VoiceSurface,first:VoiceSurface,action:Voic
   check(signal);
   if(performance.now()>=deadline)break;
   let next:VoiceSurface|undefined;
-  const frame=await read(async (surface,send)=>{
+  const frame=await read(async (surface,send,preceding)=>{
    check(signal);
-   if(performance.now()>=deadline||!canWaitForRepaint(before,action,surface))fail('assist_changed');
+   if(preceding||performance.now()>=deadline||!canWaitForRepaint(before,action,surface))fail('assist_changed');
    if(surface.revision===before.revision&&prior.revision===before.revision)return send(action);
    next=surface;
   });
@@ -1381,26 +1386,33 @@ async function waitForRepaint(before:VoiceSurface,first:VoiceSurface,action:Voic
 // back to the old picture. Never retain a sender or token between samples.
 export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,signal:AbortSignal,
  read:(inspect:Inspect)=>Promise<AssistFrame>,supersededImage?:string){
- let alternate:VoiceSurface|undefined,settling=false;
- for(let pass=0;pass<3;pass++){
+ let alternate:VoiceSurface|undefined,settling=false,resampled=false;
+ for(let pass=0;pass<3;){
   check(signal);
-  let changed:VoiceSurface|undefined;
-  const frame=await read(async (current,send)=>{
+  let changed:VoiceSurface|undefined,unstable=false;
+  const frame=await read(async (current,send,preceding)=>{
    check(signal);
+   if(preceding||current.image===before.image&&current.axRevision!==before.axRevision){
+    if(pass!==0||resampled||supersededImage!==undefined||!canResampleNavigation(before,action,current)||
+       preceding&&!canResampleNavigation(before,action,preceding))fail('assist_changed');
+    unstable=true;
+    return;
+   }
    if(current.revision===before.revision&&!settling)return send(action);
    if(current.identity!==before.identity||current.image===before.image||!describeAction(before,action).confirm)fail('assist_changed');
    // Only the first approval can follow a stable target through an unrelated repaint.
    // A replacement approval remains bound to its exact image.
    if(pass===0&&supersededImage===undefined&&sameControlRegion(before,action,current))return send(action);
-   if(current.axRevision!==before.axRevision)fail('assist_changed');
+   if(resampled||current.axRevision!==before.axRevision)fail('assist_changed');
    changed=current;
   });
   frame.png.fill(0);
+  if(unstable){resampled=true;continue;}
   if(!changed)return;
   check(signal);
   if(pass===0&&canWaitForRepaint(before,action,changed))
    return waitForRepaint(before,changed,action,signal,read,supersededImage!==undefined);
-  if(!alternate){alternate=changed;continue;}
+  if(!alternate){alternate=changed;pass++;continue;}
   if(action.action!=='click'||!canVerifyLocally(changed,action))return fail('assist_changed');
   if(alternate.revision!==changed.revision){
    // Layout transitions can produce more than one intermediate image. The
@@ -1409,12 +1421,13 @@ export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,
    if(pass!==1||supersededImage!==undefined)return fail('assist_changed');
    settling=true;
    alternate=changed;
+   pass++;
    continue;
   }
   if(pass===2&&!settling)return fail('assist_changed');
   // A renewed decision may encounter the superseded image. Only an exact
   // return to the approved revision can dispatch, never a third image.
-  if(supersededImage===changed.image)continue;
+  if(supersededImage===changed.image){pass++;continue;}
   throw new VoiceSelectionChanged(changed);
  }
  return fail('assist_changed');
@@ -1552,9 +1565,9 @@ export function createAssistCapture(){
    receipt?: (elapsed:number)=>void,metric?:ReceiptMetric,quick=false){
    const ref=controlled(id),active=signalFor(signal);
    await performWithRecheck(before,action,active,async inspect=>{
-    const {frame}=await readControl(id,ref,active,{before,intent:action,beforeDispatch,watch,receipt,metric,quick,inspect:async(current,send)=>{
+    const {frame}=await readControl(id,ref,active,{before,intent:action,beforeDispatch,watch,receipt,metric,quick,inspect:async(current,send,preceding)=>{
      if(ref!==controlled(id))fail('assist_changed');
-     await inspect(current,send);
+     await inspect(current,send,preceding);
     }});
     return frame;
    },supersededImage);

@@ -1,4 +1,5 @@
 import {remoteClockTicked,remoteTextMoved} from './voice-passive-text.js';
+import {isDeepStrictEqual} from 'node:util';
 import {createHash} from 'node:crypto';
 import {canVerifyLocally,describeAction,disclosureControl,localGuideTarget,quickNavigationTarget,remoteCounterChanged,webPanelTarget,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
@@ -90,6 +91,18 @@ export async function choiceForConfirmation(plan:VoiceSurface,action:VoiceAction
   previous=current;
  }
  throw Error('assist_changed');
+}
+
+// A torn sample can justify another read, never a click. The new sample
+// must pass the original approval checks, including the full AX revision
+// when the image is identical.
+export function canResampleNavigation(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
+ if(action.action!=='click'||before.identity!==current.identity)return false;
+ const region=fingerprints.get(before)?.get(action.id);
+ if(!region||region.digest!==fingerprints.get(current)?.get(action.id)?.digest||
+    !isDeepStrictEqual(before.controls,current.controls)||!isDeepStrictEqual(before.fields,current.fields))return false;
+ return quickNavigationTarget(before,action)&&quickNavigationTarget(current,action)||
+  webPanelTarget(before,action)&&webPanelTarget(current,action);
 }
 
 export function sameControlRegion(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
