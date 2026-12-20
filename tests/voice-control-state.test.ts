@@ -238,3 +238,23 @@ test('另一列标题不影响当前区域边界，穿过本列的其他标题�
  assert.ok(verifyAction(view(true,400),click,view(false,400)));
  assert.ok(!verifyAction(view(true,300),click,view(false,300)));
 });
+
+test('完整同组换选容许临时编号重排和一致的亚像素取整，不接受单项漂移或换组',()=>{
+ const view=(next:boolean,drift:number,odd=0,parent='categories')=>{
+  const start=next?5:1;
+  const group={role:'AXToolbar',element_index:start,parent_index:0,depth:1,identifier:parent,frame:{x:24,y:46,w:580,h:88}};
+  const siblings=['第一项','第二项','第三项'].map((label,i)=>{
+   const active=i===Number(next);
+   return {...button,label,title:label,role:'AXRadioButton',depth:2,element_index:start+i+1,parent_index:start,
+    element_token:(next?'fresh:':'start:')+(start+i+1),selected:active,value:active?'1':'0',
+    frame:{x:34+i*72+drift+(i===1?odd:0),y:60,w:72,h:36}};
+  });
+  return read([group,...siblings],next?'after':'before');
+ };
+ const start=view(false,0),target={action:'click',id:2} as const;
+ assert.ok(verifyAction(start,target,view(true,0.5)));
+ assert.ok(verifyAction(start,target,view(true,-0.5)));
+ assert.ok(!verifyAction(start,target,view(true,1)));
+ assert.ok(!verifyAction(start,target,view(true,0.5,-0.5)));
+ assert.ok(!verifyAction(start,target,view(true,0.5,0,'different')));
+});

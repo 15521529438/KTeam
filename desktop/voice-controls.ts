@@ -32,7 +32,7 @@ function normal(value:unknown){
 type Box={x:number;y:number;w:number;h:number};
 // Keep geometry off the serializable surface. Static text is used only for
 // exact local matches; the index retains no text, tokens or node references.
-type Choice={key:string;index:number;rows:{y:number;h:number;selected:boolean}[]};
+type Choice={key:string;index:number;rows:(Box&{selected:boolean})[]};
 type State={key:string;kind:'selected'|'expanded';value:boolean;choice?:Choice};
 type Guides={panel?:ReturnType<typeof webPanel>;states:Map<number,State>;actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
 function selected(node:Data){
@@ -50,7 +50,7 @@ function selected(node:Data){
 // Keep only a digest of the complete sibling set, ancestry and horizontal
 // sites. Eligibility requires an independently actionable item for every
 // member, including siblings omitted by the visible-control projection.
-function recordChoices(tree:Data[],guide:Guides,tokens:Map<number,string>,bounds:Rect,offset:number){
+function recordChoices(tree:Data[],guide:Guides,tokens:Map<number,string>,bounds:Rect){
  const groups=new Map<number,Data[]>(),parents=new Map<unknown,Data|null>();
  for(const node of tree){
   const index=node.element_index;
@@ -72,7 +72,7 @@ function recordChoices(tree:Data[],guide:Guides,tokens:Map<number,string>,bounds
    seen.add(cursor);
    // Accessibility adapters can flatten decorative containers at any
    // time. Bind the complete chain of parent edges, not its displayed depth.
-   path.push([cursor-offset,node.role,node.subrole,node.identifier,node.title,node.label,node.url,node.frame]);
+   path.push([node.role,node.subrole,node.identifier,node.title,node.label,node.url,node.frame]);
    cursor=node.parent_index;
   }
   const rows:Choice['rows']=[],identities:unknown[]=[],states:State[]=[];
@@ -89,8 +89,8 @@ function recordChoices(tree:Data[],guide:Guides,tokens:Map<number,string>,bounds
    if(x<right)continue group;
    right=x+w;
    identities.push([node.role,node.subrole,node.identifier,node.title,node.label,node.description,
-    node.help,node.actions,node.in_web_content,node.url,typeof node.value,typeof node.selected,x,w]);
-   rows.push({y,h,selected:state.value});
+    node.help,node.actions,node.in_web_content,node.url,typeof node.value,typeof node.selected]);
+   rows.push({x,y,w,h,selected:state.value});
    states.push(state);
   }
   if(rows.filter(row=>row.selected).length!==1)continue;
@@ -106,6 +106,15 @@ function exchangedChoice(start:Choice|undefined,end:Choice|undefined){
  const target=start.index,prior=start.rows.findIndex(row=>row.selected);
  const a=start.rows[target]!,b=end.rows[target]!,c=start.rows[prior]!,d=end.rows[prior]!;
  if(prior===target||!b.selected||d.selected)return false;
+ // Native layouts can snap fractional points to display pixels. Only
+ // allow that rounding when the complete, uniquely selected group agrees.
+ const drift=b.x-a.x;
+ const sameRow=Math.abs(drift)<1&&start.rows.every((r,i)=>{
+  const next=end.rows[i]!;
+  return r.w===next.w&&next.x-r.x===drift;
+ });
+ if(!sameRow)return false;
+ if(start.rows.every((r,i)=>r.h===end.rows[i]!.h&&r.y===end.rows[i]!.y))return true;
  const dh=b.h-a.h,dy=b.y-a.y;
  const limit=Math.min(a.h,b.h,c.h,d.h)/4;
  if(dh*dy>=0||dh!==c.h-d.h||dy!==c.y-d.y||Math.max(Math.abs(dh),Math.abs(dy))>limit||
@@ -319,7 +328,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  // Duplicates found past the inventory limit also invalidate the receipt.
  for(const field of fields)if(field.anchor&&!tokens.has(field.id))delete field.anchor;
  if(controls.length<100){
-  if(controls.some(c=>c.role==='AXRadioButton'||c.role==='AXTab'))recordChoices(tree,guide,tokens,bounds,offset);
+  if(controls.some(c=>c.role==='AXRadioButton'||c.role==='AXTab'))recordChoices(tree,guide,tokens,bounds);
   guide.panel=webPanel(nodes,controls,tokens,panelGroups);
   const launcher=guide.panel?.launcher;
   if(launcher&&guide.actions.has(launcher.id)&&!safeNavigation.test(launcher.name)){
