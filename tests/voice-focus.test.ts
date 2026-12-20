@@ -1,8 +1,9 @@
+import {VoiceComputer} from '../desktop/voice-computer.js';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import sharp from 'sharp';
-import {voiceSurface} from '../desktop/voice-controls.js';
+import {voiceSurface,verifyAction} from '../desktop/voice-controls.js';
 import {planningImage} from '../desktop/voice-focus.js';
 import {voiceFocus} from '../src/protocol/voice-focus.js';
 import {verifiedControlResult,clickLabel,type VoiceControl} from '../src/protocol/voice-control.js';
@@ -99,4 +100,56 @@ test('实际 PNG 裁剪只依赖本帧有效位置，锚点失效时保留整图
  assert.deepEqual(await crop({ids:[2]}),before);
  assert.deepEqual(await crop(undefined),before);
  assert.deepEqual(png,before);
+});
+
+test('描述词不绕过唯一候选，模型不能借全图改点无关导航',()=>{
+ const {session,step}=setup('请点击带有春季的按钮。',[
+  {id:1,label:'春季报告',actions:['click'],role:'AXButton'},{id:2,label:'下一页',actions:['click'],role:'AXButton'}]);
+ session.claimNavigation(step,0);
+ assert.deepEqual(session.requestedFocus,{ids:[1]});
+ assert.throws(()=>session.claim(step,0).finish('{"action":"click","id":2}'),/assist_control_protocol/);
+});
+
+test('页签与披露控件复核要求同一位置的操作状态变化，单纯消失无效',()=>{
+ const action={action:'click',id:1} as const;
+ for(const role of ['AXTab','AXDisclosureTriangle']){
+  const surface=(on:boolean,move=0)=>voiceSurface('文档','表格',{x:0,y:0,width:500,height:300},[{
+   label:'本期',role,enabled:true,actions:['AXPress'],element_token:'test',frame:{x:12+move,y:35,w:100,h:24},
+   ...(role==='AXTab'?{selected:on}:{expanded:on})
+  }],Buffer.from(String(on))).surface;
+  assert.ok(verifyAction(surface(false),action,surface(true)));
+  assert.ok(!verifyAction(surface(false),action,surface(true,80)));
+  assert.ok(!verifyAction(surface(false),action,voiceSurface('文档','表格',{x:0,y:0,width:500,height:300},[],Buffer.from('new')).surface));
+ }
+});
+
+test('裁图期间暂停不会传图，视觉选择的导航按钮禁止快速派发',async()=>{
+ const png=await sharp({create:{width:500,height:300,channels:3,background:'red'}}).png().toBuffer();
+ const id=randomUUID(),bounds={x:0,y:0,width:500,height:300};
+ const {surface}=voiceSurface('文档','分组',bounds,[{label:'下一页',role:'AXButton',enabled:true,
+  frame:{x:40,y:40,w:100,h:30},element_token:'one',actions:['AXPress']}],png);
+ const computer=new VoiceComputer({
+  async controlList(){return [{id,label:'文档',app:'文档',frontmost:true}];},
+  async observe(){return {surface,app:'文档',frame:{png:Buffer.from(png),width:500,height:300}};},
+  async perform(){assert.fail('拒绝后不能执行');},close(){}
+ });
+ try{
+  await computer.preview();
+  let approvals=0,returned=false;
+  const result=await computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},localNavigation:true,quickNavigation:true,
+   notify({approval}){if(approval){approvals++;computer.decide(1,approval.id,false);}},
+   async request(_payload,local,get){
+    const image=get!({ids:[1]}).then(x=>{returned=true;return x;});
+    const release=computer.hold(1);
+    await new Promise(resolve=>setTimeout(resolve,25));
+    assert.equal(returned,false);
+    release();
+    assert.ok(await image);
+    await assert.rejects(get!(),/assist_invalid/);
+    local!(true,true);
+    return {action:'click',id:1};
+   }});
+  assert.equal(approvals,1);
+  assert.ok('suggestion' in result);assert.match(result.suggestion,/未执行/);
+ }finally{computer.close();}
 });

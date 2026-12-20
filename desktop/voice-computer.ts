@@ -505,7 +505,10 @@ export class VoiceComputer{
       guard();
       if(!available||navigating)throw failure('assist_invalid');
       available=false;
-      return planningImage(frame.png,surface,focus);
+      const image=await planningImage(frame.png,surface,focus);
+      while(turn.held)await turn.held;
+      guard();
+      return image;
      };
      const png=!navigating&&!available?frame.png.toString('base64'):undefined;
      if(!available&&!receiptOnly)frame.png.fill(0);
@@ -548,9 +551,9 @@ export class VoiceComputer{
     used.add(controlKey(target));
     input.metric?.('target');
     this.capture.guide?.(windowId,actionGuide(surface,action));
-    const scopedVisual=navigating&&!localStep;
+    const visualClick=action.action==='click'&&!localStep&&input.localNavigation;
     const quick=input.quickNavigation===true&&localStep&&quickNavigationTarget(surface,action);
-    if((confirm||scopedVisual)&&!quick){
+    if((confirm||visualClick)&&!quick){
      turn.progress.message='等待确认';
      const allowed=await this.confirm(turn,label,input);
      while(turn.held)await turn.held;

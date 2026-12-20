@@ -283,6 +283,7 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
   // A checkbox has a readable postcondition in both directions. Only a
   // single explicit click toggles it. Never invert a request to select it.
   if(found?.role==='AXCheckBox'&&direct&&/^(?:点击|点按|单击|点一下)$/u.test(direct[0])&&phrases.length===1){
+   if(found.value===undefined)return;
    if(found.value!=='已选中'&&found.value!=='未选中')return unclear();
    return {targets:[{role:found.role,label:found.label,checkbox:found.value}]};
   }

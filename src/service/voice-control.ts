@@ -173,7 +173,7 @@ export class VoiceControlSession{
     if(!item.manualSend){
      item.navigation=spokenNavigation(item.question,input.controls);
      if(!item.navigation)item.entry=spokenEntry(item.question,input.controls);
-     if(item.navigation?.missing){
+     if(item.navigation?.missing||(!item.navigation&&!item.entry&&visualOperationRequested(item.question))){
       item.focus=visualSelection(item.question,input.controls);
       if(item.focus)item.navigation=undefined;
      }else if(!item.navigation&&!item.entry&&!visualOperationRequested(item.question))item.focus=readFocus(item.question);

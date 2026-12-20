@@ -38,7 +38,10 @@ function selected(node:Data){
  const raw=node.value;
  const checked=raw===true||raw===1||raw==='1'||raw==='true'?true:
   raw===false||raw===0||raw==='0'||raw==='false'?false:undefined;
- if(node.role!=='AXRadioButton'||node.selected==null)return checked;
+ if(node.selected==null)return checked;
+ // A checkbox must expose its checked value. A selected row alone need
+ // not mean the check mark is set. Reject conflicting channels on both.
+ if(node.role==='AXCheckBox'&&checked===undefined)return;
  if(typeof node.selected!=='boolean'||raw!=null&&raw!==''&&checked!==node.selected)return;
  return node.selected;
 }
@@ -228,13 +231,14 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   if(location){
    guide.actions.set(id,location);
    if(action==='click')anchor(guide,label,location);
-   if(role==='AXButton'||role==='AXRadioButton'){
-    const kind=role==='AXButton'&&node.expanded!=null?'expanded':'selected';
-    const state=role==='AXRadioButton'?checked:node[kind];
+   if(role==='AXButton'||role==='AXRadioButton'||role==='AXCheckBox'||role==='AXTab'||role==='AXDisclosureTriangle'){
+    const kind=role==='AXDisclosureTriangle'||role==='AXButton'&&node.expanded!=null?'expanded':'selected';
+    const state=role==='AXTab'?selected(node):role==='AXButton'||role==='AXDisclosureTriangle'?node[kind]:checked;
     if(typeof state==='boolean'&&(node.element_index==null||
        !duplicates.has(token)&&Number.isSafeInteger(node.element_index)&&token.endsWith(':'+node.element_index))){
      const parent=typeof node.parent_index==='number'?parents.get(node.parent_index):undefined;
      const key=hash(JSON.stringify([role,subrole,node.identifier,node.description,label,box.x,box.y,box.w,box.h,
+      role==='AXCheckBox'&&node.selected!=null,
       node.in_web_content,index(node.parent_index),parent?.role,parent?.identifier,parent?.title,parent?.label,parent?.url]));
      guide.states.set(id,{key,kind,value:state});
     }
@@ -314,11 +318,10 @@ export function verifyAction(before:VoiceSurface,plan:VoiceAction,after:VoiceSur
  if(plan.action==='setText')return !!field.anchor&&matches.length===1&&matches[0]?.anchor===field.anchor&&matches[0].digest===hash(plan.text);
  if(plan.action==='click'){
   if(control.panelLauncher)return webPanelTarget(before,plan)&&verifyLocalChange(before,plan,after);
-  if(field.role==='AXRadioButton'||guides.get(before)?.states.has(plan.id)||
+  if(field.role==='AXRadioButton'||field.role==='AXCheckBox'||guides.get(before)?.states.has(plan.id)||
      guides.get(before)?.panel?.sections.has(plan.id))return verifyLocalChange(before,plan,after);
   if(field.role==='AXButton'&&verifyLocalChange(before,plan,after))return true;
  }
- if(field.checked!==undefined)return matches.length===1&&matches[0]?.checked===!field.checked;
  if(before.image===after.image)return false;
  // Only a target-specific state change or navigation through a different
  // set of controls is observable. Animations alone prove nothing.
@@ -347,6 +350,7 @@ export function canVerifyLocally(before:VoiceSurface,plan:VoiceAction){
  const {field}=find(before,plan);
  const state=guides.get(before)?.states.get(plan.id);
  return (field.role==='AXRadioButton'&&field.checked===false&&!!state)||
+  (field.role==='AXCheckBox'&&field.checked!==undefined&&!!state)||
   field.role==='AXButton'&&(reversedButton.test(field.label)||webPanelTarget(before,plan)||!!state||
    !!guides.get(before)?.panel?.sections.has(plan.id));
 }
@@ -431,7 +435,7 @@ export function verifiedLocalTarget(before:VoiceSurface,plan:VoiceAction,after:V
   const panel=guides.get(before)?.panel;
   if(panel?.sections.has(plan.id))return changedSection(panel,guides.get(after)?.panel,plan.id,id)?id:undefined;
   const start=guides.get(before)?.states.get(plan.id),end=guides.get(after)?.states.get(id);
-  if(!start||!end||start.key!==end.key||start.kind!==end.kind||start.value===end.value)return;
+  if(!start||!end||start.key!==end.key||start.kind!==end.kind||start.value===end.value||field.role==='AXTab'&&!end.value)return;
   const verb=field.role==='AXButton'?reversedButton.exec(field.label)?.[1]:undefined;
   if(verb&&(end.kind!=='expanded'||end.value!==(verb==='展开'||verb==='显示')))return;
   return id;

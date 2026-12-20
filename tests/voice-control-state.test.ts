@@ -150,3 +150,27 @@ test('标题缺失、局部随机位移、字段残留、作用域改变或回�
   section(true,2,rows=>{rows[3]!.frame={x:480,y:159,w:162,h:28};})
  ])assert.equal(verifyAction(collapsed,click,damaged),false);
 });
+
+test('复选框的开关均须本次确认，原位同名同角色且选中值一致才认定已变化',()=>{
+ const off={...button,role:'AXCheckBox',subrole:'AXToggle',selected:false,value:0};
+ const on={...off,selected:true,value:1,element_token:'next:1'};
+ for(const [a,b] of [[off,on],[on,off]] as const){
+  const source=read([a],'before');
+  assert.equal(describeAction(source,click).confirm,true);
+  assert.equal(canVerifyLocally(source,click),true);
+  assert.equal(verifyAction(source,click,read([b])),true);
+  assert.equal(verifiedLocalTarget(source,click,read([b])),1);
+  for(const rows of [[],[a],[b,b],[{...b,identifier:'replacement'}],[{...b,role:'AXRadioButton'}],
+   [{...b,subrole:'AXOther'}],[{...b,label:'其他'}],[{...b,frame:{...b.frame,w:b.frame.w+1}}],
+   [{...b,selected:a.selected}],[{...b,selected:undefined}],[{...b,value:a.value}],
+   [{...b,value:''}],[{...b,value:'mixed'}],[{...b,enabled:false}],[{...b,element_token:'other:2'}]]){
+   assert.equal(verifyAction(source,click,read(rows)),false);
+   assert.equal(verifiedLocalTarget(source,click,read(rows)),undefined);
+  }
+ }
+ for(const v of [{...off,value:1},{...off,value:undefined},{...on,value:0},{...on,selected:'true'}]){
+  const surface=read([v]);
+  assert.equal(canVerifyLocally(surface,click),false);
+  assert.equal(surface.controls[0]?.value,undefined);
+ }
+});
