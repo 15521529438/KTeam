@@ -65,12 +65,12 @@ export function canWaitForRepaint(before:VoiceSurface,action:VoiceAction,current
    boundChoice(before,action)&&boundChoice(current,action));
 }
 
-// Before asking the user, a visual plan can outlive a transient frame. Bind
+// The first frame of a visual choice or reversible disclosure may be transient. Bind
 // its first approval to the stable image. Never refresh an approval already
 // granted, transfer a token, change the target, or issue input from here.
 export async function choiceForConfirmation(plan:VoiceSurface,action:VoiceAction,
  read:()=>Promise<VoiceSurface>,signal:AbortSignal){
- if(!boundChoice(plan,action))return plan;
+ if(!canWaitForRepaint(plan,action,plan))return plan;
  let previous=plan;
  for(let i=0;i<3;i++){
   signal.throwIfAborted();

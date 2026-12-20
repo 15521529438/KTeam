@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import sharp from 'sharp';
 import {performWithRecheck,VoiceSelectionChanged} from '../desktop/assist-capture.js';
 import {voiceSurface,verifyLocalChange,type VoiceAction,type VoiceSurface} from '../desktop/voice-controls.js';
-import {disclosureSample,recordControlRegions} from '../desktop/voice-region.js';
+import {choiceForConfirmation,disclosureSample,recordControlRegions} from '../desktop/voice-region.js';
 
 const bounds={x:-600,y:40,width:320,height:200};
 const button={role:'AXButton',label:'展开报表',enabled:true,actions:['AXPress'],element_token:'old',
@@ -286,4 +286,18 @@ test('未选中单选项发生短暂重绘，仅完整回到原图两次才派�
   assert.deepEqual(sent,mode==='recover'?[2]:[],mode);
   assert.equal(reads,mode==='recover'||mode==='selection'?3:2,mode);
  }
+});
+
+test('需要逐步确认的可逆操作先核对连续画面，控件在等待中改名或移动则终止',async()=>{
+ const show={...button,label:'显示工具栏'};
+ const first=await scene(400,143,[show]),changed=await scene(401,143,[show]);
+ const read=async (...frames:VoiceSurface[])=>choiceForConfirmation(first,click,async()=>{
+  assert.ok(frames.length);return frames.shift()!;
+ },signal);
+ assert.equal(await read(changed,changed),changed);
+ assert.equal(await read(changed,first,first),first);
+ await assert.rejects(read(changed,await scene(401,143,[{...show,label:'隐藏工具栏'}])),/assist_changed/);
+ await assert.rejects(read(await scene(401,143,[{...show,frame:{...button.frame,x:-351}}])),/assist_changed/);
+ const generic=await scene(400,143);
+ assert.equal(await choiceForConfirmation(generic,click,async()=>assert.fail('普通点击无权重绑'),signal),generic);
 });

@@ -552,7 +552,8 @@ export class VoiceComputer{
     input.metric?.('target');
     const visualClick=action.action==='click'&&!localStep&&input.localNavigation;
     const quick=input.quickNavigation===true&&localStep&&quickNavigationTarget(surface,action);
-    const basis=visualClick&&confirm?await choiceForConfirmation(surface,action,async()=>{
+    const settleApproval=confirm&&!quick&&(visualClick||quickNavigationTarget(surface,action));
+    const basis=settleApproval?await choiceForConfirmation(surface,action,async()=>{
      while(turn.held)await turn.held;
      guard();
      const start=performance.now();
