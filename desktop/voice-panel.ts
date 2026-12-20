@@ -183,9 +183,10 @@ export function openedWebPanel(before:Panel|undefined,after:Panel|undefined,targ
   const edge=axis==='y'?swap(back.box):back.box;
   const row=[edge,...peers].sort((a,b)=>a.x-b.x);
   if(row[0]!==edge&&row.at(-1)!==edge)return;
-  for(let i=1;i<row.length;i++){
-   const prev=row[i-1]!,box=row[i]!;
-   if(!near(box.y,edge.y)||!near(box.h,edge.h)||box.x<prev.x+prev.w||!near(box.x,prev.x+prev.w))return;
+  for(const [i,box] of row.entries()){
+   const prev=row[i-1];
+   if(!near(box.y,edge.y)||!near(box.h,edge.h))return;
+   if(prev&&(box.x<prev.x+prev.w||!near(box.x,prev.x+prev.w)))return;
   }
  }
  return back.id;
