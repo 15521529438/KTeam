@@ -47,7 +47,8 @@ test('isolated screen and voice turns refuse the other client, discard late resu
  process.env.KTEAM_MODEL_CONFIG_DIR=modelRoot;
  let host:Awaited<ReturnType<typeof startHost>>|undefined;
  const answer={suggestion:'核实范围',tradeoff:'有分歧',draft:'请确认模块',box:{x:.3,y:.2,w:.2,h:.4}};
- const calls:any[]=[];
+ const calls:any[]=[],picks:any[]=[];
+ let pickerContent='{"id":7}',beforePick=async()=>{};
  let beforeReply:()=>Promise<void>=async()=>{};
  let beforeRecognition:()=>Promise<void>=async()=>{};
  let recognizedSpeech='核实范围',badReply=false,controlReply:string|undefined,providerDown=false;
@@ -57,6 +58,13 @@ test('isolated screen and voice turns refuse the other client, discard late resu
   if(req.url?.endsWith('/audio/transcriptions')){
    await beforeRecognition();
    res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({text:recognizedSpeech}));return;
+  }
+  if(req.url==='/pick/v1/chat/completions'){
+   assert.equal(req.headers.authorization,undefined);
+   picks.push(JSON.parse(raw));await beforePick();
+   res.writeHead(200,{'content-type':'application/json'});
+   res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{role:'assistant',content:pickerContent}}],
+    usage:{prompt_tokens:15,completion_tokens:5}}));return;
   }
   calls.push(JSON.parse(raw));await beforeReply();
   if(providerDown){
@@ -77,6 +85,8 @@ test('isolated screen and voice turns refuse the other client, discard late resu
   config.models.fixture={provider:'fixture',model:'fixture',capabilities:['image_in','tools']};
   config.providers.remote={protocol:'openai_legacy',apiKey:'fixture-key',baseUrl:'https://text.example.invalid/v1'};
   config.models.remote={provider:'remote',model:'text-only',capabilities:['tools']};
+  config.providers.picker={protocol:'openai_legacy',baseUrl:'http://127.0.0.1:'+port+'/pick/v1'};
+  config.models['local-picker']={provider:'picker',model:'local-text',capabilities:[]};
   config.defaultModelId='fixture';
   writeFileSync(join(modelRoot,'config.json'),JSON.stringify(config),{mode:0o600});
   const integrations=(enabled:boolean,voice={})=>writeFileSync(join(modelRoot,'integrations.json'),JSON.stringify({
@@ -412,7 +422,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    }finally{bar.close();}
   });
 
-  await t.test('控制租约校验窗口授权和转写，仅对最终口述按序给出经过约束的单步计划',async()=>{
+  await t.test('控制租约校验窗口授权和转写，仅对最终口述按序给出经过约束的单步计划',async controlTest=>{
    const inspect={...voiceTarget,control:true};
    const setting=async(continuous:boolean)=>api.assistPreferences({...enable,continuous,expectedRevision:(await api.assistPreferences()).revision});
    const start=async()=>{
@@ -575,6 +585,92 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     await assert.rejects(named({...next,results}),/assist_stale/);
     assert.equal(calls.length,initial);
    }finally{recognizedSpeech='核实范围';await named({action:'stop'});}
+
+   await controlTest.test('本地选择只用本轮控件文字，降级与撤销沿用当前授权、预算及单次派发',async()=>{
+    const probe='/v1/model-settings/test-local';
+    const settings=await api.modelSettings();
+    const testInput={expectedRevision:settings.revision,modelId:'local-picker'};
+    await assert.rejects(hostRequest(root,'kteam-companion',probe,testInput),/user_action_required/);
+    await assert.rejects(api.testLocalModel({...testInput,expectedRevision:'old'}),/model_settings_changed/);
+    await assert.rejects(api.testLocalModel({...testInput,modelId:'remote'}),/local_model_unavailable/);
+    await assert.rejects(call(probe,{...testInput,baseUrl:'https://invalid.example',text:'override'}),/model_settings_input_invalid/);
+    assert.equal(picks.length,0);
+    assert.equal((await api.testLocalModel(testInput)).ok,true);
+    assert.equal(picks.length,1);
+    const select=async(enabled:boolean,modelId='local-picker')=>api.assistPreferences({...enable,
+     expectedRevision:(await api.assistPreferences()).revision,localModel:{enabled,modelId}});
+    await assert.rejects(select(true,'remote'),/local_model_unavailable/);
+    await assert.rejects(select(true,'missing'),/local_model_unavailable/);
+    const on=await select(true);
+    assert.deepEqual((await setting(true)).localModel,on.localModel);
+    const options=[{id:4,role:'AXRadioButton',label:'季度趋势',value:'未选中',actions:['click']},
+     {id:7,role:'AXRadioButton',label:'年度统计',value:'未选中',actions:['click']},
+     {id:9,role:'AXTextField',label:'内部备注',value:'已有正文',actions:['setText']}];
+    const previous={question:'上轮问题',suggestion:'上轮',tradeoff:'内容',draft:'草稿'};
+    const pick=async(run:Awaited<ReturnType<typeof start>>,sequence:number)=>{
+     const controlId=(await run(clip(sequence))).controlId;
+     const next={...frame,sequence,controlId,controls:options,...(sequence>1?{previous}:{})};
+     const {png:_png,...scene}=next;
+     assert.equal((await run({...scene,navigationOnly:true})).needsFrame,true);
+     const result=await run(next);
+     await assert.rejects(run(next),/assist_stale/);
+     return result;
+    };
+    recognizedSpeech='请切换到用于按年汇总的选项卡。';
+    controlReply=click;
+    const initial=calls.length;
+    const run=await start();
+    try{
+     for(const seq of [1,2]){
+      const result=await pick(run,seq);
+      assert.deepEqual(result.plan,JSON.parse(click));
+      assert.partialDeepStrictEqual(result.metrics,{calls:1,inputTokens:15,outputTokens:5,usageReported:true});
+      assert.equal(picks.length,seq+1);
+      assert.equal(calls.length,initial);
+      const payload=picks.at(-1);
+      assert.deepEqual(JSON.parse(payload.messages[1].content),{question:recognizedSpeech,
+       controls:[{id:4,label:'季度趋势'},{id:7,label:'年度统计'}]});
+      assert.doesNotMatch(JSON.stringify(payload),/已有正文|上轮|项目|工具|image_url|fixture-key/);
+      await run({...stopTurn,sequence:seq});
+     }
+     pickerContent='{"id":0}';
+     const abstain=await pick(run,3);
+     assert.deepEqual(abstain.plan,JSON.parse(click));
+     assert.partialDeepStrictEqual(abstain.metrics,{calls:2,inputTokens:28,outputTokens:9,usageReported:true});
+     assert.equal(calls.length,initial+1);
+     await run({...stopTurn,sequence:3});
+     pickerContent='{"id":9}';
+     assert.partialDeepStrictEqual(await pick(run,4),{metrics:{calls:2}});
+     assert.equal(calls.length,initial+2);
+     await run({...stopTurn,sequence:4});
+     const total=picks.length;
+     assert.partialDeepStrictEqual(await pick(run,5),{metrics:{calls:1}});
+     assert.equal(calls.length,initial+3);
+     assert.equal(picks.length,total);
+    }finally{await run({action:'stop'});}
+    try{
+     await select(false);
+     const off=await start(),count=picks.length;
+     try{assert.partialDeepStrictEqual(await pick(off,1),{metrics:{calls:1}});assert.equal(picks.length,count);}
+     finally{await off({action:'stop'});}
+     await select(true);
+     const cancel=await start(),sent=calls.length;
+     let unblock!:()=>void,ready!:()=>void;
+     const started=new Promise<void>(resolve=>{ready=resolve;});
+     const block=new Promise<void>(resolve=>{unblock=resolve;});
+     beforePick=async()=>{ready();await block;};
+     const pending=assert.rejects(pick(cancel,1),/assist_cancelled|assist_changed|assist_expired/);
+     try{
+      await started;
+      await cancel({...stopTurn,sequence:1});
+      await pending;
+      assert.equal(calls.length,sent);
+     }finally{unblock();beforePick=async()=>{};await cancel({action:'stop'});}
+    }finally{
+     pickerContent='{"id":7}';recognizedSpeech='核实范围';controlReply=undefined;
+     await select(false);
+    }
+   });
 
    const quick=await start();
    try{

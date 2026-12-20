@@ -8,6 +8,8 @@ import {z} from 'zod';
 import type {Upstreams} from '../adapters/upstream.js';
 import {KTeamError} from '../errors.js';
 import type {AssistLiveReason} from '../protocol/screen-assist.js';
+import {ModelSettings} from './model-settings.js';
+import {localVoiceChoice,localVoiceTarget,resolveLocalVoiceTarget} from './voice-local-model.js';
 import {modelIdentity,nativeTurn} from '../runtime/native.js';
 import {parseToolScope,toolScopePolicy} from '../runtime/tool-scope.js';
 import {profile} from './bot-profile.js';
@@ -24,7 +26,8 @@ import {AssistVoiceAudio,voiceRoute} from './assist-voice.js';
 const id=z.string().min(1).max(256),target={roomId:id,botId:id};
 const authorize={assistId:z.string().uuid(),key:z.string().uuid()};
 const preferencesKey='screen-assist-preferences';
-const flags={enabled:z.boolean(),continuous:z.boolean(),notes:z.boolean()};
+const flags={enabled:z.boolean(),continuous:z.boolean(),notes:z.boolean(),
+ localModel:z.strictObject({enabled:z.boolean(),modelId:z.string().min(1).max(160)}).optional()};
 const preferences=z.strictObject({...flags,revision:z.number().int().nonnegative()});
 const change=z.strictObject({...flags,expectedRevision:z.number().int().nonnegative()});
 const seq=z.number().int().positive();
@@ -95,21 +98,28 @@ export class ScreenAssistHost{
  private timer?:NodeJS.Timeout;
  constructor(private upstream:Upstreams,private store:TeamStore,private coordinator:TeamCoordinator,
   private onStop:(assistId:string)=>void,private now=()=>performance.now()){}
+ private models=new ModelSettings();
+ private unavailable?:{key:string;until:number};
  private settings(){
   const result=preferences.safeParse(this.store.state(preferencesKey));
   return result.success?result.data:{revision:0,enabled:false,continuous:false,notes:false};
  }
- preferences(value?:unknown){
+ async preferences(value?:unknown){
   if(value===undefined)return {ok:true,...this.settings()};
   const update=change.safeParse(value);
   if(!update.success)throw invalid();
+  const current=this.settings(),selected=update.data.localModel;
+  if(current.revision!==update.data.expectedRevision)throw changed();
+  if(selected?.enabled&&(!current.localModel?.enabled||current.localModel.modelId!==selected.modelId)&&
+    !await localVoiceTarget(this.models,selected.modelId))throw new KTeamError('local_model_unavailable',409);
   const next=this.store.transaction(()=>{
    const {expectedRevision,...flags}=update.data;
    if(this.settings().revision!==expectedRevision)throw changed();
-   const result={...flags,revision:expectedRevision+1};
+   const result={...current,...flags,revision:expectedRevision+1};
    this.store.setState(preferencesKey,result);
    return result;
   });
+  this.unavailable=undefined;
   this.close();
   return {ok:true,...next};
  }
@@ -161,16 +171,21 @@ export class ScreenAssistHost{
   if(!localModel&&!model.origin.startsWith('https://'))throw new KTeamError('assist_unsupported',403);
   if(mode==='control'&&!vision)throw new KTeamError('assist_no_vision',409);
   const audioRoute=mode==='screen'?undefined:voiceRoute(voice);
-  const realtime=mode==='control'&&audioRoute?.streaming?liveRoute(await model.core.loadConfig(),binding.modelId,model.origin):undefined;
+  const selected=mode==='control'&&prefs.localModel?.enabled?prefs.localModel.modelId:undefined;
+  const catalog=mode==='control'&&(audioRoute?.streaming||selected)?await model.core.loadConfig():undefined;
+  const realtime=mode==='control'&&audioRoute?.streaming?liveRoute(catalog,binding.modelId,model.origin):undefined;
   const sampled=mode==='control'&&!!audioRoute?.streaming&&vision&&!realtime;
-  const stamp=createHash('sha256').update(JSON.stringify([roomId,botId,roomRevision,settings.revision,binding.revision,model.fingerprint,revision,vision,prefs.revision,mode,realtime,sampled])).digest('hex');
+  const row=selected&&selected!==binding.modelId&&Object.hasOwn(catalog.models,selected)?catalog.models[selected]:undefined;
+  const provider=row&&catalog.providers[row.provider];
+  const localTarget=provider?resolveLocalVoiceTarget({protocol:provider.protocol,baseUrl:provider.baseUrl,model:row.model}):undefined;
+  const stamp=createHash('sha256').update(JSON.stringify([roomId,botId,roomRevision,settings.revision,binding.revision,model.fingerprint,revision,vision,prefs.revision,mode,realtime,sampled,localTarget])).digest('hex');
   const liveReasons:AssistLiveReason[]=[];
   if(!prefs.continuous)liveReasons.push('continuous_disabled');
   if(!voice.asrEnabled||!asr?.model||!asr.baseUrl)liveReasons.push('asr_missing');
   else if(!local(asr.baseUrl))liveReasons.push('asr_remote');
   if(!vision)liveReasons.push('vision_missing');
   if(!localModel)liveReasons.push('model_remote');
-  return {stamp,settings,binding,revision,model,vision,audioRoute,realtime,sampled,live:liveReasons.length===0,
+  return {stamp,settings,binding,revision,model,vision,localTarget,audioRoute,realtime,sampled,live:liveReasons.length===0,
    display:{notes:prefs.notes,provider:model.origin,model:model.model,local:localModel,vision,liveReasons}};
  }
  private async revalidate(l:Lease){
@@ -488,9 +503,27 @@ export class ScreenAssistHost{
    };
    const generate=async(hint?:string)=>{
     signal.throwIfAborted();
-    const priorCalls=budget.calls;
     const started=this.now();
     try{
+     if(!hint&&step?.textChoice&&s.localTarget&&images?.length===1){
+      const key=JSON.stringify(s.localTarget);
+      if(this.unavailable?.key!==key||this.unavailable.until<=this.now()){
+       const {question,controls}=step.textChoice;
+       const result=await localVoiceChoice(s.localTarget,question,controls,signal,async witness=>{
+        const fresh=await this.revalidate(l);signal.throwIfAborted();
+        this.store.reserveCall(budget,fresh.settings,false,witness);
+        metrics.calls++;
+       });
+       await this.revalidate(l);signal.throwIfAborted();
+       recordUsage(result.usage?.prompt_tokens,result.usage?.completion_tokens);
+       Object.assign(metrics,{localModelCalls:1,localModelMs:Math.round(this.now()-started),
+        localModelFallbacks:result.id?0:1,localInputTokens:metrics.inputTokens,localOutputTokens:metrics.outputTokens});
+       this.unavailable=result.error?{key,until:this.now()+15000}:undefined;
+       if(result.id)return JSON.stringify({action:'click',id:result.id});
+      }else Object.assign(metrics,{localModelSkipped:1});
+     }
+     // No action has left this host. Admit the original planner separately, once.
+     const priorCalls=budget.calls;
      if(step&&l.realtime?.ready&&png){
       await this.revalidate(l);signal.throwIfAborted();
       if(budget.calls!==priorCalls)throw new KTeamError('assist_control_provider',502);

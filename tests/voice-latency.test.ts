@@ -27,6 +27,8 @@ test('停顿、计划、首次定位、派发、动作受理、首步生效与�
  clock.start();now=500;clock.end(100);
  now=515;
  const turn=clock.turn(1);
+ turn.usage({calls:2,inputTokens:40,outputTokens:10,modelMs:40,corrected:false,usageReported:true,
+  localModelCalls:1,localModelFallbacks:1,localModelMs:15,localInputTokens:12,localOutputTokens:4});
  now=520;turn.metric('plan');
  now=522;turn.metric('target');
  now=540;turn.metric('dispatch');
@@ -40,6 +42,8 @@ test('停顿、计划、首次定位、派发、动作受理、首步生效与�
  now=890;turn.finish();turn.finish(true);
  const [row]=read();
  assert.ok(row);
+ assert.partialDeepStrictEqual(row,{calls:2,inputTokens:40,outputTokens:10,localModelCalls:1,localModelFallbacks:1,
+  localModelMs:15,localInputTokens:12,localOutputTokens:4});
  assert.deepEqual([row.stopToTurnMs,row.stopToPlanMs,row.stopToTargetMs,row.stopToDispatchMs,row.stopToAcceptedMs],
   [115,120,122,140,160]);
  assert.deepEqual([row.stopToEffectMs,row.stopToVerifiedMs,row.stopToAnswerMs],[220,380,490]);

@@ -208,13 +208,19 @@ export class VoiceControlSession{
   const focus=item.focus;
   const offered=!focus?input.controls:'ids' in focus?input.controls.filter(c=>focus.ids.includes(c.id)):[];
   const operation=!local&&!readOnly&&operationRequested(item.question,input.step);
-  const selection=bound&&operation&&input.step===1&&input.previous===undefined&&!input.results.length&&
+  const boundChoice=bound&&operation&&input.step===1&&!input.results.length&&
    focus&&'ids' in focus&&offered.length>0&&offered.length===focus.ids.length&&
    offered.every(c=>c.actions.length===1&&c.actions[0]==='click'&&!c.panelLauncher&&
-    (c.value===undefined||c.value==='未选中'))?
+    (c.value===undefined||c.value==='未选中'));
+  const selection=boundChoice&&input.previous===undefined?
    {voiceVision:'selection' as const,system:selectionSystem,prompt:JSON.stringify({
     question:item.question,app:input.app,controls:offered.map(({id,role,label,value})=>({id,role,label,value}))
    })}:undefined;
+  // Reuse the same bound candidates. Spatial and visual references require the image.
+  const needsContext=/(?:刚才|上次|上一个|之前|前一个|另一个|那个|这个|它|同样|继续|刚刚|最后|刚选|原来|该项|前者|后者|左|右|上方|下方|顶部|底部|中间|第.|前面|后面|图标|颜色|色|形状|高亮|边框|箭头|图案|图片|双圈|圆圈|线条|下划线|符号|粗体|斜体|旁边|位置|大小|最[大小高低长短]|[红黄蓝绿紫橙黑白灰]的)/u;
+  const textChoice=boundChoice&&!needsContext.test(item.question)&&
+   offered.every(c=>c.label.length<=64&&!/[\r\n]/u.test(c.label))?
+   {question:item.question,controls:offered.map(({id,label})=>({id,label}))}:undefined;
   let started=false;
   const current=()=>{if(this.latest!==item||item.next!==0)throw stale();};
   const begin=()=>{
@@ -242,7 +248,7 @@ export class VoiceControlSession{
    }
    return plan;
   };
-  return {budget:item.budget,local:!!local,readOnly,selection,
+  return {budget:item.budget,local:!!local,readOnly,selection,textChoice,
    get prompt(){
     // A read-only answer needs visible context, never a dispatch handle.
     // Keep duplicate labels in order. Editable values stay out of both forms.

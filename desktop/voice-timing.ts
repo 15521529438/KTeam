@@ -124,9 +124,11 @@ export class VoiceTiming{
     case 'prefetched':n.prefetched++;break;
    }
   };
-  const usage=(m?:{calls:number;inputTokens:number;outputTokens:number;modelMs:number;corrected:boolean;usageReported:boolean})=>{
+  const localFields=['localModelCalls','localModelMs','localModelFallbacks','localModelSkipped','localInputTokens','localOutputTokens'] as const;
+  const usage=(m?:Partial<Record<typeof localFields[number],number>>&{calls:number;inputTokens:number;outputTokens:number;modelMs:number;corrected:boolean;usageReported:boolean})=>{
    if(!m){n.usageReported=0;return;}
    for(const k of ['calls','inputTokens','outputTokens','modelMs'] as const)if(Number.isFinite(m[k]))n[k]+=m[k];
+   for(const k of localFields)if(Number.isFinite(m[k]))values[k]=(values[k]??0)+m[k]!;
    if(m.corrected)n.corrected++;
    if(!m.usageReported)n.usageReported=0;
   };

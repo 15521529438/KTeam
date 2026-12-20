@@ -1,0 +1,21 @@
+.model-editor-fields {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.model-editor-fields select {
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.settings-model .model-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.settings-model .model-title strong,
+.settings-model .model-wire-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

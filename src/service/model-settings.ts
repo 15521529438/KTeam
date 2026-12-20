@@ -4,6 +4,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {sharedRuntime} from '../runtime/native.js';
 import {KTeamError,fields,record,text} from '../errors.js';
 import {readModelImport,modelImportSources} from './model-import.js';
+import {isLocalVoiceModel} from './voice-local-model.js';
 import {readXiaokModels,type XiaokKeychain} from './installed-app-import.js';
 const digest=(path:string)=>existsSync(path)?createHash('sha256').update(readFileSync(path)).digest('hex'):'missing';
 const endpoint=(value:unknown)=>{let url:URL;try{url=new URL(text(value,'model_endpoint',2048));}catch{throw new KTeamError('model_endpoint_invalid');}if(!['http:','https:'].includes(url.protocol)||url.username||url.password||url.search||url.hash)throw new KTeamError('model_endpoint_invalid');return url.href.replace(/\/$/,'');};
@@ -15,10 +16,37 @@ export class ModelSettings{
  constructor(private readonly xiaokKeychain?:XiaokKeychain,private readonly afterSave?:()=>Promise<unknown>){}
  private async edit(value:unknown,action:(core:any,config:any,input:Record<string,unknown>)=>Promise<void>){
   if(this.busy)throw new KTeamError('model_settings_busy',409);this.busy=true;
-  try{const input=record(value),core=await sharedRuntime(),path=join(core.getConfigDir(),'config.json');if(input.expectedRevision!==digest(path))throw new KTeamError('model_settings_changed',409);const snapshot=new core.ProtectedJsonFile(path).readPublic(),config=core.normalizeConfig(snapshot.value??{schemaVersion:2,providers:{},models:{},defaultProvider:'',defaultModelId:'',defaultMode:'interactive'});await action({...core,resolveModelCredential:(provider:string)=>snapshot.resolve(['providers',provider,'apiKey'])},config,input);const result=await this.view();if(!this.afterSave)return result;let assistantSetup:unknown;try{assistantSetup=await this.afterSave();}catch(error){assistantSetup={state:'needs_attention',code:error instanceof KTeamError?error.code:'assistant_setup_failed'};}return {...result,assistantSetup};}finally{this.busy=false;}
+  try{const input=record(value),core=await sharedRuntime(),path=join(core.getConfigDir(),'config.json');if(input.expectedRevision!==digest(path))throw new KTeamError('model_settings_changed',409);const snapshot=new core.ProtectedJsonFile(path).readPublic(),config=core.normalizeConfig(snapshot.value??{schemaVersion:2,providers:{},models:{},defaultProvider:'',defaultModelId:'',defaultMode:'interactive'});
+   const hasProviderCredentials=(id:string)=>snapshot.credentialPaths.some((path:string[])=>path[0]==='providers'&&path[1]===id);
+   await action({...core,hasProviderCredentials},config,input);
+   const result=await this.view();if(!this.afterSave)return result;let assistantSetup:unknown;try{assistantSetup=await this.afterSave();}catch(error){assistantSetup={state:'needs_attention',code:error instanceof KTeamError?error.code:'assistant_setup_failed'};}return {...result,assistantSetup};}finally{this.busy=false;}
  }
- async view(){const core=await sharedRuntime(),path=join(core.getConfigDir(),'config.json'),snapshot=new core.ProtectedJsonFile(path).readPublic(),config=core.normalizeConfig(snapshot.value??{schemaVersion:2,providers:{},models:{},defaultProvider:'',defaultModelId:'',defaultMode:'interactive'}),hasKey=(parts:string[])=>snapshot.credentialPaths.some((p:string[])=>JSON.stringify(p)===JSON.stringify(parts));return {ok:true,revision:digest(path),credentialStore:core.getCredentialStore(),importSources:modelImportSources(),defaultModelId:config.defaultModelId,models:Object.entries(config.models).map(([id,m]:[string,any])=>{const provider=config.providers[m.provider]??{};return {id,providerId:m.provider,providerLabel:provider.label??m.provider,label:m.label??m.model,model:m.model,protocol:provider.protocol,baseUrl:provider.baseUrl??'',hasKey:hasKey(['providers',m.provider,'apiKey'])};}),systemOne:{model:config.systemOne?.model??'',baseUrl:config.systemOne?.baseUrl??'',hasKey:hasKey(['systemOne','apiKey'])},kim:{enabled:config.kimDecision?.enabled===true,baseUrl:config.kimDecision?.baseUrl??'http://127.0.0.1:8765'}};}
- save(value:unknown){return this.edit(value,async(core,config,input)=>{fields(input,['expectedRevision','id','label','model','protocol','baseUrl','apiKey','makeDefault','providerId','providerLabel']);if(!['openai_legacy','openai_responses','anthropic'].includes(String(input.protocol))||typeof input.makeDefault!=='boolean')throw new KTeamError('model_settings_input_invalid');const id=input.id===undefined?'model-'+randomUUID():text(input.id,'model_id',160);if(input.id!==undefined&&!Object.hasOwn(config.models,id))throw new KTeamError('model_not_found',404);const previous=config.models[id],providerId=previous?.provider??(input.providerId===undefined?'kteam-'+id:text(input.providerId,'provider_id',160));if(input.providerId!==undefined&&!Object.hasOwn(config.providers,providerId))throw new KTeamError('model_provider_not_found',404);const prior=config.providers[providerId];const provider={...prior,type:'custom',...(input.providerLabel!==undefined?{label:text(input.providerLabel,'provider_label',100)}:{}),protocol:input.protocol,baseUrl:endpoint(input.baseUrl),...(prior?.apiKey?{apiKey:prior.apiKey}:{}),...(prior?.headers?{headers:prior.headers}:{})};if(input.apiKey!==undefined)Object.assign(provider,{apiKey:key(input.apiKey)});config.providers[providerId]=provider;config.models[id]={...previous,provider:providerId,model:text(input.model,'wire_model',256),label:text(input.label,'model_label',100),capabilities:previous?.capabilities??['tools']};if(input.makeDefault||!config.defaultModelId){config.defaultModelId=id;config.defaultProvider=providerId;}new core.ProtectedJsonFile(join(core.getConfigDir(),'config.json')).saveKTeamPublic(config,input.expectedRevision);});}
+ async view(){const core=await sharedRuntime(),path=join(core.getConfigDir(),'config.json'),snapshot=new core.ProtectedJsonFile(path).readPublic(),config=core.normalizeConfig(snapshot.value??{schemaVersion:2,providers:{},models:{},defaultProvider:'',defaultModelId:'',defaultMode:'interactive'}),hasKey=(parts:string[])=>snapshot.credentialPaths.some((p:string[])=>JSON.stringify(p)===JSON.stringify(parts));return {ok:true,revision:digest(path),credentialStore:core.getCredentialStore(),importSources:modelImportSources(),defaultModelId:config.defaultModelId,models:Object.entries(config.models).map(([id,m]:[string,any])=>{const provider=config.providers[m.provider]??{};return {id,providerId:m.provider,providerLabel:provider.label??m.provider,label:m.label??m.model,model:m.model,protocol:provider.protocol,baseUrl:provider.baseUrl??'',local:isLocalVoiceModel(provider),hasKey:hasKey(['providers',m.provider,'apiKey'])};}),systemOne:{model:config.systemOne?.model??'',baseUrl:config.systemOne?.baseUrl??'',hasKey:hasKey(['systemOne','apiKey'])},kim:{enabled:config.kimDecision?.enabled===true,baseUrl:config.kimDecision?.baseUrl??'http://127.0.0.1:8765'}};}
+ save(value:unknown){return this.edit(value,async(core,config,input)=>{
+  fields(input,['expectedRevision','id','label','model','protocol','baseUrl','apiKey','makeDefault','providerId','providerLabel']);
+  if(!['openai_legacy','openai_responses','anthropic'].includes(String(input.protocol))||typeof input.makeDefault!=='boolean')throw new KTeamError('model_settings_input_invalid');
+  const id=input.id===undefined?'model-'+randomUUID():text(input.id,'model_id',160);
+  if(input.id!==undefined&&!Object.hasOwn(config.models,id))throw new KTeamError('model_not_found',404);
+  const previous=config.models[id],providerId=previous?.provider??(input.providerId===undefined?'kteam-'+id:text(input.providerId,'provider_id',160));
+  if(input.providerId!==undefined&&!Object.hasOwn(config.providers,providerId))throw new KTeamError('model_provider_not_found',404);
+  const prior=config.providers[providerId];
+  const provider={...prior,type:'custom',...(input.providerLabel!==undefined?{label:text(input.providerLabel,'provider_label',100)}:{}),
+   protocol:input.protocol,baseUrl:endpoint(input.baseUrl)};
+  // ProtectedJsonFile preserves existing keys and headers by provider ID. An
+  // endpoint change must never silently rebind those credentials.
+  if(prior&&core.hasProviderCredentials(providerId)&&(!prior.baseUrl||endpoint(prior.baseUrl)!==provider.baseUrl)){
+   throw new KTeamError('model_credential_endpoint_changed',409);
+  }
+  if(input.apiKey!==undefined&&input.apiKey!=='')provider.apiKey=key(input.apiKey);
+  const local=isLocalVoiceModel(provider);
+  const model=text(input.model,'wire_model',local?4096:256);
+  if(local&&/[\x00-\x1f\x7f]/u.test(model))throw new KTeamError('invalid_wire_model');
+  config.providers[providerId]=provider;
+  config.models[id]={...previous,provider:providerId,model,label:text(input.label,'model_label',100),
+   capabilities:previous?.capabilities??['tools']};
+  if(input.makeDefault||!local&&!config.defaultModelId){config.defaultModelId=id;config.defaultProvider=providerId;}
+  new core.ProtectedJsonFile(join(core.getConfigDir(),'config.json')).saveKTeamPublic(config,input.expectedRevision);
+ });}
  remove(value:unknown){return this.edit(value,async(core,config,input)=>{
   fields(input,['expectedRevision','id']);const id=text(input.id,'model_id',160),model=config.models[id];if(!model)throw new KTeamError('model_not_found',404);
   delete config.models[id];if(!Object.values(config.models).some((m:any)=>m.provider===model.provider))delete config.providers[model.provider];
@@ -32,13 +60,15 @@ export class ModelSettings{
   const id=input.providerId===undefined?undefined:text(input.providerId,'provider_id',160),provider=id?config.providers[id]:undefined;if(id&&!provider)throw new KTeamError('model_provider_not_found',404);
   const baseUrl=endpoint(input.baseUrl??provider?.baseUrl),protocol=input.protocol??provider?.protocol;
   if(!['openai_legacy','openai_responses','anthropic'].includes(String(protocol)))throw new KTeamError('model_settings_input_invalid');
-  const secret=input.apiKey!==undefined?key(input.apiKey):id&&snapshot.credentialPaths.some((p:string[])=>JSON.stringify(p)===JSON.stringify(['providers',id,'apiKey']))?snapshot.resolve(['providers',id,'apiKey']):'';
+  const limit=isLocalVoiceModel({baseUrl,protocol})?4096:256;
+  const unchanged=provider?.baseUrl&&endpoint(provider.baseUrl)===baseUrl&&provider.protocol===protocol;
+  const secret=input.apiKey!==undefined?key(input.apiKey):id&&unchanged&&snapshot.credentialPaths.some((p:string[])=>JSON.stringify(p)===JSON.stringify(['providers',id,'apiKey']))?snapshot.resolve(['providers',id,'apiKey']):'';
   try{
    const headers:Record<string,string>={accept:'application/json'};if(secret){if(protocol==='anthropic'){headers['x-api-key']=secret;headers['anthropic-version']='2023-06-01';}else headers.authorization='Bearer '+secret;}
    const response=await fetch(baseUrl+(protocol==='anthropic'&&!baseUrl.endsWith('/v1')?'/v1/models':'/models'),{headers,redirect:'error',signal:AbortSignal.timeout(15000)});
    if(!response.ok)throw new KTeamError(response.status===401||response.status===403?'model_authentication_failed':'model_discovery_failed',502);
    const reader=response.body?.getReader();if(!reader)throw new KTeamError('model_discovery_failed',502);let body='',bytes=0;const decoder=new TextDecoder();try{for(;;){const {done,value}=await reader.read();if(done)break;bytes+=value.byteLength;if(bytes>1024*1024)throw new KTeamError('model_discovery_failed',502);body+=decoder.decode(value,{stream:true});}}finally{await reader.cancel();}
-   const result=JSON.parse(body),models=[...new Set<string>((Array.isArray(result.data)?result.data:[]).map((m:any)=>m?.id).filter((id:any)=>typeof id==='string'&&id.length>0&&id.length<=256&&!/[\x00-\x1f\x7f]/.test(id)&&(!secret||!id.includes(secret))))].sort();
+   const result=JSON.parse(body),models=[...new Set<string>((Array.isArray(result.data)?result.data:[]).map((m:any)=>m?.id).filter((id:any)=>typeof id==='string'&&id.trim()&&id.length<=limit&&!/[\x00-\x1f\x7f]/.test(id)&&(!secret||!id.includes(secret))))].sort();
    if(input.expectedRevision!==digest(file))throw new KTeamError('model_settings_changed',409);return {ok:true,models};
   }catch(error){if(error instanceof KTeamError)throw error;throw new KTeamError('model_discovery_failed',502);}
  }

@@ -12,6 +12,7 @@ const fields=[
  'stopToTurnMs','tailHintLeadMs','quietMs','boundaryKind','nativeObservations','localPlans','localReceiptMs','sequence','spokenMs','stopToPlanMs','stopToDispatchMs','stopToEffectMs','stopToAnswerMs','elapsedMs','approvalMs','firstApprovalMs',
  'stopToTargetMs','stopToAcceptedMs','stopToVerifiedMs',
  'verified','interruptions','observations','observeMs','prefetched','calls','inputTokens','outputTokens','usageReported',
+ 'localModelCalls','localModelMs','localModelFallbacks','localModelSkipped','localInputTokens','localOutputTokens',
  'corrected','modelMs','audioBytes','screenBytes','audioPackets','screenFrames','fallbacks','rtc','failed',
 ] as const;
 const valid=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=Number.MAX_SAFE_INTEGER;

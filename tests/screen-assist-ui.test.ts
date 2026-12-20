@@ -4,7 +4,8 @@ import {join} from 'node:path';
 import {rmSync,writeFileSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 import {build} from 'esbuild';
-import {createElement} from 'react';
+import {act,createElement} from 'react';
+import {withClickDom} from './helpers/react-act-dom.js';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {privateTempDir} from './helpers/private-temp.js';
 
@@ -19,7 +20,8 @@ test('窗口协作的预览、录音与本人跟进边界',async t=>{
    "export {api} from './api';",
    "export {utterance} from './voice-capture';"
   ].join('\n')},platform:'node',bundle:true,format:'esm',write:false,packages:'external',jsx:'automatic',
-  loader:{'.css':'empty','.svg':'text'},define:{window:'{"kteam":{}}'}
+  loader:{'.css':'empty','.svg':'text'},define:{window:'assistTestWindow'},
+  banner:{js:'export const assistTestWindow=Object.assign(new EventTarget(),{kteam:{}});'}
  });
  const directory=privateTempDir(join(process.cwd(),'node_modules/.kteam-assist-render-'));
  t.after(()=>rmSync(directory,{force:true,recursive:true}));
@@ -39,6 +41,93 @@ test('窗口协作的预览、录音与本人跟进边界',async t=>{
    {expectedRevision:4,enabled:true,continuous:true,notes:true});
   assert.deepEqual(ui.assistPreferenceChange(saved,'enabled',false),
    {expectedRevision:4,enabled:false,continuous:true,notes:false});
+ });
+ const local={id:'local-a',label:'本地 A',model:'private-path',providerLabel:'本机',local:true,baseUrl:'http://private-address'};
+ const remote={...local,id:'remote',label:'远程模型',local:false};
+ await t.test('旧配置默认关闭，只列出已确认可用的本地模型，删除后不自动改绑',()=>{
+  const catalog=ui.assistLocalCatalog({revision:'r',models:[remote,local,{...remote,id:'unknown',local:undefined}]});
+  assert.deepEqual(catalog,{revision:'r',options:[{id:'local-a',label:'本地 A'}]});
+  assert.throws(()=>ui.assistLocalCatalog({revision:'r',models:[local,local]}));
+  const model=(preference?:unknown,pending?:string)=>render('AssistLocalModel',{catalog,preference,pending});
+  assert.match(model(),/优先使用本地模型.*aria-checked="false"/);
+  assert.match(model(),/仅用于简单的控件文字匹配.*原模型.*实时看屏/);
+  assert.match(model(),/本地 A.*测试连接.*固定文字/);
+  assert.doesNotMatch(model(),/远程模型|private-|<input/);
+  const deleted=model({enabled:true,modelId:'removed'});
+  assert.match(deleted,/已不可用.*请先选择本地模型/);
+  assert.match(deleted,/<button[^>]*disabled[^>]*>测试连接/);
+  assert.doesNotMatch(deleted,/removed|<option[^>]*value="local-a"[^>]*selected/);
+  assert.equal(model(undefined,'save').match(/disabled/g)?.length,3);
+  const empty=render('AssistLocalModel',{catalog:ui.assistLocalCatalog({revision:'r',models:[remote]})});
+  assert.match(empty,/aria-checked="false" disabled.*模型设置/);
+  assert.doesNotMatch(empty,/<select|测试连接/);
+  const data={ok:true,revision:7,enabled:true,continuous:false,notes:true,localModel:{enabled:true,modelId:local.id}};
+  assert.deepEqual(ui.assistPreferenceChange(data,'notes',false),
+   {expectedRevision:7,enabled:true,continuous:false,notes:false,localModel:data.localModel});
+  const disabled={enabled:false,modelId:local.id};
+  assert.deepEqual(ui.assistPreferenceChange(data,'localModel',disabled),
+   {expectedRevision:7,enabled:true,continuous:false,notes:true,localModel:disabled});
+ });
+ await t.test('连接测试使用模型版本，不附带画面或转写。测试中合并焦点刷新，旧结果不会覆盖删除状态',async()=>{
+  await withClickDom(async dom=>{
+   // The minimal test document needs the options collection for a controlled select.
+   const create=document.createElement.bind(document);
+   document.createElement=((name:string)=>{
+    const el=create(name);
+    if(name==='select')Object.defineProperty(el,'options',{get:()=>el.childNodes});
+    return el;
+   }) as typeof document.createElement;
+   const writes:unknown[]=[],tests:unknown[]=[];
+   let models=[local,remote],reads=0,complete!:()=>void;
+   const saved={ok:true,revision:6,enabled:true,continuous:false,notes:false};
+   let preference:{enabled:boolean;modelId:string}|undefined;
+   ui.api.assistPreferences=async(input?:{localModel:typeof preference})=>{
+    if(input){writes.push(input);preference=input.localModel;}
+    else reads++;
+    return {...saved,revision:saved.revision+writes.length,localModel:preference};
+   };
+   ui.api.modelSettings=async()=>({revision:'catalog-1',models});
+   ui.api.testLocalModel=(input:unknown)=>{
+    tests.push(input);
+    return new Promise(resolve=>{complete=()=>resolve({ok:true,elapsedMs:98});});
+   };
+   await dom.mount(createElement(ui.AssistSettings,{computerEnabled:true}));
+   assert.equal(writes.length,0);
+   await dom.click('优先使用本地模型');
+   assert.deepEqual(writes,[{expectedRevision:6,enabled:true,continuous:false,notes:false,localModel:{enabled:true,modelId:local.id}}]);
+   await dom.click('测试连接');
+   await dom.click('正在测试');
+   assert.deepEqual(tests,[{modelId:local.id,expectedRevision:'catalog-1'}]);
+   models=[remote];
+   const focus=()=>ui.assistTestWindow.dispatchEvent(new Event('focus'));
+   await act(async()=>{focus();focus();});
+   assert.equal(reads,1);
+   await act(async()=>complete());
+   assert.equal(reads,2);
+   assert.match(dom.markup(),/之前选择的本地模型已不可用/);
+   assert.doesNotMatch(dom.markup(),/连接成功|测试连接/);
+   await dom.click('优先使用本地模型');
+   assert.deepEqual(writes[1],{expectedRevision:7,enabled:true,continuous:false,notes:false,localModel:{enabled:false,modelId:local.id}});
+   models=[local,remote];
+   await act(async()=>{focus();});
+   for(const [code,hint] of [['local_model_timeout',/测试超时/],['local_model_unavailable',/暂不可用/],
+    ['private-error',/测试未通过/],['model_settings_changed',/模型设置已变化/]] as const){
+    ui.api.testLocalModel=async()=>{throw Error(code);};
+    await dom.click('测试连接');
+    assert.match(dom.markup(),hint);
+    assert.doesNotMatch(dom.markup(),/private-error|连接成功/);
+   }
+   assert.doesNotMatch(dom.markup(),/测试连接/);
+   await dom.click('重新读取');
+   ui.api.testLocalModel=async()=>({ok:true,elapsedMs:12.4});
+   await dom.click('测试连接');
+   assert.match(dom.markup(),/连接成功，耗时 12 毫秒/);
+   assert.equal(writes.length,2);
+   ui.api.modelSettings=async()=>{throw Error('private-error');};
+   await act(async()=>{focus();});
+   assert.match(dom.markup(),/窗口协作.*无法读取本地模型列表/);
+   assert.doesNotMatch(dom.markup(),/private-error|连接成功|测试连接/);
+  });
  });
  await t.test('仅在提交前提供裁剪与遮挡，方向键及反向拖动不得越界',()=>{
   const frame={width:1280,height:800,png:'YWJj'};
