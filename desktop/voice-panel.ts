@@ -162,17 +162,33 @@ export function openedWebPanel(before:Panel|undefined,after:Panel|undefined,targ
      bodies.some(s=>contains(group,s.box)))return back.id;
   return;
  }
- let found=false;
+ // Several adjacent toolbar buttons may corroborate the same body. Count
+ // distinct bodies, not button/body pairs. Never join separate toolbars.
+ let content:Site|undefined,axis:'x'|'y'|undefined;
+ const peers:Box[]=[];
  for(const peer of fresh){
   if(peer.role!=='AXButton'||peer===back)continue;
   for(const body of bodies){
-   if(!connected(old.box,back.box,peer.box,body.box)&&
-      !connected(swap(old.box),swap(back.box),swap(peer.box),swap(body.box)))continue;
-   if(found)return;
-   found=true;
+   const horizontal=connected(old.box,back.box,peer.box,body.box);
+   if(!horizontal&&!connected(swap(old.box),swap(back.box),swap(peer.box),swap(body.box)))continue;
+   const direction=horizontal?'x':'y';
+   if(content&&(content!==body||axis!==direction))return;
+   content=body;
+   axis=direction;
+   peers.push(axis==='y'?swap(peer.box):peer.box);
   }
  }
- if(found)return back.id;
+ if(!content)return;
+ if(peers.length>1){
+  const edge=axis==='y'?swap(back.box):back.box;
+  const row=[edge,...peers].sort((a,b)=>a.x-b.x);
+  if(row[0]!==edge&&row.at(-1)!==edge)return;
+  for(let i=1;i<row.length;i++){
+   const prev=row[i-1]!,box=row[i]!;
+   if(!near(box.y,edge.y)||!near(box.h,edge.h)||box.x<prev.x+prev.w||!near(box.x,prev.x+prev.w))return;
+  }
+ }
+ return back.id;
 }
 
 // Some web trees flatten the contents of a disclosure into siblings of

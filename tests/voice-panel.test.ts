@@ -145,3 +145,17 @@ test('无关的折叠项不改变入口身份，两个独立无状态候选、�
  assert.equal(verifiedLocalTarget(before,click,surface([page,link,close,start,{...field,element_token:'other:7'}])),undefined);
  assert.equal(verifiedLocalTarget(before,click,surface([page,link,{...close,element_token:'sample:4'},start,field])),undefined);
 });
+
+test('同一连续工具栏可以有多个相邻操作，但只能指向一个新内容区',()=>{
+ const adjacent=node('AXButton','分类',8,853,160,38,38);
+ const extra=node('AXTextField','筛选',9,645,370,322,30);
+ const probe=(peer:typeof adjacent,...others:typeof adjacent[])=>verifiedLocalTarget(before,click,
+  surface([page,link,peer,close,start,field,...others]));
+ assert.equal(probe(adjacent),2);
+ assert.equal(probe(adjacent,extra),undefined);
+ const separated={...start,frame:{x:902,y:160,w:27,h:38}};
+ assert.equal(verifiedLocalTarget(before,click,surface([page,link,adjacent,close,separated,field])),undefined);
+ for(const frame of [{x:877,y:160,w:30,h:38},{x:853,y:168,w:38,h:38}]){
+  assert.equal(probe({...adjacent,frame}),undefined);
+ }
+});
