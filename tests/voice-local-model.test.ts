@@ -67,6 +67,15 @@ test('本地模型禁止重定向、工具、重复 ID 和任意动作，拒绝�
  const expired=new Error('expired-before-admission');
  await assert.rejects(query('ok',async()=>{throw expired;}),error=>error===expired);
  assert.equal(requests,0);
+ // Validation can finish after the transport budget, even while the model is still warm.
+ const slow=async(witness:unknown,inTime:()=>boolean)=>{
+  await new Promise(resolve=>setTimeout(resolve,35));
+  if(!inTime())throw expired;
+  await reserve(witness);
+ };
+ await assert.rejects(localVoiceChoice(target,'选择',[{id:2,label:'年度'}],new AbortController().signal,slow,15),e=>e===expired);
+ await assert.rejects(prepareLocalVoiceModel(target,new AbortController().signal,slow,15),e=>e===expired);
+ assert.equal(attempts.size,0);assert.equal(requests,0);
  assert.equal((await query('ok')).id,2);
  assert.equal((await query('zero')).id,0);
  assert.equal((await query('number')).id,2);

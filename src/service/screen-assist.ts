@@ -108,9 +108,9 @@ export class ScreenAssistHost{
       this.prepared.stamp===l.stamp&&this.prepared.work.ready(l.controller.signal))||
      this.unavailable?.key===JSON.stringify(target)&&this.unavailable.until>started)return;
   const budget={id:'assist:'+randomUUID(),calls:0};
-  const work=new VoicePreparation(target,this.store.root,visionStartMs,l.controller.signal,async witness=>{
+  const work=new VoicePreparation(target,this.store.root,visionStartMs,l.controller.signal,async(witness,inTime)=>{
    const fresh=await this.revalidate(l);
-   if(!active()||!fresh.localTarget)throw changed();
+   if(!active()||!fresh.localTarget||!inTime())throw changed();
    // A probe has its own receipt and leaves room for selection and fallback.
    this.store.reserveCall(budget,{...fresh.settings,dailyCalls:fresh.settings.dailyCalls-2},false,witness);
   },this.now);
@@ -542,13 +542,13 @@ export class ScreenAssistHost{
        signal.throwIfAborted();
        const {question,controls}=step.textChoice;
        const expired=new Error('voice_preparation_expired');
-       const result=await localVoiceChoice(s.localTarget,question,controls,signal,async witness=>{
+       const result=await localVoiceChoice(s.localTarget,question,controls,signal,async(witness,inTime)=>{
         const fresh=await this.revalidate(l);signal.throwIfAborted();
-        if(!prepared.ready(signal))throw expired;
+        if(!prepared.ready(signal)||!inTime())throw expired;
         this.store.reserveCall(budget,fresh.settings,false,witness);
         metrics.calls++;
        }).catch(error=>{
-        // Only the unbilled freshness miss may fall through. A denial or
+        // Only an unbilled expiry may fall through. A denial or
         // revocation must propagate and stop the turn.
         if(error!==expired)throw error;
         return undefined;

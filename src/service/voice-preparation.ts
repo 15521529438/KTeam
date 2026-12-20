@@ -7,11 +7,11 @@ export class VoicePreparation{
  readonly completed:Promise<boolean>;
  private lastSuccess?:number;
  constructor(target:Parameters<typeof prepareLocalVoiceModel>[0],root:string,visionStartMs:number,
-  signal:AbortSignal,reserve:(witness:unknown)=>Promise<void>,private now=()=>performance.now()){
+  signal:AbortSignal,reserve:Parameters<typeof prepareLocalVoiceModel>[2],private now=()=>performance.now()){
   const started=performance.now(),prepareStartMs=Date.now();
   let admitted=false;
-  this.completed=prepareLocalVoiceModel(target,signal,async witness=>{
-   await reserve(witness);
+  this.completed=prepareLocalVoiceModel(target,signal,async(witness,inTime)=>{
+   await reserve(witness,inTime);
    admitted=true;
   }).catch(()=>({error:'aborted',usage:undefined})).then(result=>{
    const failed=!!result.error||signal.aborted;

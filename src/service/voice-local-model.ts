@@ -8,6 +8,7 @@ import type {ModelSettings} from './model-settings.js';
 type Provider={protocol?:unknown;baseUrl?:unknown};
 type Choice={id:number;label:string};
 type Target={url:string;model:string};
+type Reserve=(witness:unknown,inTime:()=>boolean)=>Promise<void>;
 type Catalog=Pick<ModelSettings,'view'>;
 type Usage={prompt_tokens?:number;completion_tokens?:number};
 const unavailable=()=>new KTeamError('local_model_unavailable',502);
@@ -63,18 +64,18 @@ const post:typeof fetch=async(input,init)=>new Promise<Response>((resolve,reject
 });
 
 export function localVoiceChoice(target:Target,question:string,controls:Choice[],signal:AbortSignal,
- reserve:(witness:unknown)=>Promise<void>,timeoutMs=750){
+ reserve:Reserve,timeoutMs=750){
  return requestLocalVoiceModel(target,signal,reserve,timeoutMs,{question,controls});
 }
 
-export function prepareLocalVoiceModel(target:Target,signal:AbortSignal,reserve:(witness:unknown)=>Promise<void>,
+export function prepareLocalVoiceModel(target:Target,signal:AbortSignal,reserve:Reserve,
  // Paging a cold model back into memory can take longer than a whole turn.
  // Only the background probe gets this window. Stopping the lease still cancels it.
  timeoutMs=15000):Promise<{usage?:Usage;error?:string}>{
  return requestLocalVoiceModel(target,signal,reserve,timeoutMs);
 }
 
-async function requestLocalVoiceModel(target:Target,signal:AbortSignal,reserve:(witness:unknown)=>Promise<void>,
+async function requestLocalVoiceModel(target:Target,signal:AbortSignal,reserve:Reserve,
  timeoutMs:number,selection?:{question:string;controls:Choice[]}):Promise<{id?:number;usage?:Usage;error?:string}>{
  signal.throwIfAborted();
  const url=loopback({protocol:'openai_legacy',baseUrl:target.url});
@@ -100,7 +101,7 @@ async function requestLocalVoiceModel(target:Target,signal:AbortSignal,reserve:(
    if(witness.phase!=='reserved')return;
    signal.throwIfAborted();
    if(admitted)throw unavailable();
-   await reserve(witness);
+   await reserve(witness,()=>performance.now()<deadline);
    admitted=true;
   }},()=>core.kteamRequestFetch('voice-local',transport)(url.href,{method:'POST',body}));
   if(!response.ok)throw unavailable();
