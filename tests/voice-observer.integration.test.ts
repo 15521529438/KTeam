@@ -220,6 +220,9 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   assert.equal(result.usageReported,true);
   const raw=JSON.stringify(requests[count]);
   assert.match(raw,/当前主机时间/);
+  assert.ok(raw.indexOf('返回 JSON 对象')<raw.indexOf('当前主机时间'));
+  assert.match(raw,/本周 \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2}/);
+  assert.doesNotMatch(raw,/自然周为|当前主机时间.*?T\d+:\d+:\d+\.\d{3}Z/);
   assert.ok(raw.includes(key.bytes.toString('base64')));
   assert.doesNotMatch(raw,/response_format|reasoning_effort/);
   const options=lastOptions();

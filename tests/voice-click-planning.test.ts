@@ -53,6 +53,49 @@ test('单击精简规划只使用两次绑定一致的候选，保留原名、�
  assert.equal(many.offer.finish('{"action":"answer","text":"无法判断唯一目标"}').action,'answer');
 });
 
+test('用途选择比较可逆入口的功能，交错编号、替换顺序、跨应用不改变候选范围',async()=>{
+ const cases=[
+  {question:'请切换到用于查找往来邮件的选项卡。',labels:['日程表','收件箱'],id:26},
+  {question:'请选择用于规划行程的标签页。',labels:['相册','路线图'],id:26},
+  {question:'请点击代表设备剩余电量的选项。',labels:['电池','网络'],id:91}
+ ];
+ for(const {question,labels,id} of cases){
+  const choices=labels.map((label,i)=>({...options[0]!,label,id:i===0?91:26}));
+  const {session,input}=setup(question,[...choices,options[2]!]);
+  input.app='示例窗口';
+  assert.equal(session.claimNavigation(input,0),undefined);
+  const offer=session.claim(input,0);
+  assert.ok(offer.selection);
+  const batch=JSON.parse(offer.selection.prompt);
+  assert.deepEqual(batch,{question,app:input.app,role:'AXRadioButton',value:'未选中',
+   controls:choices.map(({id,label})=>({id,label}))});
+  assert.deepEqual(offer.textChoice,{question,controls:batch.controls});
+  assert.match(offer.selection.system,/按用途/);
+  assert.doesNotMatch(offer.selection.system,/日程表|收件箱|邮件|电池|季度|路线图/);
+  assert.ok(offer.selection.prompt.length<JSON.stringify({question,app:input.app,
+   controls:choices.map(({id,role,label,value})=>({id,role,label,value}))}).length);
+  const plan=await offer.generate(async()=>JSON.stringify({action:'click',id}));
+  assert.deepEqual(plan,{action:'click',id});
+  assert.throws(()=>offer.finish('{"action":"click","id":91}'),/assist_stale/);
+ }
+ const givenHistory=setup(cases[0]!.question,cases[0]!.labels.map((label,id)=>({...options[0]!,id:id+1,label})));
+ const prior={...givenHistory.input,previous:{question:'历史文字'}};
+ assert.equal(givenHistory.session.claimNavigation(prior,0),undefined);
+ const step=givenHistory.session.claim(prior,0);
+ assert.equal(step.selection,undefined);
+ assert.match(JSON.parse(step.prompt).view,/按用途/);
+ assert.doesNotMatch(step.prompt,/历史文字/);
+ const spatial=bound('请切换到表示红色图标的选项卡。');
+ assert.equal(spatial.offer.textChoice,undefined);
+ assert.doesNotMatch(spatial.selection.system,/按用途/);
+ const refusal=bound('请切换到用于比较走势的选项卡。').offer;
+ let calls=0;
+ assert.equal((await refusal.generate(async()=>{
+  calls++;return '{"action":"answer","text":"无法区分两个入口"}';
+ })).action,'answer');
+ assert.equal(calls,1);
+});
+
 test('直接带图、历史、问句、否定、歧义、危险或被替换的候选不能进入精简路径',()=>{
  const direct=setup();
  assert.equal(direct.session.claim(direct.input,0).selection,undefined);

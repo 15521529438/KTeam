@@ -38,6 +38,11 @@ export async function modelCatalog(){
  return {defaultModelId:config.defaultModelId,models:Object.entries(config.models).map(([id,model]:[string,any])=>({id,label:model.label??model.model??id,model:model.model,provider:model.provider,configured:true}))};
 }
 export async function modelIdentity(modelId:string){
+ return (await loadModelContext(modelId)).identity;
+}
+// Use one configuration generation for the member and its optional routes.
+// This snapshot stays in the host and must never be cached across admission checks.
+export async function loadModelContext(modelId:string){
  const core=await sharedRuntime(),config=await core.loadConfig();accountingCore=core;
  const model=config.models[modelId];if(!model)throw new KTeamError('model_binding_not_found');
  const frozen={...config,providers:{...config.providers},defaultModelId:modelId};
@@ -47,7 +52,8 @@ export async function modelIdentity(modelId:string){
  if(provider&&!provider.apiKey&&provider.baseUrl){const url=new URL(provider.baseUrl);if(['http:','https:'].includes(url.protocol)&&['localhost','127.0.0.1','[::1]'].includes(url.hostname))frozen.providers[model.provider]={...provider,apiKey:'kteam-local-unauthenticated'};}
  const adapter=core.createAdapter(frozen);
  const binding=core.resolveRuntimeModelBinding(frozen);
- return {core,adapter,origin:new URL(binding.baseUrl).origin,model:adapter.getModelName(),fingerprint:hash({modelId,providerId:binding.providerId,protocol:binding.protocol,baseUrl:binding.baseUrl,wireModel:binding.wireModel,runtimeOptions:binding.runtimeOptions})};
+ const identity={core,adapter,origin:new URL(binding.baseUrl).origin,model:adapter.getModelName(),fingerprint:hash({modelId,providerId:binding.providerId,protocol:binding.protocol,baseUrl:binding.baseUrl,wireModel:binding.wireModel,runtimeOptions:binding.runtimeOptions})};
+ return {identity,config};
 }
 async function nativeTurnOwned(input:{onToolAdmission?:()=>void;modelId:string;fingerprint?:string;system:string;prompt:string;images?:any[];voiceVision?:'summary'|'answer'|'selection';signal:AbortSignal;onText?:(text:string)=>void;onRequest?:(witness?:any)=>void|Promise<void>;requestAccountingMode?:'shadow'|'enforce';onRequestWitness?:(witness:any)=>void|Promise<void>;requestKind?:'chat'|'routing'|'distill';tools?:any[];maxIterations?:number;finalAnswerOnLimit?:boolean;disallowToolCalls?:boolean;takePendingInput?:()=>string|undefined;onInputReady?:()=>void|Promise<void>;onInputCheckpoint?:(messages:any[])=>boolean;onInputClosed?:(ok:boolean)=>void;contextRecovery?:()=>Promise<string>;prepareRuntime?:(adapter:any,model:string,system:string,tools:any[])=>Promise<HarnessRuntimeOwner>;registryOptions?:{permissionManager:any;onPrompt?:(name:string,input:Record<string,unknown>,meta?:any)=>Promise<boolean|{approved:true;assertCurrent:()=>void;prepareInput:(input:Record<string,unknown>)=>Record<string,unknown>}>}}):Promise<{text:string;usage:{inputTokens:number;outputTokens:number};usageReported?:boolean;model:any;fingerprint:string}>{
  // Isolated summaries and first-step candidate selection need no calendar.
@@ -82,8 +88,12 @@ async function nativeTurnOwned(input:{onToolAdmission?:()=>void;modelId:string;f
  };
  const signal=AbortSignal.any([input.signal,budgetAbort.signal]);
  const calendar=observing||selecting?undefined:calendarWindow();
- const time=calendar?`当前主机时间：${new Date().toISOString()}。用户时区：${calendar.timeZone}。今天是${calendar.today}（${calendar.weekday}）。本周明确为${calendar.weekStart}至${calendar.weekEnd}，上周为${calendar.lastWeekStart}至${calendar.lastWeekEnd}。自然周为周一至周日，周日仍属于本周。用户说本周即使用上述本周日期，不自行改成上周，也不要求用户二选一。`:'';
- const systemPrompt = observing||selecting ? input.system : owner ? owner.system + '\n' + time : time + '\n' + input.system;
+ // A single-frame answer has no scheduling or task-management tools.
+ // Keep its stable policy prefix and put the compact local clock last.
+ const time=answering&&calendar?
+  `当前主机时间 ${new Date().toISOString().slice(0,19)}Z，${calendar.timeZone} ${calendar.today} ${calendar.weekday}，本周 ${calendar.weekStart} 至 ${calendar.weekEnd}。`:
+  calendar?`当前主机时间：${new Date().toISOString()}。用户时区：${calendar.timeZone}。今天是${calendar.today}（${calendar.weekday}）。本周明确为${calendar.weekStart}至${calendar.weekEnd}，上周为${calendar.lastWeekStart}至${calendar.lastWeekEnd}。自然周为周一至周日，周日仍属于本周。用户说本周即使用上述本周日期，不自行改成上周，也不要求用户二选一。`:'';
+ const systemPrompt = observing||selecting ? input.system : answering ? input.system+'\n'+time : owner ? owner.system + '\n' + time : time + '\n' + input.system;
  const snapshot = owner?.promptSnapshot;
  const promptSnapshot = snapshot && {...snapshot,rendered:systemPrompt,segments:[
   ...snapshot.segments,{key:'dynamic_context',title:'Host clock',kind:'background_context',text:time,cacheable:false},

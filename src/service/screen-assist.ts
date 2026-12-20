@@ -10,7 +10,7 @@ import {KTeamError} from '../errors.js';
 import type {AssistLiveReason} from '../protocol/screen-assist.js';
 import {ModelSettings} from './model-settings.js';
 import {localVoiceChoice,localVoiceTarget,resolveLocalVoiceTarget} from './voice-local-model.js';
-import {modelIdentity,nativeTurn} from '../runtime/native.js';
+import {loadModelContext,nativeTurn} from '../runtime/native.js';
 import {parseToolScope,toolScopePolicy} from '../runtime/tool-scope.js';
 import {profile} from './bot-profile.js';
 import {computerUseTool} from './tool-approval-policy.js';
@@ -158,7 +158,9 @@ export class ScreenAssistHost{
   if((snapshot.room as any)?.sharedWorkspaceId||active.length!==2||!active.some(m=>m.subject?.kind==='agent'&&m.subject.logicalAgentId===botId))throw changed();
   const roomRevision=await this.coordinator.guardConversation(roomId,snapshot);
   const revision=await integrationRevision();
-  const [config,model,roster]=await Promise.all([readIntegrations('cua'),modelIdentity(binding.modelId),this.upstream.listBots()]);
+  const [config,{identity:model,config:catalog},roster]=await Promise.all([
+   readIntegrations('cua'),loadModelContext(binding.modelId),this.upstream.listBots()
+  ]);
   const bot=(roster.agents as any[]).find(b=>b.id===botId&&!b.archivedAt);
   if(this.settings().revision!==prefs.revision||!bot||model.fingerprint!==binding.fingerprint||!roomRevision||revision!==await integrationRevision()||
    this.store.settings(roomId)?.revision!==settings.revision||this.store.binding(botId)?.revision!==binding.revision)throw changed();
@@ -172,7 +174,6 @@ export class ScreenAssistHost{
   if(mode==='control'&&!vision)throw new KTeamError('assist_no_vision',409);
   const audioRoute=mode==='screen'?undefined:voiceRoute(voice);
   const selected=mode==='control'&&prefs.localModel?.enabled?prefs.localModel.modelId:undefined;
-  const catalog=mode==='control'&&(audioRoute?.streaming||selected)?await model.core.loadConfig():undefined;
   const realtime=mode==='control'&&audioRoute?.streaming?liveRoute(catalog,binding.modelId,model.origin):undefined;
   const sampled=mode==='control'&&!!audioRoute?.streaming&&vision&&!realtime;
   const row=selected&&selected!==binding.modelId&&Object.hasOwn(catalog.models,selected)?catalog.models[selected]:undefined;
@@ -514,7 +515,10 @@ export class ScreenAssistHost{
         this.store.reserveCall(budget,fresh.settings,false,witness);
         metrics.calls++;
        });
-       await this.revalidate(l);signal.throwIfAborted();
+       // A fallback still goes through the member planner's fresh admission.
+       // A local answer needs its own validation before leaving the host.
+       if(result.id)await this.revalidate(l);
+       signal.throwIfAborted();
        recordUsage(result.usage?.prompt_tokens,result.usage?.completion_tokens);
        Object.assign(metrics,{localModelCalls:1,localModelMs:Math.round(this.now()-started),
         localModelFallbacks:result.id?0:1,localInputTokens:metrics.inputTokens,localOutputTokens:metrics.outputTokens});
