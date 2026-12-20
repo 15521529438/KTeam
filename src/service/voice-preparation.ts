@@ -22,6 +22,7 @@ export class VoicePreparation{
     try{
      appendVoiceMetrics(root,'voice-preparation.jsonl',{atMs:Date.now(),visionStartMs,prepareStartMs,
       prepareCalls:1,prepareMs:performance.now()-started,prepareFailed:Number(failed),
+      prepareCancelled:Number(signal.aborted),prepareTimedOut:Number(!signal.aborted&&result.error==='local_model_timeout'),
       prepareUsageReported:Number(reported),prepareInputTokens:reported?input!:0,prepareOutputTokens:reported?output!:0});
     }catch{/* Diagnostics never retry a request. */}
    }

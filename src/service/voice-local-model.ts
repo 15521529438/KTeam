@@ -68,7 +68,9 @@ export function localVoiceChoice(target:Target,question:string,controls:Choice[]
 }
 
 export function prepareLocalVoiceModel(target:Target,signal:AbortSignal,reserve:(witness:unknown)=>Promise<void>,
- timeoutMs=6000):Promise<{usage?:Usage;error?:string}>{
+ // Paging a cold model back into memory can take longer than a whole turn.
+ // Only the background probe gets this window. Stopping the lease still cancels it.
+ timeoutMs=15000):Promise<{usage?:Usage;error?:string}>{
  return requestLocalVoiceModel(target,signal,reserve,timeoutMs);
 }
 

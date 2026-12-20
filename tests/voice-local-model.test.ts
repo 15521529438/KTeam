@@ -163,6 +163,28 @@ test('同一次准备不重复调用，也不把准备回复作为选择或计�
  assert.equal(count,1);assert.equal(lines.length,1);
  const row=JSON.parse(lines[0]!);
  assert.partialDeepStrictEqual(row,{visionStartMs:102,prepareCalls:1,prepareInputTokens:9,prepareOutputTokens:1,
-  prepareUsageReported:1,prepareFailed:0});
+  prepareUsageReported:1,prepareFailed:0,prepareCancelled:0,prepareTimedOut:0});
  assert.ok(Object.values(row).every(Number.isFinite));
+});
+
+test('后台准备在会话关闭时立即取消且单独记录，不冒充超时',async t=>{
+ isolateRuntimeProfile(t);
+ const root=dirname(process.env.KTEAM_MODEL_CONFIG_DIR!);
+ const server=createServer((req,res)=>{req.resume();res.on('error',()=>{});});
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ t.after(()=>{server.closeAllConnections();server.close();});
+ const target=resolveLocalVoiceTarget({protocol,model:'cold',baseUrl:'http://localhost:'+(server.address() as {port:number}).port+'/v1'})!;
+ const stop=new AbortController();
+ const pending=once(server,'request');
+ const work=new VoicePreparation(target,root,103,stop.signal,async()=>{});
+ const [,res]=await pending;
+ assert.equal(work.ready(stop.signal),false);
+ const closed=once(res,'close');
+ stop.abort();
+ assert.equal(await work.completed,false);
+ await closed;
+ assert.equal(work.ready(new AbortController().signal),false);
+ const row=JSON.parse(readFileSync(join(root,'voice-preparation.jsonl'),'utf8').trim());
+ assert.partialDeepStrictEqual(row,{visionStartMs:103,prepareCalls:1,prepareFailed:1,prepareUsageReported:0,
+  prepareCancelled:1,prepareTimedOut:0});
 });
