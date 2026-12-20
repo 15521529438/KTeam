@@ -1,4 +1,4 @@
-import {useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react';
+import {useCallback,useEffect,useLayoutEffect,useRef,useState,type Ref} from 'react';
 import {flushSync} from 'react-dom';
 import {ArrowLeft,Check,ChevronDown,ChevronUp,Copy,Hand,LoaderCircle,Mic,Monitor,MousePointerClick,Settings2,Square,X} from 'lucide-react';
 import type {AssistSettingsPage,PointAssistTarget} from '../../point-assist-access';
@@ -13,7 +13,7 @@ type Props={
 type Control={windows:{id:string;label:string}[];windowId:string;preview?:{png:string;width:number;height:number}};
 type VoiceChoices={quickNavigation?:true;brief?:true;remember?:boolean;realtime?:true};
 type Destination={realtime?:string;sampled?:boolean;brief?:boolean;remember?:boolean;stamp:string;provider:string;asr:string;model:string;streaming:boolean;control?:Control};
-export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
+export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string};pulse?:true};
 type Recording={
  controller:AbortController;stamp:string;id?:string;interrupt?:()=>void;
  sequence?:number;progress?:Progress;decided?:string;
@@ -49,8 +49,8 @@ function problem(error:unknown,control=false):Notice{
 }
 
 const idleBars=[4,7,13,8,5,9,18,23,15,9,5,8,13,8,4];
-function Wave({samples}:{samples?:number[]}){
- return <div className="strip-wave" aria-hidden="true">
+function Wave({samples,ref}:{samples?:number[];ref:Ref<HTMLDivElement>}){
+ return <div ref={ref} className="strip-wave" aria-hidden="true">
   {(samples??idleBars).map((height,index)=><i key={index} style={{height}}/>)}
  </div>;
 }
@@ -103,6 +103,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
  const [expanded,setExpanded]=useState(true),[samples,setSamples]=useState<number[]>([]);
  const current=useRef<Recording|undefined>(undefined),ticket=useRef(0);
  const last=useRef<VoiceBarState|undefined>(undefined);
+ const wave=useRef<HTMLDivElement>(null);
  const live=stage==='live',active=live||stage==='opening';
  const pending=!!state&&['drafting','acting','preview','speaking','checking'].includes(state.phase);
  const answer=state?.answer,ready=state?.phase==='ready';
@@ -185,8 +186,19 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
     if(next&&(next.sequence!==job.sequence||next.approval&&next.approval.id===job.decided))return;
     job.progress=next;setProgress(next);
    };
+   let lastPulse:{sequence:number;step:number}|undefined;
    const unsubscribe=panel.onVoiceProgress?.(event=>{
     if(event.id!==id||signal.aborted)return;
+    if(event.progress.pulse){
+     const {sequence,step}=event.progress;
+     if(!control||sequence!==job.sequence||job.progress?.approval||(job.progress?.step??0)>step||
+        lastPulse?.sequence===sequence&&lastPulse.step>=step)return;
+     lastPulse={sequence,step};
+     // Do not invalidate an outstanding heartbeat or replace an approval.
+     if(!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+      wave.current?.animate?.([{opacity:1},{opacity:0.35},{opacity:1}],{duration:200,easing:'ease-out'});
+     return;
+    }
     version++;show(event.progress);
    });
    if(unsubscribe)signal.addEventListener('abort',unsubscribe,{once:true});
@@ -270,7 +282,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen}:Prop
      {choices.map(c=><option key={c.roomId} value={c.roomId}>{c.name}</option>)}
     </select>
    </label>:<div className="strip-name"><strong>{windowName??target.name}</strong>{status&&<small role="status">{status}</small>}</div>}
-   <Wave samples={live?samples:undefined}/>
+   <Wave ref={wave} samples={live?samples:undefined}/>
    {live&&pending&&<button className="strip-interrupt" {...caption('打断并改口')} onClick={()=>current.current?.interrupt?.()}><Hand size={17}/></button>}
    {stage==='idle'&&<button {...caption('选择窗口协作')} disabled={choosing} onClick={screen}><Monitor size={17}/></button>}
    {answer&&stage!=='confirm'&&<button {...caption((expanded?'收起':'展开')+responseName)} aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?<ChevronUp size={16}/>:<ChevronDown size={16}/>}</button>}

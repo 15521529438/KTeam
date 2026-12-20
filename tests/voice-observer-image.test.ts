@@ -15,7 +15,7 @@ function observer(prepare:ConstructorParameters<typeof VoiceObserver>[0]['prepar
 }
 
 test('只读布局摘要等比缩小横竖整帧，保留原图和原始坐标，准备完成即擦除临时图',async()=>{
- for(const [w,h,width,height] of [[1152,720,480,300],[720,1152,300,480],[768,480,480,300],[768,768,480,480],[640,512,480,384],[384,640,288,480]] as const){
+ for(const [w,h,width,height] of [[1152,720,320,200],[720,1152,200,320],[768,480,320,200],[768,768,320,320],[640,512,320,256],[384,640,192,320]] as const){
   const frame=await picture(w,h);
   const original=Buffer.from(frame.bytes);
   let overview:Buffer|undefined;
@@ -36,7 +36,7 @@ test('只读布局摘要等比缩小横竖整帧，保留原图和原始坐标�
 });
 
 test('边界整帧、小图和大尺寸 PNG 局部不放大、不重编码，不改变调用方的字节',async()=>{
- for(const frame of [await picture(480,384),await picture(288,480),await picture(86,124),await picture(896,240,'image/png')]){
+ for(const frame of [await picture(320,256),await picture(192,320),await picture(86,124),await picture(896,240,'image/png')]){
   const original=Buffer.from(frame.bytes);
   let calls=0;
   const live=observer(async(bytes,mime)=>{

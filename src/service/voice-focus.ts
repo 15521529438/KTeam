@@ -1,0 +1,52 @@
+import {dangerousVoiceControl,type VoiceControl} from '../protocol/voice-control.js';
+import type {VoiceFocus} from '../protocol/voice-focus.js';
+import {narrationOnly,visualOperationRequested} from './spoken-navigation.js';
+
+const canonical=(s:string)=>s.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu,' ');
+const refusal=/停止|拒绝|取消|禁止|不要|别|不|暂停|勿|等等|或|以及|然后|接着|再|并|改为|而是|先|[,。、;:!?“”"']|\b(?:and|or|then|stop|deny|cancel|no|never|pause|skip|undo|not)\b/iu;
+
+// Scope a *single* positive selection when an exact name was not spoken.
+// A noun fragment has to occur in one unique label. A description of a
+// choice may refer to the meaning of a tab, so offer the complete bounded
+// set of reversible options instead. Neither path can dispatch an action.
+export function visualSelection(speech:string,controls:VoiceControl[]):VoiceFocus|undefined{
+ if(!visualOperationRequested(speech)||narrationOnly(speech)||controls.length>=100)return;
+ const text=canonical(speech).replace(/[。.!]+$/u,'');
+ if(dangerousVoiceControl.test(text)||refusal.test(text)||new Set(controls.map(c=>c.id)).size!==controls.length)return;
+ const phrase=/^(?:请|麻烦)?(?:帮我)?(?:点击|点按|单击|选择|选中|切换至|切换到|切到)\s*(.+?)\s*(按钮|选项卡|标签页|标签|选项)?$/u.exec(text);
+ if(!phrase)return;
+ const raw=phrase[1]!,kind=phrase[2];
+ const descriptor=/^(?:关于|表示|用于|代表|用来|可以查看|展示|显示|查看)(.{2,32})的$/u.exec(raw);
+ const fragment=canonical(raw.replace(/^(?:带有|包含|写着|文字中有)/u,'').replace(/(?:对应的|那一项|的)$/u,''));
+ if(!/^(?:[\p{Script=Han}]{2,24}|[\p{L}][\p{L}\p{M} -]{2,38})$/u.test(fragment)||
+  /^(?:操作|这个|那个|某个|当前|任意|一个|按钮|选项|标签|控件|目标|点击|选择|选中|切换|展开|收起|打开|隐藏|关闭)/u.test(fragment)||
+  /(?:点击|按下|切换|输入|搜索|打开|展开|收起|隐藏|选择|选中|勾选)/u.test(fragment))return;
+ const unique=(c:VoiceControl)=>controls.filter(v=>canonical(v.label)===canonical(c.label)).length===1;
+ const safe=(c:VoiceControl)=>c.actions.length===1&&c.actions[0]==='click'&&!!c.label.trim()&&unique(c)&&
+   !dangerousVoiceControl.test(canonical(c.label))&&!refusal.test(canonical(c.label))&&!c.panelLauncher;
+ const choice=(c:VoiceControl)=>c.role==='AXRadioButton'&&c.value==='未选中';
+ if(descriptor&&kind&&kind!=='按钮'){
+  const options=controls.filter(choice);
+  if(options.length<2||options.length>8||!options.every(safe))return;
+  return {ids:options.map(c=>c.id)};
+ }
+ const match=controls.filter(c=>{
+  const label=canonical(c.label);
+  // Never manufacture a match by joining a split word or truncating it.
+  if(label===fragment)return raw!==fragment;
+  if(/\p{Script=Han}/u.test(fragment))return label.includes(fragment);
+  return label.split(/[^\p{L}\p{M}\p{N}-]+/u).includes(fragment);
+ });
+ const target=match[0];
+ if(match.length!==1||!target||!safe(target)||(!choice(target)&&target.role!=='AXButton'&&target.role!=='AXTab'))return;
+ if(kind&&kind!=='按钮'&&target.role==='AXButton')return;
+ return {ids:[target.id]};
+}
+
+export function readFocus(question:string):VoiceFocus|undefined{
+ const text=canonical(question);
+ const positions=text.match(/(?:左上|右上|左下|右下)(?=角)/gu);
+ if(positions?.length!==1||!/什么|哪|多少|能否|[?？]/u.test(text)||/比较|对比|其他|其它|整个|全部|全屏|全局|同时|分别|以及|然后|还有|之前|上次|整个窗口/u.test(text))return;
+ const corner=positions[0];
+ if(corner==='左上'||corner==='右上'||corner==='左下'||corner==='右下')return {corner};
+}

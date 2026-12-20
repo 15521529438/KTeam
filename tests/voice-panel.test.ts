@@ -56,3 +56,92 @@ test('缺名、位置不符、危险、重复或跨窗口的浮动入口不能�
  assert.equal(verifiedLocalTarget(before,click,{...after,identity:'other'}),undefined);
  assert.equal(verifiedLocalTarget(before,click,after),1);
 });
+
+test('无状态入口可在不同方向和比例的页面使用，新增的操作组与内容区可提供结构证据',()=>{
+ const report=node('AXLink','日报数据',2,10,130,110,40);
+ const launch=node('AXButton','日报数据',3,878,615,94,35);
+ const hide=node('AXButton','Hide',4,930,160,36,36);
+ const peer=node('AXButton','分类',5,852,160,74,36);
+ const content=node('AXSearchField','筛选',6,625,380,344,35);
+ const unrelated=node('AXTextArea','输入',7,176,120,295,33);
+ for(const direction of ['original','mirror','flip','transpose']){
+  const transform=(item:typeof report)=>{
+   const {x,y,w,h}=item.frame;
+   return {...item,frame:direction==='mirror'?{x:1000-x-w,y,w,h}:
+    direction==='flip'?{x,y:720-y-h,w,h}:direction==='transpose'?{x:y,y:x,w:h,h:w}:item.frame};
+  };
+  const bounds=direction==='transpose'?{...frame,width:720,height:1000}:frame;
+  const read=(...items:(typeof report)[])=>voiceSurface('应用','窗口',bounds,items.map(transform),Buffer.alloc(0)).surface;
+  const source=read(page,report,launch,unrelated);
+  const result=read(page,report,unrelated,peer,content,hide);
+  assert.ok(webPanelTarget(source,click),direction);
+  assert.equal(describeAction(source,click).confirm,true);
+  assert.equal(verifiedLocalTarget(source,click,result),4,direction);
+ }
+});
+
+test('预先存在的操作、重排、跨页面、目标存留和危险操作均不能补足面板证据',()=>{
+ const old=surface([page,link,button,start]);
+ const extra={...field,element_index:10,element_token:'sample:10',label:'筛选',title:'筛选',frame:{...field.frame,y:510}};
+ assert.equal(verifiedLocalTarget(old,click,after),undefined);
+ assert.equal(verifiedLocalTarget(surface([page,link,button,{...field,frame:{...field.frame,y:510}}]),click,after),undefined);
+ for(const changes of [
+  [page,link,close,start,field,extra],
+  [page,link,close,start,field,{...button,enabled:false}],
+  [page,link,close,start,{...field,parent_index:0}],
+  [page,link,close,start,{...field,element_token:close.element_token}],
+  [page,link,close,{...start,label:'支付',title:'支付'},field],
+  [page,link,{...close,expanded:false},start,field],
+  [page,{...link,href:'https://elsewhere.invalid/'},close,start,field],
+  [{...page,url:'https://elsewhere.invalid/'},link,close,start,field],
+  [page,link,close,start,field,{...page,element_index:55}],
+  [page,link,close,start,field,node('AXButton','Collapse',8,40,110,100,40)]
+ ])assert.equal(verifiedLocalTarget(before,click,surface(changes)),undefined);
+});
+
+test('显式展开状态不依赖链接或布局，同一页面只允许原站点原名称的完整状态转换',()=>{
+ const panel={...node('AXButton','总览',3,395,266,180,35),identifier:'summary',expanded:false};
+ const opened={...panel,expanded:true};
+ const source=surface([page,panel]);
+ assert.ok(webPanelTarget(source,click));
+ assert.equal(quickNavigationTarget(source,click),false);
+ assert.equal(describeAction(source,click).confirm,true);
+ assert.equal(verifiedLocalTarget(source,click,surface([page,field,opened])),2);
+ assert.equal(verifiedLocalTarget(source,click,surface([page,opened])),1);
+ for(const changed of [
+  [page],[page,panel],[page,{...opened,expanded:'true'}],[page,{...opened,identifier:'other'}],
+  [page,{...opened,frame:{...opened.frame,y:265}}],[page,{...opened,parent_index:0}],
+  [page,{...opened,in_web_content:false}],[page,{...opened,help:'删除'}],
+  [page,{...opened,element_token:''}],[page,{...opened,hidden:true}],
+  [page,opened,opened],[{...page,identifier:'other'},opened],[page,{...opened,label:'别名'}]
+ ])assert.equal(verifiedLocalTarget(source,click,surface(changed)),undefined);
+ assert.equal(surface([page,panel,{...panel,element_index:4,element_token:'sample:4',label:'其它',title:'其它'}])
+  .controls.some(c=>c.panelLauncher),false);
+});
+
+test('具名区域可独立定位新内容，不要求头部或输入框处在特定边界',()=>{
+ const area={...node('AXGroup','Atlas',12,155,100,840,605),expanded:true};
+ const body=node('AXSearchField','检索',10,480,360,205,31);
+ const inverse=node('AXButton','折叠',11,178,520,84,33);
+ const read=(groups:unknown[],rows:unknown[]=[])=>voiceSurface('测试浏览器','页面',frame,
+  [page,link,...rows],Buffer.alloc(0),groups).surface;
+ const opened=read([area],[inverse,body]);
+ assert.equal(verifiedLocalTarget(before,click,opened),1);
+ for(const groups of [[],[area,area],[{...area,hidden:true}],[{...area,parent_index:22}],
+  [{...area,frame:{...area.frame,h:500}}],[{...area,expanded:false}]]){
+  assert.equal(verifiedLocalTarget(before,click,read(groups,[inverse,body])),undefined);
+ }
+ assert.equal(verifiedLocalTarget(read([area],[button]),click,opened),undefined);
+ assert.equal(verifiedLocalTarget(before,click,read([area],[inverse])),undefined);
+});
+
+test('无关的折叠项不改变入口身份，两个独立无状态候选、混合快照或被替换的反向令牌一律拒绝',()=>{
+ const other={...node('AXButton','明细',12,370,125,67,28),expanded:false};
+ const source=surface([page,link,button,other]);
+ assert.ok(webPanelTarget(source,click));
+ assert.equal(verifiedLocalTarget(source,click,surface([page,link,other,close,start,field])),2);
+ const another=[node('AXLink','明细',10,45,220,62,40),node('AXButton','明细',11,903,470,83,40)];
+ assert.equal(surface([page,link,button,...another]).controls.some(c=>c.panelLauncher),false);
+ assert.equal(verifiedLocalTarget(before,click,surface([page,link,close,start,{...field,element_token:'other:7'}])),undefined);
+ assert.equal(verifiedLocalTarget(before,click,surface([page,link,{...close,element_token:'sample:4'},start,field])),undefined);
+});

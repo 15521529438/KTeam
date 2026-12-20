@@ -1,3 +1,5 @@
+import {visualSelection,readFocus} from './voice-focus.js';
+import type {VoiceFocus} from '../protocol/voice-focus.js';
 import {asksToSend,manualSendHint} from '../protocol/manual-send.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {KTeamError} from '../errors.js';
@@ -74,7 +76,7 @@ export function parseControlPlan(raw:string,controls:VoiceControl[],readOnly:boo
 
 type Step={controlId:string;sequence:number;step:number;app:string;controls:VoiceControl[];results:string[];previous?:unknown};
 type Instruction={id:string;clip:string;question:string;sequence:number;next:number;results:string[];navigation?:Navigation;entry?:SpokenEntry|'ambiguous';manualSend?:boolean;corrected?:boolean;
- awaitingFrame?:string;budget:{id:string;calls:number}};
+ focus?:VoiceFocus;awaitingFrame?:string;budget:{id:string;calls:number}};
 const scene=(input:Step)=>createHash('sha256').update(JSON.stringify([input.app,input.controls,input.previous])).digest('hex');
 const stale=()=>new KTeamError('assist_stale',409);
 
@@ -142,6 +144,7 @@ export class VoiceControlSession{
  }
  // A missing image is a request to try a named target, never permission
  // to run an image-less model. Only an unclaimed first step can ask for pixels.
+ get requestedFocus(){return this.latest?.awaitingFrame?this.latest.focus:undefined;}
  claimNavigation(input:Step,sequence:number){
   const item=this.check(input,sequence);
   if(item.awaitingFrame)throw stale();
@@ -170,6 +173,10 @@ export class VoiceControlSession{
     if(!item.manualSend){
      item.navigation=spokenNavigation(item.question,input.controls);
      if(!item.navigation)item.entry=spokenEntry(item.question,input.controls);
+     if(item.navigation?.missing){
+      item.focus=visualSelection(item.question,input.controls);
+      if(item.focus)item.navigation=undefined;
+     }else if(!item.navigation&&!item.entry&&!visualOperationRequested(item.question))item.focus=readFocus(item.question);
     }
    }
   }else if(item.entry){
@@ -186,6 +193,8 @@ export class VoiceControlSession{
   const readOnly=input.step===controlStepLimit||(!item.navigation&&(!item.entry||item.entry==='ambiguous')&&!visualOperationRequested(item.question));
   const local:ControlPlan|undefined=item.entry==='ambiguous'?{action:'answer',text:'有多个输入框符合描述。请说出完整的字段名，或先选定要填写的输入框。'}:item.entry?(input.step===1?item.entry.plan:
    {action:'answer',text:'已核对「'+item.entry.field+'」中的文字。未提交。'}):item.manualSend?{action:'answer',text:manualSendHint}:item.navigation&&navigationStep(item.navigation,input.step,input.controls);
+  const focus=item.focus;
+  const offered=!focus?input.controls:'ids' in focus?input.controls.filter(c=>focus.ids.includes(c.id)):[];
   const operation=!local&&!readOnly&&operationRequested(item.question,input.step);
   let started=false;
   const current=()=>{if(this.latest!==item||item.next!==0)throw stale();};
@@ -196,26 +205,35 @@ export class VoiceControlSession{
   };
   const complete=(raw?:string)=>{
    current();
-   const plan=local??parseControlPlan(raw??'',input.controls,readOnly);
+   const plan=local??parseControlPlan(raw??'',offered,readOnly);
    if(plan.action==='answer'){
     if(operation&&!impediment.test(plan.text)){
-     if(input.controls.some(c=>c.actions.length))throw new IncompletePlan('action');
+     if(offered.some(c=>c.actions.length))throw new IncompletePlan('action');
      plan.text='当前窗口没有可操作的控件，未执行这一步。';
     }
     this.latest=undefined;this.answered=item.sequence;
-   }else{item.next=input.step+1;item.results=input.results;}
+   }else{
+    if(focus){
+     const chosen=offered.find(c=>c.id===plan.id);
+     if(!chosen||plan.action!=='click')throw stale();
+     item.navigation={targets:[{role:chosen.role,label:chosen.label}]};
+     item.focus=undefined;
+    }
+    item.next=input.step+1;item.results=input.results;
+   }
    return plan;
   };
   return {budget:item.budget,local:!!local,readOnly,
    get prompt(){
     // A read-only answer needs visible context, never a dispatch handle.
     // Keep duplicate labels in order. Editable values stay out of both forms.
-    const controls=input.controls.map(c=>{
+    const controls=offered.map(c=>{
      const editable=c.actions.includes('setText');
      if(readOnly)return {role:c.role,label:c.label,value:editable?undefined:c.value};
      return editable?{...c,value:undefined,requiresConfirmation:true}:c;
     });
-    return JSON.stringify({question:item.question,app:input.app,controls,results:input.results,previous:input.previous,readOnly});
+    return JSON.stringify({question:item.question,app:input.app,controls,results:input.results,previous:focus?undefined:input.previous,readOnly,
+     view:focus&&('corner' in focus?'当前窗口的'+focus.corner+'角，可能只显示局部':'候选区域。只可提议唯一明确符合口述的一次点击，不确定时说明原因。')});
    },
    finalAction:local?.action==='setText'||local?.action==='click'&&item.navigation?.targets.length===input.step,
    finish:(raw?:string)=>{begin();return complete(raw);},

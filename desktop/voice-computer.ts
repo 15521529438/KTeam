@@ -1,3 +1,5 @@
+import {planningImage} from './voice-focus.js';
+import type {VoiceFocus} from '../src/protocol/voice-focus.js';
 import {disclosureSample,sameControlRegion} from './voice-region.js';
 import {actionGuide,answerGuide,type Guide} from './voice-guidance.js';
 import {randomUUID} from 'node:crypto';
@@ -15,8 +17,8 @@ type Observation=Awaited<ReturnType<Capture['observe']>>;
 type Selection={windowId:string;identity:string};
 type Warm={selected:Selection;reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
  probing?:boolean;invalid?:boolean;probe?:Promise<{error:unknown}|undefined>};
-export type StepEvent='plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan'|'driverAck'|'repaintWait'|'axRead'|'receiptCheck'|'nativePinned'|'nativeProven'|'earlyReceipt'|'nativeDispatch'|'webInverse';
-export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string}};
+export type StepEvent='target'|'accepted'|'plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan'|'driverAck'|'repaintWait'|'axRead'|'receiptCheck'|'nativePinned'|'nativeProven'|'earlyReceipt'|'nativeDispatch'|'webInverse';
+export type Progress={sequence:number;step:number;message:string;pulse?:true;approval?:{id:string;label:string}};
 type Turn={generation:number;held?:Promise<void>;controller:AbortController;progress:Progress;decide?:(allow:boolean)=>void};
 type Input={
  notify?:(value:Progress)=>void;
@@ -27,7 +29,7 @@ type Input={
  panelBounds?:PanelBounds;
  onTakeover?:()=>void;
  guard:()=>void;revalidate:()=>Promise<void>;
- request:(value:Record<string,unknown>,signalLocal?:(finalAction:boolean)=>void,claimImage?:()=>Promise<string>)=>Promise<unknown>;
+ request:(value:Record<string,unknown>,signalLocal?:(finalAction:boolean,visual?:boolean)=>void,claimImage?:(focus?:VoiceFocus)=>Promise<string>)=>Promise<unknown>;
 };
 const failure=(code:string)=>new KTeamError(code,409);
 // IDs and image bytes change as the UI redraws. A spoken turn may act on a
@@ -116,13 +118,24 @@ export class VoiceComputer{
   }).catch(()=>{});
   this.expireWarm(warm);
  }
+ private readonly quietChecks=new WeakMap<Warm,number>();
  // The full tree may have taken longer than a redraw. Check for a
  // superseded screenshot while final speech recognition is still running.
  // Nothing here can authorize a plan or deliver a frame to a model.
- prepareTurn(active:()=>boolean){
+ prepareTurn(active:()=>boolean,final=false){
   const {warm,selected}=this;
-  if(!selected||warm?.probe||this.refresh||!this.capture.checkControl||!active())return;
+  if(!selected||this.refresh||!this.capture.checkControl||!active())return;
   if(!warm){this.prefetch();return;}
+  if(warm.probe){
+   // A quiet hint can precede the final boundary by several redraws.
+   // Recheck at most once after a successful hint. Never displace a
+   // pending probe or mask its failure. A recent result needs no repeat.
+   const checked=this.quietChecks.get(warm);
+   if(!final||checked===undefined)return;
+   this.quietChecks.delete(warm);
+   const now=performance.now();
+   if(now-checked<150&&now-(warm.capturedAt??-Infinity)<1350)return;
+  }
   const live=()=>this.ready&&!this.turn&&!this.refresh&&this.selected===selected&&
    this.warm===warm&&!warm.controller.signal.aborted&&active();
   warm.probe=warm.read.then(async observation=>{
@@ -131,7 +144,13 @@ export class VoiceComputer{
    if(age>=0&&age<1350){
     warm.probing=true;
     try{
-     if(await this.capture.checkControl!(selected.windowId,warm.controller.signal,observation.revision)===true)return;
+     if(await this.capture.checkControl!(selected.windowId,warm.controller.signal,observation.revision)===true){
+      const now=performance.now();
+      if(now-(observation.capturedAt??-Infinity)<1350){
+       if(!final)this.quietChecks.set(warm,now);
+       return;
+      }
+     }
     }finally{warm.probing=false;}
    }
    // A claim may have started during the check. That claim must also
@@ -479,22 +498,22 @@ export class VoiceComputer{
      // Keep the original checked frame local. Only an unclaimed first step
      // can request its bytes, exactly once, within this live request.
      let available=input.localNavigation&&step===1;
-     const claimImage=async()=>{
+     const claimImage=async(focus?:VoiceFocus)=>{
       // A tentative interruption can overlap the host's needsFrame reply.
       // Wait for silence or cancellation before exposing this one frame.
       while(turn.held)await turn.held;
       guard();
       if(!available||navigating)throw failure('assist_invalid');
       available=false;
-      return frame.png.toString('base64');
+      return planningImage(frame.png,surface,focus);
      };
      const png=!navigating&&!available?frame.png.toString('base64'):undefined;
      if(!available&&!receiptOnly)frame.png.fill(0);
      try{
-      response=await request({sequence,step,controlId,app,...(png?{png}:{}),controls,results:[...results],previous},final=>{
+      response=await request({sequence,step,controlId,app,...(png?{png}:{}),controls,results:[...results],previous},(final,visual)=>{
        if(input.localNavigation){
-        input.metric?.('localPlan');
-        localStep=true;
+        if(!visual)input.metric?.('localPlan');
+        localStep=!visual;
         navigating=true;
         last=final;
        }
@@ -527,9 +546,11 @@ export class VoiceComputer{
     const target=surface.controls.find(c=>c.id===action.id)!;
     if(step===controlStepLimit||used.has(controlKey(target)))return answer('已停止重复操作，请核对当前窗口。');
     used.add(controlKey(target));
+    input.metric?.('target');
     this.capture.guide?.(windowId,actionGuide(surface,action));
+    const scopedVisual=navigating&&!localStep;
     const quick=input.quickNavigation===true&&localStep&&quickNavigationTarget(surface,action);
-    if(confirm&&!quick){
+    if((confirm||scopedVisual)&&!quick){
      turn.progress.message='等待确认';
      const allowed=await this.confirm(turn,label,input);
      while(turn.held)await turn.held;

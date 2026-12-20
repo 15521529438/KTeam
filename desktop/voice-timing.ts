@@ -65,15 +65,25 @@ export class VoiceTiming{
   if(kind!==undefined)values.boundaryKind=kind;
   const n={verified:0,observations:0,observeMs:0,approvalMs:0,prefetched:0,
    calls:0,inputTokens:0,outputTokens:0,modelMs:0,corrected:0,usageReported:1};
-  let dispatch:number|undefined,webInverse:number|undefined;
+  let dispatch:number|undefined,webInverse:number|undefined,lastVerified:number|undefined;
+  let accepted=false,done=false;
   const metric=(event:StepEvent,ms=0)=>{
+   if(done)return;
    switch(event){
     case 'plan':values.stopToPlanMs??=since();break;
+    case 'target':values.stopToTargetMs??=since();break;
     case 'dispatch':
      dispatch=since();
+     accepted=false;
      webInverse=undefined;
      values.stopToDispatchMs??=dispatch;
      break;
+    case 'accepted':
+     // A successful driver response is a progress cue, never proof of change.
+     if(dispatch===undefined||accepted)break;
+     accepted=true;
+     values.stopToAcceptedMs??=since();
+     return 'accepted' as const;
     // Only attribute a native web result to a verified, dispatched step.
     // Missing means the reader wasn't used. Zero means a guarded fallback.
     case 'webInverse':
@@ -83,7 +93,10 @@ export class VoiceTiming{
      const at=since();
      values.stopToEffectMs??=at;
      n.verified++;
-     if(dispatch!==undefined)values['effect'+n.verified+'Ms']=Math.max(0,at-dispatch);
+     if(dispatch!==undefined){
+      lastVerified=at;
+      values['effect'+n.verified+'Ms']=Math.max(0,at-dispatch);
+     }
      if(dispatch!==undefined&&webInverse!==undefined)values['webInverse'+n.verified]=webInverse;
      dispatch=undefined;
      break;
@@ -111,7 +124,6 @@ export class VoiceTiming{
    if(m.corrected)n.corrected++;
    if(!m.usageReported)n.usageReported=0;
   };
-  let done=false;
   const finish=(failed=false,interrupted=false)=>{
    if(done)return;
    done=true;
@@ -120,6 +132,8 @@ export class VoiceTiming{
    values.audioBytes=audioBytes;values.audioPackets=audioPackets;
    this.previous={...current};
    if(!failed)values.stopToAnswerMs=since();
+   // Keep stopToEffectMs as the first effect, including on partial turns.
+   if(!failed&&!interrupted&&dispatch===undefined&&lastVerified!==undefined)values.stopToVerifiedMs=lastVerified;
    this.monitor?.record({...values,...n,elapsedMs:this.now()-start,failed:Number(failed),interruptions:Number(interrupted),
     rtc:Number((values.screenFrames??0)+(values.audioPackets??0)>0)});
   };

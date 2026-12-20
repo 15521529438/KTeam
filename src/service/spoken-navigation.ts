@@ -1,8 +1,8 @@
 import {pinyin} from 'pinyin-pro';
 import {controlStepLimit,dangerousVoiceControl,type VoiceControl,type ControlPlan} from '../protocol/voice-control.js';
 
-type Target={label:string;role:string;panelLauncher?:true};
-export type Navigation={targets:Target[];notice?:string};
+type Target={label:string;role:string;panelLauncher?:true;checkbox?:string};
+export type Navigation={targets:Target[];notice?:string;missing?:true};
 const blocked=(notice:string):Navigation=>({targets:[],notice});
 const unclear=()=>blocked('没有找到唯一匹配的控件。请说出窗口上的完整名称。');
 const direction=/^(?:左|右|上|下)(?:侧|边|方)(?:上方|下方)?(?:的)?/u;
@@ -129,12 +129,14 @@ const unsafeDisclosureWord=(s:string)=>!/^[a-z]{3,32}$/u.test(s)||dangerousVoice
 // A floating launcher may expose only the panel name. Its structural
 // evidence must survive the fresh observation. Never infer it by sound.
 function panelLauncher(name:string,controls:VoiceControl[]){
- if(controls.length>=100||unsafeDisclosureWord(name)||
+ const exactWord=/^[\p{L}\p{M}]{2,24}$/u.test(name)&&/[^a-z]/u.test(name)&&!dangerousVoiceControl.test(name)&&
+    !/^(?:取消|拒绝|停止|暂停|返回|向前|向后|展开|收起|显示|隐藏|打开|关闭|折叠|撤销|不|别|勿)/u.test(name);
+ if(controls.length>=100||(!exactWord&&unsafeDisclosureWord(name))||
     /^(?:back|forward|next|previous|expand|collapse|show|hide)$/u.test(name))return;
  const marked=controls.filter(c=>c.panelLauncher===true);
  const button=marked[0];
  if(marked.length!==1||!button||button.role!=='AXButton'||button.actions.length!==1||button.actions[0]!=='click'||
-    !/^[A-Za-z]{3,24}$/u.test(button.label)||clean(button.label)!==name)return;
+    !(exactWord?/^[\p{L}\p{M}]{2,24}$/u:/^[A-Za-z]{3,24}$/u).test(button.label)||clean(button.label)!==name)return;
  const conflicts=new Set([name,'展开','收起','展开'+name,'收起'+name,'显示'+name,'隐藏'+name,'打开'+name,'折叠'+name]);
  for(const other of controls){
   if(other===button)continue;
@@ -205,6 +207,12 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
  if(/填写|输入|写入|勾选|滚动|查找|搜索|阅读|并告诉/u.test(text))return;
  // A pause can separate a disclosure verb and a complete Latin name.
  // Do not join a split word, a list of controls or two instructions.
+ const named=/^(?:请)?(?:展开([\p{L}\p{M}]{2,24})|(?:点击|点按|单击)展开([\p{L}\p{M}]{2,24})按钮)$/u.exec(text);
+ const subject=named?.[1]??named?.[2];
+ if(subject&&/[^a-z]/u.test(subject)&&!subject.endsWith('按钮')&&!/\p{L}\s+\p{L}/u.test(speech.replace(/^(?:请)?(?:(?:点击|点按|单击))?展开\s*/u,'').replace(/\s*按钮[。.!！]*$/u,''))){
+  const button=panelLauncher(subject,controls);
+  if(button)return {targets:[{role:button.role,label:button.label,panelLauncher:true}]};
+ }
  const disclosure=/^(?:请[。,]?)?(?:(?:点击|点按|单击)[。,]?)?(展开|收起|显示|隐藏)([。,]?)([a-z][a-z0-9]*)(?:[。,]?(按钮))?$/u.exec(text);
  if(disclosure){
   const [,verb,separator,name,suffix='']=disclosure;
@@ -272,6 +280,12 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
   const found=matches[0]??(choice?spokenChoice(phrase.slice(direct?.[0].length??0),controls):undefined);
   if(spokenOrder&&found?.role!=='AXRadioButton')return unclear();
   if(found&&(dangerousVoiceControl.test(found.label)||dangerousVoiceControl.test(clean(found.label))))return unclear();
+  // A checkbox has a readable postcondition in both directions. Only a
+  // single explicit click toggles it. Never invert a request to select it.
+  if(found?.role==='AXCheckBox'&&direct&&/^(?:点击|点按|单击|点一下)$/u.test(direct[0])&&phrases.length===1){
+   if(found.value!=='已选中'&&found.value!=='未选中')return unclear();
+   return {targets:[{role:found.role,label:found.label,checkbox:found.value}]};
+  }
   if(found&&!['AXRadioButton','AXButton'].includes(found.role))return;
   if(found){
    target={role:found.role,label:found.label};
@@ -285,6 +299,7 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
    // A named control disappearing must not let a planner choose an unrelated ID.
    const descriptive=/颜色|[色角]|图案|带有|图标旁|第.+个|最[左右上下]|附近|旁边|开头|结尾/u.test(phrase);
    if(descriptive)return;
+   if(direct&&!targets.length&&phrases.length===1&&!count&&!spokenOrder)return {...unclear(),missing:true};
    if(targets.length||direct||/^(?:展开|收起|显示|隐藏)[a-z]+(?:按钮)?$/u.test(phrase))return unclear();
    return;
   }
@@ -303,7 +318,7 @@ export function navigationStep(plan:Navigation,step:number,controls:VoiceControl
  if(!target)return answer('已逐步核对 '+verified+' 步操作。'+plan.targets.map(t=>'「'+t.label+'」').join(' → '));
  const matching=controls.filter(c=>clean(c.label)===clean(target.label)&&c.actions.includes('click'));
  const current=matching[0];
- if(matching.length!==1||!current||current.role!==target.role||current.label!==target.label||
+ if(matching.length!==1||!current||current.role!==target.role||current.label!==target.label||target.checkbox!==undefined&&current.value!==target.checkbox||
     target.panelLauncher&&panelLauncher(clean(target.label),controls)!==current)
   return answer('已核对 '+verified+' 步。下一项控件已变化，已停止。');
  if(current.role==='AXRadioButton'&&current.value!=='未选中'){

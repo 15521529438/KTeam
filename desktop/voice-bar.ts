@@ -1,3 +1,4 @@
+import {voiceFocus} from '../src/protocol/voice-focus.js';
 import {voiceAppHint,windowPreference} from '../src/service/voice-preferences.js';
 import type {VideoSink} from './assist-capture.js';
 import {VoiceObservationPolicy} from './voice-observation-policy.js';
@@ -50,7 +51,7 @@ type Session=Target&{
 const fail=(code:string)=>new KTeamError(code,409);
 const same=(a:Target,b:Target)=>a.roomId===b.roomId&&a.botId===b.botId;
 const ok={ok:true as const};
-const needsFrame=z.strictObject({ok:z.literal(true),needsFrame:z.literal(true)});
+const needsFrame=z.strictObject({ok:z.literal(true),needsFrame:z.literal(true),focus:voiceFocus.optional()});
 const missingMedia=z.strictObject({ok:z.literal(true),mediaMissing:z.literal(true)});
 const acceptedVideo=z.strictObject({ok:z.literal(true),base:id});
 const refusedVideo=z.strictObject({ok:z.literal(true),skipped:z.literal(true),backpressure:z.literal(true),clip:id,retained:id});
@@ -396,7 +397,14 @@ export class VoiceBar{
     if(this.current===s&&s.turn===turn)
      void this.remote(s,'interrupt',{kind:'controlStep',sequence}).catch(()=>{});
    },
-   metric:timing?.metric,
+   metric:(event,ms)=>{
+    if(timing?.metric(event,ms)!=='accepted'||this.current!==s||s.turn!==turn||turn.hold)return;
+    const progress=s.computer?.progress;
+    if(!progress||progress.sequence!==sequence||progress.approval)return;
+    // An ephemeral cue carries no control label and is never put in heartbeats.
+    try{this.events?.notify(s.assistId,{sequence,step:progress.step,message:'',pulse:true});}
+    catch{/* Losing the panel cannot change the outcome of a dispatched action. */}
+   },
    notify:progress=>{if(this.current===s&&s.turn===turn&&!turn.hold)this.events?.notify(s.assistId,progress);},
    sequence,question,controlId:instruction!.controlId,previous:s.previous,guard,
    revalidate:async()=>{await this.remote(s,'heartbeat');guard();},
@@ -409,11 +417,22 @@ export class VoiceBar{
      guard();
      // An explicit, unclaimed first-step response is the only case in which
      // a local probe can be followed by a model request.
-     if(needsFrame.safeParse(candidate).success){
+     const frame=needsFrame.safeParse(candidate).data;
+     if(frame){
       if(navigating||payload.step!==1||!claimImage)throw fail('assist_invalid');
-      const image=await claimImage();
+      const image=await claimImage(frame.focus);
       guard();
       reply=await this.visualStep(s,{...payload,png:image},guard);
+      if(frame.focus&&reply.controlError===undefined){
+       const plan=controlPlan.parse(reply.plan);
+       if(plan.action!=='answer'){
+        if(plan.action!=='click'||!('ids' in frame.focus)||!frame.focus.ids.includes(plan.id))throw fail('assist_invalid');
+        // The model can propose one confirmed click. The next step accepts
+        // only its local effect receipt and grants no further interaction.
+        navigating=true;
+        signalLocal?.(true,true);
+       }
+      }
      }else{
       const local=navigationResult.safeParse(candidate).data;
       if(!local)throw fail('assist_invalid');
@@ -508,7 +527,7 @@ export class VoiceBar{
      if(speech&&!speech.ended){
       speech.ended=true;
       if(!s.turn&&!s.interrupting)s.computer.prepareTurn(()=>this.current===s&&s.speech===speech&&
-       !this.expired(s)&&!s.turn&&!s.interrupting);
+       !this.expired(s)&&!s.turn&&!s.interrupting,true);
      }
     }
     else if(!s.turn&&!s.interrupting)s.computer.prefetch(s.localNavigation?undefined:png=>s.media?.stageScreen(png),true);

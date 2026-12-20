@@ -302,14 +302,24 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
 }
 
 type ReceiptStage='driverAck'|'repaintWait'|'axRead'|'receiptCheck';
-type ReceiptMetric=(event:ReceiptStage|'nativePinned'|'nativeProven'|'webInverse'|'earlyReceipt'|'nativeDispatch',value:number)=>void;
+type ReceiptMetric=(event:ReceiptStage|'accepted'|'nativePinned'|'nativeProven'|'webInverse'|'earlyReceipt'|'nativeDispatch',value:number)=>void;
 
 // Concurrent waits overlap. Each span belongs to one action and records no
 // text, control identity, coordinates or pixels. Never shift a dispatch mark.
 async function measure<T>(report:ReceiptMetric|undefined,event:ReceiptStage,start:()=>Promise<T>){
  if(!report)return start();
  const at=performance.now();
- try{return await start();}finally{report(event,performance.now()-at);}
+ // The driver span includes failures. Only a validated run_steps reply or
+ // a successful native press may signal acceptance, before effect checks.
+ let accepted=false;
+ try{
+  const value=await start();
+  accepted=event==='driverAck';
+  return value;
+ }finally{
+  report(event,performance.now()-at);
+  if(accepted)report('accepted',1);
+ }
 }
 
 type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>)=>Promise<void>;

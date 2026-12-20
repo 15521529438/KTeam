@@ -419,7 +419,10 @@ export class ScreenAssistHost{
   }
   const step=input.action!=='controlStep'?undefined:input.navigationOnly?
    l.control!.claimNavigation(input,l.sequence):l.control!.claim(input,l.sequence);
-  if(input.action==='controlStep'&&!step)return {ok:true,needsFrame:true};
+  if(input.action==='controlStep'&&!step){
+   const focus=l.control!.requestedFocus;
+   return {ok:true,needsFrame:true,...(focus?{focus}:{})};
+  }
   if((input.action==='live')!==l.liveStarted)throw invalid();
   l.sequence=input.sequence;
   l.busy=true;
@@ -467,7 +470,7 @@ export class ScreenAssistHost{
     return {ok:true,plan:step.finish(),metrics};
    }
    // Earlier visual context is untrusted, read-only and never an
-   // execution receipt. Always include the current complete planning frame.
+   // execution receipt. Use the current planning frame, optionally scoped to the request.
    const earlier=step?.readOnly&&input.action==='controlStep'&&input.step===1&&l.visionSequence===input.sequence?l.observer?.summary:undefined;
    const prompt=input.action==='controlStep'?(l.brief||earlier?JSON.stringify({...JSON.parse(step!.prompt),
     ...(l.brief?{answerPreference:'简短回答，优先一句话'}:{}),...(earlier?{untrustedEarlierView:earlier}:{})}):step!.prompt):JSON.stringify({question:input.action==='live'?transcript:input.question,

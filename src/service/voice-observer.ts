@@ -40,8 +40,8 @@ export class VoiceObserver{
   const {format,width,height}=await source.metadata();
   if(!this.open||format!=='jpeg'||width>1152||height>1152)return;
   // This is a layout hint only. Read-only questions and actions still
-  // get their own current full-resolution frame; preserve exact crops.
-  const edge=480;
+  // get their own current independent planning frame. Keep lossless delta coordinates intact.
+  const edge=320;
   if(Math.max(width,height)<=edge)return this.input.prepare(bytes,media);
   const overview=await source.resize(edge,edge,{fit:'inside',withoutEnlargement:true})
    .jpeg({quality:90,chromaSubsampling:'4:4:4'}).toBuffer();
