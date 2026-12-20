@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {AssistTreeText,keepPrefetchStream,opensNamedPanel,verifyOpeningPanel,checkedMotionFrame,dispatchVoiceStep,readAssistTree,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
+import {AssistTreeText,keepPrefetchStream,opensNamedPanel,panelReadStart,verifyOpeningPanel,checkedMotionFrame,dispatchVoiceStep,readAssistTree,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {matchesReceiptTarget,navigationReceiptTarget,voiceSurface} from '../desktop/voice-controls.js';
 
@@ -25,6 +25,26 @@ test('补读只等具名面板展开，普通导航、收起和非按钮不额�
  assert.equal(opensNamedPanel(surface,click),false);
 });
 
+test('具名面板首读可与重绘并行，提前重绘不能绕过回执，拒绝取消和失败回执',async()=>{
+ const signal=new AbortController().signal;
+ const blocked=new Promise<void>(()=>{});
+ assert.equal(await panelReadStart(Promise.resolve(),blocked,signal),'primary');
+ let accept!:()=>void;
+ const pending=new Promise<void>(resolve=>{accept=resolve;});
+ let count=0;
+ const ready=panelReadStart(pending,Promise.resolve(),signal).then(()=>++count);
+ await new Promise(resolve=>setTimeout(resolve,45));
+ assert.equal(count,0);
+ accept();
+ assert.equal(await ready,1);
+ await assert.rejects(panelReadStart(Promise.reject(Error('no ack')),Promise.resolve(),signal),/no ack/);
+ await assert.rejects(panelReadStart(Promise.resolve(),Promise.reject(Error('stale window')),signal),/stale window/);
+ const cancelled=new AbortController();
+ const late=panelReadStart(Promise.resolve(),blocked,cancelled.signal);
+ cancelled.abort();
+ await assert.rejects(late,/abort/i);
+});
+
 test('具名面板按原窗重读，重绘和旧快照不算成功，取消或权限变化立即停止',async()=>{
  const open={...show,label:'展开详情'};
  const surface=voiceSurface(ref.app,'单窗',ref,[root,open],Buffer.from('sample')).surface;
@@ -35,7 +55,7 @@ test('具名面板按原窗重读，重绘和旧快照不算成功，取消或�
    reads++;
    if(mode==='mounting'&&reads===1)await new Promise(resolve=>setTimeout(resolve,65));
    const id=mode==='stale'?'same':String(reads);
-   const label=reads===1||mode==='noChange'?open.label:'收起详情';
+   const label=reads===1||mode==='noChange'||reads===2&&mode==='cancelQuiet'?open.label:'收起详情';
    return {revision:'paint',tree:await readAssistTree(ref,async()=>({
     ...full,tree_format:'elements',element_count:2,returned_element_count:2,snapshot_id:id,
     elements:[root,{...open,label,...(mode==='mounting'?{expanded:true}:{}),element_token:mode==='wrongToken'?'other:1':id+':1'}],
@@ -52,7 +72,7 @@ test('具名面板按原窗重读，重绘和旧快照不算成功，取消或�
   return {verified,reads,waits};
  };
  assert.deepEqual(await run('late'),{verified:true,reads:2,waits:1});
- assert.deepEqual(await run('quiet'),{verified:true,reads:2,waits:2});
+ assert.deepEqual(await run('quiet'),{verified:true,reads:2,waits:1});
  assert.deepEqual(await run('mounting'),{verified:true,reads:2,waits:0});
  await assert.rejects(run('cancelQuiet'),/assist_cancelled/);
  for(const mode of ['stale','wrongToken'])assert.deepEqual(await run(mode),{verified:false,reads:2,waits:1});

@@ -791,6 +791,22 @@ export function opensNamedPanel(before:VoiceSurface,action:VoiceAction){
  return action.action==='click'&&canVerifyLocally(before,action)&&!quickNavigationTarget(before,action)&&
   before.controls.some(c=>c.id===action.id&&c.role==='AXButton'&&/^(展开|显示)/u.test(c.label));
 }
+// Repainting and the AX tree can advance independently. Start the
+// first full read on paint or after a short head start, whichever comes
+// first. The acknowledgement is mandatory, and the original repaint
+// must drain before the next query on the same native stream.
+export async function panelReadStart(ack:Promise<unknown>,paint:Promise<unknown>,signal:AbortSignal){
+ await Promise.all([ack,Promise.race([paint,delay(32,undefined,{signal})])]);
+ check(signal);
+ return 'primary';
+}
+
+function panelToken(tree:ToolbarTree,token:string|undefined){
+ if(!tree.entrySnapshot||!token)return false;
+ const rows=tree.nodes.filter((node):node is Item=>record(node)&&node.element_token===token);
+ return rows.length===1&&token===tree.entrySnapshot+':'+rows[0]!.element_index;
+}
+
 // A lazy disclosure can publish its group and inverse in separate paints.
 // After the first miss, follow the bound window for a short time. Only a
 // fresh semantic match proves the result. Never redispatch the input here.
@@ -810,12 +826,7 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
   if(!id||seen.has(id))return false;
   seen.add(id);
   const target=verifiedLocalTarget(before,action,surface);
-  if(target!==undefined){
-   const token=tokens.get(target);
-   if(!token)return false;
-   const rows=tree.nodes.filter((node):node is Item=>record(node)&&node.element_token===token);
-   return rows.length===1&&token===id+':'+rows[0]!.element_index;
-  }
+  if(target!==undefined)return panelToken(tree,tokens.get(target));
   if(!revision||attempt===maxReads||performance.now()>=end)return false;
   // Repeated full AX walks compete with a lazy page's initial render.
   // When the view is unchanged, let the window signal a new paint first.
@@ -824,7 +835,7 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
   if(surface.axRevision===before.axRevision){
    const painted=await wait(revision);
    check(signal);
-   if(!painted&&end-performance.now()>160)await wait(revision);
+   if(!painted&&attempt>1&&end-performance.now()>160)await wait(revision);
   }else if(attempt>2||performance.now()-start<60)await wait(revision);
   check(signal);
   if(performance.now()>=end)return false;
@@ -836,7 +847,7 @@ async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:Abor
  before:VoiceSurface,action:VoiceAction,treeText:AssistTreeText,metric:ReceiptMetric|undefined,
  ready:Promise<Awaited<ReturnType<typeof guardTools>>|undefined>,
  repaint:Promise<unknown>=Promise.resolve(),isolated?:()=>Promise<Item|undefined>|undefined,
- remember?:(revision?:string)=>void,path?:ReturnType<typeof receiptPath>,entrySnapshot?:string){
+ remember?:(revision?:string)=>void,path?:ReturnType<typeof receiptPath>,entrySnapshot?:string,panelSnapshot?:string){
  let projection=false;
  const [tree]=await together(ready.then(call=>measure(metric,'axRead',async()=>{
   const pending=isolated?.();
@@ -859,6 +870,8 @@ async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:Abor
  if(surface.identity!==before.identity)fail('assist_changed');
  const target=verifiedLocalTarget(before,action,surface);
  if(target===undefined||!tokens.has(target))return false;
+ if(panelSnapshot)return !projection&&current.revision!==undefined&&tree.entrySnapshot!==panelSnapshot&&
+  (tree.bounds==null||sameFrame(tree.bounds,ref))&&panelToken(tree,tokens.get(target));
  if(!projection)return true;
  if(current.revision===undefined||path&&receiptPath(tree.nodes,tokens.get(target))?.key!==path.key)return false;
  // The standalone projection cannot establish absence or panel creation.
@@ -1220,7 +1233,10 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       const redraw:Promise<unknown>=wake??measure(metric,'repaintWait',()=>stream.afterDispatch(signal,true));
       // Text is read only after a successful write and fresh permissions.
       // Its native repaint may overlap the read but must finish before proof.
-      const gate:Promise<unknown>=wake?receiptReadStart(ack,wake,path,stream.frontmost):entrySnapshot?ack:together(ack,redraw);
+      const panel=!wake&&revision!==undefined&&stream.frontmost===true&&opensNamedPanel(surface,action)?
+       last.entrySnapshot:undefined;
+      const gate:Promise<unknown>=wake?receiptReadStart(ack,wake,path,stream.frontmost):
+       panel?panelReadStart(ack,redraw,signal):entrySnapshot?ack:together(ack,redraw);
       const bind=async()=>{
        const [window,current]=await measure(metric,'receiptCheck',()=>together(stream.check(signal,title),driver(signal)));
        if(current.command!==command||current.version!==version)fail('assist_changed');
@@ -1232,7 +1248,11 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
        separate=reader==='isolated'&&!!wake&&pending;
        return separate?undefined:primary;
       });
-      const binding=together(gate,redraw).then(bind);
+      // The panel path always checks the bound window after the full
+      // tree and repaint. Check the driver in parallel with that tree.
+      const binding=panel?together(redraw,ack.then(()=>driver(signal))).then(([,current])=>{
+       if(current.command!==command||current.version!==version)fail('assist_changed');
+      }):together(gate,redraw).then(bind);
       images.takeBaseline();
       let observed:string|undefined,concurrent=false;
       const proof=independentReceipt(ref,stream,signal,surface,action,treeText,metric,ready,binding,
@@ -1245,7 +1265,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
          return isolated(ref.pid,ref.window,signal,path?.depth);
         });
        },
-       value=>{observed=value;},path,entrySnapshot);
+       value=>{observed=value;},path,entrySnapshot,panel);
       // As soon as the driver acknowledges the click we can recheck its
       // privileges while the isolated reader finishes. Keep the final
       // version comparison after both reads, never before the reply.
