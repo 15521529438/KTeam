@@ -5,7 +5,7 @@ import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame,type VideoEncodingCache} from './assist-stream.js';
 import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
-import {actionStep,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,webPanelTarget,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
@@ -789,7 +789,7 @@ export async function verifiedBatchEntry(response:Item,ref:ToolbarWindow,before:
 
 export function opensNamedPanel(before:VoiceSurface,action:VoiceAction){
  return action.action==='click'&&canVerifyLocally(before,action)&&!quickNavigationTarget(before,action)&&
-  before.controls.some(c=>c.id===action.id&&c.role==='AXButton'&&/^(展开|显示)/u.test(c.label));
+  (webPanelTarget(before,action)||before.controls.some(c=>c.id===action.id&&c.role==='AXButton'&&/^(展开|显示)/u.test(c.label)));
 }
 // Repainting and the AX tree can advance independently. Start the
 // first full read on paint or after a short head start, whichever comes

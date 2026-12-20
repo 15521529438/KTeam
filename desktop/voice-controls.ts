@@ -1,3 +1,4 @@
+import {webPanel,openedWebPanel} from './voice-panel.js';
 import {recordPassiveText} from './voice-passive-text.js';
 import {createHash} from 'node:crypto';
 import {clickLabel,entryLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
@@ -31,7 +32,7 @@ function normal(value:unknown){
 type Box={x:number;y:number;w:number;h:number};
 // Keep geometry off the serializable surface. Static text is used only for
 // exact local matches; the index retains no text, tokens or node references.
-type Guides={actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
+type Guides={panel?:ReturnType<typeof webPanel>;actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
 // A live number can appear both in a link's accessible name and in a
 // read-only caption. Only those two fields may vary, outside the target.
 // These records contain no label, URL, image or driver token.
@@ -213,6 +214,13 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  }
  // Duplicates found past the inventory limit also invalidate the receipt.
  for(const field of fields)if(field.anchor&&!tokens.has(field.id))delete field.anchor;
+ if(controls.length<100){
+  guide.panel=webPanel(nodes,controls,tokens);
+  const launcher=guide.panel?.launcher;
+  if(launcher&&guide.actions.has(launcher.id)&&!safeNavigation.test(launcher.name)){
+   controls[launcher.id-1]!.panelLauncher=true;
+  }
+ }
  const identity=hash(JSON.stringify([app,title]));
  const image=hash(png);
  const axRevision=hash(JSON.stringify([identity,stable,controls,fields]));
@@ -294,7 +302,13 @@ const reversedButton=/^(收起|展开|显示|隐藏)(.+)$/u;
 export function canVerifyLocally(before:VoiceSurface,plan:VoiceAction){
  if(plan.action!=='click')return false;
  const {field}=find(before,plan);
- return (field.role==='AXRadioButton'&&field.checked===false)||(field.role==='AXButton'&&reversedButton.test(field.label));
+ return (field.role==='AXRadioButton'&&field.checked===false)||
+  field.role==='AXButton'&&(reversedButton.test(field.label)||webPanelTarget(before,plan));
+}
+
+export function webPanelTarget(before:VoiceSurface,plan:VoiceAction){
+ return plan.action==='click'&&before.controls.some(c=>c.id===plan.id&&c.panelLauncher===true)&&
+  guides.get(before)?.panel?.launcher?.id===plan.id;
 }
 
 // A text receipt is a terminal read after explicit approval. Keep this
@@ -367,6 +381,7 @@ export function verifiedLocalTarget(before:VoiceSurface,plan:VoiceAction,after:V
   return current.length===1&&current[0]!.checked===true?current[0]!.id:undefined;
  }
  if(field.role!=='AXButton'||matching(after,field.label).length)return;
+ if(webPanelTarget(before,plan))return openedWebPanel(guides.get(before)?.panel,guides.get(after)?.panel,plan.id);
  const change=reversedButton.exec(field.label);
  if(!change)return;
  const verb:Record<string,string>={收起:'展开',展开:'收起',显示:'隐藏',隐藏:'显示'};

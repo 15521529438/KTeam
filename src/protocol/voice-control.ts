@@ -8,7 +8,7 @@ export const clickLabel=(name:string)=>'点击「'+name+'」';
 export type PartialControlResult={verifiedSteps:number;issue:'protocol'|'provider'|'capture'};
 const id=z.number().int().positive();
 export const voiceControl=z.strictObject({
- id,role:z.string().min(1).max(56),label:z.string().max(160),value:z.string().max(160).optional(),
+ id,panelLauncher:z.literal(true).optional(),role:z.string().min(1).max(56),label:z.string().max(160),value:z.string().max(160).optional(),
  actions:z.array(z.enum(['click','setText','scroll'])).max(3).refine(list=>new Set(list).size===list.length)
 });
 export type VoiceControl=z.infer<typeof voiceControl>;
