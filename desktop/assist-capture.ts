@@ -814,6 +814,7 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
  read:()=>Promise<{tree:ToolbarTree;revision?:string}>,wait:(revision:string)=>Promise<boolean>){
  if(!opensNamedPanel(before,action))return false;
  const seen=new Set<string>(),end=performance.now()+550,maxReads=6;
+ let lastTree=before.axRevision,lastPaint:string|undefined;
  for(let attempt=1;attempt<=maxReads;attempt++){
   check(signal);
   const start=performance.now();
@@ -828,15 +829,21 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
   const target=verifiedLocalTarget(before,action,surface);
   if(target!==undefined)return panelToken(tree,tokens.get(target));
   if(!revision||attempt===maxReads||performance.now()>=end)return false;
-  // Repeated full AX walks compete with a lazy page's initial render.
-  // When the view is unchanged, let the window signal a new paint first.
-  // A quiet window still gets a bounded resample (AX may publish silently).
-  // Once the panel starts mounting, follow the partial update promptly.
-  if(surface.axRevision===before.axRevision){
-   const painted=await wait(revision);
-   check(signal);
-   if(!painted&&attempt>1&&end-performance.now()>160)await wait(revision);
-  }else if(attempt>2||performance.now()-start<60)await wait(revision);
+  // A lazy page may remove the launcher long before the panel arrives.
+  // Back off on a repeated intermediate tree too. If a new frame already
+  // arrived during a slow walk, sample it now without waiting for another.
+  const repeated=surface.axRevision===lastTree;
+  const changedPaint=lastPaint!==undefined&&lastPaint!==revision;
+  lastTree=surface.axRevision;
+  lastPaint=revision;
+  const slow=performance.now()-start>=60;
+  if(repeated){
+   if(!changedPaint||!slow){
+    const painted=await wait(revision);
+    check(signal);
+    if(!painted&&attempt>1&&end-performance.now()>160)await wait(revision);
+   }
+  }else if(!slow||attempt>2&&!changedPaint)await wait(revision);
   check(signal);
   if(performance.now()>=end)return false;
  }

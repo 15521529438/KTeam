@@ -83,6 +83,33 @@ test('具名面板按原窗重读，重绘和旧快照不算成功，取消或�
  assert.equal((await run('recovered')).verified,true);
 });
 
+test('入口消失后对重复的中间状态等待重绘，读取期间已重绘时直接复查，仍需新面板证据',async()=>{
+ const open={...show,label:'展开详情'};
+ const surface=voiceSurface(ref.app,'单窗',ref,[root,open],Buffer.from('sample')).surface;
+ const run=async(progress:boolean,stop=false)=>{
+  const abort=new AbortController();
+  const waits:string[]=[];
+  let reads=0;
+  const verified=await verifyOpeningPanel(ref,surface,click,abort.signal,async()=>{
+   const id=String(++reads);
+   if(reads===2)await new Promise(resolve=>setTimeout(resolve,65));
+   const label=reads<3?'正在准备':'收起详情';
+   return {revision:progress&&reads>1?'next':'initial',tree:await readAssistTree(ref,async()=>({
+    ...full,tree_format:'elements',element_count:2,returned_element_count:2,snapshot_id:id,
+    elements:[root,{...open,label,element_token:id+':1'}]
+   }))};
+  },async revision=>{
+   waits.push(revision);
+   if(stop&&reads===2)abort.abort();
+   return true;
+  });
+  return {verified,reads,waits};
+ };
+ assert.deepEqual(await run(false),{verified:true,reads:3,waits:['initial','initial']});
+ assert.deepEqual(await run(true),{verified:true,reads:3,waits:['initial']});
+ await assert.rejects(run(false,true),/assist_cancelled/);
+});
+
 test('动态画面只用包围本帧的同窗双读，拒绝过期、复用或变化的控件',async()=>{
  const read=(id:string,extra:Record<string,unknown>={})=>readAssistTree(ref,async()=>({
   ...full,tree_format:'elements',element_count:2,returned_element_count:2,snapshot_id:id,
