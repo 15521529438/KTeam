@@ -43,8 +43,10 @@ export function verifyLocalTeam(app, team) {
     [app, 'com.kteam.desktop'],
     [join(app, 'Contents/Helpers/KTeamPoint'), 'KTeamPoint'],
     [join(app, 'Contents/Helpers/KTeam Mac Connector.app'), 'com.kteam.desktop.mac-personal'],
+    [join(app, 'Contents/Resources/voice-disclosure.node'), null],
   ]) {
-    const requirement = 'identifier "' + id + '" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "' + team + '"';
+    const requirement = (id ? 'identifier "' + id + '" and ' : '') +
+      'anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "' + team + '"';
     execFileSync('/usr/bin/codesign', ['--verify','--strict','-R='+requirement,path], {stdio:'inherit'});
   }
 }

@@ -1,0 +1,40 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {VoiceObservationPolicy} from '../desktop/voice-observation-policy.js';
+import type {VoiceChange} from '../desktop/voice-tiles.js';
+const motion:VoiceChange={reason:'spread',regions:0,changedRatio:.42,axChanged:false,subtle:false};
+const indicator:VoiceChange={reason:'delta',regions:1,changedRatio:.0001,axChanged:true,subtle:true};
+
+test('普通视觉在首帧之后抑制无效动画，保留小控件与改口，基准丢失或换段立即重建',()=>{
+ let time=0;
+ const view=new VoiceObservationPolicy(true,()=>time);
+ assert.ok(view.admit(motion));
+ view.accepted();
+ time=1050;
+ assert.equal(view.admit(motion),false);
+ assert.ok(view.admit(indicator));
+ view.partial('请显示侧边栏');
+ assert.equal(view.admit(motion),false);
+ assert.ok(view.delay(125)>125);
+ assert.equal(view.partial('现在屏幕上有什么变化？'),true);
+ assert.equal(view.partial('现在屏幕上有什么变化？请告诉我'),false);
+ assert.ok(view.admit(motion));
+ assert.ok(view.delay(4000)<=500);
+ view.partial('');
+ assert.equal(view.admit(motion),false);
+ time=3300;
+ assert.ok(view.admit(motion));
+ view.accepted();
+ assert.equal(view.admit(motion),false);
+ view.expired();
+ assert.ok(view.admit(motion));
+ assert.ok(new VoiceObservationPolicy(true,()=>time).admit(motion));
+});
+test('原生实时视频保留自身发送节奏，临时文字不会授予执行或更改预算',()=>{
+ const stream=new VoiceObservationPolicy(false,()=>0);
+ stream.accepted();
+ stream.partial('请打开窗口');
+ assert.equal(stream.delay(125),125);
+ assert.ok(stream.admit(motion));
+ assert.ok(stream.admit(indicator));
+});

@@ -46,7 +46,7 @@ test('局部画面要求同话段已接收的关键帧，限制尺寸、序列�
   assert.equal(schema.safeParse({clip,tile:{...part(randomUUID()),...invalid}}).success,false);
  }
  let used:Buffer|undefined;
- const first=await key(frames,async frame=>{used=frame.bytes;assert.equal(frame.media,'image/jpeg');return true;});
+ const first=await key(frames,async frame=>{used=frame.bytes;assert.equal(frame.media,'image/jpeg');assert.equal(frame.position,'全图');return true;});
  assert.ok(first&&used&&used.every(x=>x===0));
  const delta={tile:part(first)};
  assert.equal(await other.deliver(delta,pixels,signal,allow),undefined);
@@ -81,4 +81,36 @@ test('在途帧禁止并发，窗口关闭、旧回执或取消后不能建立�
  assert.equal(await result,undefined);
  assert.equal(await key(frames,allow),undefined);
  assert.equal(await new VoiceFrames().deliver({size},Buffer.alloc(0),AbortSignal.abort(),allow,makeKey),undefined);
+});
+
+test('多区域图严格校验原图坐标、顺序及拼图尺寸，不接受跨话段、重叠或重复基准',async()=>{
+ const frames=new VoiceFrames(),other=new VoiceFrames(),schema=z.strictObject(voiceFrameFields);
+ const clip=randomUUID(),first=await key(frames,allow);
+ assert.ok(first);
+ const a={left:0,top:0,width:32,height:21},b={left:72,top:75,width:23,height:22};
+ const delta={...part(first),left:0,top:0,width:32,height:47,regions:[a,b]};
+ assert.equal(schema.safeParse({clip,tile:delta}).success,true);
+ for(const invalid of [{left:1},{top:1},{width:31},{height:48},{regions:[a]},{regions:[a,b,b,b,b]},
+  {regions:[a,{...b,left:73}]},{regions:[a,{...b,top:76}]},{regions:[a,{...b,left:28,top:20}]},
+  {regions:[b,a]},{regions:[a,{...b,tag:'unknown'}]},{regions:[a,b],fullWidth:50,fullHeight:50}]){
+  const tile={...delta,...invalid};
+  assert.equal(schema.safeParse({clip,tile}).success,false);
+  assert.equal(frames.retained({tile}),undefined);
+ }
+ const packet=await sharp({create:{width:32,height:47,channels:3,background:'gray'}}).png().toBuffer();
+ assert.equal(await other.deliver({tile:delta},packet,signal,allow),undefined);
+ const second=await frames.deliver({tile:delta},packet,signal,async f=>{
+  assert.equal(f.media,'image/png');
+  assert.match(f.position,/拼图.*非实际布局.*\(0,0\) 32×21.*\(72,75\) 23×22/);
+  return true;
+ });
+ assert.ok(second&&second!==first);
+ assert.equal(await frames.deliver({tile:delta},packet,signal,allow),undefined);
+ assert.equal(await frames.deliver({tile:{...delta,base:second}},await png(),signal,allow),undefined);
+ assert.equal(frames.retained({size}),undefined);
+ const third=await key(frames,allow);
+ assert.ok(third);
+ assert.equal(await frames.deliver({tile:{...delta,base:third}},packet,signal,async()=>false),undefined);
+ assert.equal(frames.retained({size}),undefined);
+ assert.ok(await key(frames,allow));
 });

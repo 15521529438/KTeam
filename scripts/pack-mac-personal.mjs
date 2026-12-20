@@ -1,13 +1,38 @@
 import {execFileSync} from 'node:child_process';
-import {mkdirSync, writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {dirname, join} from 'node:path';
 import {Arch} from 'builder-util';
+
+export function buildVoiceDisclosure(point, output) {
+  // Node distributions include the stable C API. No Electron headers or ABI-specific rebuild.
+  const include = join(dirname(realpathSync(process.execPath)), '..', 'include', 'node');
+  if (!existsSync(join(include, 'node_api.h'))) throw Error('mac_build_node_api_headers_missing');
+  const scratch = mkdtempSync(join(tmpdir(), 'kteam-disclosure-'));
+  const object = join(scratch, 'VoiceDisclosure.o');
+  const target = ['-target', 'arm64-apple-macos12.0'];
+  // Only these Node-API imports may resolve at load time. Missing Swift definitions fail the build.
+  const imports = ['get_cb_info', 'get_value_string_utf8', 'get_boolean', 'throw_error', 'define_properties'];
+  try {
+    execFileSync('xcrun', ['--sdk', 'macosx', 'clang', '-std=c11', '-O2', ...target, '-DNAPI_VERSION=8',
+      '-I', include, '-c', join(point, 'VoiceDisclosure.c'), '-o', object], {stdio:'inherit'});
+    execFileSync('xcrun', ['--sdk', 'macosx', 'swiftc', '-swift-version', '5', '-O', ...target,
+      '-D', 'KTEAM_HOST_DISCLOSURE', '-emit-library', '-module-name', 'KTeamVoiceDisclosure',
+      '-framework', 'Security', '-Xlinker', '-install_name', '-Xlinker', '@rpath/voice-disclosure.node',
+      ...imports.flatMap(name => ['-Xlinker', '-U', '-Xlinker', '_napi_' + name]),
+      '-Xlinker', '-exported_symbol', '-Xlinker', '_napi_register_module_v1',
+      '-Xlinker', '-exported_symbol', '-Xlinker', '_node_api_module_get_api_version_v1',
+      join(point, 'AssistCapture.swift'), join(point, 'AssistStream.swift'), object, '-o', output], {stdio:'inherit'});
+  } finally {
+    rmSync(scratch, {recursive:true, force:true});
+  }
+}
 
 export default function packMacPersonal({electronPlatformName, arch, appOutDir, packager}) {
   if (electronPlatformName !== 'darwin' || arch !== Arch.arm64) return;
   if (process.platform !== 'darwin') throw Error('KTeam Mac Connector requires the Xcode macOS SDK');
-  const contents = join(appOutDir, packager.appInfo.productFilename + '.app', 'Contents',
-    'Helpers', 'KTeam Mac Connector.app', 'Contents');
+  const appContents = join(appOutDir, packager.appInfo.productFilename + '.app', 'Contents');
+  const contents = join(appContents, 'Helpers', 'KTeam Mac Connector.app', 'Contents');
   mkdirSync(join(contents, 'MacOS'), {recursive: true});
   const keys = ['NSCalendarsUsageDescription', 'NSCalendarsFullAccessUsageDescription',
     'NSRemindersUsageDescription', 'NSRemindersFullAccessUsageDescription',
@@ -35,5 +60,6 @@ export default function packMacPersonal({electronPlatformName, arch, appOutDir, 
     join(point, 'AssistCapture.swift'), join(point, 'AssistStream.swift'), join(point, 'AssistGuide.swift'), join(point, 'Selection.swift'), join(point, 'MessageSelection.swift'), join(point, 'CanvasSelection.swift'),
     join(point, 'LocalRecognition.swift'), join(point, 'PanelLayout.swift'), join(point, 'Chat.swift'),
     join(point, 'PermissionCard.swift'), join(point, 'PermissionGuide.swift'), join(point, 'VoiceOption.swift'), join(point, 'main.swift'),
-    '-o', join(contents, '..', '..', 'KTeamPoint')], {stdio: 'inherit'});
+    '-o', join(appContents, 'Helpers', 'KTeamPoint')], {stdio: 'inherit'});
+  buildVoiceDisclosure(point, join(appContents, 'Resources', 'voice-disclosure.node'));
 }

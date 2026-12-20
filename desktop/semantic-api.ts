@@ -153,6 +153,7 @@ export function createDesktopAPI(call:Call,options:{agentLauncher?:string[];agen
  resumeCreation:(input:any)=>call('/v1/creations/resume',{id:text(input.id)}),inbox:()=>call('/v1/inbox'),statusBoard:()=>call('/v1/status-board'),refreshStatusBoard:()=>call('/v1/status-board',{}),changeInbox:(input:unknown)=>call('/v1/inbox/change',input),bootstrap:()=>call('/v1/bootstrap',{}),direct:(input:any)=>call('/v1/direct',{botId:text(input.botId)}),proposals:(id:unknown)=>call(`/v1/teams/${room(id)}/proposals`),acceptProposal:(input:unknown)=>call('/v1/proposals/accept',input),
  reconnectServices:()=>call('/v1/services/ensure',{}),
  localDiscovery:()=>call('/v1/app/local-discovery'),
+ testLocalModel:(input:unknown)=>call('/v1/model-settings/test-local',input),
  modelSettings:()=>call('/v1/model-settings'),importXiaokModels:(input:unknown)=>call('/v1/model-settings/import-xiaok',input),saveModel:(input:unknown)=>call('/v1/model-settings/model',input),setCredentialStorage:(input:unknown)=>call('/v1/model-settings/storage',input),saveDecisionModels:(input:unknown)=>call('/v1/model-settings/decision',input),
  conversationAction:(input:any)=>{const{roomId,...value}=input;return call(`/v1/teams/${room(roomId)}/sidebar`,value);},
  pinConversation:(input:any)=>call(`/v1/teams/${room(input.roomId)}/sidebar`,{pinned:input.pinned}),

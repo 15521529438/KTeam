@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {AssistImageGuard,canReadWebInverse,readAssistTree,toolbarReceipt,webButtonReceipt,webExpansionAfterAck,webExpansionDelay,verifiedNavigationObservation} from '../desktop/assist-capture.js';
+import {AssistImageGuard,overlapDisclosureRead,canReadWebInverse,readAssistTree,toolbarReceipt,webButtonReceipt,webExpansionAfterAck,webExpansionDelay,verifiedNavigationObservation} from '../desktop/assist-capture.js';
 import {voiceSurface} from '../desktop/voice-controls.js';
 
 const ref={pid:5,window:7,app:'测试',x:0,y:0,width:640,height:480};
@@ -285,4 +285,134 @@ test('整窗网页直属展开在单次点击确认后读取，旧状态、歧�
  await assert.rejects(verifiedNavigationObservation(ack,ref,surface,click,site,
   async()=>{throw Error('assist_permission');},timing),/assist_permission/);
  assert.ok(await verify(ack));
+});
+
+test('慢投递的原窗读取与回执并行，未收到成功回执或画面版本已变时丢弃预读',async()=>{
+ for(const mode of ['ready','press','late','lost','abort','changed','during','expired','permission','recovered']){
+  const stop=new AbortController();
+  let resolve!:()=>void,reject!:(error:Error)=>void,notify!:()=>void,release!:()=>void;
+  const waiting=new Promise<void>(done=>{notify=done;});
+  const done=new Promise<void>(finish=>{release=finish;});
+  const reply=new Promise<void>((ok,no)=>{resolve=ok;reject=no;});
+  let reads=0,checks=0,complete=false;
+  const result=overlapDisclosureRead(reply,stop.signal,async()=>{
+   checks++;
+   if(checks===1)return 'old';
+   if(checks===3)notify();
+   if(mode==='during'&&checks>=3)return 'third';
+   return mode==='changed'&&checks===4?'third':mode==='expired'&&checks===3?undefined:'new';
+  },async()=>{
+   reads++;
+   if(['press','late','abort','lost','permission'].includes(mode))notify();
+   if(mode==='permission')throw Error('assist_permission');
+   if(mode==='late'||mode==='lost')await done;
+   return mode!=='press';
+  },0).finally(()=>{complete=true;});
+  await waiting;
+  assert.equal(complete,false);
+  if(mode==='abort')stop.abort();
+  if(mode==='lost')reject(Error('assist_effect_unknown'));else resolve();
+  if(mode==='late'||mode==='lost'){
+   await new Promise<void>(finish=>setImmediate(finish));
+   assert.equal(complete,false);
+  }
+  release();
+  if(mode==='lost'||mode==='abort'||mode==='permission'){
+   await assert.rejects(result,mode==='lost'?/assist_effect_unknown/:mode==='abort'?/assist_cancelled/:/assist_permission/);
+  }else{
+   assert.equal((await result).candidate,['press','changed','during','expired'].includes(mode)?undefined:true);
+  }
+  assert.equal(reads,1);
+ }
+ const fast=await overlapDisclosureRead(Promise.resolve(1),new AbortController().signal,
+  async()=>'old',async()=>assert.fail('不能补发'));
+ assert.deepEqual(fast,{value:1,candidate:undefined});
+ const unchanged=await overlapDisclosureRead(new Promise<number>(resolve=>setTimeout(()=>resolve(2),15)),
+  new AbortController().signal,async()=>'old',async()=>assert.fail('未重绘时不能抢读'),0);
+ assert.deepEqual(unchanged,{value:2,candidate:undefined});
+});
+
+test('预读只在确认投递和权限后核对末次版本，拒绝失焦、迟到和失效证据',async t=>{
+ let now=100;
+ t.mock.method(performance,'now',()=>now);
+ for(const mode of ['current','changed','focus','late','denied','takeover','recovered']){
+  let reply!:()=>void,release!:()=>void,waiting!:()=>void;
+  const ack=new Promise<void>(resolve=>{reply=resolve;});
+  const permission=new Promise<void>(resolve=>{release=resolve;});
+  const guarded=new Promise<void>(resolve=>{waiting=resolve;});
+  const controller=new AbortController();
+  let reads=0,probes=0,claims=0,settled=false;
+  const result=overlapDisclosureRead(ack,controller.signal,async claim=>{
+   if(!claim){
+    probes++;
+    if(probes===3)reply();
+    return probes===1?'prior':'visible';
+   }
+   claims++;
+   waiting();
+   await permission;
+   if(mode==='denied')throw Error('assist_permission');
+   if(mode==='takeover')controller.abort();
+   return mode==='focus'?undefined:mode==='changed'?'third':'visible';
+  },async()=>{reads++;return true;},0).finally(()=>{settled=true;});
+  await guarded;
+  assert.equal(settled,false);
+  assert.equal(probes,3);
+  now+=mode==='late'?500:20;
+  release();
+  if(mode==='denied'||mode==='takeover')await assert.rejects(result,mode==='denied'?/assist_permission/:/assist_cancelled/);
+  else assert.equal((await result).candidate,['current','recovered'].includes(mode)?true:undefined);
+  assert.equal(reads,1);
+  assert.equal(claims,1);
+ }
+});
+
+test('晚一帧的重绘可唤醒一次原窗核验，仅容许按钮区域与辅助功能状态全程不变的远处动画',async()=>{
+ for(const mode of ['animation','late','changed','reverted','unbound','focus','unchanged','recovered']){
+  let resolve!:()=>void;
+  const ack=new Promise<void>(done=>{resolve=done;});
+  let probes=0,reads=0;
+  const result=overlapDisclosureRead(ack,new AbortController().signal,async(claim,baseline)=>{
+   if(baseline)return '1';
+   probes++;
+   if(probes===(mode==='late'?3:2))resolve();
+   if(mode==='unchanged')return {full:'1',region:'x'};
+   if(mode==='late'&&probes===1)return {full:'1',region:'old'};
+   if(claim&&mode==='focus')return;
+   if(claim&&mode==='unbound')return '2';
+   const changed=mode==='changed'&&claim||mode==='reverted'&&probes===2;
+   return {full:mode==='reverted'?'2':String(probes+1),region:changed?'changed':'same'};
+  },async()=>{reads++;return true;},0);
+  const {candidate}=await result;
+  assert.equal(candidate,['animation','late','recovered'].includes(mode)?true:undefined);
+  assert.equal(reads,mode==='unchanged'?0:1);
+  assert.equal(probes,mode==='unchanged'||mode==='reverted'?2:mode==='late'?4:3);
+ }
+});
+
+test('后台工具栏只取独立连接的新反向控件，过早按下态必须在成功投递后回读，禁止重复投递',async()=>{
+ const site=toolbarReceipt(ref,await readAssistTree(ref,async()=>state(previous,'old')),button.element_token)!;
+ const good={...state(current,'fresh'),max_depth:2};
+ const press=state([root,bar,{...button,element_token:'press:2'},menu],'press');
+ let reads=0;
+ const verify=(early?:Record<string,unknown>,fallback=good,extra:Record<string,unknown>={})=>verifiedNavigationObservation(
+  {ok:true,executed:1,total:1,...extra},ref,before,click,site,async args=>{
+   reads++;
+   assert.equal(args.max_depth,2);
+   assert.equal(args.include_screenshot,false);
+   assert.equal(args.steps,undefined);
+   return fallback;
+  },{sent:1,at:2,signal:new AbortController().signal,toolbar:{state:early}});
+ assert.equal(await verify(good),true);
+ assert.equal(reads,0);
+ for(const extra of [{executed:0},{failed_step:0},{total:2},{observation:{}},{window_state:{}}])
+  assert.equal(await verify(good,good,extra),false);
+ assert.equal(reads,0);
+ assert.equal(await verify(press),true);
+ assert.equal(await verify(undefined),true);
+ for(const bad of [press,{...good,snapshot_id:'old'},{...good,window_title:'其他'}])
+  assert.equal(await verify(bad,{...press,max_depth:2}),false);
+ assert.equal(reads,5);
+ await assert.rejects(verify({...good,pid:7}),/assist_capture/);
+ await assert.rejects(verify({...good,truncated:true}),/assist_capture/);
 });

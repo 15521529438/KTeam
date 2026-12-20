@@ -66,6 +66,7 @@ import {transcribeAudio} from './voice.js';
 import {IntegrationSettings} from './integration-settings.js';
 import {EnterpriseConnectors} from './enterprise-connectors.js';
 import {ModelSettings} from './model-settings.js';
+import {testLocalVoiceModel} from './voice-local-model.js';
 import {attentionSource} from './attention.js';
 import {systemOneChoice,kimJudgment,decisionModels} from '../runtime/decision.js';
 import {ToolApprovals} from './tool-approvals.js';
@@ -483,7 +484,7 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
       }
       if(url.pathname==='/v1/screen-assist/preferences'&&!url.searchParams.size&&['GET','POST'].includes(req.method??'')){
         if(client.id!=='kteam-main')throw new KTeamError('user_action_required',403);
-        return send(res,200,screenAssist.preferences(req.method==='POST'?await body(req):undefined));
+        return send(res,200,await screenAssist.preferences(req.method==='POST'?await body(req):undefined));
       }
       if(url.pathname==='/v1/screen-assist'&&req.method==='POST'&&!url.searchParams.size){
         if(client.id!=='kteam-main')throw new KTeamError('user_action_required',403);
@@ -627,6 +628,10 @@ export async function startHost(options: { root: string; upstream: UpstreamOptio
       if(url.pathname==='/v1/bootstrap'&&req.method==='POST')return send(res,200,{ok:true,...await coordinator.bootstrap({requestSource:'user'})});
       if(url.pathname==='/v1/direct'&&req.method==='POST'){const input=record(await body(req));if(Object.keys(input).some(k=>k!=='botId')||typeof input.botId!=='string')throw new KTeamError('invalid_input');return send(res,200,{ok:true,...await coordinator.direct(input.botId,{requestSource:'user'})});}
       if(url.pathname==='/v1/proposals/accept'&&req.method==='POST'){const input=record(await body(req));if(typeof input.roomId!=='string'||typeof input.proposalId!=='string'||typeof input.expectedHash!=='string')throw new KTeamError('invalid_input');const result=await coordinator.accept(input as any,{requestSource:'user'});void automation.tick();return send(res,200,{ok:true,...result});}
+      if(url.pathname==='/v1/model-settings/test-local'&&req.method==='POST'&&!url.searchParams.size){
+        if(client.id!=='kteam-main')throw new KTeamError('user_action_required',403);
+        return send(res,200,await testLocalVoiceModel(modelSettings,await body(req)));
+      }
       if(url.pathname==='/v1/model-settings'&&req.method==='GET')return send(res,200,await modelSettings.view());
       if(req.method==='POST'&&url.pathname.startsWith('/v1/model-settings/')){const action=url.pathname.slice('/v1/model-settings/'.length),input=await body(req,2*1024*1024);if(action==='discover')return send(res,200,await modelSettings.discover(input));if(action==='remove')return send(res,200,await modelSettings.remove(input));if(action==='model')return send(res,200,await modelSettings.save(input));if(action==='storage')return send(res,200,await modelSettings.storage(input));if(action==='decision')return send(res,200,await modelSettings.decision(input));if(action==='import-xiaok')return send(res,200,await modelSettings.importXiaok(input));if(action==='import-provider')return send(res,200,await modelSettings.importProvider(input));throw new KTeamError('route_not_found',404);}
       if(url.pathname==='/v1/services/ensure'&&req.method==='POST'){await (ensuringServices??=(ensureSharedServices(loadConfig(options.root),options.root).finally(()=>{ensuringServices=undefined;})));return send(res,200,{ok:true,upstream:await upstream.probe()});}

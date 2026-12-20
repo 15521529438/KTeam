@@ -32,6 +32,6 @@ test('macOS parses the inline requirement and rejects a signed executable with a
 test('only static resources can rely on the bundle seal instead of an individual signature', () => {
   const resource = new RegExp(sealedResources);
   for (const file of ['en.lproj/locale.pak', 'map.bcmap', 'cover.webp', 'icon.png']) assert.match(file, resource);
-  for (const file of ['KTeamPoint', 'KTeam Mac Connector.app', 'addon.node', 'Python', 'lib.dylib',
+  for (const file of ['KTeamPoint', 'KTeam Mac Connector.app', 'voice-disclosure.node', 'addon.node', 'Python', 'lib.dylib',
     'native.so', 'app.asar', 'image.png/worker', 'test.pak.exe']) assert.doesNotMatch(file, resource);
 });

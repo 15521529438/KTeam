@@ -2,6 +2,62 @@ import CoreMedia
 import AppKit
 import ScreenCaptureKit
 
+#if KTEAM_HOST_DISCLOSURE
+// Pure envelope/target checks. No valid request is submitted to the OS.
+do {
+    let row:[String:Any] = ["pid":7,"window":19,"bundle":"example.fixture","stamp":"fixture",
+                            "app":"示例","title":"示例：视图","x":-120,"y":10,"width":800,"height":640]
+    let button:[String:Any] = ["label":"显示侧边栏","inverse":"隐藏侧边栏","x":-99.5,"y":16,"w":25,"h":23]
+    func payload(_ change:[String:Any] = [:],_ patch:[String:Any] = [:]) -> Data {
+        var request = row.merging(change) { _,next in next }
+        request["target"] = button.merging(patch) { _,next in next }
+        return try! JSONSerialization.data(withJSONObject:request)
+    }
+    let valid = HostDisclosure.decode(payload())!
+    precondition(valid.matches(row))
+    let frame = CGRect(x:-99.5,y:16,width:25,height:23)
+    precondition(valid.matchesButton(["显示侧边栏",""],frame:frame))
+    precondition(!valid.matchesButton(["隐藏侧边栏"],frame:frame))
+    precondition(!valid.matchesButton(["显示侧边栏","发送"],frame:frame))
+    precondition(!valid.matchesButton(["显示侧边栏"],frame:frame.offsetBy(dx:0.5,dy:0)))
+    precondition(!valid.matchesButton(["显示侧边栏"],frame:frame.insetBy(dx:1,dy:1)))
+    for (label,inverse) in [("显示侧边栏","隐藏侧边栏"),("显示边栏","隐藏边栏")] {
+        for change in [["label":label,"inverse":inverse],["label":inverse,"inverse":label]] {
+            precondition(HostDisclosure.decode(payload([:],change)) != nil)
+        }
+    }
+    let mismatches:[[String:Any]] = [["pid":9],["window":17],["stamp":"changed"],["bundle":"another"],
+        ["app":"另一应用"],["title":"另一窗口"],["document":"另一文档"],["x":80],["height":641],["extra":true]]
+    for patch in mismatches { precondition(!valid.matches(row.merging(patch) { _,next in next })) }
+    let invalid:[[String:Any]] = [["pid":false],["pid":0],["pid":1.25],["window":0],["stamp":""],
+        ["document":NSNull()],["action":"press"],["token":"other"],["width":1000,"extra":true]]
+    for change in invalid { precondition(HostDisclosure.decode(payload(change)) == nil) }
+    let denied:[[String:Any]] = [["label":"发送"],["inverse":"显示侧边栏"],["label":"显示 侧边栏"],
+        ["label":"显示工具栏","inverse":"隐藏工具栏"],["label":"展开侧边栏","inverse":"收起侧边栏"],
+        ["x":-121],["y":-3],["w":1],["h":true],["element_token":"reused"],["role":"AXButton"]]
+    for patch in denied { precondition(HostDisclosure.decode(payload([:],patch)) == nil) }
+    let duplicate = Data("{\"pid\":7,".utf8) + payload().dropFirst()
+    precondition(HostDisclosure.decode(duplicate) == nil)
+    let badge = CGRect(x:6,y:6,width:66,height:20)
+    let area = CGRect(x:0,y:0,width:840,height:600)
+    func clear(_ target:CGRect,_ title:String = "WindowSharingSessionButton",_ shift:CGFloat = 0) -> Bool {
+        HostDisclosure.clearIndicator(badge,button:badge.insetBy(dx:-1,dy:-1).offsetBy(dx:shift,dy:0),
+                                      title:title,area:area,target:target)
+    }
+    let separate = CGRect(x:88,y:7,width:32,height:32)
+    precondition(clear(separate))
+    precondition(!clear(separate,"显示侧边栏"))
+    precondition(!clear(separate,"WindowSharingSessionButton",30))
+    precondition(!clear(badge))
+    precondition(!clear(separate.offsetBy(dx:-16,dy:0)))
+    precondition(KTeamCheckDisclosure(nil) == 0)
+    precondition("{}".withCString(KTeamCheckDisclosure) == 0)
+    precondition(KTeamPressDisclosure(nil) == 0)
+    precondition("{}".withCString(KTeamPressDisclosure) == 0)
+    precondition(String(repeating:"a",count:16384).withCString(KTeamPressDisclosure) == 0)
+}
+#endif
+
 if CommandLine.arguments.dropFirst() == ["--assist-video-jpeg"] {
     WindowVideoDecoder.run()
 }
@@ -57,6 +113,16 @@ for (i,byte) in [UInt8(37),18,3,0,1,2,3,200].enumerated() { bytes[i+stride] = by
 CVPixelBufferUnlockBaseAddress(first,[])
 let packed = try WindowPixels.copy(first,width:2,height:2)
 precondition(Array(packed) == [1,2,3,255,135,127,132,255,255,255,255,255,56,57,58,255])
+let reference = try AssistStream.videoReference("video IJi3yZaXJEYQ1wgymM1T4BZjIxvafVkpC3l8M7tI7Mo=\n")
+precondition(AssistStream.sameVideo(packed,reference))
+precondition(!AssistStream.sameVideo(packed,nil))
+var nextPixels = packed
+nextPixels[2] += 1
+precondition(!AssistStream.sameVideo(nextPixels,reference))
+for request in ["video \n","video <invalid>\n","video " + String(repeating:"a",count:44) + "\n"] {
+    do { _ = try AssistStream.videoReference(request); fatalError("bad video reference") }
+    catch AssistStream.Failure.invalid {}
+}
 for width in [1,3,1153] {
     do { _ = try WindowPixels.copy(first,width:width,height:2); fatalError("unexpected width") }
     catch AssistStream.Failure.invalid {}
@@ -90,6 +156,21 @@ if #available(macOS 14.2,*) {
         precondition(!accepts("AXGroup",header,inside:true,children:0))
         precondition(!accepts("AXGroup",header.offsetBy(dx:0,dy:100),inside:true,subrole:"AXLandmarkBanner"))
     }
+    // Budget applies to the entire scan, never to each element.
+    precondition(AssistStream.buttonBudget(section:false) == 0.065)
+    let sectionBudget = AssistStream.buttonBudget(section:true)
+    precondition(sectionBudget > 0.065 && sectionBudget <= 0.125)
+    for initial in [true,false] {
+        for after in [true,false] {
+            let expected = after ? !initial : initial
+            precondition(AssistStream.expansionMatches(expected,initial:initial,after:after))
+            precondition(!AssistStream.expansionMatches(!expected,initial:initial,after:after))
+            let invalid:[Any?] = [nil,NSNull(),0,1,NSNumber(value:1),"true","false"]
+            for value in invalid {
+                precondition(!AssistStream.expansionMatches(value,initial:initial,after:after))
+            }
+        }
+    }
     func disclosure(_ first:Bool?,_ next:Bool?,_ stale:Int,_ budget:TimeInterval = 0.08) -> [Int] {
         var reads = 0, waits = 0, left = budget
         let ok = AssistStream.verifyDisclosure(scan:{
@@ -121,6 +202,42 @@ if #available(macOS 14.2,*) {
     }
     CVPixelBufferUnlockBaseAddress(first,.readOnly)
     CVPixelBufferUnlockBaseAddress(next,[])
+    do {
+        let local = WindowFrames()
+        let window = CGRect(x:-200,y:-100,width:200,height:200)
+        let target = CGRect(x:-190.5,y:-85.5,width:28,height:25)
+        func stamp() -> (full:UInt64,local:UInt64?) { local.disclosureStamp(target,window:window) }
+        local.offer(.complete,at:1,image:first)
+        precondition(stamp().local == nil)
+        local.observingWindow(true)
+        let baseline = stamp()
+        precondition(baseline.local != nil)
+        precondition(CVPixelBufferLockBaseAddress(next,[]) == kCVReturnSuccess)
+        copy[nextStride+4] ^= 1
+        CVPixelBufferUnlockBaseAddress(next,[])
+        local.offer(.complete,at:2,image:next)
+        let animated = stamp()
+        precondition(animated.full != baseline.full && animated.local == baseline.local)
+        local.offer(.complete,at:3,image:first)
+        precondition(CVPixelBufferLockBaseAddress(next,[]) == kCVReturnSuccess)
+        copy[nextStride+4] ^= 1
+        copy[0] ^= 1
+        CVPixelBufferUnlockBaseAddress(next,[])
+        local.offer(.complete,at:4,image:next)
+        local.offer(.complete,at:5,image:first)
+        let reverted = stamp()
+        precondition(reverted.local != baseline.local)
+        local.notifyChange()
+        let changed = stamp()
+        precondition(changed.local != nil && changed.local != reverted.local)
+        precondition(local.disclosureStamp(target.offsetBy(dx:60,dy:0),window:window).local != changed.local)
+        precondition(local.disclosureStamp(target.offsetBy(dx:-100,dy:0),window:window).local == nil)
+        local.observingWindow(false)
+        precondition(stamp().local == nil)
+        precondition(CVPixelBufferLockBaseAddress(next,[]) == kCVReturnSuccess)
+        copy[0] ^= 1
+        CVPixelBufferUnlockBaseAddress(next,[])
+    }
     precondition(AssistStream.freshFrameBudget >= AssistStream.cadence.seconds * 2)
     precondition(AssistStream.freshFrameBudget < 0.15)
     for video in [false,true] {
@@ -128,6 +245,25 @@ if #available(macOS 14.2,*) {
             let expected = video || front ? AssistStream.freshFrameBudget : 0
             precondition(AssistStream.frameWait(video:video,frontmost:front) == expected)
         }
+    }
+    do {
+        let idle = WindowFrames()
+        let tick = CMClockConvertHostTimeToSystemUnits(CMTime(value:1,timescale:20))
+        let requested = tick * 4
+        let full = AssistStream.freshFrameBudget
+        precondition(idle.waitBudget(since:requested,video:false,frontmost:true) == full)
+        idle.offer(.complete,at:tick,image:first)
+        precondition(idle.waitBudget(since:requested,video:false,frontmost:true) == 0)
+        precondition(idle.waitBudget(since:requested,video:true,frontmost:true) == full)
+        precondition(idle.waitBudget(since:requested,video:false,frontmost:false) == 0)
+        precondition((try! idle.next(since:requested,until:Date())) == nil)
+        idle.offer(.idle,at:tick*3,image:nil)
+        precondition(idle.waitBudget(since:requested,video:false,frontmost:true) == full)
+        precondition((try! idle.next(since:requested,until:Date())) == nil)
+        idle.offer(.complete,at:requested,image:next)
+        precondition((try! idle.next(since:requested,until:Date())) === next)
+        // A stream update racing the still must not lend it its revision.
+        precondition((try! idle.sampled(first,since:requested)) == nil)
     }
     let frames = WindowFrames()
     func image(since time:UInt64) -> CVPixelBuffer? {

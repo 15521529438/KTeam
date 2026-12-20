@@ -11,6 +11,8 @@ import {MailConnectorSettings} from './mail-connectors';
 import {ToolsSettings,type ToolsTab} from './tool-manager';
 import {AuthorizationSettings} from './authorization-settings';
 import {VoiceSettings} from './voice-settings';
+import {AssistSettings} from './screen-assist-settings';
+import {clientPlatform} from './platform';
 import {EnterpriseConnectorSettings} from './enterprise-connectors';
 import {NotificationSettings} from './notification-settings';
 import {PointAskSettings} from './point-ask-settings';
@@ -58,7 +60,10 @@ export function SettingsWorkspace({request,initialPage='general',initialTool,ini
  {page==='decision'&&<DecisionPanel/>}
  {page==='connectors'&&<ConnectorSettings initialConnector={initialConnector} bots={bots.filter(bot=>bot.directoryMember)} onBot={onBot} onCreate={onCreate} onOpenConversation={onOpenConversation}/>}
  {page==='tools'&&<ToolsSettings tab={toolsTab} onTabChange={setToolsTab} skills={<SkillSettings preferences={preferences} onSaved={onPreferences}/>}/>}
- {page==='memory'&&<MemorySettings/>}{page==='voice'&&<VoiceSettings/>}
+ {page==='memory'&&<MemorySettings/>}{page==='voice'&&<>
+  {clientPlatform()==='mac'&&<AssistSettings openModels={()=>setPage('models')}/>}
+  <VoiceSettings/>
+ </>}
  {page==='appearance'&&<PreferencesPanel kind="appearance" preferences={preferences} onSaved={onPreferences}/>}
  {page==='permissions'&&<AuthorizationSettings bots={bots} onComputerSettings={()=>{setToolsTab('computer');setPage('tools');}}/>}
  {page==='data'&&<DataPanel/>}

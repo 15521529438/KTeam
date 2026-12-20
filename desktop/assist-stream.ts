@@ -1,21 +1,27 @@
 import {spawn,type ChildProcessByStdio} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import type {Readable,Writable} from 'node:stream';
 import {isWindowVideo,maxVideoBytes} from '../src/protocol/window-video.js';
 import {navigationInverse} from './voice-controls.js';
+import {dangerousVoiceControl} from '../src/protocol/voice-control.js';
 
 export type StreamWindow={
  pid:number;window:number;stamp:string;bundle:string;app:string;document?:string;
  x:number;y:number;width:number;height:number
 };
 export type HardwareVideoFrame={
- codec:'h264';format:'annexb';hardware:true;keyFrame:true;width:number;height:number;data:Buffer
+ codec:'h264';format:'annexb';hardware:true;keyFrame:true;width:number;height:number;data:Buffer;
+ // Unpadded RGB24, borrowed only until the synchronous sink returns.
+ rgb?:Buffer;reused?:true
 };
 type WindowFrame={
  width:number;height:number;png:Buffer;revision?:string;
  video?:HardwareVideoFrame;videoUnavailable?:'hardware'|'encoding'
 };
 type Reply={header:Record<string,unknown>;pixels:Buffer;video:Buffer};
-type ButtonTarget={x:number;y:number;w:number;h:number;label:string;inverse:string};
+type ButtonBox={x:number;y:number;w:number;h:number;label:string};
+type ButtonTarget=ButtonBox&{inverse:string};
+type SectionTarget=ButtonBox&{expanded:boolean};
 const invalid=()=>Error('assist_changed');
 const unavailable=()=>Error('assist_stream_unavailable');
 const maxHeader=16*1024;
@@ -25,18 +31,77 @@ const isRevision=(value:unknown):value is string=>typeof value==='string'&&
 
 // The helper independently resolves a single AXButton in this window.
 // Never forward arbitrary AX attributes, caller-supplied JSON or commands.
-function encodeButton(target:ButtonTarget,ref:StreamWindow){
+function encodeButton(target:ButtonTarget|SectionTarget,ref:StreamWindow,section=false){
  if(!target||typeof target!=='object'||Reflect.ownKeys(target).length!==6||
-    !['x','y','w','h','label','inverse'].every(key=>Object.hasOwn(target,key)))throw invalid();
- const {x,y,w,h,label,inverse}=target;
- const expected=typeof label==='string'&&navigationInverse(label);
+    !['x','y','w','h','label',section?'expanded':'inverse'].every(key=>Object.hasOwn(target,key)))throw invalid();
+ const {x,y,w,h,label}=target;
  const epsilon=1e-6;
- if(!expected||inverse!==expected||
-    ![x,y,w,h].every(Number.isFinite)||w<4||h<4||w>1024||h>1024||
+ if(typeof label!=='string'||![x,y,w,h].every(Number.isFinite)||w<4||h<4||w>1024||h>1024||
     x<ref.x-epsilon||y<ref.y-epsilon||x+w>ref.x+ref.width+epsilon||y+h>ref.y+ref.height+epsilon)throw invalid();
- return Buffer.from(JSON.stringify({x,y,w,h,label,inverse})).toString('base64');
+ let state:{expanded:boolean}|{inverse:string};
+ if(section){
+  if(!('expanded' in target)||typeof target.expanded!=='boolean'||!label||label!==label.trim()||
+     label.length>160||/[\p{C}]/u.test(label)||dangerousVoiceControl.test(label))throw invalid();
+  state={expanded:target.expanded};
+ }else{
+  const inverse=navigationInverse(label);
+  if(!('inverse' in target)||!inverse||inverse!==target.inverse)throw invalid();
+  state={inverse};
+ }
+ const encoded=Buffer.from(JSON.stringify({x,y,w,h,label,...state})).toString('base64');
+ if(encoded.length>1024)throw invalid();
+ return encoded;
 }
 const proofFields=new Set(['pid','window','stamp','bundle','app','x','y','width','height','title','document','revision','frontmost']);
+
+type Raster={owner:symbol;digest:string;width:number;height:number};
+type Encoding=Raster&{png:Buffer;data:Buffer};
+function wipe(encoded?:Encoding){encoded?.png.fill(0);encoded?.data.fill(0);}
+const lookup=Symbol(),record=Symbol(),retire=Symbol();
+
+// One speech clip owns at most one acknowledged encoding and one candidate.
+// The helper always returns new BGRA bytes. This cache only avoids computing
+// the same two encodings again, never an AX read, an OCR check or a receipt.
+export class VideoEncodingCache{
+ #issued=new WeakMap<Buffer,Raster>();
+ #base?:Encoding;
+ #pending?:Encoding;
+ #closed=false;
+ [lookup](owner:symbol){
+  return this.#base?.owner===owner?this.#base:undefined;
+ }
+ [record](data:Buffer,raster:Raster){
+  if(!this.#closed)this.#issued.set(data,raster);
+ }
+ [retire](owner:symbol){
+  if(this.#pending?.owner===owner){wipe(this.#pending);this.#pending=undefined;}
+  if(this.#base?.owner===owner){wipe(this.#base);this.#base=undefined;}
+ }
+ stage(frame:HardwareVideoFrame&{source:{png:Buffer}}):(event?:string)=>void{
+  const raster=this.#issued.get(frame.data);
+  this.#issued.delete(frame.data);
+  if(this.#closed||!raster||this.#pending)return ()=>{};
+  const base=this[lookup](raster.owner);
+  const next=this.#pending=base&&frame.reused?base:
+   {...raster,png:Buffer.from(frame.source.png),data:Buffer.from(frame.data)};
+  let done=false;
+  return event=>{
+   if(done||this.#pending!==next)return;
+   done=true;
+   this.#pending=undefined;
+   const prior=this.#base;
+   if(event==='key'||event==='tile')this.#base=next;
+   else if(event!=='same'&&event!=='near')this.#base=undefined;
+   if(prior!==this.#base)wipe(prior);
+   if(next!==this.#base)wipe(next);
+  };
+ }
+ close(){
+  this.#closed=true;
+  wipe(this.#base);wipe(this.#pending);
+  this.#base=this.#pending=undefined;
+ }
+}
 
 // The caller schedules one sample after the last acknowledgement. There is
 // no polling timer in a dormant window and no backlog of stale frames.
@@ -52,6 +117,8 @@ export class AdaptiveVideoCadence{
 // Exactly one request is in flight. A broken or interrupted reply retires
 // the whole pipe, so late frames can never satisfy a subsequent request.
 export class WindowStream{
+ private readonly owner=Symbol();
+ private cache?:VideoEncodingCache;
  private child?:ChildProcessByStdio<Writable,Readable,null>;
  private reject?:(err:Error)=>void;
  private binding?:{title:string;document?:string;active:boolean};
@@ -74,6 +141,7 @@ export class WindowStream{
  close(){
   if(this.dead)return;
   this.dead=true;
+  this.cache?.[retire](this.owner);this.cache=undefined;
   this.pinned=undefined;
   const child=this.child;
   this.child=undefined;
@@ -84,7 +152,7 @@ export class WindowStream{
    if(child.exitCode===null&&child.signalCode===null)child.kill();
   }
  }
- private async request(command:'check'|'frame'|'wait'|'video'|'prewarm'|'pin'|'prove'|'web',signal:AbortSignal,argument?:string){
+ private async request(command:'check'|'frame'|'wait'|'video'|'prewarm'|'pin'|'exp'|'prove'|'web'|'roi',signal:AbortSignal,argument?:string){
   if(signal.aborted)throw Error('assist_cancelled');
   if(this.reject)throw invalid();
   if(command==='frame'||command==='video'||command==='prewarm')this.pinned=undefined;
@@ -123,9 +191,14 @@ export class WindowStream{
       if(typeof h.title!=='string'||this.ref.document&&this.ref.document!==h.document||
          h.document!==undefined&&typeof h.document!=='string')throw invalid();
       if(this.binding&&(this.binding.title!==h.title||this.binding.document!==h.document))throw invalid();
-      if((command==='wait'||command==='pin'||command==='prove'||command==='web'||h.revision!==undefined)&&!isRevision(h.revision))throw invalid();
-      if(command==='pin'||command==='prove'||command==='web'){
-       const key=command==='web'?'webInverse':command==='pin'?'pinned':'proven';
+      if((command==='wait'||command==='pin'||command==='exp'||command==='prove'||command==='web'||h.revision!==undefined)&&!isRevision(h.revision))throw invalid();
+      if(command==='roi'){
+       if(!isRevision(h.revision)||typeof h.frontmost!=='boolean'||typeof h.webReader!=='boolean'||
+          h.regionRevision!==undefined&&!isRevision(h.regionRevision)||
+          Object.keys(h).some(k=>k!=='regionRevision'&&k!=='webReader'&&!proofFields.has(k)))throw invalid();
+      }else if(h.regionRevision!==undefined)throw invalid();
+      if(command==='pin'||command==='exp'||command==='prove'||command==='web'){
+       const key=command==='web'?'webInverse':command==='prove'?'proven':'pinned';
        if(typeof h[key]!=='boolean'||h.frontmost!==undefined&&typeof h.frontmost!=='boolean'||
           Object.keys(h).some(k=>k!==key&&!proofFields.has(k)))throw invalid();
       }else if(h.pinned!==undefined||h.proven!==undefined||h.webInverse!==undefined)throw invalid();
@@ -138,7 +211,10 @@ export class WindowStream{
           w<1||hgt<1||w>dimension||hgt>dimension||bytes!==w*hgt*4)throw invalid();
        pixels=Buffer.alloc(bytes);
       }else if(h.bytes!==undefined)throw invalid();
-      if(command==='video'&&h.videoUnavailable===undefined){
+      if(h.videoCached!==undefined){
+       if(command!=='video'||!argument||h.videoCached!==true||h.videoUnavailable!==undefined||
+          h.videoHardware!==undefined||h.videoBytes!==undefined)throw invalid();
+      }else if(command==='video'&&h.videoUnavailable===undefined){
        const size=h.videoBytes;
        if(h.videoHardware!==true||typeof size!=='number'||!Number.isSafeInteger(size)||size<15||size>maxVideoBytes)throw invalid();
        video=Buffer.alloc(size);
@@ -160,23 +236,31 @@ export class WindowStream{
    };
    signal.addEventListener('abort',abort,{once:true});
    child.stdout.on('data',data);
-   child.stdin.write((command==='wait'||command==='pin'||command==='web'?command+' '+argument:command)+'\n');
+   child.stdin.write((argument===undefined?command:command+' '+argument)+'\n');
   });
  }
- async check(signal:AbortSignal){
-  const {header}=await this.request('check',signal);
+ async check(signal:AbortSignal,target?:ButtonTarget){
+  if(target&&!this.binding?.active)throw invalid();
+  const {header}=target?await this.request('roi',signal,encodeButton(target,this.ref)):await this.request('check',signal);
   return {title:header.title as string,document:header.document as string|undefined,
    ...(header.webReader===true?{webReader:true}:{}),
+   ...(isRevision(header.regionRevision)?{regionRevision:header.regionRevision}:{}),
    ...(typeof header.frontmost==='boolean'?{frontmost:header.frontmost}:{}),
    ...(isRevision(header.revision)?{revision:header.revision}:{})};
  }
  // Invalidate before validation or I/O. Even a rejected replacement must
  // prevent a late acknowledgement from restoring the previous target.
- async pin(target:ButtonTarget,signal:AbortSignal):Promise<boolean>{
+ pin(target:ButtonTarget,signal:AbortSignal){
+  return this.bindButton(target,signal,false);
+ }
+ pinSection(target:SectionTarget,signal:AbortSignal){
+  return this.bindButton(target,signal,true);
+ }
+ private async bindButton(target:ButtonTarget|SectionTarget,signal:AbortSignal,section:boolean):Promise<boolean>{
   const sequence=++this.pinSequence;
   this.pinned=undefined;
   if(!this.binding?.active)throw invalid();
-  const {header}=await this.request('pin',signal,encodeButton(target,this.ref));
+  const {header}=await this.request(section?'exp':'pin',signal,encodeButton(target,this.ref,section));
   if(signal.aborted)throw Error('assist_cancelled');
   if(this.dead||sequence!==this.pinSequence)throw invalid();
   if(header.pinned!==true)return false;
@@ -216,34 +300,62 @@ export class WindowStream{
   const {header}=await this.request('prewarm',signal);
   return header.videoHardware===true;
  }
- async frame(title:string,signal:AbortSignal,video=false):Promise<WindowFrame>{
+ async frame(title:string,signal:AbortSignal,video:boolean|VideoEncodingCache=false):Promise<WindowFrame>{
   if(video&&!this.binding)throw invalid();
-  const {header,pixels,video:packet}=await this.request(video?'video':'frame',signal);
+  const cache=typeof video==='object'?video:undefined;
+  const previous=cache?.[lookup](this.owner);
+  if(cache)this.cache=cache;
+  const {header,pixels,video:packet}=await this.request(video?'video':'frame',signal,previous?.digest);
+  let rgb:Buffer|undefined;
   try{
-   if(header.title!==title||packet.length&&!isWindowVideo(packet))throw invalid();
+   if(this.dead||header.title!==title||packet.length&&!isWindowVideo(packet))throw invalid();
    const width=header.pixelWidth as number,height=header.pixelHeight as number;
+   const digest=cache?createHash('sha256').update(pixels).digest('base64'):undefined;
+   const revision=isRevision(header.revision)?{revision:header.revision}:{};
+   if(header.videoCached){
+    if(!previous||width!==previous.width||height!==previous.height||digest!==previous.digest)throw invalid();
+    if(signal.aborted)throw Error('assist_cancelled');
+    // A segment may have ended while the pipe was in flight. In that case
+    // use the new pixels below and never read the now-retired cache.
+    if(cache?.[lookup](this.owner)===previous){
+     const data=Buffer.from(previous.data);
+     cache[record](data,{owner:this.owner,width,height,digest});
+     return {width,height,png:Buffer.from(previous.png),...revision,video:{codec:'h264',format:'annexb',
+      hardware:true,keyFrame:true,width:width+width%2,height:height+height%2,data,reused:true}};
+    }
+   }
    const {default:sharp}=await import('sharp');
    if(signal.aborted)throw Error('assist_cancelled');
    // The single-window helper composites onto white. Reject transparency,
-   // convert BGRA in place and encode once without source metadata.
-   for(let i=0;i<pixels.length;i+=4){
+   // pack RGB in place and encode once without source metadata. A first
+   // live frame can feed the region detector without decompressing PNG.
+   const packed=pixels.subarray(0,width*height*3);
+   for(let i=0,j=0;i<pixels.length;i+=4,j+=3){
     if(pixels[i+3]!==255)throw invalid();
-    const b=pixels[i]!;
-    pixels[i]=pixels[i+2]!;
-    pixels[i+2]=b;
+    const b=pixels[i]!,g=pixels[i+1]!;
+    pixels[j]=pixels[i+2]!;
+    pixels[j+1]=g;
+    pixels[j+2]=b;
    }
-   const png=await sharp(pixels,{raw:{width,height,channels:4}}).removeAlpha().png({compressionLevel:2}).toBuffer();
+   const png=await sharp(packed,{raw:{width,height,channels:3}}).png({compressionLevel:2}).toBuffer();
    if(this.dead||signal.aborted||png.length>=4*1024*1024){
     png.fill(0);
     throw Error(signal.aborted?'assist_cancelled':'assist_capture');
    }
-   const result:WindowFrame={width,height,png,...(isRevision(header.revision)?{revision:header.revision}:{})};
-   if(packet.length)result.video={codec:'h264',format:'annexb',hardware:true,keyFrame:true,
-     width:width+width%2,height:height+height%2,data:packet};
+   const result:WindowFrame={width,height,png,...revision};
+   if(packet.length){
+    if(cache&&digest){
+     cache[record](packet,{owner:this.owner,width,height,digest});
+     pixels.fill(0,packed.length);
+     rgb=packed;
+    }
+    result.video={codec:'h264',format:'annexb',hardware:true,keyFrame:true,
+     width:width+width%2,height:height+height%2,data:packet,...(rgb?{rgb}:{})};
+   }
    else if(header.videoUnavailable==='hardware'||header.videoUnavailable==='encoding')result.videoUnavailable=header.videoUnavailable;
    return result;
-  }catch(error){packet.fill(0);this.close();throw error;}
-  finally{pixels.fill(0);}
+  }catch(error){rgb=undefined;packet.fill(0);this.close();throw error;}
+  finally{if(!rgb)pixels.fill(0);}
  }
 }
 

@@ -185,3 +185,59 @@ export function remoteTextMoved(before:VoiceSurface,after:VoiceSurface,box:Box){
  }
  return changes>0;
 }
+
+type Clock={digest:string;seconds:number;at:number};
+const clocks=new WeakMap<VoiceSurface,Clock>();
+const clockNode=(n:Row)=>n.in_web_content===true&&n.enabled===true&&!n.hidden&&n.visible!==false&&
+ !n.is_password&&!n.focused&&!n.focusable&&!n.editable&&!n.selected&&!n.url&&!n.href&&
+ (n.custom_actions==null||Array.isArray(n.custom_actions)&&!n.custom_actions.length)&&
+ Array.isArray(n.actions)&&n.actions.every(a=>a==='AXShowMenu'||a==='AXScrollToVisible'||a==='AXPress'&&n.role==='AXGroup');
+
+// A passive clock is sometimes echoed verbatim in its containing group's
+// accessible name. Mask only that mirrored value, never a control's own name.
+// This proof is local to the approved launcher, not a receipt for its effect.
+export function recordRemoteClock(surface:VoiceSurface,bounds:Rect,target:Box,elements:unknown[],observations:unknown[]){
+ if(elements.length>2000)return;
+ const candidates=elements.filter((n):n is Row=>row(n)&&n.role==='AXStaticText'&&
+  typeof n.label==='string'&&/^\d{1,3}:[0-5]\d$/u.test(n.label)&&n.label===n.value);
+ const leaf=candidates[0];
+ if(!leaf||candidates.length!==1||!clockNode(leaf)||leaf.title!=null||leaf.subrole||
+    typeof leaf.element_index!=='number'||typeof leaf.parent_index!=='number')return;
+ const nodes=new Map<number,Row>();
+ for(const n of elements){
+  if(!row(n)||n.parent_index===leaf.element_index)return;
+  if(typeof n.element_index!=='number')continue;
+  if(nodes.has(n.element_index))return;
+  nodes.set(n.element_index,n);
+ }
+ const group=nodes.get(leaf.parent_index);
+ if(!group||group.role!=='AXGroup'||!clockNode(group)||typeof group.label!=='string'||group.title!==group.label)return;
+ let ancestor:Row|undefined=group;
+ for(let depth=0;depth<12&&ancestor&&ancestor.role!=='AXWebArea';depth++){
+  if(typeof ancestor.parent_index!=='number'||ancestor.hidden||ancestor.visible===false)return;
+  ancestor=nodes.get(ancestor.parent_index);
+ }
+ if(ancestor?.role!=='AXWebArea')return;
+ const name=leaf.label as string;
+ const parts=group.label.split(name);
+ if(parts.length!==2||!/(?:^|\s)$/u.test(parts[0]!)||!/^(?:\s|$)/u.test(parts[1]!))return;
+ const a=group.frame as Box,b=leaf.frame as Box;
+ if(!a||!b||![a.x,a.y,a.w,a.h,b.x,b.y,b.w,b.h].every(Number.isFinite)||b.w<4||b.h<4||
+    b.x<a.x||b.y<a.y||b.x+b.w>a.x+a.w||b.y+b.h>a.y+a.h||a.x<bounds.x||a.y<bounds.y||
+    a.x+a.w>bounds.x+bounds.width||a.y+a.h>bounds.y+bounds.height)return;
+ const x=bounds.x+target.x*bounds.width,y=bounds.y+target.y*bounds.height;
+ if(a.x+a.w+32>x&&a.y+a.h+32>y&&a.x<x+target.w*bounds.width+32&&a.y<y+target.h*bounds.height+32)return;
+ const masked=elements.map(n=>n===group?{...group,title:parts,label:parts}:n===leaf?{...leaf,label:null,value:null}:n);
+ const {width,height}=bounds;
+ const bytes=JSON.stringify([surface.identity,bounds.x,bounds.y,width,height,target,masked,observations,surface.controls,surface.fields],
+  (key,value)=>key==='element_token'?typeof value==='string'&&!!value:value);
+ const seconds=60*Number(name.slice(0,-3))+Number(name.slice(-2));
+ clocks.set(surface,{seconds,digest:createHash('sha256').update(bytes).digest('hex'),at:performance.now()});
+}
+
+export function remoteClockTicked(before:VoiceSurface,after:VoiceSurface){
+ const a=clocks.get(before),b=clocks.get(after);
+ if(!a||!b||a.digest!==b.digest||before.image===after.image)return false;
+ const elapsed=b.at-a.at;
+ return elapsed>=0&&elapsed<=3000&&a.seconds>b.seconds&&a.seconds-b.seconds<=Math.min(3,1+Math.floor(elapsed/1000));
+}

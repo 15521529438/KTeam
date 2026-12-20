@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {test,type TestContext} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import sharp from 'sharp';
-import {AdaptiveVideoCadence,WindowOCR,WindowStream,type StreamWindow} from '../desktop/assist-stream.js';
+import {AdaptiveVideoCadence,VideoEncodingCache,WindowOCR,WindowStream,type StreamWindow} from '../desktop/assist-stream.js';
 import {isWindowVideo,maxVideoBytes} from '../src/protocol/window-video.js';
 import {decodeVoiceVideo} from '../src/service/voice-video.js';
 
@@ -14,7 +14,7 @@ const posix={skip:process.platform==='win32'};
 const ref:StreamWindow={pid:123,window:45,stamp:'launch',bundle:'test.app',app:'App',
  document:'file:///plan',x:-200,y:40,width:400,height:200};
 const title='视图',signal=new AbortController().signal;
-type Mode='reply'|'split'|'partial'|'eof'|'extra'|'alpha'|'invalid'|'long'|'wait'|'codec'|'button';
+type Mode='reply'|'split'|'partial'|'eof'|'extra'|'alpha'|'invalid'|'long'|'wait'|'codec'|'button'|'cached';
 const packet=Buffer.from('000000016780000000016880000000016580','hex');
 
 function fixture(t:TestContext){
@@ -26,23 +26,29 @@ function fixture(t:TestContext){
 const {appendFileSync}=require('node:fs');
 require('node:assert/strict').deepEqual(process.argv.slice(2),['--assist-stream','123','45']);
 const {mode,patch,log}=require(__filename+'.json');
+let number=0;
 require('node:readline').createInterface({input:process.stdin}).on('line',command=>{
- const video=command==='video',image=command==='frame'||video;
- const pin=command.startsWith('pin '),prove=command==='prove';
- const frame=video&&!patch.videoUnavailable?Buffer.from(patch.hex??'${packet.toString("hex")}','hex'):Buffer.alloc(0);
+ const requested=command.startsWith('video ');
+ const video=command==='video'||requested,image=command==='frame'||video;
+ const pixels=image?Buffer.from([30,20,10,255,90,80,70,mode==='alpha'?254:255]):Buffer.alloc(0);
+ if(video&&++number>=(patch.changeAt??Infinity))pixels[4]++;
+ const cached=requested&&(patch.forge||require('node:crypto').createHash('sha256').update(pixels).digest('base64')===command.slice(6));
+ const pin=command.startsWith('pin ')||command.startsWith('exp '),prove=command==='prove';
+ const frame=video&&!cached&&!patch.videoUnavailable?Buffer.from(patch.hex??'${packet.toString("hex")}','hex'):Buffer.alloc(0);
  const header={...${JSON.stringify(ref)},title:${JSON.stringify(title)},
   ...(image?{pixelWidth:2,pixelHeight:1,bytes:8}:{}),
+  ...(mode==='cached'?{revision:String(number),...(cached?{videoCached:true,...patch.cached}:{})}:{}),
   ...(frame.length?{videoHardware:true,videoBytes:frame.length}:{}),
   ...(mode==='button'?{revision:prove?'3':'2',frontmost:false}:{}),
   ...(mode==='codec'&&!video?command==='prewarm'?{videoHardware:!patch.videoUnavailable}:{}:
-      mode==='button'?command.startsWith('web ')?patch.web??{webInverse:true}:pin?patch.pin??{pinned:true}:prove?patch.prove??{proven:true}:{}:
-      mode==='wait'&&command==='check'?{revision:'2'}:patch)};
+      mode==='button'?command.startsWith('roi ')?{webReader:true,...patch.region}:command.startsWith('web ')?patch.web??{webInverse:true}:pin?patch.pin??{pinned:true}:prove?patch.prove??{proven:true}:{}:
+      mode==='wait'&&command==='check'?{revision:'2'}:mode==='cached'?{}:patch)};
  const line=Buffer.from(JSON.stringify(header)+'\\n');
- const pixels=image?Buffer.from([30,20,10,255,90,80,70,mode==='alpha'?254:255]):Buffer.alloc(0);
  const packet=Buffer.concat([line,pixels,frame]);
  const mark=()=>appendFileSync(log,process.pid+' '+command+'\\n');
  if(mode==='partial')return process.stdout.write(packet.subarray(0,-1),mark);
  mark();
+ if(cached&&patch.hold)return setTimeout(()=>process.stdout.write(packet),60);
  if(mode==='button'&&(pin&&patch.stall==='pin'||prove&&patch.stall==='prove'))return;
  if(mode==='wait'&&command.startsWith('wait ')&&patch.stall)return;
  if(mode==='eof')return process.stdout.end(packet.subarray(0,-1),()=>process.exit(0));
@@ -115,6 +121,79 @@ test('仅已绑定窗口可预热和附带视频，分段接收独立关键帧�
  assert.deepEqual(withVideo.video,{codec:'h264',format:'annexb',hardware:true,keyFrame:true,width:2,height:2,data:packet});
  assert.deepEqual(await stream.frame(title,signal),single);
  assert.match(readFileSync(log,'utf8'),/^(\d+) check\n\1 frame\n\1 prewarm\n\1 video\n\1 frame\n$/);
+});
+
+test('同段已确认帧可省略双重编码，仍读取新序号，单色阶变化重新编码',posix,async t=>{
+ const {stream}=fixture(t)('cached',{changeAt:4});
+ const cache=new VideoEncodingCache();
+ t.after(()=>cache.close());
+ await stream.check(signal);
+ const first=await stream.frame(title,signal,cache);
+ const expected=Buffer.from(first.png);
+ assert.deepEqual(first.video?.rgb,Buffer.from([10,20,30,70,80,90]));
+ const settle=cache.stage({...first.video!,source:first});
+ first.png.fill(0);first.video!.rgb!.fill(0);first.video!.data.fill(0);
+ assert.equal((await stream.frame(title,signal,cache)).video?.reused,undefined);
+ settle('key');
+ const same=await stream.frame(title,signal,cache);
+ assert.equal(same.revision,'3');
+ assert.equal(same.video?.reused,true);
+ assert.deepEqual(same.png,expected);
+ assert.deepEqual(same.video?.data,packet);
+ cache.stage({...same.video!,source:same})('same');
+ const changed=await stream.frame(title,signal,cache);
+ assert.equal(changed.video?.reused,undefined);
+ assert.deepEqual(changed.video?.rgb,Buffer.from([10,20,30,70,80,91]));
+ assert.deepEqual(await sharp(changed.png).raw().toBuffer(),changed.video!.rgb);
+ cache.stage({...changed.video!,source:changed})('tile');
+ const next=await stream.frame(title,signal,cache);
+ assert.equal(next.video?.reused,true);
+ assert.deepEqual(next.png,changed.png);
+ cache.stage({...next.video!,source:next})('skipped');
+ assert.equal((await stream.frame(title,signal,cache)).video?.reused,undefined);
+});
+
+test('新话段和新管道必须重新编码，停止后的在途回执不能恢复旧图',posix,async t=>{
+ const create=fixture(t);
+ const {stream,log}=create('cached',{hold:true});
+ const cache=new VideoEncodingCache();
+ const fresh=new VideoEncodingCache();
+ t.after(()=>{cache.close();fresh.close();});
+ await stream.check(signal);
+ const first=await stream.frame(title,signal,cache);
+ cache.stage({...first.video!,source:first})('key');
+ const other=create('cached').stream;
+ await other.check(signal);
+ assert.equal((await other.frame(title,signal,cache)).video?.reused,undefined);
+ const pending=stream.frame(title,signal,cache);
+ await waitUntil(()=>readFileSync(log,'utf8').includes(' video '));
+ cache.close();
+ const retired=await pending;
+ assert.equal(retired.video,undefined);
+ assert.deepEqual(retired.png,first.png);
+ const next=await stream.frame(title,signal,fresh);
+ assert.equal(next.video?.reused,undefined);
+ const settle=fresh.stage({...next.video!,source:next});
+ fresh.close();settle('key');
+ assert.equal((await stream.frame(title,signal,fresh)).video?.reused,undefined);
+});
+
+test('缓存回执必须与当次像素及完整尺寸一致，拒绝无请求的命中和冲突的编码声明',posix,async t=>{
+ const create=fixture(t);
+ for(const patch of [{changeAt:2,forge:true},{cached:{videoHardware:true}},
+   {cached:{pixelWidth:1,pixelHeight:2}},{cached:{videoBytes:18}},{cached:{videoUnavailable:'hardware'}}]){
+  const {stream}=create('cached',patch);
+  const cache=new VideoEncodingCache();
+  await stream.check(signal);
+  const first=await stream.frame(title,signal,cache);
+  cache.stage({...first.video!,source:first})('key');
+  await assert.rejects(stream.frame(title,signal,cache),/assist_changed/);
+  await assert.rejects(stream.check(signal),/assist_stream_unavailable/);
+  cache.close();
+ }
+ const unrequested=create('codec',{videoCached:true}).stream;
+ await unrequested.check(signal);
+ await assert.rejects(unrequested.frame(title,signal,true),/assist_changed/);
 });
 
 test('无视频硬件或编码失败仍能复核图片，损坏视频、未声明视频和身份变化必须关闭管道',posix,async t=>{
@@ -217,6 +296,26 @@ test('事件等待拒绝窗口和权限变化、缺失或伪造的序号，取�
 });
 
 const button={x:-180.5,y:48,w:28,h:24,label:'显示侧边栏',inverse:'隐藏侧边栏'};
+test('按钮区域版本只随绑定窗口的局部检查返回，拒绝跨窗、伪造证据和未授权目标',posix,async t=>{
+ const create=fixture(t);
+ const {stream,log}=create('button',{region:{regionRevision:'7'}});
+ await assert.rejects(stream.check(signal,button),/assist_changed/);
+ assert.equal((await stream.check(signal)).regionRevision,undefined);
+ for(const patch of [{inverse:'发送'},{y:3},{token:'other'}])
+  await assert.rejects(stream.check(signal,{...button,...patch}),/assist_changed/);
+ const stamp=await stream.check(signal,button);
+ assert.equal(stamp.regionRevision,'7');
+ assert.equal(stamp.revision,'2');
+ assert.equal(stamp.frontmost,false);
+ assert.equal(readFileSync(log,'utf8').split(' roi ').length,2);
+ for(const region of [{regionRevision:'-1'},{regionRevision:7},{webReader:null},{window:99},{webInverse:true},{frontmost:'yes'}]){
+  const other=create('button',{region}).stream;
+  await other.check(signal);
+  await assert.rejects(other.check(signal,button),/assist_changed/);
+ }
+ const fake=create('reply',{regionRevision:'5'}).stream;
+ await assert.rejects(fake.check(signal),/assist_changed/);
+});
 test('网页反向状态只接收绑定原窗的独立布尔结果，拒绝额外字段、越界、重复和取消',posix,async t=>{
  const create=fixture(t);
  const {stream}=create('button');
@@ -264,6 +363,40 @@ test('仅绑定且已启动的窗口流可核验可逆按钮，等待和检查�
  const encoded=Buffer.from(JSON.stringify(button)).toString('base64');
  assert.deepEqual(readFileSync(log,'utf8').trimEnd().split('\n').map(line=>line.replace(/^\d+ /u,'')),
   ['check','pin '+encoded,'wait 2','check','prove']);
+});
+
+test('分节展开只发送同窗按钮和预期布尔状态，不能混用逆操作协议、复用或跨窗消费',posix,async t=>{
+ const create=fixture(t);
+ const {stream,log}=create('button');
+ const section={x:-180.5,y:48,w:280,h:24,label:'地区安排',expanded:false};
+ await assert.rejects(stream.pinSection(section,signal),/assist_changed/);
+ await stream.check(signal);
+ assert.equal(await stream.pinSection(section,signal),true);
+ assert.equal(await stream.waitForChange('2',signal),false);
+ assert.equal(await stream.prove(signal),true);
+ await assert.rejects(stream.prove(signal),/assist_changed/);
+ const encoded=Buffer.from(JSON.stringify(section)).toString('base64');
+ assert.deepEqual(readFileSync(log,'utf8').trimEnd().split('\n').map(line=>line.replace(/^\d+ /u,'')),
+  ['check','exp '+encoded,'wait 2','prove']);
+ for(const change of [{x:2},{w:0},{expanded:0},{expanded:'0'},{inverse:'折叠'},{label:'保存'},{label:'标题\n'}]){
+  await stream.pinSection({...section,expanded:true},signal);
+  await assert.rejects(stream.pinSection({...section,...change} as typeof section,signal),/assist_changed/);
+  await assert.rejects(stream.prove(signal),/assist_changed/);
+ }
+ const cancel=new AbortController();
+ assert.equal(await stream.pinSection(section,cancel.signal),true);
+ cancel.abort();
+ await assert.rejects(stream.prove(signal),/assist_cancelled/);
+ for(const pin of [{pinned:true,proven:true},{pinned:true,window:99},{pinned:1},{pinned:true,revision:-1}]){
+  const other=create('button',{pin}).stream;
+  await other.check(signal);
+  await assert.rejects(other.pinSection(section,signal),/assist_changed/);
+  await assert.rejects(other.prove(signal),/assist_changed/);
+ }
+ const lost=create('button',{pin:{pinned:false}}).stream;
+ await lost.check(signal);
+ assert.equal(await lost.pinSection(section,signal),false);
+ await assert.rejects(lost.prove(signal),/assist_changed/);
 });
 
 test('拒绝越界、任意命令、非反向按钮及附带属性，失败或取新帧立即作废旧绑定',posix,async t=>{

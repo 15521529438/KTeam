@@ -17,7 +17,7 @@ export type AssistRequest=
  |({action:'liveAsk';audioBase64:string}&Current)
  |({action:'extend'|'ocr'|'liveFrame'}&Current)
  |{action:'heartbeat'|'stop';assistId:string};
-export type AssistPreferences={ok:true;revision:number;enabled:boolean;continuous:boolean;notes:boolean};
+export type AssistPreferences={ok:true;revision:number;enabled:boolean;continuous:boolean;notes:boolean;localModel?:{enabled:boolean;modelId:string;vision?:boolean}};
 export const assistLiveConfigReasons=['continuous_disabled','asr_missing','asr_remote','vision_missing','model_remote'] as const;
 export type AssistLiveReason=typeof assistLiveConfigReasons[number]|'document_unverified'|'frame_edited';
 export type AssistView={

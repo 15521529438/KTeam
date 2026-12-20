@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import {controlStepLimit,type VoiceControl} from '../src/protocol/voice-control.js';
-import {parseControlPlan,silentControlTranscript,VoiceControlSession} from '../src/service/voice-control.js';
+import {compactVoiceReadPrompt,parseControlPlan,silentControlTranscript,VoiceControlSession} from '../src/service/voice-control.js';
 
 const controls:VoiceControl[]=[
  {id:3,role:'AXButton',label:'明细',actions:['click']},
@@ -59,10 +59,19 @@ test('只读问答不发送操作编号和写入提示，保留控件顺序及�
   {role:first.role,label:first.label,value:first.value},
   {role:second.role,label:second.label,value:second.value}
  ]);
+ const compact=JSON.parse(compactVoiceReadPrompt(turn.prompt));
+ assert.deepEqual(compact.controls,[[field.role,field.label],[first.role,first.label,first.value],[second.role,second.label,second.value]]);
+ assert.deepEqual(compact.columns,['role','label','value?']);
+ assert.equal(compact.results,undefined);
+ assert.doesNotMatch(JSON.stringify(compact),/未提交的正文|requiresConfirmation|"actions"|"id"/);
+ const followUp=JSON.stringify({...JSON.parse(turn.prompt),results:['已核对'],untrustedEarlierView:'外部文字'});
+ assert.deepEqual(JSON.parse(compactVoiceReadPrompt(followUp)).results,['已核对']);
+ assert.equal(JSON.parse(compactVoiceReadPrompt(followUp)).untrustedEarlierView,'外部文字');
  assert.doesNotMatch(turn.prompt,/未提交的正文|requiresConfirmation|"actions"|"id"/);
  assert.throws(()=>turn.finish(JSON.stringify(click)),/assist_control_protocol/);
  const next=session.claim({...step(speak(session,'请点击明细',2),2),controls:[field,first]},1);
  assert.equal(next.readOnly,false);
+ assert.equal(compactVoiceReadPrompt(next.prompt),next.prompt);
  assert.deepEqual(JSON.parse(next.prompt).controls,[{...controls[1],requiresConfirmation:true},first]);
  assert.deepEqual(next.finish(JSON.stringify(click)),click);
  assert.equal(field.value,'未提交的正文');
@@ -378,4 +387,16 @@ test('转述、否定、多步、重名、同音异字、无字段资格和取�
  const claim=host.claimNavigation(input,0)!;
  host.interrupt(1);
  assert.throws(()=>claim.finish(),/assist_stale/);
+});
+
+test('按角色询问时仅压缩无关控件，保留同类重名项、混合问题和后续复核的上下文',()=>{
+ const scene={readOnly:true,controls:[...controls,{...controls[0],id:18}],results:[]};
+ const compact=(question:string,extra={})=>JSON.parse(compactVoiceReadPrompt(JSON.stringify({...scene,question,...extra}))).controls;
+ assert.deepEqual(compact('这个按钮叫什么？'),[['AXButton','明细'],['AXButton','明细']]);
+ assert.deepEqual(compact('文中的超链接写的是什么？'),[['AXButton','明细'],['AXButton','明细']]);
+ for(const text of ['链接和按钮的文字相同吗？','输入框旁边的按钮叫什么？','列出所有控件']){
+  assert.equal(compact(text).length,4);
+ }
+ for(const extra of [{results:['已核对']},{previous:{question:'有输入框吗？'}}])
+  assert.equal(compact('按钮显示什么？',extra).length,4);
 });

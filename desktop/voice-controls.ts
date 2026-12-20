@@ -1,4 +1,5 @@
-import {recordPassiveText} from './voice-passive-text.js';
+import {samePanelEntry,webPanel,openedWebPanel,changedSection,type PanelStage} from './voice-panel.js';
+import {recordPassiveText,recordRemoteClock} from './voice-passive-text.js';
 import {createHash} from 'node:crypto';
 import {clickLabel,entryLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
 
@@ -31,7 +32,96 @@ function normal(value:unknown){
 type Box={x:number;y:number;w:number;h:number};
 // Keep geometry off the serializable surface. Static text is used only for
 // exact local matches; the index retains no text, tokens or node references.
-type Guides={actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
+type Choice={key:string;index:number;rows:(Box&{selected:boolean})[]};
+type State={key:string;kind:'selected'|'expanded';value:boolean;choice?:Choice};
+type Guides={panel?:ReturnType<typeof webPanel>;states:Map<number,State>;actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
+function selected(node:Data){
+ const raw=node.value;
+ const checked=raw===true||raw===1||raw==='1'||raw==='true'?true:
+  raw===false||raw===0||raw==='0'||raw==='false'?false:undefined;
+ if(node.selected==null)return checked;
+ // A checkbox must expose its checked value. A selected row alone need
+ // not mean the check mark is set. Reject conflicting channels on both.
+ if(node.role==='AXCheckBox'&&checked===undefined)return;
+ if(typeof node.selected!=='boolean'||raw!=null&&raw!==''&&checked!==node.selected)return;
+ return node.selected;
+}
+
+// Keep only a digest of the complete sibling set, ancestry and horizontal
+// sites. Eligibility requires an independently actionable item for every
+// member, including siblings omitted by the visible-control projection.
+function recordChoices(tree:Data[],guide:Guides,tokens:Map<number,string>,bounds:Rect){
+ const groups=new Map<number,Data[]>(),parents=new Map<unknown,Data|null>();
+ for(const node of tree){
+  const index=node.element_index;
+  parents.set(index,parents.has(index)?null:node);
+  if((node.role!=='AXRadioButton'&&node.role!=='AXTab')||typeof node.parent_index!=='number')continue;
+  const siblings=groups.get(node.parent_index)??[];
+  siblings.push(node);
+  groups.set(node.parent_index,siblings);
+ }
+ const ids=new Map<string,number>();
+ for(const [id,token] of tokens)ids.set(token,ids.has(token)?0:id);
+ group:for(const [parent,siblings] of groups){
+  if(siblings.length<2||siblings.length>tokens.size)continue;
+  const path:unknown[]=[],seen=new Set<unknown>();
+  let cursor:unknown=parent;
+  while(cursor!=null){
+   const node=parents.get(cursor);
+   if(!node||typeof cursor!=='number'||seen.has(cursor)||node.hidden===true||node.visible===false)continue group;
+   seen.add(cursor);
+   // Accessibility adapters can flatten decorative containers at any
+   // time. Bind the complete chain of parent edges, not its displayed depth.
+   path.push([node.role,node.subrole,node.identifier,node.title,node.label,node.url,node.frame]);
+   cursor=node.parent_index;
+  }
+  const rows:Choice['rows']=[],identities:unknown[]=[],states:State[]=[];
+  let right=-Infinity,source:string|undefined;
+  for(const node of siblings){
+   const token=node.element_token,id=typeof token==='string'?ids.get(token):undefined;
+   const state=id?guide.states.get(id):undefined;
+   if(!id||!state||!guide.actions.has(id)||typeof token!=='string'||!Number.isSafeInteger(node.element_index)||
+      parents.get(node.element_index)!==node||node.role!==siblings[0]!.role||node.depth!==siblings[0]!.depth)continue group;
+   const snapshot=token.slice(0,-(':'+node.element_index).length);
+   if(!snapshot||source&&source!==snapshot)continue group;
+   source=snapshot;
+   const {x,y,w,h}=node.frame as Box;
+   if(x<right)continue group;
+   right=x+w;
+   identities.push([node.role,node.subrole,node.identifier,node.title,node.label,node.description,
+    node.help,node.actions,node.in_web_content,node.url,typeof node.value,typeof node.selected]);
+   rows.push({x,y,w,h,selected:state.value});
+   states.push(state);
+  }
+  if(rows.filter(row=>row.selected).length!==1)continue;
+  const key=hash(JSON.stringify([bounds,path,identities]));
+  states.forEach((state,index)=>{state.choice={key,index,rows};});
+ }
+}
+
+// A selected tab can grow into its own top padding. Accept only a reciprocal
+// exchange of selection and geometry with the previous item on the same row.
+function exchangedChoice(start:Choice|undefined,end:Choice|undefined){
+ if(!start||!end||start.key!==end.key||start.index!==end.index)return false;
+ const target=start.index,prior=start.rows.findIndex(row=>row.selected);
+ const a=start.rows[target]!,b=end.rows[target]!,c=start.rows[prior]!,d=end.rows[prior]!;
+ if(prior===target||!b.selected||d.selected)return false;
+ // Native layouts can snap fractional points to display pixels. Only
+ // allow that rounding when the complete, uniquely selected group agrees.
+ const drift=b.x-a.x;
+ const sameRow=Math.abs(drift)<1&&start.rows.every((r,i)=>{
+  const next=end.rows[i]!;
+  return r.w===next.w&&next.x-r.x===drift;
+ });
+ if(!sameRow)return false;
+ if(start.rows.every((r,i)=>r.h===end.rows[i]!.h&&r.y===end.rows[i]!.y))return true;
+ const dh=b.h-a.h,dy=b.y-a.y;
+ const limit=Math.min(a.h,b.h,c.h,d.h)/4;
+ if(dh*dy>=0||dh!==c.h-d.h||dy!==c.y-d.y||Math.max(Math.abs(dh),Math.abs(dy))>limit||
+    Math.abs(dh+dy)>Math.abs(dh)/4||Math.abs(a.y+a.h-c.y-c.h)>limit||Math.abs(b.y+b.h-d.y-d.h)>limit)return false;
+ return start.rows.every((row,i)=>i===target||i===prior||
+  row.selected===end.rows[i]!.selected&&row.y===end.rows[i]!.y&&row.h===end.rows[i]!.h);
+}
 // A live number can appear both in a link's accessible name and in a
 // read-only caption. Only those two fields may vary, outside the target.
 // These records contain no label, URL, image or driver token.
@@ -101,12 +191,12 @@ function wheelTarget(area:Data,nodes:Data[]){
 // visible descriptions go to the planner. Field contents stay in the image.
 export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknown[],png:Buffer,observations:unknown[]=[]){
  const controls:VoiceControl[]=[],fields:VoiceSurface['fields']=[],tokens=new Map<number,string>();
- const guide:Guides={actions:new Map(),anchors:new Map(),groups:new Map()};
+ const guide:Guides={states:new Map(),actions:new Map(),anchors:new Map(),groups:new Map()};
  const stable:unknown[]=[];
  const links=new Map<number,{row:number;node:Data}>();
  const variants:{parent:number;child:number;name:string;link:Box;width:number}[]=[];
  const targets=new Map<string,number>();
- const nodes:Data[]=[];
+ const nodes:Data[]=[],tree:Data[]=[];
  // readAssistTree validated the leading tooltip and checked all of its text.
  // Shift only the indexes used for comparison. Driver tokens stay untouched.
  const first=elements[0];
@@ -117,6 +207,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  for(const item of elements.slice(offset)){
   if(!record(item))continue;
   if(item.role==='AXMenuBar')break;
+  tree.push(item);
   if(inside(item.frame,bounds))nodes.push(item);
  }
  const staticText=(node:Data)=>{
@@ -124,17 +215,28 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const box=guidanceBox(node.frame as Box,bounds,tip);
   if(box)anchor(guide,normal(node.value)||normal(node.title)||normal(node.label),box);
  };
+ const panelGroups:Data[]=[];
  for(const item of observations)if(record(item)&&inside(item.frame,bounds)){
   staticText(item);
   if(item.role!=='AXGroup'||item.hidden===true||item.visible===false)continue;
   const name=normal(item.title)||normal(item.label);
   if(!name||name.length>160)continue;
   const box=guidanceBox(item.frame as Box,bounds,tip);
+  if(box)panelGroups.push(item);
   const key=hash(name);
   stable.push([item.role,key,box,item.identifier,item.expanded]);
   guide.groups.set(key,guide.groups.has(key)?null:box??null);
  }
  const regions=observations.filter((o):o is Data=>record(o)&&o.role==='AXScrollArea'&&inside(o.frame,bounds));
+ const parents=new Map<unknown,Data>();
+ const seen=new Set<string>(),duplicates=new Set<string>();
+ for(const node of nodes){
+  if(typeof node.element_index==='number')parents.set(node.element_index,node);
+  const token=node.element_token;
+  if(typeof token!=='string')continue;
+  if(seen.has(token))duplicates.add(token);
+  seen.add(token);
+ }
  for(const node of [...nodes,...regions]){
   const {role,subrole}=node;
   if(typeof role!=='string')continue;
@@ -145,6 +247,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   stable.push({index:index(node.element_index),parent:index(node.parent_index),role,subrole,
    x:frame.x,y:frame.y,w:frame.w,h:frame.h,label,value,enabled:node.enabled,selected:node.selected,
    expanded:node.expanded,actions:node.actions,hidden:node.hidden,visible:node.visible,help:node.help,identifier:node.identifier,
+   password:node.is_password,web:node.in_web_content,
    title:node.title,rawLabel:node.label,description:node.description,valueDescription:node.value_description,
    url:node.url,href:node.href,placeholder:node.placeholder,depth:node.depth});
   if(role==='AXLink'&&typeof node.element_index==='number')links.set(node.element_index,{row,node});
@@ -174,7 +277,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const action=allowedRole(role);
   const wheel=action==='scroll'?wheelTarget(node,nodes):undefined;
   const token=wheel?.token??node.element_token;
-  if(!action||(action==='scroll'?(!wheel||node.enabled===false):node.enabled!==true)||node.hidden===true||node.visible===false||
+  if(!action||(action==='scroll'?(!wheel||node.enabled===false):node.enabled!==true)||node.hidden===true||node.visible===false||node.is_password===true||
      typeof token!=='string'||!token||label.length>160||
      (action==='click'&&(!label||!Array.isArray(node.actions)||!node.actions.includes('AXPress')))||
      /(?:Close|Zoom|Minimize|FullScreen|Secure|Toolbar|Window|Menu)/i.test(String(subrole))||
@@ -192,8 +295,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   }
   if(controls.length>=100)continue;
   const id=controls.length+1;
-  const checked=role==='AXCheckBox'||role==='AXRadioButton'?
-   value==='1'||value==='true'?true:value==='0'||value==='false'?false:undefined:undefined;
+  const checked=role==='AXCheckBox'||role==='AXRadioButton'?selected(node):undefined;
   const blank=node.value===''&&role!=='AXTextArea';
   const display=action==='setText'?(blank?'空白':'需确认填写'):checked===undefined?undefined:checked?'已选中':'未选中';
   controls.push({id,role,label:label||(action==='scroll'?'滚动区':'文本框'),actions:[action],...(display?{value:display}:{})});
@@ -207,12 +309,32 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   if(location){
    guide.actions.set(id,location);
    if(action==='click')anchor(guide,label,location);
+   if(role==='AXButton'||role==='AXRadioButton'||role==='AXCheckBox'||role==='AXTab'||role==='AXDisclosureTriangle'){
+    const kind=role==='AXDisclosureTriangle'||role==='AXButton'&&node.expanded!=null?'expanded':'selected';
+    const state=role==='AXTab'?selected(node):role==='AXButton'||role==='AXDisclosureTriangle'?node[kind]:checked;
+    if(typeof state==='boolean'&&(node.element_index==null||
+       !duplicates.has(token)&&Number.isSafeInteger(node.element_index)&&token.endsWith(':'+node.element_index))){
+     const parent=typeof node.parent_index==='number'?parents.get(node.parent_index):undefined;
+     const key=hash(JSON.stringify([role,subrole,node.identifier,node.description,label,box.x,box.y,box.w,box.h,
+      role==='AXCheckBox'&&node.selected!=null,
+      node.in_web_content,index(node.parent_index),parent?.role,parent?.identifier,parent?.title,parent?.label,parent?.url]));
+     guide.states.set(id,{key,kind,value:state});
+    }
+   }
   }
   const anchorKey=action==='setText'?hash(JSON.stringify([role,subrole,node.identifier,box.x,box.y])):undefined;
   fields.push({id,role,label,digest:hash(value),blank,checked,scroll:wheel?.scroll,anchor:anchorKey});
  }
  // Duplicates found past the inventory limit also invalidate the receipt.
  for(const field of fields)if(field.anchor&&!tokens.has(field.id))delete field.anchor;
+ if(controls.length<100){
+  if(controls.some(c=>c.role==='AXRadioButton'||c.role==='AXTab'))recordChoices(tree,guide,tokens,bounds);
+  guide.panel=webPanel(nodes,controls,tokens,panelGroups);
+  const launcher=guide.panel?.launcher;
+  if(launcher&&guide.actions.has(launcher.id)&&!safeNavigation.test(launcher.name)){
+   controls[launcher.id-1]!.panelLauncher=true;
+  }
+ }
  const identity=hash(JSON.stringify([app,title]));
  const image=hash(png);
  const axRevision=hash(JSON.stringify([identity,stable,controls,fields]));
@@ -241,6 +363,9 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  if(png.length&&controls.some(c=>c.role==='AXButton'&&navigationInverse(c.label))){
   recordPassiveText(surface,bounds,elements,observations);
  }
+ const launcher=controls.find(c=>c.panelLauncher);
+ const target=launcher&&guide.actions.get(launcher.id);
+ if(png.length&&target)recordRemoteClock(surface,bounds,target,elements,observations);
  guides.set(surface,guide);
  return {surface,tokens};
 }
@@ -270,10 +395,15 @@ export function actionStep(surface:VoiceSurface,tokens:Map<number,string>,plan:V
 }
 export function verifyAction(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
  if(before.identity!==after.identity||before.revision===after.revision)return false;
- const {field}=find(before,plan);
+ const {field,control}=find(before,plan);
  const matches=after.fields.filter(f=>f.role===field.role&&f.label===field.label);
  if(plan.action==='setText')return !!field.anchor&&matches.length===1&&matches[0]?.anchor===field.anchor&&matches[0].digest===hash(plan.text);
- if(field.checked!==undefined)return matches.length===1&&matches[0]?.checked===!field.checked;
+ if(plan.action==='click'){
+  if(control.panelLauncher)return webPanelTarget(before,plan)&&verifyLocalChange(before,plan,after);
+  if(field.role==='AXRadioButton'||field.role==='AXCheckBox'||guides.get(before)?.states.has(plan.id)||
+     guides.get(before)?.panel?.sections.has(plan.id))return verifyLocalChange(before,plan,after);
+  if(field.role==='AXButton'&&verifyLocalChange(before,plan,after))return true;
+ }
  if(before.image===after.image)return false;
  // Only a target-specific state change or navigation through a different
  // set of controls is observable. Animations alone prove nothing.
@@ -282,10 +412,16 @@ export function verifyAction(before:VoiceSurface,plan:VoiceAction,after:VoiceSur
   if(!start||!end||start.area!==end.area)return false;
   return plan.direction==='down'?end.position>start.position:end.position<start.position;
  }
- if(matches.length===0)return true;
- if(matches.length!==1)return false;
- const navigation=(s:VoiceSurface)=>s.controls.filter(c=>c.actions.includes('click')).map(c=>[c.role,c.label]);
- return safeNavigation.test(field.label)&&JSON.stringify(navigation(before))!==JSON.stringify(navigation(after));
+ if(field.role!=='AXButton')return false;
+ if(matches.length>1||!safeNavigation.test(field.label))return false;
+ // A disappearing control, reordering and an unrelated repaint do not
+ // prove navigation. Require a newly actionable destination as well.
+ const site=localGuideTarget(before,plan);
+ return !!site&&after.controls.some(c=>{
+  if(c.role!==field.role||!c.actions.includes('click')||before.controls.some(b=>b.role===c.role&&b.label===c.label))return false;
+  const destination=localGuideTarget(after,c);
+  return !!destination&&(matches.length===1||site.x===destination.x&&site.y===destination.y);
+ });
 }
 
 // These predicates require a positive OS state change, not just a redraw or
@@ -294,7 +430,31 @@ const reversedButton=/^(收起|展开|显示|隐藏)(.+)$/u;
 export function canVerifyLocally(before:VoiceSurface,plan:VoiceAction){
  if(plan.action!=='click')return false;
  const {field}=find(before,plan);
- return (field.role==='AXRadioButton'&&field.checked===false)||(field.role==='AXButton'&&reversedButton.test(field.label));
+ const state=guides.get(before)?.states.get(plan.id);
+ return (field.role==='AXRadioButton'&&field.checked===false&&!!state)||
+  (field.role==='AXCheckBox'&&field.checked!==undefined&&!!state)||
+  field.role==='AXButton'&&(reversedButton.test(field.label)||webPanelTarget(before,plan)||!!state||
+   !!guides.get(before)?.panel?.sections.has(plan.id));
+}
+
+// This only classifies a disclosure for observation before its first prompt.
+// Neither a verb in a label nor a generic clickable role establishes one.
+export function disclosureControl(surface:VoiceSurface,action:VoiceAction){
+ if(action.action!=='click')return false;
+ const guide=guides.get(surface);
+ return !!guide&&surface.controls.some(c=>c.id===action.id&&c.role==='AXButton')&&
+  (guide.states.get(action.id)?.kind==='expanded'||!!guide.panel?.sections.has(action.id));
+}
+
+export function samePanelLauncher(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
+ return plan.action==='click'&&before.identity===after.identity&&webPanelTarget(before,plan)&&webPanelTarget(after,plan)&&
+  samePanelEntry(guides.get(before)?.panel,guides.get(after)?.panel,plan.id);
+}
+
+export function webPanelTarget(before:VoiceSurface,plan:VoiceAction){
+ const entry=guides.get(before)?.panel?.launcher;
+ return plan.action==='click'&&entry?.id===plan.id&&before.controls.some(c=>
+  c.id===entry.id&&c.panelLauncher===true&&c.role==='AXButton'&&c.label===entry.name);
 }
 
 // A text receipt is a terminal read after explicit approval. Keep this
@@ -323,7 +483,7 @@ export function navigationInverse(label:string){
  if(match)return oppositeVerb[match[1]!]!+match[2]!;
 }
 function navigationButton(surface:VoiceSurface,plan:VoiceAction){
- if(plan.action!=='click')return;
+ if(plan.action!=='click'||webPanelTarget(surface,plan))return;
  const box=localGuideTarget(surface,plan);
  if(!box)return;
  const {field}=find(surface,plan);
@@ -334,6 +494,20 @@ function navigationButton(surface:VoiceSurface,plan:VoiceAction){
 }
 export function quickNavigationTarget(surface:VoiceSurface,plan:VoiceAction){
  return !!navigationButton(surface,plan);
+}
+
+// A flattened heading can omit AXExpanded even when the native button
+// exposes it. Infer only the state to expect on the first native read.
+// The inference can neither authorize a click nor establish its result.
+export function sectionReceiptTarget(surface:VoiceSurface,plan:VoiceAction){
+ if(plan.action!=='click'||!localGuideTarget(surface,plan))return;
+ const section=guides.get(surface)?.panel?.sections.get(plan.id);
+ if(!section)return;
+ const {first,next,body}=section,{box,name:label}=first.button;
+ const gap=next.box.y-first.box.y-first.box.h;
+ if(!label||label.length>160||danger.test(label)||box.w>1024||box.h>1024||
+    (body.length<2?body.length!==0||Math.abs(gap)>1:gap<=1))return;
+ return {...box,label,expanded:body.length>=2};
 }
 
 // Only the same unique, unobscured button that provided the driver token
@@ -358,22 +532,34 @@ export function verifyLocalChange(before:VoiceSurface,plan:VoiceAction,after:Voi
 
 // The inverse control is identified in the NEW tree. The original button's
 // index can now belong to an unrelated item inserted by the disclosure.
-export function verifiedLocalTarget(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface):number|undefined{
+export function verifiedLocalTarget(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface,
+ progress?:(stage:PanelStage)=>void):number|undefined{
  if(plan.action!=='click'||before.identity!==after.identity||before.axRevision===after.axRevision)return;
  const {field}=find(before,plan);
  const matching=(s:VoiceSurface,label:string)=>s.fields.filter(f=>f.label===label&&f.role===field.role);
- if(field.role==='AXRadioButton'&&field.checked===false){
-  const current=matching(after,field.label);
-  return current.length===1&&current[0]!.checked===true?current[0]!.id:undefined;
+ if(webPanelTarget(before,plan))return openedWebPanel(guides.get(before)?.panel,guides.get(after)?.panel,plan.id,progress);
+ if(!localGuideTarget(before,plan))return;
+ const current=matching(after,field.label);
+ if(current.length){
+  const id=current.length===1?current[0]?.id:undefined;
+  if(!id||!localGuideTarget(after,{id})||field.role==='AXRadioButton'&&field.checked!==false)return;
+  const panel=guides.get(before)?.panel;
+  if(panel?.sections.has(plan.id))return changedSection(panel,guides.get(after)?.panel,plan.id,id)?id:undefined;
+  const start=guides.get(before)?.states.get(plan.id),end=guides.get(after)?.states.get(id);
+  if(!start||!end||start.kind!==end.kind||start.value===end.value||field.role==='AXTab'&&!end.value)return;
+  if(start.key!==end.key)return exchangedChoice(start.choice,end.choice)?id:undefined;
+  const verb=field.role==='AXButton'?reversedButton.exec(field.label)?.[1]:undefined;
+  if(verb&&(end.kind!=='expanded'||end.value!==(verb==='展开'||verb==='显示')))return;
+  return id;
  }
- if(field.role!=='AXButton'||matching(after,field.label).length)return;
+ if(field.role!=='AXButton')return;
  const change=reversedButton.exec(field.label);
  if(!change)return;
  const verb:Record<string,string>={收起:'展开',展开:'收起',显示:'隐藏',隐藏:'显示'};
  const inverse=verb[change[1]!]!+change[2]!;
  if(matching(before,inverse).length)return;
  const exact=matching(after,inverse);
- if(exact.length)return exact.length===1?exact[0]!.id:undefined;
+ if(exact.length)return exact.length===1&&localGuideTarget(after,exact[0]!)?exact[0]!.id:undefined;
  // Some panels move the subject into the group name and expose only a
  // bare collapse button. Require a new panel containing both control sites.
  if(change[1]!=='展开'&&change[1]!=='显示')return;

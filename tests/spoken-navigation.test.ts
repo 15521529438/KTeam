@@ -2,8 +2,9 @@ import {test} from 'node:test';
 import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {VoiceControlSession} from '../src/service/voice-control.js';
+import {navigationStep,spokenNavigation} from '../src/service/spoken-navigation.js';
 import {clickLabel,verifiedControlResult,type VoiceControl} from '../src/protocol/voice-control.js';
-import {canVerifyLocally,describeAction,verifyLocalChange,voiceSurface} from '../desktop/voice-controls.js';
+import {canVerifyLocally,describeAction,quickNavigationTarget,verifyLocalChange,voiceSurface} from '../desktop/voice-controls.js';
 
 const tab=(label:string,id:number,value='未选中'):VoiceControl=>({label,role:'AXRadioButton',actions:['click'],value,id});
 const button=(label:string,id:number):VoiceControl=>({label,role:'AXButton',actions:['click'],id});
@@ -146,6 +147,63 @@ test('混排口述不拼接断开的单词，不猜测同名、敏感、否定�
  }
  assert.equal(command('请点击展开，alpha 按钮',[...visible,button('展开',4)]).step().finish().action,'answer');
  assert.equal(command('alpha 按钮',visible).step().local,false);
+});
+
+const launcher=(label:string,id=7):VoiceControl=>({...button(label,id),panelLauncher:true});
+test('具备面板入口证据的原名按钮只按单步完整词展开，保留原名确认和结果核对',()=>{
+ for(const text of ['请展开 Alpha。','展开 alpha','请展开 ALPHA！','请点击展开 Alpha 按钮。','点按展开 alpha 按钮','单击展开 ALPHA 按钮']){
+  const {step}=command(text,[launcher('Alpha')]);
+  const first=step();
+  assert.ok(first.local&&first.finalAction);
+  assert.equal(JSON.parse(first.prompt).question,text);
+  assert.deepEqual(first.finish(),click(7));
+  assert.throws(()=>first.finish(),/assist_stale/);
+  for(const wrong of ['展开 Alpha','alpha'])assert.throws(()=>step([],[receipt(wrong)]),/assist_stale/);
+  assert.deepEqual(step([],[receipt('Alpha')]).finish(),{action:'answer',text:'已逐步核对 1 步操作。「Alpha」'});
+ }
+ const full=command('请展开 Alpha。',[launcher('Alpha'),button('展开 Alpha',2)]);
+ assert.deepEqual(full.step().finish(),click(2));
+ const view=voiceSurface('试验','窗口',{x:0,y:0,width:480,height:240},[
+  {label:'Alpha',role:'AXButton',enabled:true,actions:['AXPress'],element_token:'test',frame:{x:5,y:5,w:100,h:22}}
+ ],Buffer.alloc(0)).surface;
+ const action={action:'click',id:1} as const;
+ assert.deepEqual(describeAction(view,action),{label:clickLabel('Alpha'),confirm:true});
+ assert.equal(quickNavigationTarget(view,action),false);
+});
+
+test('面板入口必须唯一、可点且仍有标记，按钮文字相同也不能继承过期证据',()=>{
+ const text='请展开 Alpha。',target=launcher('Alpha');
+ const plan=spokenNavigation(text,[target])!;
+ assert.deepEqual(navigationStep(plan,1,[launcher('Alpha',4)]),click(4));
+ for(const visible of [[],[button('Alpha',7)],[launcher('Al pha')],[{...target,actions:[]}],
+  [{...target,role:'AXRadioButton'}],[target,button('另一项',7)],[target,button('Alpha',8)],
+  [target,launcher('Beta',9)],[target,launcher('Alpha',3)],[target,tab('ALPHA',2)],
+  [target,button('Alpha 按钮',3)],[target,button('收起 Alpha',4)],[target,button('隐藏 Alpha',4)],
+  [target,button('展开',5)],[target,button('收起',5)],
+  [target,...Array.from({length:99},(_,i)=>button('选项'+i,10+i))]]){
+  assert.equal(command(text,visible).step().finish().action,'answer');
+  assert.equal(navigationStep(plan,1,visible).action,'answer');
+ }
+ assert.equal(navigationStep(plan,1,[launcher('ALPHA')]).action,'answer');
+ assert.equal(navigationStep(plan,1,[target,button('展开 Alpha',2)]).action,'answer');
+});
+
+test('不对入口原名使用近音、分词、多步或危险词推断，否定和问句仍只读',()=>{
+ const other=button('展开 Brik',2);
+ assert.deepEqual(command('请展开 Brim',[other]).step().finish(),click(2));
+ assert.equal(command('请展开 Brim',[launcher('Brim'),other]).step().finish().action,'answer');
+ for(const word of ['Send','Delete','Install','Approve','Stop','Reject','Back','Next','Expand','Ab','Alpha2']){
+  assert.equal(command('请展开 '+word+'。',[launcher(word)]).step().finish().action,'answer',word);
+ }
+ for(const text of ['请点击展开 Brim 按钮','请点击展开 B rik 按钮','请点击展开，Brik 按钮','请展开 Brim','请展开 B rik','请展开，Brik','请点击展开 Brik','展开 Brik 按钮',
+  '请收起 Brik','请显示 Brik','请展开 Brik，然后收起它','请展开 Brik，再展开 Brik']){
+  assert.equal(command(text,[launcher('Brik')]).step().finish().action,'answer',text);
+ }
+ for(const text of ['请不要展开 Brik','别展开 Brik','请展开 Brik？','他说请展开 Brik 吗？']){
+  const step=command(text,[launcher('Brik')]).step();
+  if(step.local)assert.equal(step.finish().action,'answer',text);
+  else assert.equal(step.readOnly,true,text);
+ }
 });
 
 test('英文首辅音和词尾转写偏差仅可提议唯一可逆按钮，桌面逐项确认原名并核对反向状态',()=>{

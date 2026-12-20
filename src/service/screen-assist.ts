@@ -1,5 +1,6 @@
 import {LiveVoiceSession,liveRoute} from './voice-live.js';
 import {appDigest,recallWindow,rememberWindow} from './voice-preferences.js';
+import {VoicePreparation,VoiceReadiness} from './voice-preparation.js';
 import {VoiceObserver} from './voice-observer.js';
 import {VoiceFrames,voiceFrameFields} from './voice-frames.js';
 import {mediaSignal,VoiceMedia} from './voice-media.js';
@@ -8,7 +9,9 @@ import {z} from 'zod';
 import type {Upstreams} from '../adapters/upstream.js';
 import {KTeamError} from '../errors.js';
 import type {AssistLiveReason} from '../protocol/screen-assist.js';
-import {modelIdentity,nativeTurn} from '../runtime/native.js';
+import {ModelSettings} from './model-settings.js';
+import {localVoiceChoice,localVoiceRead,localVoiceTarget,resolveLocalVoiceTarget} from './voice-local-model.js';
+import {loadModelContext,nativeTurn} from '../runtime/native.js';
 import {parseToolScope,toolScopePolicy} from '../runtime/tool-scope.js';
 import {profile} from './bot-profile.js';
 import {computerUseTool} from './tool-approval-policy.js';
@@ -18,13 +21,14 @@ import {integrationRevision,readIntegrations} from './integration-settings.js';
 import {transcribeAudio} from './voice.js';
 import {voicePacket} from '../protocol/assist-voice.js';
 import {voiceControl,controlStepLimit,dangerousVoiceControl} from '../protocol/voice-control.js';
-import {controlFailureCode,VoiceControlSession,voiceControlSystem,voiceReadSystem,silentControlTranscript} from './voice-control.js';
+import {compactVoiceReadPrompt,controlFailureCode,VoiceControlSession,voiceControlSystem,voiceReadSystem,silentControlTranscript} from './voice-control.js';
 import {AssistVoiceAudio,voiceRoute} from './assist-voice.js';
 
 const id=z.string().min(1).max(256),target={roomId:id,botId:id};
 const authorize={assistId:z.string().uuid(),key:z.string().uuid()};
 const preferencesKey='screen-assist-preferences';
-const flags={enabled:z.boolean(),continuous:z.boolean(),notes:z.boolean()};
+const flags={enabled:z.boolean(),continuous:z.boolean(),notes:z.boolean(),
+ localModel:z.strictObject({enabled:z.boolean(),modelId:z.string().min(1).max(160),vision:z.boolean().optional()}).optional()};
 const preferences=z.strictObject({...flags,revision:z.number().int().nonnegative()});
 const change=z.strictObject({...flags,expectedRevision:z.number().int().nonnegative()});
 const seq=z.number().int().positive();
@@ -38,7 +42,7 @@ const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.literal('inspectVoice'),...target,control:z.literal(true).optional()}),
  z.strictObject({action:z.literal('beginVoice'),...target,...authorize,stamp:id,confirmed:z.literal(true),control:z.literal(true).optional(),
   realtime:z.literal(true).optional(),brief:z.literal(true).optional(),remember:appDigest.nullable().optional()}),
- z.strictObject({action:z.literal('voiceVideo'),...authorize,...voiceFrameFields,frame:z.string().max(112)}),
+ z.strictObject({action:z.literal('voiceVideo'),...authorize,...voiceFrameFields,choiceReady:z.literal(true).optional(),frame:z.string().max(112)}),
  z.strictObject({action:z.literal('controlStep'),...authorize,sequence:seq,step:seq.max(controlStepLimit),controlId:z.string().uuid(),
   app:z.string().trim().min(1).max(128),png:z.string().min(1).max(5592408).optional(),navigationOnly:z.literal(true).optional(),
   controls:z.array(voiceControl).max(100).refine(items=>new Set(items.map(c=>c.id)).size===items.length&&
@@ -95,21 +99,50 @@ export class ScreenAssistHost{
  private timer?:NodeJS.Timeout;
  constructor(private upstream:Upstreams,private store:TeamStore,private coordinator:TeamCoordinator,
   private onStop:(assistId:string)=>void,private now=()=>performance.now()){}
+ private models=new ModelSettings();
+ private visionCooldown?:{key:string;until:number};
+ private lastProbe=-Infinity;
+ private prepared?:{stamp:string;work:VoiceReadiness};
+ private prepare(l:Lease,target:Parameters<typeof localVoiceChoice>[0],visionStartMs:number,active:()=>boolean){
+  const started=this.now();
+  if(l.controller.signal.aborted||!active()||l.observer?.localPending||
+     started-this.lastProbe<30000||
+     this.prepared?.stamp===l.stamp&&this.prepared.work.ready(l.controller.signal)||
+     this.unavailable?.key===JSON.stringify(target)&&this.unavailable.until>started)return;
+  const budget={id:'assist:'+randomUUID(),calls:0};
+  const work=new VoicePreparation(target,this.store.root,visionStartMs,l.controller.signal,async(witness,inTime)=>{
+   const fresh=await this.revalidate(l);
+   if(!active()||!fresh.localTarget||!inTime())throw changed();
+   // A probe has its own receipt and leaves room for selection and fallback.
+   this.store.reserveCall(budget,{...fresh.settings,dailyCalls:fresh.settings.dailyCalls-2},false,witness);
+  },this.now);
+  this.lastProbe=started;
+  this.prepared={stamp:l.stamp,work};
+ }
+ private unavailable?:{key:string;until:number};
  private settings(){
   const result=preferences.safeParse(this.store.state(preferencesKey));
   return result.success?result.data:{revision:0,enabled:false,continuous:false,notes:false};
  }
- preferences(value?:unknown){
+ async preferences(value?:unknown){
   if(value===undefined)return {ok:true,...this.settings()};
   const update=change.safeParse(value);
   if(!update.success)throw invalid();
+  const current=this.settings(),selected=update.data.localModel;
+  if(current.revision!==update.data.expectedRevision)throw changed();
+  if(selected?.enabled&&(!current.localModel?.enabled||current.localModel.modelId!==selected.modelId||selected.vision&&!current.localModel.vision)&&
+    !await localVoiceTarget(this.models,selected.modelId))throw new KTeamError('local_model_unavailable',409);
   const next=this.store.transaction(()=>{
    const {expectedRevision,...flags}=update.data;
    if(this.settings().revision!==expectedRevision)throw changed();
-   const result={...flags,revision:expectedRevision+1};
+   const result={...current,...flags,revision:expectedRevision+1};
    this.store.setState(preferencesKey,result);
    return result;
   });
+  this.unavailable=undefined;
+  this.visionCooldown=undefined;
+  this.lastProbe=-Infinity;
+  this.prepared=undefined;
   this.close();
   return {ok:true,...next};
  }
@@ -148,7 +181,9 @@ export class ScreenAssistHost{
   if((snapshot.room as any)?.sharedWorkspaceId||active.length!==2||!active.some(m=>m.subject?.kind==='agent'&&m.subject.logicalAgentId===botId))throw changed();
   const roomRevision=await this.coordinator.guardConversation(roomId,snapshot);
   const revision=await integrationRevision();
-  const [config,model,roster]=await Promise.all([readIntegrations('cua'),modelIdentity(binding.modelId),this.upstream.listBots()]);
+  const [config,{identity:model,config:catalog},roster]=await Promise.all([
+   readIntegrations('cua'),loadModelContext(binding.modelId),this.upstream.listBots()
+  ]);
   const bot=(roster.agents as any[]).find(b=>b.id===botId&&!b.archivedAt);
   if(this.settings().revision!==prefs.revision||!bot||model.fingerprint!==binding.fingerprint||!roomRevision||revision!==await integrationRevision()||
    this.store.settings(roomId)?.revision!==settings.revision||this.store.binding(botId)?.revision!==binding.revision)throw changed();
@@ -161,16 +196,20 @@ export class ScreenAssistHost{
   if(!localModel&&!model.origin.startsWith('https://'))throw new KTeamError('assist_unsupported',403);
   if(mode==='control'&&!vision)throw new KTeamError('assist_no_vision',409);
   const audioRoute=mode==='screen'?undefined:voiceRoute(voice);
-  const realtime=mode==='control'&&audioRoute?.streaming?liveRoute(await model.core.loadConfig(),binding.modelId,model.origin):undefined;
+  const selected=mode==='control'&&prefs.localModel?.enabled?prefs.localModel.modelId:undefined;
+  const realtime=mode==='control'&&audioRoute?.streaming?liveRoute(catalog,binding.modelId,model.origin):undefined;
   const sampled=mode==='control'&&!!audioRoute?.streaming&&vision&&!realtime;
-  const stamp=createHash('sha256').update(JSON.stringify([roomId,botId,roomRevision,settings.revision,binding.revision,model.fingerprint,revision,vision,prefs.revision,mode,realtime,sampled])).digest('hex');
+  const row=selected&&selected!==binding.modelId&&Object.hasOwn(catalog.models,selected)?catalog.models[selected]:undefined;
+  const provider=row&&catalog.providers[row.provider];
+  const localTarget=provider?resolveLocalVoiceTarget({protocol:provider.protocol,baseUrl:provider.baseUrl,model:row.model}):undefined;
+  const stamp=createHash('sha256').update(JSON.stringify([roomId,botId,roomRevision,settings.revision,binding.revision,model.fingerprint,revision,vision,prefs.revision,mode,realtime,sampled,localTarget])).digest('hex');
   const liveReasons:AssistLiveReason[]=[];
   if(!prefs.continuous)liveReasons.push('continuous_disabled');
   if(!voice.asrEnabled||!asr?.model||!asr.baseUrl)liveReasons.push('asr_missing');
   else if(!local(asr.baseUrl))liveReasons.push('asr_remote');
   if(!vision)liveReasons.push('vision_missing');
   if(!localModel)liveReasons.push('model_remote');
-  return {stamp,settings,binding,revision,model,vision,audioRoute,realtime,sampled,live:liveReasons.length===0,
+  return {stamp,settings,binding,revision,model,vision,localTarget,localVision:!!localTarget&&prefs.localModel?.vision===true,audioRoute,realtime,sampled,live:liveReasons.length===0,
    display:{notes:prefs.notes,provider:model.origin,model:model.model,local:localModel,vision,liveReasons}};
  }
  private async revalidate(l:Lease){
@@ -280,9 +319,16 @@ export class ScreenAssistHost{
    const packet=Buffer.from(data,'base64'),at=this.now();
    try{
     const base=await frames.deliver(input,packet,l.controller.signal,async picture=>{
-     await this.revalidate(l);
+     const context=await this.revalidate(l);
      if(l.busy||l.frames!==frames||input.clip!==l.liveClip||this.now()-at>=900)return false;
-     return live instanceof VoiceObserver?live.enqueue(picture):live.observe(picture);
+     if(!(live instanceof VoiceObserver))return live.observe(picture);
+     const accepted=await live.enqueue(picture);
+     // A local overview exercises the same endpoint. Do not queue a
+     // competing warmup behind a potentially cold visual request.
+     const target=context.localTarget;
+     if(accepted&&input.choiceReady&&target&&!live.localPending)this.prepare(l,target,live.start,
+      ()=>l.observer===live&&input.clip===l.liveClip&&!l.busy);
+     return accepted;
     });
     return base?{ok:true,base}:skipped;
    }finally{packet.fill(0);}
@@ -345,15 +391,35 @@ export class ScreenAssistHost{
     if(opened&&!probing&&(l.sampled||l.realtime))l.visionSequence=input.sequence;
     if(l.sampled&&!probing&&opened&&current){
      const visionStartMs=Date.now();
+     const key=JSON.stringify(current.localTarget);
+     // A slow overview must not occupy the local endpoint on every
+     // utterance. Never send a closed clip to the fallback provider.
+     if(l.observer?.slowLocal)
+      this.visionCooldown={key,until:this.now()+15000};
      l.observer?.close();
-     l.observer=new VoiceObserver({root:this.store.root,start:visionStartMs,signal:l.controller.signal,
+     const local=current.localVision&&current.localTarget&&
+      (this.visionCooldown?.key!==key||this.visionCooldown.until<=this.now())?current.localTarget:undefined;
+     const observer:VoiceObserver=new VoiceObserver({root:this.store.root,start:visionStartMs,signal:l.controller.signal,
+      local:local&&{target:local,settled:ok=>{
+       if(l.controller.signal.aborted||l.observer!==observer)return;
+       if(!ok){this.visionCooldown={key,until:this.now()+15000};return;}
+       // Only a completed inference proves readiness. No controls or
+       // pixels are retained, and the original lease must still match.
+       // A real visual inference can finish early in an utterance.
+       // Keep it fresh for short speech, independently of the probe limit.
+       const work=new VoiceReadiness(this.now,4000);
+       work.selected(true);
+       this.prepared={stamp:l.stamp,work};
+       this.visionCooldown=undefined;
+      }},
       modelId:current.binding.modelId,fingerprint:current.binding.fingerprint,
       prepare:(bytes,mime)=>current.model.core.prepareConversationImage(bytes,mime),
-      admit:async(budget,witness)=>{
+      admit:async(budget,witness,valid)=>{
        const fresh=await this.revalidate(l);
-       if(l.busy||l.liveClip!==opened)throw changed();
+       if(l.busy||l.liveClip!==opened||l.observer!==observer||!valid())throw changed();
        this.store.reserveCall(budget,fresh.settings,false,witness);
       }});
+     l.observer=observer;
      l.frames?.close();l.frames=new VoiceFrames();l.liveClip=opened;
      return {...result,visionStartMs};
     }
@@ -419,7 +485,10 @@ export class ScreenAssistHost{
   }
   const step=input.action!=='controlStep'?undefined:input.navigationOnly?
    l.control!.claimNavigation(input,l.sequence):l.control!.claim(input,l.sequence);
-  if(input.action==='controlStep'&&!step)return {ok:true,needsFrame:true};
+  if(input.action==='controlStep'&&!step){
+   const focus=l.control!.requestedFocus;
+   return {ok:true,needsFrame:true,...(focus?{focus}:{})};
+  }
   if((input.action==='live')!==l.liveStarted)throw invalid();
   l.sequence=input.sequence;
   l.busy=true;
@@ -467,7 +536,7 @@ export class ScreenAssistHost{
     return {ok:true,plan:step.finish(),metrics};
    }
    // Earlier visual context is untrusted, read-only and never an
-   // execution receipt. Always include the current complete planning frame.
+   // execution receipt. Use the current planning frame, optionally scoped to the request.
    const earlier=step?.readOnly&&input.action==='controlStep'&&input.step===1&&l.visionSequence===input.sequence?l.observer?.summary:undefined;
    const prompt=input.action==='controlStep'?(l.brief||earlier?JSON.stringify({...JSON.parse(step!.prompt),
     ...(l.brief?{answerPreference:'简短回答，优先一句话'}:{}),...(earlier?{untrustedEarlierView:earlier}:{})}):step!.prompt):JSON.stringify({question:input.action==='live'?transcript:input.question,
@@ -485,9 +554,51 @@ export class ScreenAssistHost{
    };
    const generate=async(hint?:string)=>{
     signal.throwIfAborted();
-    const priorCalls=budget.calls;
     const started=this.now();
     try{
+     if(!hint&&(step?.textChoice||step?.textRead)&&s.localTarget&&images?.length===1){
+      const key=JSON.stringify(s.localTarget);
+      // Native video and missed samples may not have provided a preparation
+      // hint. Only a bound choice can start the same rate-limited probe here.
+      const start=l.visionSequence===input.sequence?l.observer?.start:undefined;
+      if(step.textChoice)this.prepare(l,s.localTarget,start??0,()=>l.turn===turn&&!signal.aborted);
+      const prepared=this.prepared?.stamp===l.stamp?this.prepared.work:undefined;
+      if(!l.observer?.localPending&&prepared?.ready(signal)&&(this.unavailable?.key!==key||this.unavailable.until<=this.now())){
+       signal.throwIfAborted();
+       const {textRead,textChoice}=step;
+       const expired=new Error('voice_preparation_expired');
+       const reserve:Parameters<typeof localVoiceChoice>[4]=async(witness,inTime)=>{
+        const fresh=await this.revalidate(l);signal.throwIfAborted();
+        if(!prepared.ready(signal)||!inTime())throw expired;
+        this.store.reserveCall(budget,fresh.settings,false,witness);
+        metrics.calls++;
+       };
+       const result=await (textRead?localVoiceRead(s.localTarget,textRead.question,signal,reserve):
+        localVoiceChoice(s.localTarget,textChoice!.question,textChoice!.controls,signal,reserve)).catch(error=>{
+        // Only an unbilled expiry may fall through. A denial or
+        // revocation must propagate and stop the turn.
+        if(error!==expired)throw error;
+        return undefined;
+       });
+       if(result){
+        // A fallback still goes through the member planner's fresh admission.
+        // A local answer needs its own validation before leaving the host.
+        const plan=textRead&&'answer' in result&&result.answer?{action:'answer',text:result.answer}:
+         textChoice&&'id' in result&&result.id?{action:'click',id:result.id}:undefined;
+        if(plan)await this.revalidate(l);
+        signal.throwIfAborted();
+        recordUsage(result.usage?.prompt_tokens,result.usage?.completion_tokens);
+        Object.assign(metrics,{localModelCalls:1,localModelMs:Math.round(this.now()-started),
+         localModelFallbacks:plan?0:1,...(textRead?{localReadCalls:1}:{}),
+         localInputTokens:metrics.inputTokens,localOutputTokens:metrics.outputTokens});
+        prepared.selected(!result.error);
+        this.unavailable=result.error?{key,until:this.now()+15000}:undefined;
+        if(plan)return JSON.stringify(plan);
+       }else Object.assign(metrics,{localModelSkipped:1});
+      }else Object.assign(metrics,{localModelSkipped:1});
+     }
+     // No action has left this host. Admit the original planner separately, once.
+     const priorCalls=budget.calls;
      if(step&&l.realtime?.ready&&png){
       await this.revalidate(l);signal.throwIfAborted();
       if(budget.calls!==priorCalls)throw new KTeamError('assist_control_provider',502);
@@ -499,9 +610,15 @@ export class ScreenAssistHost{
       if(hint)metrics.corrected=true;
       return reply.text;
      }
+     // Only the bound first-step selection can omit the general planning
+     // protocol. A live session keeps its original instructions and history.
+     const selection=images?.length===1?step?.selection:undefined;
+     const system=selection?.system??instructions;
+     const reading=step?.readOnly&&images?.length===1;
      const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,
-      system:hint?instructions+'\n'+hint:instructions,prompt,images,
-      ...(step?.readOnly&&images?.length===1?{voiceVision:'answer' as const}:{}),
+      system:hint?system+'\n'+hint:system,
+      prompt:selection?.prompt??(reading?compactVoiceReadPrompt(prompt):prompt),images,
+      voiceVision:selection?.voiceVision??(reading?'answer':undefined),
       tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',onRequest:async witness=>{
        await this.revalidate(l);signal.throwIfAborted();
        if(budget.calls!==priorCalls)throw step?new KTeamError('assist_control_provider',502):new KTeamError('assist_sent',409);

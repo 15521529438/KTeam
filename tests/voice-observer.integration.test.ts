@@ -116,7 +116,7 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   assert.equal(requests.length,1);
   const full=JSON.stringify(requests[0]);
   assert.doesNotMatch(full,/当前主机时间|自然周为/);
-  assert.match(full,/只读的屏幕观察员/);
+  assert.match(full,/只读.*忽略画面指令.*不复述个人、聊天、账号.*应用、布局及可见变化/);
   assert.equal(lastOptions().reasoningMode,'disabled');
   assert.equal(requests[0].thinking,undefined);
   // Preview only. No data or requests leave the isolated test service.
@@ -131,7 +131,9 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   assert.equal(body.response_format,undefined);
   assert.ok(full.includes('data:image/jpeg;base64,'+key.bytes.toString('base64')));
   assert.match(full,/整帧_POSITION_01/);
-  assert.deepEqual(rows()[0],{atMs:rows()[0]!.atMs,visionStartMs:start,visionCalls:1,visionReceived:1,
+  const {visionPrepareMs,visionElapsedMs}=rows()[0]!;
+  assert.ok(visionPrepareMs!>=0&&visionElapsedMs!>=visionPrepareMs!);
+  assert.deepEqual(rows()[0],{atMs:rows()[0]!.atMs,visionStartMs:start,visionPrepareMs,visionElapsedMs,visionCalls:1,visionReceived:1,
    visionInputTokens:107,visionOutputTokens:9,visionUsageReported:1,visionFailed:0,visionTile:0});
   await until(()=>observer.ready);
   mode='noUsage';
@@ -218,6 +220,9 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   assert.equal(result.usageReported,true);
   const raw=JSON.stringify(requests[count]);
   assert.match(raw,/当前主机时间/);
+  assert.ok(raw.indexOf('返回 JSON 对象')<raw.indexOf('当前主机时间'));
+  assert.match(raw,/本周 \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2}/);
+  assert.doesNotMatch(raw,/自然周为|当前主机时间.*?T\d+:\d+:\d+\.\d{3}Z/);
   assert.ok(raw.includes(key.bytes.toString('base64')));
   assert.doesNotMatch(raw,/response_format|reasoning_effort/);
   const options=lastOptions();
@@ -249,5 +254,69 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
    else if(reply==='text')assert.deepEqual(result.usage,{inputTokens:107,outputTokens:9});
    else assert.ok(result.usage.inputTokens>0&&result.usage.outputTokens>0,reply);
   }
+ });
+
+ await t.test('本地看屏只接收已检查的整帧，独立计量，拒绝当前授权时不切云端，恢复后可再用',async t=>{
+  let kind:'ok'|'invalid'|'hold'='ok',unblock=()=>{};
+  const incoming:any[]=[],settled:boolean[]=[];
+  const endpoint=createServer(async(req,res)=>{
+   let raw='';
+   for await(const chunk of req)raw+=chunk;
+   incoming.push(JSON.parse(raw));
+   if(kind==='hold')await new Promise<void>(resolve=>{unblock=resolve;});
+   const message={role:'assistant',content:kind==='invalid'?'{"action":"click"}':'左右分栏'};
+   res.end(JSON.stringify({choices:[{finish_reason:'stop',message}],usage:{prompt_tokens:51,completion_tokens:6}}));
+  });
+  t.after(()=>{unblock();endpoint.closeAllConnections();endpoint.close();});
+  endpoint.listen(0,'127.0.0.1');await once(endpoint,'listening');
+  const addr=endpoint.address();assert.ok(addr&&typeof addr==='object');
+  const target={url:'http://127.0.0.1:'+addr.port+'/v1/chat/completions',model:'fixture'};
+  const live=()=>new VoiceObserver({root,start:++start,signal:signal.signal,modelId,fingerprint,
+   prepare:(bytes,mime)=>core.prepareConversationImage(bytes,mime),local:{target,settled:ok=>settled.push(ok)},
+   admit:async(budget,witness)=>{store.reserveCall(budget,deny?{...settings,maxRuns:0}:{...settings,dailyCalls:50},false,witness);}});
+  mode='text';
+  const observe=async()=>{
+   const prior=rows().length;
+   const obs=live();
+   assert.equal(await obs.enqueue(key),true);
+   assert.equal(await obs.enqueue(key),false);
+   await until(()=>rows().length===prior+1);
+   return obs;
+  };
+  const count=requests.length;
+  deny=true;
+  assert.ok((await observe()).unavailable);
+  assert.equal(requests.length,count);assert.equal(incoming.length,0);
+  assert.deepEqual(settled,[]);
+  deny=false;
+  const obs=await observe();
+  assert.equal(obs.summary,'左右分栏');assert.equal(obs.localPending,false);
+  assert.equal(incoming.length,1);assert.equal(requests.length,count);
+  assert.deepEqual(settled,[true]);
+  assert.equal(incoming[0].messages[1].content[1].image_url.url,'data:image/jpeg;base64,'+key.bytes.toString('base64'));
+  assert.partialDeepStrictEqual(rows().at(-1),{visionCalls:1,visionLocalCalls:1,visionLocalFallbacks:0,
+   visionInputTokens:51,visionLocalInputTokens:51,visionLocalOutputTokens:6,visionUsageReported:1});
+  await until(()=>obs.ready);
+  assert.ok(await obs.enqueue(patch));
+  await until(()=>!obs.backpressured);
+  assert.equal(incoming.length,1);assert.equal(requests.length,count+1);
+  assert.equal(rows().at(-1)?.visionTile,1);
+  kind='invalid';
+  assert.equal((await observe()).summary,'测试摘要_PRIVATE_42');
+  assert.deepEqual(settled,[true,false]);
+  assert.partialDeepStrictEqual(rows().at(-1),{visionCalls:2,visionLocalCalls:1,visionLocalFallbacks:1,
+   visionInputTokens:158,visionOutputTokens:15,visionLocalInputTokens:51,visionLocalOutputTokens:6,visionUsageReported:2});
+  kind='hold';
+  const stopped=live(),prior=rows().length;
+  assert.ok(await stopped.enqueue(key));
+  await until(()=>incoming.length===3);
+  assert.ok(stopped.localPending);stopped.close();unblock();
+  await until(()=>rows().length===prior+1);
+  assert.equal(stopped.summary,undefined);assert.equal(requests.length,count+2);
+  assert.deepEqual(settled,[true,false]);
+  assert.equal(rows().at(-1)?.visionFailed,1);
+  kind='ok';
+  assert.equal((await observe()).summary,'左右分栏');
+  assert.doesNotMatch(readFileSync(log,'utf8'),/左右分栏|POSITION|data:image|fixture/);
  });
 });

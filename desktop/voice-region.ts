@@ -1,6 +1,7 @@
-import {remoteTextMoved} from './voice-passive-text.js';
+import {remoteClockTicked,remoteTextMoved} from './voice-passive-text.js';
+import {isDeepStrictEqual} from 'node:util';
 import {createHash} from 'node:crypto';
-import {canVerifyLocally,describeAction,localGuideTarget,quickNavigationTarget,remoteCounterChanged,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyLocally,describeAction,disclosureControl,localGuideTarget,quickNavigationTarget,remoteCounterChanged,samePanelLauncher,webPanelTarget,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 // Geometry and digests are never serialized to the planner.
 type Frame={width:number;height:number;png:Buffer};
@@ -50,13 +51,70 @@ export async function recordControlRegions(surface:VoiceSurface,frame:Frame,
  }finally{data.fill(0);}
 }
 
-// Eligibility for extra read-only observations. Matching geometry alone
-// never authorizes input, even for a previously approved disclosure.
-export function canWaitForRepaint(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
+// Only an unselected, uniquely bound choice with an independently
+// verifiable state can use the read-only settling path.
+function boundChoice(surface:VoiceSurface,action:VoiceAction){
+ return action.action==='click'&&!!fingerprints.get(surface)?.has(action.id)&&
+  surface.controls.some(c=>c.id===action.id&&c.role==='AXRadioButton')&&canVerifyLocally(surface,action);
+}
+
+function sameBinding(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
  if(action.action!=='click'||before.identity!==current.identity||before.axRevision!==current.axRevision)return false;
  const region=fingerprints.get(before)?.get(action.id);
- return !!region&&region.geometry===fingerprints.get(current)?.get(action.id)?.geometry&&
-  quickNavigationTarget(before,action)&&quickNavigationTarget(current,action);
+ return !!region&&region.geometry===fingerprints.get(current)?.get(action.id)?.geometry;
+}
+
+export function canWaitForRepaint(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
+ return sameBinding(before,action,current)&&
+  (quickNavigationTarget(before,action)&&quickNavigationTarget(current,action)||
+   boundChoice(before,action)&&boundChoice(current,action));
+}
+
+// The first frame of a visual choice or reversible disclosure may be transient. Bind
+// its first approval to the stable image. Never refresh an approval already
+// granted, transfer a token, change the target, or issue input from here.
+export async function choiceForConfirmation(plan:VoiceSurface,action:VoiceAction,
+ read:()=>Promise<VoiceSurface>,signal:AbortSignal,visual=false){
+ // A floating panel launcher may still be painting on the first local
+ // plan. Settle it before asking, without changing a granted approval.
+ const panel=webPanelTarget(plan,action);
+ const eligible=(next:VoiceSurface)=>canWaitForRepaint(plan,action,next)||
+  panel&&webPanelTarget(next,action)&&(sameBinding(plan,action,next)||sameControlRegion(plan,action,next))||
+  visual&&sameBinding(plan,action,next)&&disclosureControl(plan,action)&&disclosureControl(next,action);
+ if(!eligible(plan))return plan;
+ let previous=plan;
+ for(let i=0;i<3;i++){
+  signal.throwIfAborted();
+  const current=await read();
+  signal.throwIfAborted();
+  if(!eligible(current)){
+   // Unrelated content may change before the user has seen a prompt.
+   // For a uniquely bound launcher with unchanged surrounding pixels
+   // collect a second complete view. A torn or moving tree cannot pass.
+   if(!panel||visual||!samePanelLauncher(plan,action,current)||!canResampleNavigation(plan,action,current))break;
+   if(i>0&&current.revision===previous.revision)return current;
+   previous=current;
+   continue;
+  }
+  // A visual plan can be older than the animation. Compare two post-plan
+  // reads. A changed target must settle on two identical complete frames.
+  if((!visual||i>0)&&(current.revision===previous.revision||
+    sameControlRegion(plan,action,current)&&sameControlRegion(previous,action,current)))return current;
+  previous=current;
+ }
+ throw Error('assist_changed');
+}
+
+// A torn sample can justify another read, never a click. The new sample
+// must pass the original approval checks, including the full AX revision
+// when the image is identical.
+export function canResampleNavigation(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
+ if(action.action!=='click'||before.identity!==current.identity)return false;
+ const region=fingerprints.get(before)?.get(action.id);
+ if(!region||region.digest!==fingerprints.get(current)?.get(action.id)?.digest||
+    !isDeepStrictEqual(before.controls,current.controls)||!isDeepStrictEqual(before.fields,current.fields))return false;
+ return quickNavigationTarget(before,action)&&quickNavigationTarget(current,action)||
+  webPanelTarget(before,action)&&webPanelTarget(current,action);
 }
 
 export function sameControlRegion(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
@@ -64,6 +122,7 @@ export function sameControlRegion(before:VoiceSurface,action:VoiceAction,current
  const a=fingerprints.get(before)?.get(action.id);
  if(!a||a.digest!==fingerprints.get(current)?.get(action.id)?.digest)return false;
  if(before.axRevision===current.axRevision||remoteCounterChanged(before,action.id,current))return true;
+ if(webPanelTarget(before,action)&&webPanelTarget(current,action)&&remoteClockTicked(before,current))return true;
  const box=localGuideTarget(current,action);
  return !!box&&quickNavigationTarget(before,action)&&quickNavigationTarget(current,action)&&
   remoteTextMoved(before,current,box);

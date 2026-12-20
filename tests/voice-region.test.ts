@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import sharp from 'sharp';
 import {performWithRecheck,VoiceSelectionChanged} from '../desktop/assist-capture.js';
 import {voiceSurface,verifyLocalChange,type VoiceAction,type VoiceSurface} from '../desktop/voice-controls.js';
-import {disclosureSample,recordControlRegions} from '../desktop/voice-region.js';
+import {choiceForConfirmation,disclosureSample,recordControlRegions} from '../desktop/voice-region.js';
 
 const bounds={x:-600,y:40,width:320,height:200};
 const button={role:'AXButton',label:'展开报表',enabled:true,actions:['AXPress'],element_token:'old',
@@ -82,6 +82,70 @@ test('远处链接和内部静态文字同步刷新计数，仅首批且目标�
   // count alone exercises the distance and containment checks.
   const x=mode==='near'?-525:-570;
   await assert.rejects(read(await sample(counter('123',83,x),100),await sample(counter('124',82,x),101)),/assist_changed/);
+ }
+});
+
+test('仅已确认的网页面板入口可容忍远处同组倒计时递减，动作仍需另行核验',async()=>{
+ const root={role:'AXWindow',element_index:0,depth:0,frame:{x:bounds.x,y:bounds.y,w:bounds.width,h:bounds.height}};
+ const picture=(time:string,pixel:number,mode='normal')=>{
+  const row=(role:string,index:number,parent:number,depth:number)=>({
+   role,element_index:index,parent_index:parent,depth,enabled:true,in_web_content:true,
+   element_token:pixel+':'+index,actions:['AXPress']
+  });
+  const page={...row('AXWebArea',1,0,1),label:'视图',title:'视图',frame:root.frame,...(mode==='page'?{url:'https://example.test/other'}:{})};
+  const link={...row('AXLink',2,1,2),label:'Atlas',title:'Atlas',frame:{x:-593,y:50,w:38,h:19},...(mode==='destination'?{url:'https://example.test/other'}:{})};
+  const name=mode==='ordinary'?button.label:'Atlas';
+  const target={...row('AXButton',3,1,2),label:name,title:name,frame:button.frame};
+  const x=mode==='near'?-468:-560;
+  const label=(mode==='rename'?'另一场':'本场')+' '+time+' 剩余';
+  const group={...row('AXGroup',4,1,2),label,title:label,actions:['AXPress','AXShowMenu','AXScrollToVisible'],
+   frame:{x,y:100,w:mode==='groupResize'?104:103,h:62}};
+  const caption={...row('AXStaticText',5,mode==='detached'?1:4,3),label:time,value:mode==='stale'?'0:19':time,
+   actions:mode==='press'?['AXPress','AXShowMenu','AXScrollToVisible']:['AXShowMenu','AXScrollToVisible'],
+   frame:{x:x+22,y:112,w:mode==='textResize'?35:34,h:16}};
+  return scene(pixel,120,[root,page,link,target,group,caption]);
+ };
+ const before=await picture('0:19',100),after=await picture('0:18',101);
+ assert.equal(before.controls[0]?.panelLauncher,true);
+ assert.equal(after.controls[0]?.panelLauncher,true);
+ const settle=async(...samples:VoiceSurface[])=>choiceForConfirmation(before,click,async()=>{
+  assert.ok(samples.length);
+  return samples.shift()!;
+ },signal);
+ const repaint=await picture('0:19',399);
+ assert.equal(await settle(repaint,repaint),repaint);
+ assert.equal(await settle(after),after);
+ const fresh=await picture('0:05',106);
+ assert.equal(await settle(fresh,await picture('0:05',106)).then(x=>x.revision),fresh.revision);
+ await assert.rejects(settle(fresh,await picture('0:01',108),fresh),/assist_changed/);
+ for(const mode of ['page','destination']){
+  const changed=await picture('0:05',106,mode);
+  await assert.rejects(settle(changed,changed),/assist_changed/);
+ }
+ // Rebinding is for the initial prompt only. It cannot transfer approval.
+ await assert.rejects(read(before,fresh),/assist_changed/);
+ await assert.rejects(settle(repaint,await picture('0:19',398),repaint),/assist_changed/);
+ await assert.rejects(settle(await picture('0:18',399)),/assist_changed/);
+ await assert.rejects(settle(await picture('0:19',100,'ordinary')),/assist_changed/);
+ assert.notEqual(before.axRevision,after.axRevision);
+ assert.deepEqual(await read(before,after),{reads:1,sends:1});
+ assert.equal(verifyLocalChange(before,click,after),false);
+ assert.doesNotMatch(JSON.stringify(after),/0:18|本场|element_token/);
+ await assert.rejects(read(before,after,click,'previous'),/assist_changed/);
+ await assert.rejects(read(before,await picture('0:18',399)),/assist_changed/);
+ await assert.rejects(read(before,await picture('0:18',100)),/assist_changed/);
+ for(const time of ['0:20','0:15','0:60','0:1','文字']){
+  await assert.rejects(read(before,await picture(time,101)),/assist_changed/,time);
+ }
+ for(const mode of ['rename','groupResize','textResize','stale']){
+  await assert.rejects(read(before,await picture('0:18',101,mode)),/assist_changed/,mode);
+ }
+ // Hold the disqualifying feature fixed so failure cannot come from an
+ // unrelated difference between the two observations.
+ for(const mode of ['ordinary','press','near','detached']){
+  const old=await picture('0:19',100,mode),fresh=await picture('0:18',101,mode);
+  assert.equal(!!old.controls[0]?.panelLauncher,mode!=='ordinary');
+  await assert.rejects(read(old,fresh),/assist_changed/,mode);
  }
 });
 
@@ -214,4 +278,68 @@ test('可逆栏重绘后只在连续两次完整回到批准图时派发，读�
   if(mode==='duringPause')assert.equal(buffers.length,2);
   assert.ok(buffers.length<=4&&buffers.every(x=>x.every(b=>b===0)));
  }
+});
+
+test('未选中单选项发生短暂重绘，仅完整回到原图两次才派发，改选和取消立即停止，稳定新图重新确认',async t=>{
+ const radio={...button,role:'AXRadioButton',label:'年度',value:'0',selected:false};
+ const before=await scene(1,1,[radio]),flash=await scene(399,137,[radio]);
+ const restored=await scene(1,1,[{...radio,element_token:'fresh'}]);
+ const changed=await scene(1,1,[{...radio,value:'1',selected:true}]);
+ let clock=0;
+ t.mock.method(performance,'now',()=>clock);
+ for(const mode of ['recover','selection','cancel','new'] as const){
+  const controller=new AbortController(),sent:number[]=[];
+  let reads=0;
+  clock=0;
+  const task=performWithRecheck(before,click,controller.signal,async inspect=>{
+   const i=reads++;
+   const surface=i===0||mode==='new'?flash:mode==='selection'&&i===2?changed:restored;
+   if(i)clock+=mode==='new'?1450:300;
+   await inspect(surface,async action=>{assert.deepEqual(action,click);sent.push(i);});
+   if(mode==='cancel'&&i===1)controller.abort();
+   return {png:Buffer.alloc(3),width:1,height:1};
+  });
+  if(mode==='recover')await task;
+  else if(mode==='new')await assert.rejects(task,e=>e instanceof VoiceSelectionChanged&&e.surface===flash);
+  else await assert.rejects(task,mode==='cancel'?/assist_cancelled/:/assist_changed/);
+  assert.deepEqual(sent,mode==='recover'?[2]:[],mode);
+  assert.equal(reads,mode==='recover'||mode==='selection'?3:2,mode);
+ }
+});
+
+test('需要逐步确认的可逆操作先核对连续画面，控件在等待中改名或移动则终止',async()=>{
+ const show={...button,label:'显示工具栏'};
+ const first=await scene(400,143,[show]),changed=await scene(401,143,[show]);
+ const read=async (...frames:VoiceSurface[])=>choiceForConfirmation(first,click,async()=>{
+  assert.ok(frames.length);return frames.shift()!;
+ },signal);
+ assert.equal(await read(changed,changed),changed);
+ assert.equal(await read(changed,first,first),first);
+ await assert.rejects(read(changed,await scene(401,143,[{...show,label:'隐藏工具栏'}])),/assist_changed/);
+ await assert.rejects(read(await scene(401,143,[{...show,frame:{...button.frame,x:-351}}])),/assist_changed/);
+ const generic=await scene(400,143);
+ assert.equal(await choiceForConfirmation(generic,click,async()=>assert.fail('普通点击无权重绑'),signal),generic);
+});
+
+test('视觉规划完成后折叠控件和选项均需两次新读取，点击前的复查权限不变',async()=>{
+ for(const item of [{...button,label:'更多详情',expanded:false},
+  {...button,role:'AXRadioButton',label:'按月份',value:'0'}]){
+  const plan=await scene(400,143,[item]),redraw=await scene(401,143,[item]);
+  const stable=await scene(402,143,[item]);
+  const next=async(...frames:VoiceSurface[])=>{
+   const current=await choiceForConfirmation(plan,click,async()=>{
+    assert.ok(frames.length);return frames.shift()!;
+   },signal,true);
+   assert.equal(frames.length,0);
+   return current;
+  };
+  assert.equal(await next(plan,plan),plan);
+  assert.equal(await next(plan,redraw,redraw),redraw);
+  assert.equal(await next(redraw,stable,stable),stable);
+  await assert.rejects(next(plan,redraw,stable),/assist_changed/);
+  await assert.rejects(next(plan,await scene(400,143,[{...item,label:'其他项目'}])),/assist_changed/);
+  if(item.role==='AXButton')await assert.rejects(next(plan,await scene(400,143,[{...item,expanded:true}])),/assist_changed/);
+ }
+ const ordinary=await scene(400,143);
+ assert.equal(await choiceForConfirmation(ordinary,click,async()=>assert.fail(),signal,true),ordinary);
 });

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {AssistTreeText,keepPrefetchStream,opensNamedPanel,verifyOpeningPanel,checkedMotionFrame,dispatchVoiceStep,readAssistTree,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
+import {AssistTreeText,keepPrefetchStream,opensNamedPanel,panelReadStart,verifyOpeningPanel,checkedMotionFrame,dispatchVoiceStep,readAssistTree,receiptPath,receiptReadStart,verifiedClickObservation} from '../desktop/assist-capture.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
+import type {PanelStage} from '../desktop/voice-panel.js';
 import {matchesReceiptTarget,navigationReceiptTarget,voiceSurface} from '../desktop/voice-controls.js';
 
 const ref={pid:5,window:7,app:'测试',x:0,y:0,width:640,height:480};
@@ -25,6 +26,26 @@ test('补读只等具名面板展开，普通导航、收起和非按钮不额�
  assert.equal(opensNamedPanel(surface,click),false);
 });
 
+test('具名面板首读可与重绘并行，提前重绘不能绕过回执，拒绝取消和失败回执',async()=>{
+ const signal=new AbortController().signal;
+ const blocked=new Promise<void>(()=>{});
+ assert.equal(await panelReadStart(Promise.resolve(),blocked,signal),'primary');
+ let accept!:()=>void;
+ const pending=new Promise<void>(resolve=>{accept=resolve;});
+ let count=0;
+ const ready=panelReadStart(pending,Promise.resolve(),signal).then(()=>++count);
+ await new Promise(resolve=>setTimeout(resolve,45));
+ assert.equal(count,0);
+ accept();
+ assert.equal(await ready,1);
+ await assert.rejects(panelReadStart(Promise.reject(Error('no ack')),Promise.resolve(),signal),/no ack/);
+ await assert.rejects(panelReadStart(Promise.resolve(),Promise.reject(Error('stale window')),signal),/stale window/);
+ const cancelled=new AbortController();
+ const late=panelReadStart(Promise.resolve(),blocked,cancelled.signal);
+ cancelled.abort();
+ await assert.rejects(late,/abort/i);
+});
+
 test('具名面板按原窗重读，重绘和旧快照不算成功，取消或权限变化立即停止',async()=>{
  const open={...show,label:'展开详情'};
  const surface=voiceSurface(ref.app,'单窗',ref,[root,open],Buffer.from('sample')).surface;
@@ -35,7 +56,7 @@ test('具名面板按原窗重读，重绘和旧快照不算成功，取消或�
    reads++;
    if(mode==='mounting'&&reads===1)await new Promise(resolve=>setTimeout(resolve,65));
    const id=mode==='stale'?'same':String(reads);
-   const label=reads===1||mode==='noChange'?open.label:'收起详情';
+   const label=reads===1||mode==='noChange'||reads===2&&mode==='cancelQuiet'?open.label:'收起详情';
    return {revision:'paint',tree:await readAssistTree(ref,async()=>({
     ...full,tree_format:'elements',element_count:2,returned_element_count:2,snapshot_id:id,
     elements:[root,{...open,label,...(mode==='mounting'?{expanded:true}:{}),element_token:mode==='wrongToken'?'other:1':id+':1'}],
@@ -52,7 +73,7 @@ test('具名面板按原窗重读，重绘和旧快照不算成功，取消或�
   return {verified,reads,waits};
  };
  assert.deepEqual(await run('late'),{verified:true,reads:2,waits:1});
- assert.deepEqual(await run('quiet'),{verified:true,reads:2,waits:2});
+ assert.deepEqual(await run('quiet'),{verified:true,reads:2,waits:1});
  assert.deepEqual(await run('mounting'),{verified:true,reads:2,waits:0});
  await assert.rejects(run('cancelQuiet'),/assist_cancelled/);
  for(const mode of ['stale','wrongToken'])assert.deepEqual(await run(mode),{verified:false,reads:2,waits:1});
@@ -61,6 +82,33 @@ test('具名面板按原窗重读，重绘和旧快照不算成功，取消或�
  await assert.rejects(run('interrupt'),/assist_cancelled/);
  for(const mode of ['changed','moved'])await assert.rejects(run(mode),/assist_changed/);
  assert.equal((await run('recovered')).verified,true);
+});
+
+test('入口消失后对重复的中间状态等待重绘，读取期间已重绘时直接复查，仍需新面板证据',async()=>{
+ const open={...show,label:'展开详情'};
+ const surface=voiceSurface(ref.app,'单窗',ref,[root,open],Buffer.from('sample')).surface;
+ const run=async(progress:boolean,stop=false)=>{
+  const abort=new AbortController();
+  const waits:string[]=[];
+  let reads=0;
+  const verified=await verifyOpeningPanel(ref,surface,click,abort.signal,async()=>{
+   const id=String(++reads);
+   if(reads===2)await new Promise(resolve=>setTimeout(resolve,65));
+   const label=reads<3?'正在准备':'收起详情';
+   return {revision:progress&&reads>1?'next':'initial',tree:await readAssistTree(ref,async()=>({
+    ...full,tree_format:'elements',element_count:2,returned_element_count:2,snapshot_id:id,
+    elements:[root,{...open,label,element_token:id+':1'}]
+   }))};
+  },async revision=>{
+   waits.push(revision);
+   if(stop&&reads===2)abort.abort();
+   return true;
+  });
+  return {verified,reads,waits};
+ };
+ assert.deepEqual(await run(false),{verified:true,reads:3,waits:['initial','initial']});
+ assert.deepEqual(await run(true),{verified:true,reads:3,waits:['initial']});
+ await assert.rejects(run(false,true),/assist_cancelled/);
 });
 
 test('动态画面只用包围本帧的同窗双读，拒绝过期、复用或变化的控件',async()=>{
@@ -207,7 +255,8 @@ test('窗口重绘只允许复用同一位置同一状态的原生回执绑定�
 });
 
 test('点击回包显示部分失败或额外步骤时禁止进入独立取树',async()=>{
- for(const change of [{failed_step:0},{total:2}]){
+ for(const change of [{failed_step:0},{total:2},{error:'denied'},{isError:true},
+  {steps:[{ok:false}]},{steps:[{ok:true,error:'failed'}]},{steps:[{ok:true},{ok:true}]}]){
   let sent=0;
   await assert.rejects(dispatchVoiceStep(new AbortController().signal,undefined,async()=>{
    sent++;
@@ -302,7 +351,7 @@ test('末步消费即时回执，缺证、打断后恢复或审批切换都只�
 });
 
 test('中间步骤以正向变化核验一次，继续前仍要两次稳定复核，证据缺失、接管或画面不稳不重放',async()=>{
- for(const mode of ['immediate','read','missing','unstable','settled','revoked','held','lost','cancel','failed'] as const){
+ for(const mode of ['immediate','read','missing','lateLayout','unstable','settled','revoked','held','lost','cancel','failed'] as const){
   const id=randomUUID(),probes:boolean[]=[];
   let clicks=0,plans=0,receipts=0,verified=0;
   const unstable=mode==='unstable'||mode==='settled'||mode==='revoked'||mode==='held'||mode==='lost';
@@ -320,7 +369,8 @@ test('中间步骤以正向变化核验一次，继续前仍要两次稳定复�
      if(mode==='held')computer.hold(1)();
     }
     const x=20+Math.min(probes.length,mode==='settled'?4:5);
-    const reverse=mode==='lost'&&probes.length===4?show:unstable?{...hide,frame:{...hide.frame,x}}:hide;
+    const reverse=mode==='lateLayout'&&probes.length>=3?{...hide,frame:{...hide.frame,x:30}}:
+     mode==='lost'&&probes.length===4?show:unstable?{...hide,frame:{...hide.frame,x}}:hide;
     const surface=voiceSurface(ref.app,'单窗',ref,[root,clicks===1?reverse:show],png).surface;
     return {app:ref.app,frame:{width:64,height:48,png},surface,native:true,revision:String(clicks),capturedAt:performance.now()};
    },
@@ -347,7 +397,7 @@ test('中间步骤以正向变化核验一次，继续前仍要两次稳定复�
     async request(payload,local){
      plans++;
      assert.equal(verified,plans-1);
-     if(payload.step===2)assert.equal(probes.length,mode==='settled'?5:2);
+     if(payload.step===2)assert.equal(probes.length,mode==='settled'?5:mode==='lateLayout'?4:mode==='missing'?2:3);
      if(payload.step===3)return {action:'answer',text:'完成'};
      local!(payload.step===2);
      return click;
@@ -359,7 +409,7 @@ test('中间步骤以正向变化核验一次，继续前仍要两次稳定复�
    else if(mode==='unstable'||mode==='lost')assert.deepEqual(await run,{partial:{verifiedSteps:1,issue:'capture'}});
    else await run;
    const stopped=unstable&&mode!=='settled';
-   const count=mode==='unstable'||mode==='settled'?5:unstable?4:2;
+   const count=mode==='unstable'||mode==='settled'?5:unstable||mode==='lateLayout'?4:mode==='missing'?2:3;
    assert.deepEqual(probes,failed?[]:Array.from({length:count},(_,i)=>i===0),mode);
    assert.equal(receipts,unstable||mode==='immediate'?0:1);
    assert.equal(verified,failed?0:stopped?1:2);
@@ -367,4 +417,70 @@ test('中间步骤以正向变化核验一次，继续前仍要两次稳定复�
    assert.equal(clicks,stopped||failed?1:2);
   }finally{computer.close();}
  }
+});
+
+test('面板复核延续首读进度，只跳过已到达的重绘等待，拒绝点击前或首读的旧快照',async t=>{
+ const open={...show,label:'展开详情'};
+ const source=voiceSurface(ref.app,'单窗',ref,[root,open],Buffer.from('sample')).surface;
+ const miss={source:'old',observed:'first',paint:'p1'};
+ let now=0;
+ t.mock.method(performance,'now',()=>now);
+ async function run(mode:string){
+  const waits:string[]=[];
+  let calls=0;
+  const stop=new AbortController();
+  const valid=await verifyOpeningPanel(ref,source,click,stop.signal,async()=>{
+   now+=80;
+   const n=++calls;
+   const id=mode==='first'||mode==='old'?mode:String(n);
+   const node=n===1&&mode!=='first'&&mode!=='old'?open:{...open,label:'收起详情'};
+   const tree=await readAssistTree(ref,async()=>({...full,tree_format:'elements',element_count:2,returned_element_count:2,
+    snapshot_id:id,window_title:'单窗',elements:[root,{...node,element_token:id+':1'}]}));
+   if(mode==='cancel')stop.abort();
+   return {tree,revision:mode==='quiet'?'p1':'p2'};
+  },async revision=>{waits.push(revision);return true;},miss);
+  return {valid,calls,waits};
+ }
+ assert.deepEqual(await run('advance'),{valid:true,calls:2,waits:[]});
+ assert.deepEqual(await run('quiet'),{valid:true,calls:2,waits:['p1']});
+ for(const old of ['first','old'])assert.deepEqual(await run(old),{valid:false,calls:1,waits:[]});
+ await assert.rejects(run('cancel'),/assist_cancelled/);
+});
+
+test('仅已开始加载的新面板可在耗时首读后再核一次，首现计时不放行半成品、旧快照或取消',async t=>{
+ let now=0;
+ t.mock.method(performance,'now',()=>now);
+ const item=(role:string,label:string,index:number,x:number,y:number,w:number,h:number)=>({
+  role,label,enabled:true,element_index:index,element_token:'old:'+index,actions:['AXPress'],frame:{x,y,w,h},
+  in_web_content:true,parent_index:1
+ });
+ const page={...item('AXWebArea','单窗',1,0,40,640,440),parent_index:0};
+ const link=item('AXLink','图集',2,15,60,80,40);
+ const button=item('AXButton','图集',3,597,435,34,32);
+ const back=item('AXButton','收起',3,597,120,34,34);
+ const menu=item('AXButton','分组',4,563,120,34,34);
+ const body=item('AXTextArea','描述',5,400,230,230,32);
+ const source=voiceSurface(ref.app,'单窗',ref,[root,page,link,button],Buffer.from('before')).surface;
+ const run=async(mode:string)=>{
+  now=0;
+  const cancel=new AbortController(),marks:string[]=[];
+  let reads=0;
+  const miss={source:'old',observed:'first',paint:'p0',timing:{start:0,seen:new Set<PanelStage>()}};
+  const verified=await verifyOpeningPanel(ref,source,click,cancel.signal,async()=>{
+   now+=++reads===1?560:90;
+   const snapshot=reads===2&&mode==='stale'?'first':'snap'+reads;
+   const controls=mode==='stalled'?[button]:reads===2&&mode!=='partial'?[back,menu,body]:[back,menu];
+   const elements=[root,...[page,link,...controls].map(n=>({...n,element_token:snapshot+':'+n.element_index}))];
+   const tree=await readAssistTree(ref,async()=>({...full,elements,tree_format:'elements',element_count:elements.length,
+    returned_element_count:elements.length,total_element_count:elements.length,snapshot_id:snapshot}));
+   if(reads===2&&mode==='abort')cancel.abort();
+   return {tree,revision:'p'+reads};
+  },async()=>true,miss,(event,elapsed)=>marks.push(event+'-'+elapsed));
+  return {verified,reads,marks};
+ };
+ const initial=['panelLauncherGone-560','panelInverse-560'];
+ assert.deepEqual(await run('ready'),{verified:true,reads:2,marks:[...initial,'panelBody-650']});
+ assert.deepEqual(await run('stalled'),{verified:false,reads:1,marks:[]});
+ for(const mode of ['partial','stale'])assert.deepEqual(await run(mode),{verified:false,reads:2,marks:initial});
+ await assert.rejects(run('abort'),/assist_cancelled/);
 });
