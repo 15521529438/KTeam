@@ -77,13 +77,16 @@ async function requestLocalVoiceModel(target:Target,signal:AbortSignal,reserve:(
  signal.throwIfAborted();
  const url=loopback({protocol:'openai_legacy',baseUrl:target.url});
  if(!url?.pathname.endsWith('/chat/completions'))return {error:'local_model_unavailable'};
+ const deadline=performance.now()+timeoutMs;
  const core=await sharedRuntime();
  let timeout:AbortSignal|undefined;
  let admitted=false;
  const transport:typeof fetch=(input,init)=>{
   if(!admitted||timeout)throw unavailable();
   signal.throwIfAborted();
-  timeout=AbortSignal.timeout(timeoutMs);
+  const remaining=Math.ceil(deadline-performance.now());
+  if(remaining<=0)return Promise.reject(unavailable());
+  timeout=AbortSignal.timeout(remaining);
   return post(input,{...init,signal:AbortSignal.any([signal,timeout])});
  };
  const messages=selection?[{role:'system',content:system},{role:'user',content:JSON.stringify({
@@ -118,7 +121,7 @@ async function requestLocalVoiceModel(target:Target,signal:AbortSignal,reserve:(
  }catch(error){
   signal.throwIfAborted();
   if(!admitted)throw error; // Revocation, cancellation and budget denial must stop the turn.
-  return {usage,error:timeout?.aborted?'local_model_timeout':'local_model_unavailable'};
+  return {usage,error:timeout?.aborted||performance.now()>=deadline?'local_model_timeout':'local_model_unavailable'};
  }
 }
 

@@ -607,9 +607,9 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      {id:7,role:'AXRadioButton',label:'年度统计',value:'未选中',actions:['click']},
      {id:9,role:'AXTextField',label:'内部备注',value:'已有正文',actions:['setText']}];
     const previous={question:'上轮问题',suggestion:'上轮',tradeoff:'内容',draft:'草稿'};
-    const pick=async(run:Awaited<ReturnType<typeof start>>,sequence:number)=>{
+    const pick=async(run:Awaited<ReturnType<typeof start>>,sequence:number,withHistory=sequence>1)=>{
      const controlId=(await run(clip(sequence))).controlId;
-     const next={...frame,sequence,controlId,controls:options,...(sequence>1?{previous}:{})};
+     const next={...frame,sequence,controlId,controls:options,...(withHistory?{previous}:{})};
      const {png:_png,...scene}=next;
      assert.equal((await run({...scene,navigationOnly:true})).needsFrame,true);
      const result=await run(next);
@@ -618,14 +618,58 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     };
     recognizedSpeech='请切换到用于按年汇总的选项卡。';
     controlReply=click;
-    const initial=calls.length;
+    const preparations=()=>{
+     try{
+      return readFileSync(join(root,'voice-preparation.jsonl'),'utf8').trim().split('\n')
+       .filter(Boolean).map(line=>JSON.parse(line));
+     }catch(error){
+      if((error as NodeJS.ErrnoException).code==='ENOENT')return [];
+      throw error;
+     }
+    };
+    const until=async(ready:()=>boolean)=>{
+     const end=Date.now()+2000;
+     while(!ready()&&Date.now()<end)await new Promise(resolve=>setTimeout(resolve,10));
+     assert.ok(ready());
+    };
+    const warm=async(session:Awaited<ReturnType<typeof start>>,rounds:number)=>{
+     const count=picks.length,sent=calls.length,logged=preparations().length;
+     let release!:()=>void;
+     const hold=new Promise<void>(resolve=>{release=resolve;});
+     beforePick=()=>hold;
+     try{
+      // The member's plan must finish while the loopback response is still withheld.
+      for(let sequence=1;sequence<=rounds;sequence++){
+       const result=await pick(session,sequence);
+       assert.deepEqual(result.plan,JSON.parse(click));
+       assert.partialDeepStrictEqual(result.metrics,{localModelSkipped:1,calls:1,inputTokens:13,outputTokens:4,usageReported:true});
+       assert.equal(calls.length,sent+sequence);
+       await until(()=>picks.length>count);
+       assert.equal(picks.length,count+1);
+       assert.deepEqual(picks[count],{model:'local-text',stream:false,temperature:0,max_tokens:1,
+        messages:[{role:'user',content:'.'}]});
+       assert.equal(preparations().length,logged);
+       await session({...stopTurn,sequence});
+      }
+     }finally{beforePick=async()=>{};release();}
+     await until(()=>preparations().length>logged);
+     const rows=preparations().slice(logged);
+     assert.equal(rows.length,1);
+     assert.partialDeepStrictEqual(rows[0],{visionStartMs:0,prepareCalls:1,prepareFailed:0,
+      prepareUsageReported:1,prepareInputTokens:15,prepareOutputTokens:5});
+     assert.ok(Number.isFinite(rows[0].atMs)&&rows[0].atMs>0&&Number.isFinite(rows[0].prepareMs));
+     assert.ok(Object.values(rows[0]).every(Number.isFinite));
+     assert.equal(picks.length,count+1);
+    };
     const run=await start();
     try{
-     for(const seq of [1,2]){
-      const result=await pick(run,seq);
+     await warm(run,2);
+     const initial=calls.length;
+     for(const seq of [3,4]){
+      const result=await pick(run,seq,seq===4);
       assert.deepEqual(result.plan,JSON.parse(click));
       assert.partialDeepStrictEqual(result.metrics,{calls:1,inputTokens:15,outputTokens:5,usageReported:true});
-      assert.equal(picks.length,seq+1);
+      assert.equal(picks.length,seq);
       assert.equal(calls.length,initial);
       const payload=picks.at(-1);
       assert.deepEqual(JSON.parse(payload.messages[1].content),{question:recognizedSpeech,
@@ -634,17 +678,17 @@ test('isolated screen and voice turns refuse the other client, discard late resu
       await run({...stopTurn,sequence:seq});
      }
      pickerContent='{"id":0}';
-     const abstain=await pick(run,3);
+     const abstain=await pick(run,5);
      assert.deepEqual(abstain.plan,JSON.parse(click));
      assert.partialDeepStrictEqual(abstain.metrics,{calls:2,inputTokens:28,outputTokens:9,usageReported:true});
      assert.equal(calls.length,initial+1);
-     await run({...stopTurn,sequence:3});
+     await run({...stopTurn,sequence:5});
      pickerContent='{"id":9}';
-     assert.partialDeepStrictEqual(await pick(run,4),{metrics:{calls:2}});
+     assert.partialDeepStrictEqual(await pick(run,6),{metrics:{calls:2}});
      assert.equal(calls.length,initial+2);
-     await run({...stopTurn,sequence:4});
+     await run({...stopTurn,sequence:6});
      const total=picks.length;
-     assert.partialDeepStrictEqual(await pick(run,5),{metrics:{calls:1}});
+     assert.partialDeepStrictEqual(await pick(run,7),{metrics:{calls:1}});
      assert.equal(calls.length,initial+3);
      assert.equal(picks.length,total);
     }finally{await run({action:'stop'});}
@@ -654,18 +698,25 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      try{assert.partialDeepStrictEqual(await pick(off,1),{metrics:{calls:1}});assert.equal(picks.length,count);}
      finally{await off({action:'stop'});}
      await select(true);
-     const cancel=await start(),sent=calls.length;
-     let unblock!:()=>void,ready!:()=>void;
-     const started=new Promise<void>(resolve=>{ready=resolve;});
-     const block=new Promise<void>(resolve=>{unblock=resolve;});
-     beforePick=async()=>{ready();await block;};
-     const pending=assert.rejects(pick(cancel,1),/assist_cancelled|assist_changed|assist_expired/);
+     const cancel=await start();
      try{
-      await started;
-      await cancel({...stopTurn,sequence:1});
-      await pending;
-      assert.equal(calls.length,sent);
-     }finally{unblock();beforePick=async()=>{};await cancel({action:'stop'});}
+      pickerContent='{"id":7}';
+      await warm(cancel,1);
+      const sent=calls.length,count=picks.length;
+      let unblock!:()=>void,ready!:()=>void;
+      const started=new Promise<void>(resolve=>{ready=resolve;});
+      const block=new Promise<void>(resolve=>{unblock=resolve;});
+      beforePick=async()=>{ready();await block;};
+      const pending=assert.rejects(pick(cancel,2),/assist_cancelled|assist_changed|assist_expired/);
+      try{
+       await Promise.race([started,pending.then(()=>assert.fail('未收到本地选择请求'))]);
+       assert.equal(picks.length,count+1);
+       assert.equal(JSON.parse(picks[count].messages[1].content).question,recognizedSpeech);
+       await cancel({...stopTurn,sequence:2});
+       await pending;
+       assert.equal(calls.length,sent);
+      }finally{unblock();beforePick=async()=>{};}
+     }finally{await cancel({action:'stop'});}
     }finally{
      pickerContent='{"id":7}';recognizedSpeech='核实范围';controlReply=undefined;
      await select(false);

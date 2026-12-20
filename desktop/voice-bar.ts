@@ -406,7 +406,7 @@ export class VoiceBar{
     catch{/* Losing the panel cannot change the outcome of a dispatched action. */}
    },
    notify:progress=>{if(this.current===s&&s.turn===turn&&!turn.hold)this.events?.notify(s.assistId,progress);},
-   sequence,question,controlId:instruction!.controlId,previous:s.previous,guard,
+   sequence,question:instruction!.question,controlId:instruction!.controlId,previous:s.previous,guard,
    revalidate:async()=>{await this.remote(s,'heartbeat');guard();},
    request:async(payload,signalLocal,claimImage)=>{
     guard();

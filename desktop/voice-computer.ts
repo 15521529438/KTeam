@@ -5,6 +5,7 @@ import {actionGuide,answerGuide,type Guide} from './voice-guidance.js';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as pause} from 'node:timers/promises';
 import {KTeamError} from '../src/errors.js';
+import {pureNavigationStop} from '../src/service/spoken-navigation.js';
 import {controlPlan,controlStepLimit,verifiedControlResult,type PartialControlResult} from '../src/protocol/voice-control.js';
 import type {AssistText} from '../src/protocol/screen-assist.js';
 import {createAssistCapture,VoiceSelectionChanged,type VideoSink} from './assist-capture.js';
@@ -14,7 +15,7 @@ import {canVerifyEntry,canVerifyLocally,describeAction,quickNavigationTarget,web
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
  Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
-type Selection={windowId:string;identity:string};
+type Selection={windowId:string;identity:string;app:string};
 type Warm={selected:Selection;reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
  probing?:boolean;invalid?:boolean;probe?:Promise<{error:unknown}|undefined>};
 export type StepEvent='target'|'accepted'|'plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan'|'driverAck'|'repaintWait'|'axRead'|'receiptCheck'|'nativePinned'|'nativeProven'|'earlyReceipt'|'nativeDispatch'|'webInverse';
@@ -306,10 +307,10 @@ export class VoiceComputer{
    if(requested)throw failure('assist_changed');
    return {windows,windowId:''};
   }
-  const {surface,frame}=await this.capture.observe(row.id,signal);
+  const {surface,frame,app}=await this.capture.observe(row.id,signal);
   try{
    signal.throwIfAborted();
-   this.selected={windowId:row.id,identity:surface.identity};
+   this.selected={windowId:row.id,identity:surface.identity,app};
    return {windows,windowId:row.id,preview:{png:frame.png.toString('base64'),width:frame.width,height:frame.height}};
   }finally{frame.png.fill(0);}
  }
@@ -385,6 +386,26 @@ export class VoiceComputer{
     input.onTakeover?.();
    });
    signal.addEventListener('abort',()=>watch?.close(),{once:true});
+   // A pure stop has no target. Recheck the selected window and let the
+   // host consume its own final transcript. Offer no image or action.
+   if(input.localNavigation&&input.question&&this.capture.checkControl&&pureNavigationStop(input.question)){
+    guard();
+    this.discardWarm();
+    // Binding and permission failures throw. The boolean compares a pixel
+    // revision, which a stop never claims or reuses after a repaint.
+    await this.capture.checkControl(windowId,signal);
+    await watch?.check();
+    while(turn.held)await turn.held;
+    guard();
+    const reply=await request({sequence,step:1,controlId,app:selected.app,controls:[],results:[],previous});
+    while(turn.held)await turn.held;
+    guard();
+    const plan=controlPlan.parse(reply);
+    if(plan.action!=='answer')throw failure('assist_invalid');
+    input.metric?.('localPlan');
+    input.metric?.('plan');
+    return answer(plan.text);
+   }
    for(let step=1;step<=controlStepLimit;step++){
     while(turn.held)await turn.held;
     guard();

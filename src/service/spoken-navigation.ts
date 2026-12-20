@@ -13,6 +13,8 @@ const question=/[?？]|吗|什么|怎么|呢|如何|是否|如果|假如|能否|
 const negative=/不要|不用|不必|不准|不能|不得|不许|不需要|不对|禁止|停止|暂停|保持(?:原样|不动|现状|现在这样)|先停|算了|(?:^|[,。!;])(?:请)?(?:先)?(?:勿|别|取消|等一下|等等|停|不是|说错|改口|不$)/u;
 const stop=/^(?:[嗯唔啊呃额哦噢]{1,4}[,。!]?)?(?:请)?(?:先)?(?:停下来|停下|停住|暂停|停止|停|取消|等一下|等等|等会儿?|别动|别操作|别再操作|算了|不用了|不对)(?:一下|操作|执行|吧)?(?=$|[,。!]|不要|别)/u;
 const end=/[。.!！]+$/u;
+const keep=/^(?:(?:改一下|改口|不对)[,。!])?(?:请)?(?:先)?保持(?:原样|不动|现状|(?:现在|目前)?这样)(?=$|[,。!])/u;
+const noFurtherAction=/^(?:请)?(?:不要|不用|不必|勿|别)(?:再|继续|再继续)?(?:操作|执行)(?:了)?$/u;
 // Fold only ASCII case for matching. Receipts and refreshed controls still
 // have to carry the exact label originally observed in the window.
 const clean=(s:string)=>s.normalize('NFKC').replace(/\s+/gu,'').replace(/[A-Z]/gu,c=>c.toLowerCase());
@@ -20,6 +22,17 @@ export function narrationOnly(speech:string){
  const text=clean(speech);
  return question.test(text)||stop.test(text)||negative.test(text)||
   /^["'「“【<]|(?:例如|比如|原话|示例|假设|写着|提到|转述|描述|读出|念出|说的是|意思是|这句|刚才|刚刚|已经|试想|就会|会不会|的话|以后|之后会|的时候|好像|是不是|对不对)/u.test(text);
+}
+
+// A prefix is sufficient to block an operation, but never sufficient to
+// skip observing a correction, an explanation or a second instruction.
+export function pureNavigationStop(speech:string){
+ const text=clean(speech).replace(end,'');
+ if(!text||text.length>320||question.test(text))return false;
+ const prefix=keep.exec(text)?.[0]??stop.exec(text)?.[0];
+ if(!prefix)return false;
+ const rest=text.slice(prefix.length).replace(/^[,。!]/u,'');
+ return !rest||keep.exec(rest)?.[0]===rest||noFurtherAction.test(rest);
 }
 
 // A visual planner may answer any question, but a missing question mark is
@@ -188,7 +201,7 @@ function matchesDisclosureWord(word:string,heard:string){
 export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigation|undefined{
  let text=clean(speech).replace(end,'');
  if(!text||text.length>320||question.test(text)||/["'「」“”【】<>{}]/u.test(text))return;
- if(/^(?:(?:改一下|改口|不对)[,。!])?(?:请)?(?:先)?保持(?:原样|不动|现状|(?:现在|目前)?这样)(?:$|[,。!])/u.test(text))
+ if(keep.test(text))
   return blocked('已停止本轮，不会继续操作。');
  if(stop.test(text)){
   // A correction needs a separate, affirmative command. Never treat the

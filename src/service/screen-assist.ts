@@ -82,7 +82,7 @@ const local=(url?:string)=>{
 };
 type Target={roomId:string;botId:string};
 type Lease=Target&{assistId:string;key:string;stamp:string;continuous:boolean;liveStarted:boolean;controller:AbortController;
- realtime?:LiveVoiceSession;sampled?:boolean;observer?:VoiceObserver;preparation?:VoicePreparation;liveClip?:string;visionSequence?:number;frames?:VoiceFrames;brief?:boolean;
+ realtime?:LiveVoiceSession;sampled?:boolean;observer?:VoiceObserver;liveClip?:string;visionSequence?:number;frames?:VoiceFrames;brief?:boolean;
  voice?:AssistVoiceAudio;media?:VoiceMedia;control?:VoiceControlSession;turn?:{kind:z.infer<typeof turnKind>;controller:AbortController};
  hard:number;idle:number;beat:number;sequence:number;busy:boolean;sent:boolean;binding:number;roomRevision:number};
 export function parseAssistAnswer(text:string,hasImage:boolean){
@@ -100,7 +100,22 @@ export class ScreenAssistHost{
  constructor(private upstream:Upstreams,private store:TeamStore,private coordinator:TeamCoordinator,
   private onStop:(assistId:string)=>void,private now=()=>performance.now()){}
  private models=new ModelSettings();
- private lastPreparation=-Infinity;
+ private prepared?:{stamp:string;started:number;work:VoicePreparation};
+ private prepare(l:Lease,target:Parameters<typeof localVoiceChoice>[0],visionStartMs:number,active:()=>boolean){
+  const started=this.now();
+  if(l.controller.signal.aborted||!active()||
+     this.prepared&&(started-this.prepared.started<30000||
+      this.prepared.stamp===l.stamp&&this.prepared.work.ready(l.controller.signal))||
+     this.unavailable?.key===JSON.stringify(target)&&this.unavailable.until>started)return;
+  const budget={id:'assist:'+randomUUID(),calls:0};
+  const work=new VoicePreparation(target,this.store.root,visionStartMs,l.controller.signal,async witness=>{
+   const fresh=await this.revalidate(l);
+   if(!active()||!fresh.localTarget)throw changed();
+   // A probe has its own receipt and leaves room for selection and fallback.
+   this.store.reserveCall(budget,{...fresh.settings,dailyCalls:fresh.settings.dailyCalls-2},false,witness);
+  },this.now);
+  this.prepared={stamp:l.stamp,started,work};
+ }
  private unavailable?:{key:string;until:number};
  private settings(){
   const result=preferences.safeParse(this.store.state(preferencesKey));
@@ -122,6 +137,7 @@ export class ScreenAssistHost{
    return result;
   });
   this.unavailable=undefined;
+  this.prepared=undefined;
   this.close();
   return {ok:true,...next};
  }
@@ -305,18 +321,8 @@ export class ScreenAssistHost{
      // Only a checked frame in an active utterance may suggest preparation.
      // Neither the frame nor its controls are supplied to the local endpoint.
      const target=context.localTarget;
-     if(accepted&&input.choiceReady&&target&&!l.preparation&&this.now()-this.lastPreparation>=30000&&
-        (this.unavailable?.key!==JSON.stringify(target)||this.unavailable.until<=this.now())&&
-        l.observer===live&&input.clip===l.liveClip&&!l.busy&&!l.controller.signal.aborted){
-      this.lastPreparation=this.now();
-      const budget={id:'assist:'+randomUUID(),calls:0};
-      l.preparation=new VoicePreparation(target,this.store.root,live.start,l.controller.signal,async witness=>{
-       const fresh=await this.revalidate(l);
-       if(l.observer!==live||input.clip!==l.liveClip||l.busy||!fresh.localTarget)throw changed();
-       // Keep capacity for the real request and its possible fallback.
-       this.store.reserveCall(budget,{...fresh.settings,dailyCalls:fresh.settings.dailyCalls-2},false,witness);
-      });
-     }
+     if(accepted&&input.choiceReady&&target)this.prepare(l,target,live.start,
+      ()=>l.observer===live&&input.clip===l.liveClip&&!l.busy);
      return accepted;
     });
     return base?{ok:true,base}:skipped;
@@ -527,15 +533,19 @@ export class ScreenAssistHost{
     try{
      if(!hint&&step?.textChoice&&s.localTarget&&images?.length===1){
       const key=JSON.stringify(s.localTarget);
-      if((this.unavailable?.key!==key||this.unavailable.until<=this.now())&&
-         (!l.preparation||await l.preparation.ready(signal))){
+      // Without sampled video the first eligible selection is the earliest
+      // safe preparation signal. Keep its text out of the probe. Never join
+      // a cold request onto this turn or race two actionable planners.
+      if(!l.sampled&&!l.realtime)this.prepare(l,s.localTarget,0,()=>l.turn===turn&&!signal.aborted);
+      const prepared=this.prepared?.stamp===l.stamp?this.prepared.work:undefined;
+      if(prepared?.ready(signal)&&(this.unavailable?.key!==key||this.unavailable.until<=this.now())){
        signal.throwIfAborted();
        const {question,controls}=step.textChoice;
        const result=await localVoiceChoice(s.localTarget,question,controls,signal,async witness=>{
         const fresh=await this.revalidate(l);signal.throwIfAborted();
         this.store.reserveCall(budget,fresh.settings,false,witness);
         metrics.calls++;
-       },Math.max(1,900-Math.ceil(this.now()-started)));
+       },500);
        // A fallback still goes through the member planner's fresh admission.
        // A local answer needs its own validation before leaving the host.
        if(result.id)await this.revalidate(l);
@@ -543,6 +553,7 @@ export class ScreenAssistHost{
        recordUsage(result.usage?.prompt_tokens,result.usage?.completion_tokens);
        Object.assign(metrics,{localModelCalls:1,localModelMs:Math.round(this.now()-started),
         localModelFallbacks:result.id?0:1,localInputTokens:metrics.inputTokens,localOutputTokens:metrics.outputTokens});
+       prepared.selected(!result.error);
        this.unavailable=result.error?{key,until:this.now()+15000}:undefined;
        if(result.id)return JSON.stringify({action:'click',id:result.id});
       }else Object.assign(metrics,{localModelSkipped:1});
