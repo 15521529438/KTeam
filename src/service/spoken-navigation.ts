@@ -213,7 +213,7 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
   const exact=names(verb+name+suffix);
   if(!controls.some(c=>exact.has(clean(c.label)))){
    if(/[a-z]\s+[a-z]/iu.test(speech.normalize('NFKC')))return unclear();
-   if(/^(?:请)?展开[a-z]+$/u.test(text)){
+   if(/^(?:请)?(?:展开[a-z]+|(?:点击|点按|单击)展开[a-z]+按钮)$/u.test(text)){
     const button=panelLauncher(name,controls);
     if(button)return {targets:[{role:button.role,label:button.label,panelLauncher:true}]};
    }

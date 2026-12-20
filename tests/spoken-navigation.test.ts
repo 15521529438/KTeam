@@ -151,7 +151,7 @@ test('混排口述不拼接断开的单词，不猜测同名、敏感、否定�
 
 const launcher=(label:string,id=7):VoiceControl=>({...button(label,id),panelLauncher:true});
 test('具备面板入口证据的原名按钮只按单步完整词展开，保留原名确认和结果核对',()=>{
- for(const text of ['请展开 Alpha。','展开 alpha','请展开 ALPHA！']){
+ for(const text of ['请展开 Alpha。','展开 alpha','请展开 ALPHA！','请点击展开 Alpha 按钮。','点按展开 alpha 按钮','单击展开 ALPHA 按钮']){
   const {step}=command(text,[launcher('Alpha')]);
   const first=step();
   assert.ok(first.local&&first.finalAction);
@@ -195,7 +195,7 @@ test('不对入口原名使用近音、分词、多步或危险词推断，否�
  for(const word of ['Send','Delete','Install','Approve','Stop','Reject','Back','Next','Expand','Ab','Alpha2']){
   assert.equal(command('请展开 '+word+'。',[launcher(word)]).step().finish().action,'answer',word);
  }
- for(const text of ['请展开 Brim','请展开 B rik','请展开，Brik','请点击展开 Brik','展开 Brik 按钮',
+ for(const text of ['请点击展开 Brim 按钮','请点击展开 B rik 按钮','请点击展开，Brik 按钮','请展开 Brim','请展开 B rik','请展开，Brik','请点击展开 Brik','展开 Brik 按钮',
   '请收起 Brik','请显示 Brik','请展开 Brik，然后收起它','请展开 Brik，再展开 Brik']){
   assert.equal(command(text,[launcher('Brik')]).step().finish().action,'answer',text);
  }
