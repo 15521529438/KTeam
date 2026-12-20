@@ -350,7 +350,7 @@ test('末步消费即时回执，缺证、打断后恢复或审批切换都只�
 });
 
 test('中间步骤以正向变化核验一次，继续前仍要两次稳定复核，证据缺失、接管或画面不稳不重放',async()=>{
- for(const mode of ['immediate','read','missing','unstable','settled','revoked','held','lost','cancel','failed'] as const){
+ for(const mode of ['immediate','read','missing','lateLayout','unstable','settled','revoked','held','lost','cancel','failed'] as const){
   const id=randomUUID(),probes:boolean[]=[];
   let clicks=0,plans=0,receipts=0,verified=0;
   const unstable=mode==='unstable'||mode==='settled'||mode==='revoked'||mode==='held'||mode==='lost';
@@ -368,7 +368,8 @@ test('中间步骤以正向变化核验一次，继续前仍要两次稳定复�
      if(mode==='held')computer.hold(1)();
     }
     const x=20+Math.min(probes.length,mode==='settled'?4:5);
-    const reverse=mode==='lost'&&probes.length===4?show:unstable?{...hide,frame:{...hide.frame,x}}:hide;
+    const reverse=mode==='lateLayout'&&probes.length>=3?{...hide,frame:{...hide.frame,x:30}}:
+     mode==='lost'&&probes.length===4?show:unstable?{...hide,frame:{...hide.frame,x}}:hide;
     const surface=voiceSurface(ref.app,'单窗',ref,[root,clicks===1?reverse:show],png).surface;
     return {app:ref.app,frame:{width:64,height:48,png},surface,native:true,revision:String(clicks),capturedAt:performance.now()};
    },
@@ -395,7 +396,7 @@ test('中间步骤以正向变化核验一次，继续前仍要两次稳定复�
     async request(payload,local){
      plans++;
      assert.equal(verified,plans-1);
-     if(payload.step===2)assert.equal(probes.length,mode==='settled'?5:2);
+     if(payload.step===2)assert.equal(probes.length,mode==='settled'?5:mode==='lateLayout'?4:mode==='missing'?2:3);
      if(payload.step===3)return {action:'answer',text:'完成'};
      local!(payload.step===2);
      return click;
@@ -407,7 +408,7 @@ test('中间步骤以正向变化核验一次，继续前仍要两次稳定复�
    else if(mode==='unstable'||mode==='lost')assert.deepEqual(await run,{partial:{verifiedSteps:1,issue:'capture'}});
    else await run;
    const stopped=unstable&&mode!=='settled';
-   const count=mode==='unstable'||mode==='settled'?5:unstable?4:2;
+   const count=mode==='unstable'||mode==='settled'?5:unstable||mode==='lateLayout'?4:mode==='missing'?2:3;
    assert.deepEqual(probes,failed?[]:Array.from({length:count},(_,i)=>i===0),mode);
    assert.equal(receipts,unstable||mode==='immediate'?0:1);
    assert.equal(verified,failed?0:stopped?1:2);

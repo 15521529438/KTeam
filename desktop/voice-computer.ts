@@ -474,7 +474,12 @@ export class VoiceComputer{
       const changed=settle?inverse!==undefined:effect(current);
       if(changed&&!settle)break;
       const stableTree=inverse!==undefined&&previousEffect?.axRevision===current.axRevision;
-      if(stableTree&&previousEffect&&(previousEffect.image===current.image||
+      // Quick reversals do not pause for a human decision. The first
+      // matching pair can still precede a delayed accessibility update.
+      // Check the next paint too, before planning the inverse. The receipt
+      // already verified the first click and never authorizes another one.
+      const earlyPair=attempt===1&&confirmed&&input.quickNavigation&&quickNavigationTarget(pending.before,pending.action);
+      if(!earlyPair&&stableTree&&previousEffect&&(previousEffect.image===current.image||
          sameControlRegion(previousEffect,{action:'click',id:inverse},current))){
        settledInverse=inverse;
        break;
