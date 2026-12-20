@@ -162,3 +162,43 @@ test('明确说出控件角色时排除异类同词目标，同类冲突或未�
  assert.equal(visualSelection('请点击年度。',choices),undefined);
  assert.equal(visualSelection('请点击年度对应的按钮。',[...choices,{...first,label:'年度设置',id:3}]),undefined);
 });
+
+test('完整独立词和明确角色绑定唯一名称，保留整名复核与一次派发',()=>{
+ for(const {label,role,text} of [
+  {label:'Budget Details 预算详情',role:'AXButton',text:'请点击 Budget 对应的按钮。'},
+  {label:'Météo Locale 天气',role:'AXRadioButton',text:'点按 MÉTÉO 标签页'},
+ ]){
+  const control:VoiceControl={id:47,label,role,actions:['click'],...(role==='AXRadioButton'?{value:'未选中'}:{})};
+  const {session,step}=setup(text,[option(7,'其他'),control]);
+  const plan=session.claimNavigation(step,0)!;
+  assert.ok(plan?.local&&plan.finalAction);
+  assert.deepEqual(plan.finish(),{action:'click',id:47});
+  assert.throws(()=>plan.finish(),/assist_stale/);
+  assert.throws(()=>session.claimNavigation(step,0),/assist_stale/);
+  const next={...step,step:2,results:[verifiedControlResult(clickLabel(label.split(' ')[0]!))]};
+  assert.throws(()=>session.claimNavigation(next,1),/assist_stale/);
+  next.results=[verifiedControlResult(clickLabel(label))];
+  assert.equal(session.claimNavigation(next,1)?.finish().action,'answer');
+ }
+});
+
+test('角色冲突、非独立词、危险名称、歧义或无权限都不能凭片段直接点击',()=>{
+ const button:VoiceControl={role:'AXButton',id:3,label:'Budget Details',actions:['click']};
+ const query='请点击 Budget 对应的按钮。';
+ for(const [text,controls] of [
+  [query,[button,{...button,id:22,label:'Budget Report'}]],
+  [query,[button,{...button,id:21,label:'Other Budget'}]],
+  [query,[{...button,actions:[]}]], [query,[{...button,panelLauncher:true}]],
+  [query,[{...button,label:'Budget-Report'}]],[query,[{...button,label:'Budgeted'}]],
+  [query,[{...button,label:'Budget Delete'}]],[query,[{...button,label:'Budget\nDetails'}]],
+  [query,[option(4,'Budget Report')]],['不要点击 Budget 按钮',[button]],
+  ['请点击 Budget 对应的标签页',[option(4,'Budget Report','已选中')]],
+  ['请点击 Budget 对应的按钮吗？',[button]],['请点击 Budget',[button]],
+  ['请点击左上角对应的按钮',[{...button,label:'左上角 标题'}]],
+  ['请点击 Budget 对应的按钮，然后选择其它项目',[button]],
+ ] satisfies [string,VoiceControl[]][]){
+  const {session,step}=setup(text,controls);
+  const plan=session.claimNavigation(step,0);
+  assert.notEqual(plan?.finish().action,'click',text);
+ }
+});

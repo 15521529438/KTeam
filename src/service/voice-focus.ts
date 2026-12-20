@@ -10,6 +10,11 @@ const refusal=/停止|拒绝|取消|禁止|不要|别|不|暂停|勿|等等|或|
 // choice may refer to the meaning of a tab, so offer the complete bounded
 // set of reversible options instead. Neither path can dispatch an action.
 export function visualSelection(speech:string,controls:VoiceControl[]):VoiceFocus|undefined{
+ const result=resolveSelection(speech,controls);
+ return result?.focus??(result?.named?{ids:[result.named.id]}:undefined);
+}
+
+export function resolveSelection(speech:string,controls:VoiceControl[]){
  if(!visualOperationRequested(speech)||narrationOnly(speech)||controls.length>=100)return;
  const text=canonical(speech).replace(/[。.!]+$/u,'');
  if(dangerousVoiceControl.test(text)||refusal.test(text)||new Set(controls.map(c=>c.id)).size!==controls.length)return;
@@ -28,7 +33,7 @@ export function visualSelection(speech:string,controls:VoiceControl[]):VoiceFocu
  if(descriptor&&kind&&kind!=='按钮'){
   const options=controls.filter(choice);
   if(options.length<2||options.length>8||!options.every(safe))return;
-  return {ids:options.map(c=>c.id)};
+  return {focus:{ids:options.map(c=>c.id)}};
  }
  const visible=controls.filter(c=>{
   const label=canonical(c.label);
@@ -45,7 +50,21 @@ export function visualSelection(speech:string,controls:VoiceControl[]):VoiceFocu
  const target=match[0];
  if(match.length!==1||!target||!safe(target)||(!choice(target)&&target.role!=='AXButton'&&target.role!=='AXTab'))return;
  if(kind&&kind!=='按钮'&&target.role==='AXButton')return;
- return {ids:[target.id]};
+ // An explicit role and a standalone first word may name a unique
+ // control. Keep the full label for the ordinary approval and receipt path.
+ // Substrings, descriptive phrases and visual cues still require a frame.
+ const literal=raw.replace(/\s*(?:对应的|的)$/u,'')===fragment;
+ if(kind&&literal&&!descriptor&&!needsVisualContext(text)&&!fragment.includes(' ')&&
+    target.label.length<=64&&!/[\p{C}\p{Zl}\p{Zp}]/u.test(target.label)&&
+    (kind==='按钮'?target.role==='AXButton'&&target.value===undefined:choice(target))&&
+    canonical(target.label).split(' ')[0]===fragment){
+  return {named:target};
+ }
+ return {focus:{ids:[target.id]}};
+}
+
+export function needsVisualContext(question:string){
+ return /(?:刚才|上次|上一个|之前|前一个|另一个|那个|这个|它|同样|继续|刚刚|最后|刚选|原来|该项|前者|后者|左|右|上方|下方|顶部|底部|中间|第.|前面|后面|图标|颜色|色|形状|高亮|边框|箭头|图案|图片|双圈|圆圈|线条|下划线|符号|粗体|斜体|旁边|位置|大小|最[大小高低长短]|[红黄蓝绿紫橙黑白灰]的)/u.test(question);
 }
 
 export function readFocus(question:string):VoiceFocus|undefined{

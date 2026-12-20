@@ -1,4 +1,4 @@
-import {visualSelection,readFocus} from './voice-focus.js';
+import {resolveSelection,needsVisualContext,readFocus} from './voice-focus.js';
 import type {VoiceFocus} from '../protocol/voice-focus.js';
 import {asksToSend,manualSendHint} from '../protocol/manual-send.js';
 import {createHash,randomUUID} from 'node:crypto';
@@ -188,8 +188,12 @@ export class VoiceControlSession{
      item.navigation=spokenNavigation(item.question,input.controls);
      if(!item.navigation)item.entry=spokenEntry(item.question,input.controls);
      if(item.navigation?.missing||(!item.navigation&&!item.entry&&visualOperationRequested(item.question))){
-      item.focus=visualSelection(item.question,input.controls);
-      if(item.focus)item.navigation=undefined;
+      const selection=resolveSelection(item.question,input.controls);
+      if(selection){
+       const target=selection.named;
+       item.navigation=target?{targets:[{role:target.role,label:target.label}]}:undefined;
+       item.focus=selection.focus;
+      }
      }else if(!item.navigation&&!item.entry&&!visualOperationRequested(item.question))item.focus=readFocus(item.question);
     }
    }
@@ -215,8 +219,7 @@ export class VoiceControlSession{
    offered.every(c=>c.actions.length===1&&c.actions[0]==='click'&&!c.panelLauncher&&
     (c.value===undefined||c.value==='未选中'));
   // Reuse the same bound candidates. Spatial and visual references require the image.
-  const needsContext=/(?:刚才|上次|上一个|之前|前一个|另一个|那个|这个|它|同样|继续|刚刚|最后|刚选|原来|该项|前者|后者|左|右|上方|下方|顶部|底部|中间|第.|前面|后面|图标|颜色|色|形状|高亮|边框|箭头|图案|图片|双圈|圆圈|线条|下划线|符号|粗体|斜体|旁边|位置|大小|最[大小高低长短]|[红黄蓝绿紫橙黑白灰]的)/u;
-  const textChoice=boundChoice&&!needsContext.test(item.question)&&
+  const textChoice=boundChoice&&!needsVisualContext(item.question)&&
    offered.every(c=>c.label.length<=64&&!/[\r\n]/u.test(c.label))?
    {question:item.question,controls:offered.map(({id,label})=>({id,label}))}:undefined;
   // Only a functional description can bind several choices. Share the
