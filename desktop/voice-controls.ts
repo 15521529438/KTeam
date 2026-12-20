@@ -437,6 +437,15 @@ export function canVerifyLocally(before:VoiceSurface,plan:VoiceAction){
    !!guides.get(before)?.panel?.sections.has(plan.id));
 }
 
+// This only classifies a disclosure for observation before its first prompt.
+// Neither a verb in a label nor a generic clickable role establishes one.
+export function disclosureControl(surface:VoiceSurface,action:VoiceAction){
+ if(action.action!=='click')return false;
+ const guide=guides.get(surface);
+ return !!guide&&surface.controls.some(c=>c.id===action.id&&c.role==='AXButton')&&
+  (guide.states.get(action.id)?.kind==='expanded'||!!guide.panel?.sections.has(action.id));
+}
+
 export function webPanelTarget(before:VoiceSurface,plan:VoiceAction){
  const entry=guides.get(before)?.panel?.launcher;
  return plan.action==='click'&&entry?.id===plan.id&&before.controls.some(c=>

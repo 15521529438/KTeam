@@ -573,7 +573,7 @@ export class VoiceComputer{
       input.metric?.('observe',performance.now()-start);
       return latest.surface;
      }finally{latest.frame.png.fill(0);}
-    },signal):surface;
+    },signal,visualClick):surface;
     while(turn.held)await turn.held;
     guard();
     this.capture.guide?.(windowId,actionGuide(basis,action));

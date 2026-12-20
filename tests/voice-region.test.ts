@@ -301,3 +301,26 @@ test('需要逐步确认的可逆操作先核对连续画面，控件在等待�
  const generic=await scene(400,143);
  assert.equal(await choiceForConfirmation(generic,click,async()=>assert.fail('普通点击无权重绑'),signal),generic);
 });
+
+test('视觉规划完成后折叠控件和选项均需两次新读取，点击前的复查权限不变',async()=>{
+ for(const item of [{...button,label:'更多详情',expanded:false},
+  {...button,role:'AXRadioButton',label:'按月份',value:'0'}]){
+  const plan=await scene(400,143,[item]),redraw=await scene(401,143,[item]);
+  const stable=await scene(402,143,[item]);
+  const next=async(...frames:VoiceSurface[])=>{
+   const current=await choiceForConfirmation(plan,click,async()=>{
+    assert.ok(frames.length);return frames.shift()!;
+   },signal,true);
+   assert.equal(frames.length,0);
+   return current;
+  };
+  assert.equal(await next(plan,plan),plan);
+  assert.equal(await next(plan,redraw,redraw),redraw);
+  assert.equal(await next(redraw,stable,stable),stable);
+  await assert.rejects(next(plan,redraw,stable),/assist_changed/);
+  await assert.rejects(next(plan,await scene(400,143,[{...item,label:'其他项目'}])),/assist_changed/);
+  if(item.role==='AXButton')await assert.rejects(next(plan,await scene(400,143,[{...item,expanded:true}])),/assist_changed/);
+ }
+ const ordinary=await scene(400,143);
+ assert.equal(await choiceForConfirmation(ordinary,click,async()=>assert.fail(),signal,true),ordinary);
+});

@@ -1,6 +1,6 @@
 import {remoteClockTicked,remoteTextMoved} from './voice-passive-text.js';
 import {createHash} from 'node:crypto';
-import {canVerifyLocally,describeAction,localGuideTarget,quickNavigationTarget,remoteCounterChanged,webPanelTarget,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyLocally,describeAction,disclosureControl,localGuideTarget,quickNavigationTarget,remoteCounterChanged,webPanelTarget,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 // Geometry and digests are never serialized to the planner.
 type Frame={width:number;height:number;png:Buffer};
@@ -57,10 +57,14 @@ function boundChoice(surface:VoiceSurface,action:VoiceAction){
   surface.controls.some(c=>c.id===action.id&&c.role==='AXRadioButton')&&canVerifyLocally(surface,action);
 }
 
-export function canWaitForRepaint(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
+function sameBinding(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
  if(action.action!=='click'||before.identity!==current.identity||before.axRevision!==current.axRevision)return false;
  const region=fingerprints.get(before)?.get(action.id);
- return !!region&&region.geometry===fingerprints.get(current)?.get(action.id)?.geometry&&
+ return !!region&&region.geometry===fingerprints.get(current)?.get(action.id)?.geometry;
+}
+
+export function canWaitForRepaint(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
+ return sameBinding(before,action,current)&&
   (quickNavigationTarget(before,action)&&quickNavigationTarget(current,action)||
    boundChoice(before,action)&&boundChoice(current,action));
 }
@@ -69,15 +73,20 @@ export function canWaitForRepaint(before:VoiceSurface,action:VoiceAction,current
 // its first approval to the stable image. Never refresh an approval already
 // granted, transfer a token, change the target, or issue input from here.
 export async function choiceForConfirmation(plan:VoiceSurface,action:VoiceAction,
- read:()=>Promise<VoiceSurface>,signal:AbortSignal){
- if(!canWaitForRepaint(plan,action,plan))return plan;
+ read:()=>Promise<VoiceSurface>,signal:AbortSignal,visual=false){
+ const eligible=(next:VoiceSurface)=>canWaitForRepaint(plan,action,next)||
+  visual&&sameBinding(plan,action,next)&&disclosureControl(plan,action)&&disclosureControl(next,action);
+ if(!eligible(plan))return plan;
  let previous=plan;
  for(let i=0;i<3;i++){
   signal.throwIfAborted();
   const current=await read();
   signal.throwIfAborted();
-  if(!canWaitForRepaint(plan,action,current))break;
-  if(current.revision===previous.revision||!i&&sameControlRegion(plan,action,current))return current;
+  if(!eligible(current))break;
+  // A visual plan can be older than the animation. Compare two post-plan
+  // reads. A changed target must settle on two identical complete frames.
+  if((!visual||i>0)&&(current.revision===previous.revision||
+    sameControlRegion(plan,action,current)&&sameControlRegion(previous,action,current)))return current;
   previous=current;
  }
  throw Error('assist_changed');
