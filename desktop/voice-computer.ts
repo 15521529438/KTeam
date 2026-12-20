@@ -9,7 +9,7 @@ import {controlPlan,controlStepLimit,verifiedControlResult,type PartialControlRe
 import type {AssistText} from '../src/protocol/screen-assist.js';
 import {createAssistCapture,VoiceSelectionChanged,type VideoSink} from './assist-capture.js';
 import type {PanelBounds,InputWatch} from './voice-takeover.js';
-import {canVerifyEntry,canVerifyLocally,describeAction,quickNavigationTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyEntry,canVerifyLocally,describeAction,quickNavigationTarget,webPanelTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
  Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'>>;
@@ -562,7 +562,8 @@ export class VoiceComputer{
     // The local inverse was just observed twice. Keep the last checked frame
     // for its first prompt. The driver still revalidates before dispatch.
     const justSettled=localStep&&action.action==='click'&&settledInverse===action.id;
-    const settleApproval=confirm&&!quick&&!justSettled&&(visualClick||quickNavigationTarget(surface,action));
+    const settleApproval=confirm&&!quick&&!justSettled&&
+     (visualClick||quickNavigationTarget(surface,action)||webPanelTarget(surface,action));
     const basis=settleApproval?await choiceForConfirmation(surface,action,async()=>{
      while(turn.held)await turn.held;
      guard();

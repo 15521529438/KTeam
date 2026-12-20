@@ -108,6 +108,16 @@ test('仅已确认的网页面板入口可容忍远处同组倒计时递减，�
  const before=await picture('0:19',100),after=await picture('0:18',101);
  assert.equal(before.controls[0]?.panelLauncher,true);
  assert.equal(after.controls[0]?.panelLauncher,true);
+ const settle=async(...samples:VoiceSurface[])=>choiceForConfirmation(before,click,async()=>{
+  assert.ok(samples.length);
+  return samples.shift()!;
+ },signal);
+ const repaint=await picture('0:19',399);
+ assert.equal(await settle(repaint,repaint),repaint);
+ assert.equal(await settle(after),after);
+ await assert.rejects(settle(repaint,await picture('0:19',398),repaint),/assist_changed/);
+ await assert.rejects(settle(await picture('0:18',399)),/assist_changed/);
+ await assert.rejects(settle(await picture('0:19',100,'ordinary')),/assist_changed/);
  assert.notEqual(before.axRevision,after.axRevision);
  assert.deepEqual(await read(before,after),{reads:1,sends:1});
  assert.equal(verifyLocalChange(before,click,after),false);

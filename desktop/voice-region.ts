@@ -75,7 +75,11 @@ export function canWaitForRepaint(before:VoiceSurface,action:VoiceAction,current
 // granted, transfer a token, change the target, or issue input from here.
 export async function choiceForConfirmation(plan:VoiceSurface,action:VoiceAction,
  read:()=>Promise<VoiceSurface>,signal:AbortSignal,visual=false){
+ // A floating panel launcher may still be painting on the first local
+ // plan. Settle it before asking, without changing a granted approval.
+ const panel=webPanelTarget(plan,action);
  const eligible=(next:VoiceSurface)=>canWaitForRepaint(plan,action,next)||
+  panel&&webPanelTarget(next,action)&&(sameBinding(plan,action,next)||sameControlRegion(plan,action,next))||
   visual&&sameBinding(plan,action,next)&&disclosureControl(plan,action)&&disclosureControl(next,action);
  if(!eligible(plan))return plan;
  let previous=plan;
