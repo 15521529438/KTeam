@@ -70,7 +70,8 @@ test('用途选择比较可逆入口的功能，交错编号、替换顺序、�
   assert.deepEqual(batch,{question,app:input.app,role:'AXRadioButton',value:'未选中',
    controls:choices.map(({id,label})=>({id,label}))});
   assert.deepEqual(offer.textChoice,{question,controls:batch.controls});
-  assert.match(offer.selection.system,/按用途/);
+  assert.match(offer.selection.system,/只选入口.*按用途.*切换前/);
+  assert.match(offer.selection.system,/多个合理或均无关/);
   assert.doesNotMatch(offer.selection.system,/日程表|收件箱|邮件|电池|季度|路线图/);
   assert.ok(offer.selection.prompt.length<JSON.stringify({question,app:input.app,
    controls:choices.map(({id,role,label,value})=>({id,role,label,value}))}).length);
@@ -87,7 +88,7 @@ test('用途选择比较可逆入口的功能，交错编号、替换顺序、�
  assert.doesNotMatch(step.prompt,/历史文字/);
  const spatial=bound('请切换到表示红色图标的选项卡。');
  assert.equal(spatial.offer.textChoice,undefined);
- assert.doesNotMatch(spatial.selection.system,/按用途/);
+ assert.doesNotMatch(spatial.selection.system,/按用途|只选入口|切换前/);
  const refusal=bound('请切换到用于比较走势的选项卡。').offer;
  let calls=0;
  assert.equal((await refusal.generate(async()=>{
