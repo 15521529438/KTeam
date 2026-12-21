@@ -10,13 +10,32 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Current version 0.16.0** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.16.0](#whats-new-in-0160) or [Earlier versions (brief)](#earlier-versions-brief).
+**Current version 0.16.1** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.16.1](#whats-new-in-0161) or [Earlier versions (brief)](#earlier-versions-brief).
 
 ---
 
-## What's new in 0.16.0
+## What's new in 0.16.1
 
-### Choose a local model for voice control on Mac
+### Open saved chats after a cold start
+
+On a cold start, or when the phone reconnects after the network drops, KTeam first restores the last synced sessions, messages and file index from the encrypted cache on that phone. The Teams / Chats list and the Files page no longer start out empty. While the cache is being read, they say that saved content is loading. If the cache cannot be opened, the app says so instead of leaving the lists blank.
+
+Saved history is no longer deleted after 24 hours. KTeam trims it by last access: the 32 most recently opened chats, and at most 240 files or 24 MB of saved files. Revoking the phone, losing access to a chat, or a change in team scope still deletes the corresponding cache.
+
+While the phone is offline or reconnecting, you can open a chat or file you have already viewed.
+
+### Continue, approvals, live screen sharing and file previews
+
+- After an approval wait times out, **Continue** uses the new task’s deadline. The original task and automatic retries still use the original deadline.
+- On Mac and Linux, a text write inside Space with a closed `cat` document can skip a repeat approval. On Mac, a Chrome version check in the default install location reads the app bundle and does not start the browser. Deny and always-ask rules still apply.
+- With local-first mode on, KTeam warms the local model once after the Mac window is ready. Live screen sharing keeps the first frame for each spoken clip. The voice bar’s **听取电脑声音** applies to this session only and starts off.
+- A filename-only reply followed by its file card shows as one card. An acceptance follow-up that cites the same path can open the original preview.
+
+[Full 0.16.1 release notes](release-notes/0.16.1.md)
+
+## Voice control on Mac
+
+### Choose a local model
 
 1. Open **Settings → 模型设置** (Models). Add a model with the **本地模型** (local model) preset. Enter the local service URL, choose or enter a model ID, save and test the connection.
 2. In **Settings → 语音 → 语音协作** (Voice control), select that model and enable **优先使用本地模型** (Prefer a local model). It can help choose controls and answer simple read-only questions. Members keep their existing model assignments.
@@ -27,8 +46,6 @@ Both local options are off by default. For complex questions, changed screen reg
 ### Check each step before continuing
 
 Try “Open the sidebar, then close it.” KTeam checks the control state and nearby changes in the original window. If a page is still loading or several controls could match, KTeam waits for evidence or stops. You can interrupt the sequence. KTeam never automatically repeats a click whose outcome is unclear.
-
-[Full 0.16.0 release notes](release-notes/0.16.0.md)
 
 ## Voice control performance and open-source benchmarks
 
@@ -275,6 +292,7 @@ Official releases publish automatically after GitHub Actions passes Mac/Windows 
 
 See [release notes](release-notes/) for the full history.
 
+- **0.16.0** — [Local models for Mac voice control and step-by-step checks](release-notes/0.16.0.md)
 - **0.15.0** — [Project review, cross-device text checks and voice control on Mac](release-notes/0.15.0.md)
 - **0.14.2** — [Reply-To for drafts and recipient details on send approvals](release-notes/0.14.2.md)
 - **0.14.1** — [Voice window control, KTeam Space lookups and HTML previews](release-notes/0.14.1.md)
