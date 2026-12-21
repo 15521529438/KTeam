@@ -77,6 +77,14 @@ export function canWaitForRepaint(before:VoiceSurface,action:VoiceAction,current
    boundChoice(before,action)&&boundChoice(current,action));
 }
 
+// After a first approval, an expanded/collapsed control may briefly
+// repaint its highlight. This only permits waiting for the exact approved
+// revision. It never transfers an approval to a different image.
+export function canAwaitApprovedRevision(before:VoiceSurface,action:VoiceAction,current:VoiceSurface,renewed:boolean){
+ return canWaitForRepaint(before,action,current)||
+  !renewed&&sameBinding(before,action,current)&&disclosureControl(before,action)&&disclosureControl(current,action);
+}
+
 // The first frame of a visual choice or reversible disclosure may be transient. Bind
 // its first approval to the stable image. Never refresh an approval already
 // granted, transfer a token, change the target, or issue input from here.

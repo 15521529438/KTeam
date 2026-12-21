@@ -1,6 +1,6 @@
 import {setTimeout as delay} from 'node:timers/promises';
 import {hasVoiceChoices} from '../src/service/voice-focus.js';
-import {canResampleNavigation,canWaitForRepaint,recordBackgroundToolbar,recordControlRegions,sameControlRegion} from './voice-region.js';
+import {canAwaitApprovedRevision,canResampleNavigation,recordBackgroundToolbar,recordControlRegions,sameControlRegion} from './voice-region.js';
 import {prepareDisclosure} from './voice-disclosure.js';
 import type {PanelStage} from './voice-panel.js';
 import {AssistGuide} from './assist-guide.js';
@@ -1551,7 +1551,7 @@ async function waitForRepaint(before:VoiceSurface,first:VoiceSurface,action:Voic
   let next:VoiceSurface|undefined;
   const frame=await read(async (surface,send,preceding)=>{
    check(signal);
-   if(preceding||performance.now()>=deadline||!canWaitForRepaint(before,action,surface))fail('assist_changed');
+   if(preceding||performance.now()>=deadline||!canAwaitApprovedRevision(before,action,surface,renewed))fail('assist_changed');
    if(surface.revision===before.revision&&prior.revision===before.revision)return send(action);
    next=surface;
   });
@@ -1595,7 +1595,7 @@ export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,
   if(unstable){resampled=true;continue;}
   if(!changed)return;
   check(signal);
-  if(pass===0&&canWaitForRepaint(before,action,changed))
+  if(pass===0&&canAwaitApprovedRevision(before,action,changed,supersededImage!==undefined))
    return waitForRepaint(before,changed,action,signal,read,supersededImage!==undefined);
   if(!alternate){alternate=changed;pass++;continue;}
   if(action.action!=='click'||!canVerifyLocally(changed,action))return fail('assist_changed');
