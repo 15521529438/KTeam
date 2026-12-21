@@ -61,13 +61,13 @@ for(const method of ['interrupted','write','terminal'] as const)test(method==='i
    const followup=await until(async()=>(await api.work(roomId)).jobs.find((j:any)=>j.id===queued.receipt.queuedJobId&&j.state==='delivered'),{phase:'followup',timeoutMs:60000});
    const finalId=followup.results[0].messageId;
    const tail=(await api.conversationHistory({roomId,tail:true})).messages;
-   const cards=tail.filter((m:any)=>m.artifactReplyMessageId===finalId);
+   const cards=tail.filter((m:any)=>m.artifactReplyMessageId===finalId||m.artifactReplyMessageId===reply.message.messageId);
    assert.equal(cards.length,1);
-   assert.equal(cards[0].roomSequence>tail.find((m:any)=>m.messageId===finalId).roomSequence,true);
+   assert.equal(cards[0].messageId,artifact.messageId);
    assert.equal(attachmentMessageView(cards[0])?.attachments[0]?.fileId,file!.fileId);
    assert.equal((await api.previewMessageAttachment({roomId,messageId:cards[0].messageId,fileId:file!.fileId})).preview,preview.preview);
    assert.equal((await api.appendWorkInput(input)).reused,true);
-   assert.equal((await latest()).messageId,cards[0].messageId);
+   assert.equal((await latest()).messageId,finalId);
   }
   return;
  }

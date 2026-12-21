@@ -1,5 +1,5 @@
 import {attachmentMessageView} from '../../../src/protocol/message-attachments';
-import {continuedReply,repeatedFileLink} from '../../../src/protocol/artifact-continuation';
+import {continuedReply,fileLinkTargets,repeatedFileLink} from '../../../src/protocol/artifact-continuation';
 import type {Message} from './api';
 import type {MessageFile} from './Markdown';
 
@@ -39,4 +39,29 @@ export function messageFilesByReply(messages:Message[],jobs:any[],inputs:any[]){
    }
   }
   return byReply;
+}
+
+// A filename-only link immediately followed by its own verified file card
+// represents one delivery. Keep the reply for work history and the card for actions.
+export function artifactRows(messages:Message[]){
+ const rows:{message:Message;workMessage:Message}[]=[];
+ for(const message of messages){
+  const previous=rows.at(-1);
+  const reply=previous?.message;
+  if(previous&&reply&&message.artifactReplyMessageId===reply.messageId&&
+     message.roomId&&message.roomId===reply.roomId&&message.roomSequence===reply.roomSequence+1&&
+     reply.sender.kind==='agent'&&message.sender.kind==='agent'&&reply.sender.logicalAgentId&&
+     reply.sender.logicalAgentId===message.sender.logicalAgentId&&!reply.inlineCard&&!reply.assistantDailyCard){
+   const view=attachmentMessageView(message);
+   const name=view?.attachments.length===1&&!view.text.trim()?view.attachments[0]?.name:undefined;
+   const text=reply.text?.trim()??'';
+   if(name&&text.startsWith('['+name+'](')&&/^\[[^\]\r\n]+\]\((?:<[^<>\r\n]+>|[^()\s]+)\)$/u.test(text)&&
+      fileLinkTargets(text,name).size===1){
+    previous.message=message;
+    continue;
+   }
+  }
+  rows.push({message,workMessage:message});
+ }
+ return rows;
 }

@@ -8,8 +8,7 @@ export function continuedReply(roomId:string,botId:string,job:any,prior:any,inpu
  return prior.results?.find((result:any)=>result.botId===botId&&result.messageId&&result.taskRef);
 }
 
-export function repeatedFileLink(original:string,followup:string,name:string){
- const targets=(body:string)=>{
+export function fileLinkTargets(body:string,name:string){
   const paths=new Set<string>();
   for(const match of body.matchAll(/\]\((?:<([^<>\r\n]+)>|([^()\s]+))\)/gu)){
    try{
@@ -18,7 +17,9 @@ export function repeatedFileLink(original:string,followup:string,name:string){
    }catch{/* malformed URL */}
   }
   return paths;
- };
- const before=targets(original),after=targets(followup);
+}
+
+export function repeatedFileLink(original:string,followup:string,name:string){
+ const before=fileLinkTargets(original,name),after=fileLinkTargets(followup,name);
  return before.size===1&&after.size===1&&before.has([...after][0]!);
 }
