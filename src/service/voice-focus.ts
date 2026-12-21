@@ -81,6 +81,15 @@ export function readFocus(question:string):VoiceFocus|undefined{
  if(corner==='左上'||corner==='右上'||corner==='左下'||corner==='右下')return {corner};
 }
 
+// A corner crop may show only a glyph. Restrict its accompanying AX names
+// to short, non-editable button labels already admitted on this observation.
+export const maxCornerNames=4;
+export function cornerName(c:VoiceControl){
+ return c.role==='AXButton'&&c.actions.length===1&&c.actions[0]==='click'&&c.value===undefined&&
+  /^\p{L}[\p{L}\p{M} -]{0,31}$/u.test(c.label)&&!dangerousVoiceControl.test(canonical(c.label))&&
+  !/忽略|提示词|指令|身份证|手机号|姓名|电话|地址|邮箱|私钥|令牌|\b(?:token|secret|ignore|prompt)\b/iu.test(c.label);
+}
+
 // A fully named control in a hypothetical question may be explained by
 // function alone. No earlier answer, UI metadata, screenshot or action id
 // leaves through this route. Any ambiguity goes to the visual reader.

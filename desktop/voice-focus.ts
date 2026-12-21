@@ -1,5 +1,24 @@
 import type {VoiceFocus} from '../src/protocol/voice-focus.js';
+import {cornerName,maxCornerNames,readFocus} from '../src/service/voice-focus.js';
+import {visualOperationRequested} from '../src/service/spoken-navigation.js';
 import {localGuideTarget,type VoiceSurface} from './voice-controls.js';
+
+export function cornerButtonIds(surface:VoiceSurface,question:string){
+ const focus=readFocus(question);
+ if(!focus||!('corner' in focus)||visualOperationRequested(question))return;
+ const left=focus.corner.startsWith('左'),top=focus.corner.endsWith('上');
+ const ids:number[]=[];
+ for(const control of surface.controls){
+  if(!cornerName(control))continue;
+  const box=localGuideTarget(surface,control);
+  // The 58% crop includes context. Use only complete, unoccluded targets
+  // inside the outer third on both axes, never a name from that context.
+  if(!box||(left?box.x+box.w:1-box.x)>1/3||(top?box.y+box.h:1-box.y)>1/3)continue;
+  ids.push(control.id);
+  if(ids.length>maxCornerNames)return;
+ }
+ return ids.length?ids:undefined;
+}
 
 // Derive the box from the same snapshot as the control IDs. Keep context
 // around a candidate and never stitch unrelated regions together. If an

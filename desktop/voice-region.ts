@@ -7,6 +7,13 @@ import {canVerifyLocally,describeAction,disclosureControl,localGuideTarget,quick
 type Frame={width:number;height:number;png:Buffer};
 type Region={digest:string;geometry:string;crop:{left:number;top:number;width:number;height:number}};
 const fingerprints=new WeakMap<VoiceSurface,Map<number,Region>>();
+// A background toolbar can stop for several display ticks midway through
+// repainting. Track only the reversible direct children, never AX tokens.
+const backgroundBars=new WeakMap<VoiceSurface,ReadonlySet<number>>();
+export function recordBackgroundToolbar(surface:VoiceSurface,ids?:ReadonlySet<number>){
+ if(ids?.size)backgroundBars.set(surface,ids);
+ else backgroundBars.delete(surface);
+}
 
 export async function recordControlRegions(surface:VoiceSurface,frame:Frame,
  window:{width:number;height:number},signal:AbortSignal,prior?:VoiceSurface){
@@ -82,8 +89,10 @@ export async function choiceForConfirmation(plan:VoiceSurface,action:VoiceAction
   panel&&webPanelTarget(next,action)&&(sameBinding(plan,action,next)||sameControlRegion(plan,action,next))||
   visual&&sameBinding(plan,action,next)&&disclosureControl(plan,action)&&disclosureControl(next,action);
  if(!eligible(plan))return plan;
+ const background=action.action==='click'&&quickNavigationTarget(plan,action)&&backgroundBars.get(plan)?.has(action.id);
+ let repainted=false,stable=0;
  let previous=plan;
- for(let i=0;i<3;i++){
+ for(let i=0;i<(repainted?5:3);i++){
   signal.throwIfAborted();
   const current=await read();
   signal.throwIfAborted();
@@ -95,6 +104,19 @@ export async function choiceForConfirmation(plan:VoiceSurface,action:VoiceAction
    if(i>0&&current.revision===previous.revision)return current;
    previous=current;
    continue;
+  }
+  // Only a changing background target pays for the additional read. Two
+  // identical frames can still be an intermediate toolbar paint. Ask once
+  // the new image has settled. Dispatch will independently recheck it.
+  if(background&&action.action==='click'){
+   if(!backgroundBars.get(current)?.has(action.id))break;
+   if(!sameControlRegion(plan,action,current))repainted=true;
+   if(repainted){
+    stable=previous.revision===current.revision?stable+1:1;
+    if(stable>=3)return current;
+    previous=current;
+    continue;
+   }
   }
   // A visual plan can be older than the animation. Compare two post-plan
   // reads. A changed target must settle on two identical complete frames.

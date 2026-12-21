@@ -37,6 +37,94 @@ function fixture(startupLost=false,fallbackDocument?:string){
   change(){changed=true;},rename(){nextTitle+='2';},document(){document='different';}};
 }
 
+test('实时帧在审查期间版本已变化时不能用作规划预读，转写直接触发一次受保护的新观察',async()=>{
+ for(const mode of ['fresh','moving','denied','changed']){
+  const f=fixture(),frames:Buffer[]=[],checks:string[]=[];
+  const version=f.stream.evidence('1',mode==='fresh'?'1':'2');
+  assert.equal(version,mode==='fresh'?f.stream.evidence('1'):undefined);
+  const computer=new VoiceComputer({
+   async controlList(){return [{id:randomUUID(),app:ref.app,label:title,frontmost:true}];},
+   async checkControl(_id,_signal,revision){checks.push(revision!);return true;},
+   async observe(){
+    const i=frames.length;
+    if(i===2&&mode==='denied')throw Error('assist_permission');
+    const png=Buffer.from('view'+i);
+    frames.push(png);
+    const {surface}=voiceSurface(ref.app,i===2&&mode==='changed'?'新窗口':title,ref,[],png);
+    return {app:ref.app,frame:{png,width:1,height:1},surface,native:true,capturedAt:performance.now(),revision:version};
+   },
+   async perform(){assert.fail('不能派发');},close(){}
+  });
+  try{
+   await computer.preview();
+   computer.prefetch();
+   await tick();
+   computer.prepareTurn(()=>true,true);
+   await tick();
+   const plans:string[]=[];
+   const run=computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){assert.fail();},
+    async request(payload){
+     plans.push(Buffer.from(String(payload.png),'base64').toString());
+     return {action:'answer',text:'已查看'};
+    }
+   });
+   if(mode==='denied'||mode==='changed')await assert.rejects(run,mode==='denied'?/assist_permission/:/assist_changed/);
+   else await run;
+   assert.deepEqual(plans,mode==='fresh'?['view1']:mode==='moving'?['view2']:[]);
+   assert.deepEqual(checks,mode==='fresh'?[version,version]:[]);
+   assert.ok(frames.every(buf=>buf.every(v=>!v)));
+  }finally{computer.close();f.stream.close();}
+ }
+});
+
+test('失效首帧不能抢占在途刷新，刷新完成后须独立核对最新授权',async t=>{
+ let now=100;
+ t.mock.method(performance,'now',()=>now);
+ for(const denied of [false,true]){
+  const frames:Buffer[]=[],checks:(string|undefined)[]=[];
+  let release!:()=>void;
+  const computer=new VoiceComputer({
+   async controlList(){return [{id:randomUUID(),app:ref.app,label:title,frontmost:true}];},
+   async observe(_id,signal){
+    const i=frames.length;
+    const png=Buffer.from('view'+i);
+    frames.push(png);
+    if(i===2)await new Promise<void>(resolve=>{release=resolve;});
+    signal.throwIfAborted();
+    const {surface}=voiceSurface(ref.app,title,ref,[],png);
+    return {app:ref.app,frame:{png,width:1,height:1},surface,native:true,capturedAt:now,revision:i===1?undefined:String(i)};
+   },
+   async checkControl(_id,_signal,revision){
+    checks.push(revision);
+    if(checks.length===1){release();await tick();}
+    if(denied&&revision==='2')throw Error('assist_permission');
+    return true;
+   },
+   async perform(){assert.fail();},close(){}
+  });
+  try{
+   await computer.preview();
+   computer.setVideoSink(()=>{});
+   computer.prefetch(undefined,false,true);
+   await tick();
+   now+=200;
+   computer.prefetch(undefined,false,true);
+   const run=computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){assert.fail();},
+    async request(payload){
+     assert.ok(!denied);
+     assert.equal(Buffer.from(String(payload.png),'base64').toString(),'view2');
+     return {action:'answer',text:'已查看'};
+    }
+   });
+   if(denied)await assert.rejects(run,/assist_permission/);
+   else await run;
+   assert.deepEqual(checks,[undefined,'2']);
+   assert.equal(frames.length,3);
+   assert.ok(frames.every(buf=>buf.every(v=>!v)));
+  }finally{computer.close();}
+ }
+});
+
 test('首帧丢失后仅同段新读可重开一次，重新检查窗口与编码器，代际相同也不能认领旧图',async()=>{
  for(const mode of ['recover','repeat']){
   const f=fixture(),clip=Symbol();

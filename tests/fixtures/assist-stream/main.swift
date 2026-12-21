@@ -158,11 +158,41 @@ if #available(macOS 14.2,*) {
     }
     // Budget applies to the entire scan, never to each element.
     precondition(AssistStream.buttonBudget(section:false) == 0.065)
+    do {
+        let bar = AssistStream.Toolbar(frame:CGRect(x:-600,y:30,width:580,height:46),
+            identifier:"toolbar",subrole:nil,buttonIdentifier:"toggle",buttonSubrole:nil,
+            roles:["AXButton","AXMenuButton"])
+        let original = CGRect(x:-591,y:34,width:28,height:30)
+        precondition(bar.accepts(button:original,original:original,after:false))
+        let shifted = original.offsetBy(dx:127.5,dy:0)
+        precondition(!bar.accepts(button:shifted,original:original,after:false))
+        precondition(bar.accepts(button:shifted,original:original,after:true))
+        for bad in [shifted.offsetBy(dx:0,dy:1),shifted.insetBy(dx:1,dy:0),
+                    shifted.insetBy(dx:0,dy:1),original.offsetBy(dx:-10,dy:0)] {
+            precondition(!bar.accepts(button:bad,original:original,after:true))
+        }
+        let changed = AssistStream.Toolbar(frame:bar.frame,identifier:"toolbar",subrole:nil,
+            buttonIdentifier:"toggle",buttonSubrole:nil,roles:["AXButton","AXTextField"])
+        precondition(bar != changed)
+    }
     for role in ["AXHeading","AXWebArea","AXGroup","AXDialog","AXMenu","AXButton",""] {
         precondition(AssistStream.expansionContainer(role,launcher:false) == (role == "AXHeading"))
         precondition(AssistStream.expansionContainer(role,launcher:true) == (role == "AXWebArea" || role == "AXGroup"))
     }
     precondition(!AssistStream.expansionContainer(nil,launcher:true))
+    precondition(AssistStream.headingName("  Open  Details\u{a0}\u{a0}详情 ") == "Open Details 详情")
+    precondition(AssistStream.headingName("OpenDetails") != "Open Details")
+    precondition(AssistStream.headingName("Open\u{200b}Details") != "OpenDetails")
+    precondition(AssistStream.headingName(nil) == nil)
+    precondition(AssistStream.headingKey("Ｆoo　页") == AssistStream.headingKey("Foo 页"))
+    precondition(AssistStream.headingName("Ｆoo 页") != AssistStream.headingName("Foo 页"))
+    let pin = AssistStream.headingWindow("document","translated title",focused:true)
+    precondition(pin != nil && pin == AssistStream.headingWindow("document","translated title",focused:true))
+    precondition(pin != AssistStream.headingWindow("other","translated title",focused:true))
+    precondition(pin != AssistStream.headingWindow("document","changed",focused:true))
+    precondition(AssistStream.headingWindow("document","translated title",focused:false) == nil)
+    precondition(AssistStream.headingWindow("","translated title",focused:true) == nil)
+    precondition(AssistStream.headingWindow("document","",focused:true) == nil)
     let sectionBudget = AssistStream.buttonBudget(section:true)
     precondition(sectionBudget > 0.065 && sectionBudget <= 0.125)
     for initial in [true,false] {

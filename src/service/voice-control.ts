@@ -1,4 +1,4 @@
-import {hypotheticalRead,resolveSelection,needsVisualContext,readFocus} from './voice-focus.js';
+import {cornerName,hypotheticalRead,resolveSelection,needsVisualContext,readFocus} from './voice-focus.js';
 import type {VoiceFocus} from '../protocol/voice-focus.js';
 import {asksToSend,manualSendHint} from '../protocol/manual-send.js';
 import {createHash,randomUUID} from 'node:crypto';
@@ -97,10 +97,10 @@ export function parseControlPlan(raw:string,controls:VoiceControl[],readOnly:boo
  throw new KTeamError('assist_control_protocol',502);
 }
 
-type Step={controlId:string;sequence:number;step:number;app:string;controls:VoiceControl[];results:string[];previous?:unknown};
+type Step={controlId:string;sequence:number;step:number;app:string;controls:VoiceControl[];cornerIds?:number[];results:string[];previous?:unknown};
 type Instruction={id:string;clip:string;question:string;sequence:number;next:number;results:string[];navigation?:Navigation;entry?:SpokenEntry|'ambiguous';manualSend?:boolean;corrected?:boolean;
  focus?:VoiceFocus;awaitingFrame?:string;budget:{id:string;calls:number}};
-const scene=(input:Step)=>createHash('sha256').update(JSON.stringify([input.app,input.controls,input.previous])).digest('hex');
+const scene=(input:Step)=>createHash('sha256').update(JSON.stringify([input.app,input.controls,input.previous,input.cornerIds])).digest('hex');
 const stale=()=>new KTeamError('assist_stale',409);
 
 // Only an entire final aside can be silence. Never strip a prefix from an
@@ -225,6 +225,12 @@ export class VoiceControlSession{
   const local:ControlPlan|undefined=item.entry==='ambiguous'?{action:'answer',text:'有多个输入框符合描述。请说出完整的字段名，或先选定要填写的输入框。'}:item.entry?(input.step===1?item.entry.plan:
    {action:'answer',text:'已核对「'+item.entry.field+'」中的文字。未提交。'}):item.manualSend?{action:'answer',text:manualSendHint}:item.navigation&&navigationStep(item.navigation,input.step,input.controls);
   const focus=item.focus;
+  const cornerRead=readOnly&&!!focus&&'corner' in focus;
+  // A name is evidence for this crop, never an action candidate. Ignore
+  // unbound hints; keep the original controls and their order for dispatch.
+  const ids=bound&&cornerRead?input.cornerIds:undefined;
+  const names=ids?input.controls.filter(c=>ids.includes(c.id)&&cornerName(c)).map(c=>c.label):[];
+  const buttonNames=names.length&&names.length===ids?.length?names:undefined;
   const offered=!focus?input.controls:'ids' in focus?input.controls.filter(c=>focus.ids.includes(c.id)):[];
   const operation=!local&&!readOnly&&operationRequested(item.question,input.step);
   const boundChoice=bound&&operation&&input.step===1&&!input.results.length&&
@@ -273,7 +279,7 @@ export class VoiceControlSession{
    }
    return plan;
   };
-  return {budget:item.budget,local:!!local,readOnly,selection,textChoice,textRead,
+  return {budget:item.budget,local:!!local,readOnly,cornerRead,selection,textChoice,textRead,
    get prompt(){
     // A read-only answer needs visible context, never a dispatch handle.
     // Keep duplicate labels in order. Editable values stay out of both forms.
@@ -282,8 +288,9 @@ export class VoiceControlSession{
      if(readOnly)return {role:c.role,label:c.label,value:editable?undefined:c.value};
      return editable?{...c,value:undefined,requiresConfirmation:true}:c;
     });
-    return JSON.stringify({question:item.question,app:input.app,controls,results:input.results,previous:focus?undefined:input.previous,readOnly,
-     view:focus&&('corner' in focus?'当前窗口的'+focus.corner+'角，可能只显示局部':
+    return JSON.stringify({question:item.question,app:input.app,controls,buttonNames,results:input.results,previous:focus?undefined:input.previous,readOnly,
+     view:focus&&('corner' in focus?'当前窗口的'+focus.corner+'角，可能只显示局部'+
+      (buttonNames?'。buttonNames 是该角落可见按钮的辅助功能名称。图标无文字时结合画面核对，名称照录，证据不足时说明。':''):
       (byPurpose?purposeHint:'候选区域。')+'只可提议唯一明确符合口述的一次点击，不确定时说明原因。')});
    },
    finalAction:local?.action==='setText'||local?.action==='click'&&item.navigation?.targets.length===input.step,

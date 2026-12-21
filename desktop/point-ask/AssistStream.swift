@@ -210,10 +210,46 @@ enum AssistStream {
         section ? 0.125 : 0.065
     }
 
+    // Toolbars can move a button horizontally and reorder siblings when
+    // disclosing content. No other structural or positional change qualifies.
+    struct Toolbar:Equatable {
+        let frame:CGRect
+        let identifier,subrole,buttonIdentifier,buttonSubrole:String?
+        let roles:[String]
+
+        func accepts(button:CGRect,original:CGRect,after:Bool) -> Bool {
+            frame.contains(button) && button.width >= 4 && button.height >= 4 &&
+            (after || abs(button.minX-original.minX) <= 0.000001) &&
+            abs(button.minY-original.minY) <= 0.000001 &&
+            abs(button.width-original.width) <= 0.000001 && abs(button.height-original.height) <= 0.000001
+        }
+    }
+
     // Keep section and launcher parent roles disjoint. A launcher has
     // to be a child of the document or its presentation group.
     static func expansionContainer(_ role:String?,launcher:Bool) -> Bool {
         launcher ? (role == "AXWebArea" || role == "AXGroup") : role == "AXHeading"
+    }
+
+    // A heading can be split by translated spans. Only fold runs of
+    // space separators, never concatenate words or discard format controls.
+    static func headingName(_ name:String?) -> String? {
+        guard let name, name.utf8.count <= 1024 else { return nil }
+        let words = name.unicodeScalars.split(whereSeparator:{ $0.properties.generalCategory == .spaceSeparator })
+        return words.map { String($0) }.joined(separator:" ")
+    }
+
+    // The OS window title and the accessibility title can contain
+    // different decorations. Bind both exact values across the press.
+    static func headingKey(_ name:String) -> String {
+        name.precomposedStringWithCompatibilityMapping.filter { !$0.isWhitespace }
+    }
+
+    static func headingWindow(_ title:String,_ accessible:String,focused:Bool) -> SHA256.Digest? {
+        guard focused, !title.isEmpty, !accessible.isEmpty,
+              title.utf8.count <= 4096, accessible.utf8.count <= 4096,
+              let bytes = try? JSONSerialization.data(withJSONObject:[title,accessible]) else { return nil }
+        return SHA256.hash(data:bytes)
     }
 
     static func expansionMatches(_ value:Any?,initial:Bool,after:Bool) -> Bool {
@@ -453,6 +489,8 @@ private struct PinnedButton {
     let frame:CGRect
     let actions:[String]
     let expires:TimeInterval
+    var bar:AssistStream.Toolbar?
+    var headingWindow:SHA256.Digest?
 
     // A batch avoids one IPC round-trip per attribute. Unsupported optional
     // attributes are absent. A timeout or any other AX failure rejects all.
@@ -514,15 +552,20 @@ private struct PinnedButton {
     // duplicates conservatively, even if hidden. A partial walk cannot win.
     private static func unique(_ window:AXUIElement,_ hit:AXUIElement,_ target:Target,
                                _ label:String,_ deadline:TimeInterval,_ page:inout Page?) -> Bool {
-        var todo = [(window,false)], left = 512, matched = false, pages = 0
+        // Match the full-tree control budget for a document heading. No
+        // partial scan can prove uniqueness, even when the hit was first.
+        let heading = target.expanded != nil && target.launcher != true
+        var todo = [(window,false)], left = heading ? 2000 : 512, matched = false, pages = 0
         var document:Page?
         let names = [kAXTitleAttribute,"AXLabel",kAXDescriptionAttribute]
-        // Take structure and button names from a single AX snapshot per
-        // node on the longer document walk. Never ask for field values.
-        let keys = [kAXRoleAttribute,kAXSubroleAttribute,kAXChildrenAttribute] +
-                   (target.expanded == nil ? [] : names)
-
-        let show = target.label.filter { !$0.isWhitespace }, hide = target.inverse.filter { !$0.isWhitespace }
+        // Most nodes on a long page are text. Read names only on buttons
+        // when scanning for a heading. Do not request any field values.
+        let split = target.expanded == nil || heading
+        let keys = [kAXRoleAttribute,kAXSubroleAttribute,kAXChildrenAttribute] + (split ? [] : names)
+        func key(_ name:String) -> String {
+            heading ? AssistStream.headingKey(name) : name.filter { !$0.isWhitespace }
+        }
+        let show = key(target.label), hide = key(target.inverse)
         while let (node,inPage) = todo.popLast() {
             left -= 1
             guard left >= 0, let state = fields(node,keys,deadline),
@@ -537,10 +580,11 @@ private struct PinnedButton {
                 }
             }
             if role == kAXButtonRole {
-                guard let attr = (target.expanded == nil ? fields(node,names,deadline) : state) else { return false }
-                let title = name(attr), normalized = title?.filter { !$0.isWhitespace }
+                guard let attr = (split ? fields(node,names,deadline) : state) else { return false }
+                let title = name(attr), normalized = title.map(key)
                 if normalized == show || normalized == hide {
-                    guard !matched, title == label, CFEqual(node,hit) else { return false }
+                    let candidate = heading ? AssistStream.headingName(title) : title
+                    guard !matched, candidate == label, CFEqual(node,hit) else { return false }
                     if inPage {
                         guard let document, pages == 1 else { return false }
                         page = document
@@ -807,6 +851,97 @@ private struct PinnedButton {
         },remaining:{ deadline - ProcessInfo.processInfo.systemUptime },pause:{ Thread.sleep(forTimeInterval:$0) })
     }
 
+    // Hit-testing a background window can select an overlying application.
+    // Rebuild its two-level tree instead, on both sides of the driver ACK.
+    // This path can only return a read-only receipt for a direct toolbar button.
+    private static func toolbar(_ target:Target,pid:pid_t,area:CGRect,title:String,
+                                prior:PinnedButton?,deadline:TimeInterval) -> PinnedButton? {
+        let app = AXUIElementCreateApplication(pid)
+        guard let windows = fields(app,[kAXWindowsAttribute],deadline)?[kAXWindowsAttribute] as? [AXUIElement],
+              !windows.isEmpty, windows.count <= 16 else { return nil }
+        let position = [kAXPositionAttribute,kAXSizeAttribute]
+        var selected:AXUIElement?, owner:pid_t = 0
+        for item in windows {
+            guard let state = fields(item,position + [kAXRoleAttribute,kAXSubroleAttribute,kAXTitleAttribute,
+                                                        kAXModalAttribute,kAXMinimizedAttribute],deadline),
+                  state[kAXModalAttribute] as? Bool == false, let frame = bounds(state) else { return nil }
+            if frame == area {
+                guard selected == nil, state[kAXTitleAttribute] as? String == title,
+                      state[kAXRoleAttribute] as? String == kAXWindowRole, state[kAXSubroleAttribute] as? String == kAXStandardWindowSubrole,
+                      state[kAXMinimizedAttribute] as? Bool == false else { return nil }
+                selected = item
+            }
+        }
+        guard let window = selected, AXUIElementGetPid(window,&owner) == .success, owner == pid,
+              let children = fields(window,[kAXChildrenAttribute],deadline)?[kAXChildrenAttribute] as? [AXUIElement],
+              children.count <= 128 else { return nil }
+        let forbidden = ["AXSecureTextField","AXSheet","AXDialog","AXSystemDialog","AXPopover","AXDrawer","AXMenu","AXWindow","AXHelpTag"]
+        let expected = prior == nil ? target.label : target.inverse
+        let labels = [target.label,target.inverse].map { $0.filter { !$0.isWhitespace } }
+        let names = [kAXTitleAttribute,"AXLabel",kAXDescriptionAttribute]
+        let keys = [kAXRoleAttribute,kAXSubroleAttribute]
+        var parent:AXUIElement?, hit:AXUIElement?, roles = [String](), remaining = 256
+        // Count even hidden duplicates, including controls outside the bar.
+        func role(_ node:AXUIElement,_ attributes:[String:Any],inBar:Bool) -> String? {
+            remaining -= 1
+            guard remaining >= 0, let kind = attributes[kAXRoleAttribute] as? String,
+                  !forbidden.contains(kind), !forbidden.contains(attributes[kAXSubroleAttribute] as? String ?? "") else { return nil }
+            if kind == kAXButtonRole {
+                guard let info = fields(node,names,deadline) else { return nil }
+                if let text = name(info), labels.contains(text.filter({ !$0.isWhitespace })) {
+                    guard hit == nil, inBar, text == expected else { return nil }
+                    hit = node
+                }
+            }
+            return kind
+        }
+        for child in children {
+            guard let info = fields(child,keys + [kAXChildrenAttribute],deadline),
+                  let kind = role(child,info,inBar:false) else { return nil }
+            let inBar = kind == kAXToolbarRole
+            if inBar {
+                guard parent == nil else { return nil }
+                parent = child
+            }
+            guard let raw = info[kAXChildrenAttribute] else { continue }
+            guard let descendants = raw as? [AXUIElement], descendants.count <= remaining else { return nil }
+            for node in descendants {
+                guard let data = fields(node,keys,deadline), let kind = role(node,data,inBar:inBar),
+                      kind != kAXToolbarRole else { return nil }
+                if inBar { roles.append(kind) }
+            }
+        }
+        let binding = keys + position + [kAXParentAttribute,kAXWindowAttribute,kAXIdentifierAttribute,"AXVisible","AXHidden"]
+        func valid(_ node:AXUIElement,_ attrs:[String:Any],_ container:AXUIElement) -> Bool {
+            guard AXUIElementGetPid(node,&owner) == .success, owner == pid,
+                  let host = attrs[kAXWindowAttribute], CFEqual(host as CFTypeRef,window),
+                  let direct = attrs[kAXParentAttribute], CFEqual(direct as CFTypeRef,container),
+                  attrs["AXHidden"] as? Bool != true, attrs["AXVisible"] as? Bool != false else { return false }
+            return [kAXIdentifierAttribute,kAXSubroleAttribute].allSatisfy { attrs[$0] == nil || attrs[$0] is String }
+        }
+        guard let bar = parent, let button = hit, let attrs = fields(bar,binding,deadline),
+              attrs[kAXRoleAttribute] as? String == kAXToolbarRole, valid(bar,attrs,window),
+              let rect = bounds(attrs), area.contains(rect),
+              let state = fields(button,binding + names + [kAXEnabledAttribute],deadline),
+              state[kAXRoleAttribute] as? String == kAXButtonRole, valid(button,state,bar),
+              state[kAXEnabledAttribute] as? Bool == true, name(state) == expected,
+              let frame = bounds(state) else { return nil }
+        let site = AssistStream.Toolbar(frame:rect,identifier:attrs[kAXIdentifierAttribute] as? String,
+            subrole:attrs[kAXSubroleAttribute] as? String,buttonIdentifier:state[kAXIdentifierAttribute] as? String,
+            buttonSubrole:state[kAXSubroleAttribute] as? String,roles:roles.sorted())
+        var raw:CFArray?
+        guard site.accepts(button:frame,original:target.frame,after:prior != nil),
+              AXUIElementCopyActionNames(button,&raw) == .success, let actions = raw as? [String],
+              actions.contains(kAXPressAction), AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        if let prior {
+            guard prior.bar == site, let previous = prior.container, CFEqual(previous,bar),
+                  CFEqual(prior.window,window), CFEqual(prior.button,button), prior.actions == actions else { return nil }
+        }
+        return PinnedButton(target:target,page:nil,button:button,window:window,container:bar,
+                            frame:frame,actions:actions,expires:deadline+4,bar:site)
+    }
+
     static func match(_ target:Target,pid:pid_t,row:[String:Any],prior:PinnedButton? = nil) -> PinnedButton? {
         let now = ProcessInfo.processInfo.systemUptime
         let deadline = now + AssistStream.buttonBudget(section:target.expanded != nil)
@@ -816,26 +951,42 @@ private struct PinnedButton {
               let title = row["title"] as? String else { return nil }
         let area = CGRect(x:x,y:y,width:w,height:h)
         guard area.insetBy(dx:-0.000001,dy:-0.000001).contains(target.frame) else { return nil }
-        let app = AXUIElementCreateApplication(pid)
-        var leaf:AXUIElement?, owner:pid_t = 0
-        guard AXUIElementSetMessagingTimeout(app,0.015) == .success,
-              AXUIElementCopyElementAtPosition(app,Float(target.frame.midX),Float(target.frame.midY),&leaf) == .success,
-              var button = leaf else { return nil }
-        for _ in 0..<4 {
-            guard let node = fields(button,[kAXRoleAttribute,kAXParentAttribute],deadline),
-                  let role = node[kAXRoleAttribute] as? String else { return nil }
-            if role == kAXButtonRole { break }
-            guard [kAXImageRole,kAXStaticTextRole,kAXGroupRole].contains(role),
-                  let parent = node[kAXParentAttribute], CFGetTypeID(parent as CFTypeRef) == AXUIElementGetTypeID() else { return nil }
-            button = parent as! AXUIElement
+        if target.expanded == nil, prior == nil || prior?.bar != nil {
+            if let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, front != pid {
+                return toolbar(target,pid:pid,area:area,title:title,prior:prior,deadline:deadline)
+            }
+            if prior != nil { return nil }
         }
+        let app = AXUIElementCreateApplication(pid)
+        let heading = target.expanded != nil && target.launcher != true
+        var owner:pid_t = 0
+        // Web views can return a layout group during their first hit test.
+        // A second read may resolve it. Neither read can dispatch input.
+        func hit() -> AXUIElement? {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            var leaf:AXUIElement?
+            guard remaining > 0, AXUIElementSetMessagingTimeout(app,Float(min(0.015,remaining))) == .success,
+                  AXUIElementCopyElementAtPosition(app,Float(target.frame.midX),Float(target.frame.midY),&leaf) == .success,
+                  var node = leaf else { return nil }
+            for _ in 0...4 {
+                guard let attrs = fields(node,[kAXRoleAttribute,kAXParentAttribute],deadline),
+                      let role = attrs[kAXRoleAttribute] as? String else { return nil }
+                if role == kAXButtonRole { return node }
+                guard [kAXImageRole,kAXStaticTextRole,kAXGroupRole].contains(role),
+                      let parent = attrs[kAXParentAttribute], CFGetTypeID(parent as CFTypeRef) == AXUIElementGetTypeID() else { return nil }
+                node = parent as! AXUIElement
+            }
+            return nil
+        }
+        guard let button = hit() ?? (heading && prior == nil ? hit() : nil) else { return nil }
         let label = prior == nil ? target.label : target.inverse
         let position = [kAXPositionAttribute,kAXSizeAttribute]
         let sectionKeys:[String] = target.expanded == nil ? [] : [kAXParentAttribute,kAXExpandedAttribute]
         guard AXUIElementGetPid(button,&owner) == .success, owner == pid,
               let attrs = fields(button,position + [kAXRoleAttribute,kAXTitleAttribute,"AXLabel",kAXDescriptionAttribute,
                   kAXWindowAttribute,kAXEnabledAttribute,"AXHidden","AXVisible"] + sectionKeys,deadline),
-              attrs[kAXRoleAttribute] as? String == kAXButtonRole, name(attrs) == label,
+              attrs[kAXRoleAttribute] as? String == kAXButtonRole,
+              (heading ? AssistStream.headingName(name(attrs)) : name(attrs)) == label,
               attrs[kAXEnabledAttribute] as? Bool == true, attrs["AXHidden"] as? Bool != true, attrs["AXVisible"] as? Bool != false,
               let frame = bounds(attrs), area.contains(frame),
               abs(frame.minX-target.x) <= 0.000001, abs(frame.minY-target.y) <= 0.000001,
@@ -870,14 +1021,39 @@ private struct PinnedButton {
         guard let windows = fields(app,[kAXWindowsAttribute],deadline)?[kAXWindowsAttribute] as? [AXUIElement],
               !windows.isEmpty, windows.count <= 16 else { return nil }
         var bound = false
+        var headingWindow:SHA256.Digest?
+        func focusedHeading(_ accessible:String) -> SHA256.Digest? {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  let focused = fields(app,[kAXFocusedWindowAttribute],deadline)?[kAXFocusedWindowAttribute],
+                  CFEqual(focused as CFTypeRef,window) else { return nil }
+            return AssistStream.headingWindow(title,accessible,focused:true)
+        }
         for candidate in windows {
             guard let info = fields(candidate,position + [kAXRoleAttribute,kAXSubroleAttribute,kAXTitleAttribute,
                                                           kAXModalAttribute,kAXMinimizedAttribute],deadline),
                   info[kAXModalAttribute] as? Bool == false, let rect = bounds(info) else { return nil }
             if rect == area {
-                guard !bound, CFEqual(candidate,window), info[kAXTitleAttribute] as? String == title,
+                guard !bound, CFEqual(candidate,window), let accessible = info[kAXTitleAttribute] as? String,
                       info[kAXRoleAttribute] as? String == kAXWindowRole, info[kAXSubroleAttribute] as? String == kAXStandardWindowSubrole,
                       info[kAXMinimizedAttribute] as? Bool == false else { return nil }
+                if heading {
+                    guard let digest = focusedHeading(accessible),
+                          prior == nil || prior?.headingWindow == digest else { return nil }
+                    if accessible != title {
+                        // Different decorations require an unambiguous join
+                        // between the focused AX window and the selected CG ID.
+                        guard let number = row["window"] as? CGWindowID,
+                              let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] else { return nil }
+                        let candidates = rows.filter { info in
+                            guard info[kCGWindowOwnerPID as String] as? pid_t == pid,
+                                  info[kCGWindowLayer as String] as? Int == 0,
+                                  let rect = info[kCGWindowBounds as String] as? NSDictionary else { return false }
+                            return CGRect(dictionaryRepresentation:rect) == area
+                        }
+                        guard candidates.count == 1, candidates[0][kCGWindowNumber as String] as? CGWindowID == number else { return nil }
+                    }
+                    headingWindow = digest
+                } else if accessible != title { return nil }
                 bound = true
             }
         }
@@ -892,7 +1068,13 @@ private struct PinnedButton {
             default: return nil
             }
         }
-        return PinnedButton(target:target,page:page,button:button,window:window,container:container,frame:frame,actions:actions,expires:now+5)
+        if let headingWindow {
+            guard let accessible = fields(window,[kAXTitleAttribute],deadline)?[kAXTitleAttribute] as? String,
+                  focusedHeading(accessible) == headingWindow,
+                  ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        }
+        return PinnedButton(target:target,page:page,button:button,window:window,container:container,
+                            frame:frame,actions:actions,expires:now+5,headingWindow:headingWindow)
     }
 }
 

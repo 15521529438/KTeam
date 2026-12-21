@@ -1,4 +1,4 @@
-import {planningImage} from './voice-focus.js';
+import {cornerButtonIds,planningImage} from './voice-focus.js';
 import type {VoiceFocus} from '../src/protocol/voice-focus.js';
 import {canWaitForRepaint,choiceForConfirmation,disclosureSample,sameControlRegion} from './voice-region.js';
 import {actionGuide,answerGuide,type Guide} from './voice-guidance.js';
@@ -13,7 +13,7 @@ import type {PanelBounds,InputWatch} from './voice-takeover.js';
 import {canVerifyEntry,canVerifyLocally,describeAction,quickNavigationTarget,webPanelTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
- Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'>>;
+ Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'|'reviewAfter'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
 type Selection={windowId:string;identity:string;app:string};
 type Warm={selected:Selection;reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
@@ -197,7 +197,7 @@ export class VoiceComputer{
   if(this.refresh)this.releaseWarm(this.refresh);
   this.warm=this.refresh=undefined;
  }
- private async claimWarm(warm:Warm,windowId:string,signal:AbortSignal,claimedAt?:number){
+ private async claimWarm(warm:Warm,windowId:string,signal:AbortSignal,claimedAt?:number,refresh?:Warm){
   const cancel=()=>warm.controller.abort();
   signal.addEventListener('abort',cancel,{once:true});
   const observation=await warm.read;
@@ -211,10 +211,14 @@ export class VoiceComputer{
    // Equal app names and titles do not identify a window or a selection.
    if(warm.selected!==this.selected||warm.selected.windowId!==windowId||
       warm.selected.identity!==observation.surface.identity)throw failure('assist_changed');
-   const current=!warm.invalid&&await this.capture.checkControl!(windowId,signal,observation.revision);
+   // An unbound native frame is never eligible. Go straight to the next
+   // guarded sample instead of querying an already superseded revision.
+   // If an update already owns the driver queue, keep the normal guard
+   // behind it so a usable update isn't cancelled along with the old PNG.
+   const bound=!observation.native||observation.revision!==undefined;
+   const current=(bound||refresh?.reading)&&!warm.invalid&&await this.capture.checkControl!(windowId,signal,observation.revision);
    signal.throwIfAborted();
    if(warm.selected!==this.selected)throw failure('assist_changed');
-   const bound=!observation.native||observation.revision!==undefined;
    const age=performance.now()-(observation.capturedAt??-Infinity);
    // Only an ordinary read started for this turn may finish after
    // the age bound. A speculative video refresh never gets this exemption.
@@ -234,7 +238,7 @@ export class VoiceComputer{
    const claimedAt=performance.now();
    let usedRefresh=false;
    try{
-    const first=await this.claimWarm(warm,windowId,signal,claimedAt);
+    const first=await this.claimWarm(warm,windowId,signal,claimedAt,refresh);
     if(first){metric?.('prefetched');return first;}
     if(refresh?.capturedAt!==undefined&&!refresh.reading&&!refresh.controller.signal.aborted){
      const newer=await this.claimWarm(refresh,windowId,signal);
@@ -389,13 +393,15 @@ export class VoiceComputer{
   // an approval prompt, an interruption must revoke the action, not kill
   // the idle connection of an already finished read. The next turn still
   // needs its own window, permission and takeover checks.
-  const review=async (previous:VoiceSurface)=>{
+  const review=async (previous:VoiceSurface,beforeRead?:()=>Promise<void>)=>{
    guard();
    const active=new AbortController();
    const abort=()=>active.abort();
    signal.addEventListener('abort',abort,{once:true});
    try{
-    const fresh=await this.capture.observe(windowId,active.signal,false,false,previous);
+    const fresh=beforeRead&&this.capture.reviewAfter?
+     await this.capture.reviewAfter(windowId,active.signal,previous,beforeRead):
+     await this.capture.observe(windowId,active.signal,false,false,previous);
     if(signal.aborted){fresh.frame.png.fill(0);throw failure('assist_cancelled');}
     return fresh;
    }finally{signal.removeEventListener('abort',abort);}
@@ -545,11 +551,19 @@ export class VoiceComputer{
        const elapsed=performance.now()-observation.frameReadyAt;
        if(Number.isFinite(elapsed)&&elapsed>0)wait-=elapsed;
       }
-      if(wait>0)await pause(wait,undefined,{signal});
-      while(turn.held)await turn.held;
-      guard();
+      const due=performance.now()+wait;
+      const ready=async()=>{
+       const remaining=Math.ceil(due-performance.now());
+       if(remaining>0)await pause(remaining,undefined,{signal});
+       while(turn.held)await turn.held;
+       guard();
+      };
+      // During a quick reversal only the read's setup may overlap the
+      // delay. No new pixels, tree or token may predate the gate.
+      const overlap=quickReverse&&changed&&this.capture.reviewAfter;
+      if(!overlap)await ready();
       const retry=performance.now();
-      observation=settle?await review(current):await this.capture.observe(windowId,signal);
+      observation=settle?await review(current,overlap?ready:undefined):await this.capture.observe(windowId,signal);
       input.metric?.('observe',performance.now()-retry);
      }
     }finally{sample?.clear();}
@@ -570,6 +584,7 @@ export class VoiceComputer{
      guard();
      turn.progress.message=step===1?'正在理解画面':'正在核对下一步';
      const controls=receiptOnly?[]:surface.controls.filter(c=>!used.has(controlKey(c)));
+     const cornerIds=input.localNavigation&&step===1&&input.question?cornerButtonIds(surface,input.question):undefined;
      // Keep the original checked frame local. Only an unclaimed first step
      // can request its bytes, exactly once, within this live request.
      let available=input.localNavigation&&step===1;
@@ -588,7 +603,7 @@ export class VoiceComputer{
      const png=!navigating&&!available?frame.png.toString('base64'):undefined;
      if(!available&&!receiptOnly)frame.png.fill(0);
      try{
-      response=await request({sequence,step,controlId,app,...(png?{png}:{}),controls,results:[...results],previous},(final,visual)=>{
+      response=await request({sequence,step,controlId,app,...(png?{png}:{}),controls,...(cornerIds?{cornerIds}:{}),results:[...results],previous},(final,visual)=>{
        if(input.localNavigation){
         if(!visual)input.metric?.('localPlan');
         localStep=!visual;
