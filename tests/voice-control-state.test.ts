@@ -201,6 +201,27 @@ test('复选框的开关均须本次确认，原位同名同角色且选中值�
  }
 });
 
+test('网页切换按钮用按下值复核，行选择不变时仍须原位、唯一、单次确认',()=>{
+ const off={...button,role:'AXCheckBox',subrole:'AXToggleButton',in_web_content:true,selected:false,value:'0'};
+ const on={...off,value:'1',element_token:'next:1'};
+ for(const [start,end] of [[off,on],[on,off]] as const){
+  const before=read([start],'before');
+  assert.equal(describeAction(before,click).confirm,true);
+  assert.equal(canVerifyLocally(before,click),true);
+  assert.equal(verifyAction(before,click,read([end])),true);
+  assert.equal(verifiedLocalTarget(before,click,read([end])),1);
+  for(const invalid of [[],[start],[end,end],[{...end,subrole:'AXToggle'}],[{...end,in_web_content:false}],
+   [{...end,selected:undefined}],[{...end,selected:true}],[{...end,value:'mixed'}],[{...end,value:undefined}],
+   [{...end,enabled:false}],[{...end,identifier:'another'}],[{...end,element_token:'next:4'}],
+   [{...end,frame:{...end.frame,x:end.frame.x+3}}]]){
+   assert.equal(verifyAction(before,click,read(invalid)),false);
+  }
+ }
+ for(const ordinary of [{...on,subrole:undefined},{...on,in_web_content:false},{...on,selected:'false'}]){
+  assert.equal(canVerifyLocally(read([ordinary]),click),false);
+ }
+});
+
 test('单选项与页签允许选中样式整体交换，拒绝单点位移、换位、越界、混组或其他项改变',()=>{
  const target={action:'click',id:2} as const;
  const group={role:'AXGroup',element_index:1,parent_index:0,depth:1,identifier:'topics',

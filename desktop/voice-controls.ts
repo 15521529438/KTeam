@@ -35,11 +35,17 @@ type Box={x:number;y:number;w:number;h:number};
 type Choice={key:string;index:number;rows:(Box&{selected:boolean})[]};
 type State={key:string;kind:'selected'|'expanded';value:boolean;choice?:Choice};
 type Guides={panel?:ReturnType<typeof webPanel>;states:Map<number,State>;actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
+// Web toggle buttons expose their pressed state in AXValue. Their row
+// selection may stay false across both states. Bind that representation
+// across reads so a change of state channel cannot count as a click.
+function webToggle(node:Data){
+ return node.in_web_content===true&&node.role==='AXCheckBox'&&node.subrole==='AXToggleButton';
+}
 function selected(node:Data){
  const raw=node.value;
  const checked=raw===true||raw===1||raw==='1'||raw==='true'?true:
   raw===false||raw===0||raw==='0'||raw==='false'?false:undefined;
- if(node.selected==null)return checked;
+ if(node.selected==null||webToggle(node)&&node.selected===false)return checked;
  // A checkbox must expose its checked value. A selected row alone need
  // not mean the check mark is set. Reject conflicting channels on both.
  if(node.role==='AXCheckBox'&&checked===undefined)return;
@@ -316,7 +322,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
        !duplicates.has(token)&&Number.isSafeInteger(node.element_index)&&token.endsWith(':'+node.element_index))){
      const parent=typeof node.parent_index==='number'?parents.get(node.parent_index):undefined;
      const key=hash(JSON.stringify([role,subrole,node.identifier,node.description,label,box.x,box.y,box.w,box.h,
-      role==='AXCheckBox'&&node.selected!=null,
+      webToggle(node)?node.selected:role==='AXCheckBox'&&node.selected!=null,
       node.in_web_content,index(node.parent_index),parent?.role,parent?.identifier,parent?.title,parent?.label,parent?.url]));
      guide.states.set(id,{key,kind,value:state});
     }
