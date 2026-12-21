@@ -11,6 +11,46 @@ const signal=new AbortController().signal;
 const ref={pid:12,window:3,bundle:'example.test',stamp:'fixture',app:'应用',x:0,y:0,width:600,height:400};
 const title='窗口';
 
+test('仅首个耗尽预算的分节定位可在同窗同帧补读一次，取消和权限变化不得重试',async t=>{
+ let now=0;
+ t.mock.method(performance,'now',()=>now);
+ for(const mode of ['ready','fast','miss','paint','blur','denied','title','cancel','lost']){
+  const cancel=new AbortController();
+  const target={label:'概览',x:10,y:50,w:60,h:20,expanded:false};
+  let reads=0,checks=0;
+  class Pipe extends WindowStream{
+   override async check(){
+    const again=checks++>0;
+    if(again&&mode==='cancel')cancel.abort();
+    return {title:again&&mode==='title'?'其他':title,document:undefined,revision:again&&mode==='paint'?'2':'1',
+     frontmost:!again||mode!=='blur',...(!again||mode!=='denied'?{webReader:true as const}:{})};
+   }
+   override async pinSection(row:typeof target){
+    assert.deepEqual(row,target);
+    reads++;
+    now+=mode==='fast'?20:125;
+    if(mode==='lost')throw Error('assist_stream_unavailable');
+    return reads===2&&mode==='ready';
+   }
+   override async prove():Promise<boolean>{return assert.fail('定位不能认领操作结果');}
+  }
+  const stream=new ControlStream(ref,()=>new Pipe('/unused',ref));
+  try{
+   await stream.check(cancel.signal,title);
+   const read=()=>stream.pinSection(target,cancel.signal,'1');
+   if(mode==='cancel'||mode==='title')await assert.rejects(read(),mode==='cancel'?/assist_cancelled/:/assist_changed/);
+   else assert.equal(await read(),mode==='ready');
+   const repeated=mode==='ready'||mode==='miss';
+   assert.equal(reads,repeated?2:1,mode);
+   assert.equal(checks,['fast','lost'].includes(mode)?1:2,mode);
+   if(repeated){
+    assert.equal(await read(),false);
+    assert.equal(reads,3);
+   }
+  }finally{stream.close();}
+ }
+});
+
 function fixture(startupLost=false,fallbackDocument?:string){
  const events:string[]=[];
  let opened=0,broken=true,changed=false,nextTitle=title,document:string|undefined;

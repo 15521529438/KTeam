@@ -490,8 +490,25 @@ export class ControlStream{
   try{return !!await this.stream?.pin(target,signal);}
   catch(error){this.fallback(error,signal);return false;}
  }
- async pinSection(target:Parameters<WindowStream['pinSection']>[0],signal:AbortSignal){
-  try{return !!await this.stream?.pinSection(target,signal);}
+ private firstSection=true;
+ async pinSection(target:Parameters<WindowStream['pinSection']>[0],signal:AbortSignal,revision:string){
+  const pipe=this.stream,first=this.firstSection;
+  if(!pipe||!this.webReader||this.frontmost!==true||this.title===undefined)return false;
+  this.firstSection=false;
+  const start=performance.now();
+  try{
+   check(signal);
+   if(await pipe.pinSection(target,signal))return true;
+   // The initial whole-window AX walk can spend its entire 125 ms
+   // budget materializing a large document. Only a cold, exhausted
+   // read on the same unchanged frame gets one more read before input.
+   check(signal);
+   if(!first||this.stream!==pipe||performance.now()-start<125)return false;
+   const current=await this.check(signal,this.title);
+   check(signal);
+   if(this.stream!==pipe||current.revision!==revision||!this.webReader||this.frontmost!==true)return false;
+   return await pipe.pinSection(target,signal);
+  }
   catch(error){this.fallback(error,signal);return false;}
  }
  async pinLauncher(target:Parameters<WindowStream['pinLauncher']>[0],signal:AbortSignal){
@@ -1177,8 +1194,8 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
    const bound=candidate&&stream&&stream.frontmost===true&&!toolbarHint&&await stream.pin(candidate,signal)?candidate:undefined;
    const pinnedBar=candidate&&toolbarHint&&stream?.webReader&&stream.frontmost===false&&await stream.pin(candidate,signal);
    const section=!candidate&&review&&'inspect' in review&&review.receipt&&stream?.webReader&&
-    stream.frontmost===true&&shot?.revision!==undefined?sectionReceiptTarget(review.before,review.intent):undefined;
-   const pinnedSection=section&&stream&&await stream.pinSection(section,signal);
+    stream.frontmost===true?sectionReceiptTarget(review.before,review.intent):undefined;
+   const pinnedSection=section&&stream&&shot?.revision!==undefined&&await stream.pinSection(section,signal,shot.revision);
    const launcher=!candidate&&!section&&review&&'inspect' in review&&review.receipt&&stream?.webReader&&
     stream.frontmost===true&&shot?.revision!==undefined?nativePanelTarget(review.before,review.intent,ref):undefined;
    const pinnedLauncher=launcher&&stream&&await stream.pinLauncher(launcher,signal);
