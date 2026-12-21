@@ -2,7 +2,12 @@ import * as SecureStore from "expo-secure-store";
 import * as Crypto from "expo-crypto";
 import * as SQLite from "expo-sqlite";
 import type { Computer } from "./transport";
-import { assetRoomPrefix } from "../../src/protocol/mobile-offline-asset";
+import {
+  MobileLocalCache,
+  mobileCacheDatabaseName,
+  mobileCacheScope,
+  type MobileCacheDatabase,
+} from "../../src/protocol/mobile-local-cache";
 import { mobileB64, mobileBytes, newMobileKeypair, type MobileKeypair } from "../../src/protocol/mobile-wire";
 let identityTask: Promise<MobileKeypair> | undefined;
 export function deviceIdentity(): Promise<MobileKeypair> {
@@ -50,18 +55,27 @@ export async function forgetComputer(c: Computer) {
         .map((v) => v.installationId),
     ),
   );
-  const scope = c.installationId + "-" + c.credentialId;
+  const scope = mobileCacheScope(c);
   const open = databases.get(scope);
   if (open) {
     await (await open).closeAsync();
     databases.delete(scope);
   }
-  await SQLite.deleteDatabaseAsync("kteam-" + scope + ".db");
+  await SQLite.deleteDatabaseAsync(mobileCacheDatabaseName(c));
   await SecureStore.deleteItemAsync("kteam-cache-key-" + c.installationId);
 }
 const databases = new Map<string, Promise<SQLite.SQLiteDatabase>>();
+function cacheStore(d: SQLite.SQLiteDatabase) {
+  const adapter: MobileCacheDatabase = {
+    getFirst: async (sql, params = []) => (await d.getFirstAsync(sql, params as never)) ?? undefined,
+    getAll: (sql, params = []) => d.getAllAsync(sql, params as never),
+    run: (sql, params = []) => d.runAsync(sql, params as never),
+    exec: (sql) => d.execAsync(sql),
+  };
+  return new MobileLocalCache(adapter);
+}
 export async function cache(c: Computer) {
-  const scope = c.installationId + "-" + c.credentialId;
+  const scope = mobileCacheScope(c);
   let task = databases.get(scope);
   if (!task) {
     task = (async () => {
@@ -78,16 +92,14 @@ export async function cache(c: Computer) {
           { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY },
         );
       }
-      const d = await SQLite.openDatabaseAsync("kteam-" + scope + ".db");
+      const d = await SQLite.openDatabaseAsync(mobileCacheDatabaseName(c));
       await d.execAsync(`PRAGMA key = "x'${key}'";`);
       const cipher = await d.getFirstAsync("PRAGMA cipher_version");
       if (!cipher) {
         await d.closeAsync();
         throw Error("加密缓存不可用");
       }
-      await d.execAsync(
-        "CREATE TABLE IF NOT EXISTS cache(k TEXT PRIMARY KEY,v TEXT NOT NULL,at INTEGER NOT NULL); DROP TABLE IF EXISTS messages",
-      );
+      await cacheStore(d).ensureSchema();
       return d;
     })();
     databases.set(scope, task);
@@ -95,87 +107,44 @@ export async function cache(c: Computer) {
   }
   return task;
 }
+async function store(c: Computer) {
+  return cacheStore(await cache(c));
+}
 export async function readCache(c: Computer, k: string) {
-  const d = await cache(c),
-    row = await d.getFirstAsync<{ v: string; at: number }>(
-      "SELECT v,at FROM cache WHERE k=?",
-      k,
-    );
-  return row && Date.now() - row.at < 86400000 ? JSON.parse(row.v) : undefined;
+  return (await store(c)).read(k);
 }
 export async function writeCache(c: Computer, k: string, v: any, current = () => true) {
-  const d = await cache(c);
+  const cacheDb = await store(c);
+  await cacheDb.write(k, v, current);
   if (!current()) return;
-  await d.runAsync(
-    "INSERT INTO cache(k,v,at) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v,at=excluded.at",
-    k,
-    JSON.stringify(v),
-    Date.now(),
-  );
+  if (k.startsWith("room-view:")) await cacheDb.pruneRoomViews(current);
+  if (k.startsWith("asset:")) await cacheDb.pruneAssetCache(current);
 }
 export async function pruneRoomViews(c: Computer, current: () => boolean) {
-  const d = await cache(c);
-  if (!current()) return;
-  await d.runAsync(
-    "DELETE FROM cache WHERE k LIKE 'room-view:%' AND (at<? OR k NOT IN (SELECT k FROM cache WHERE k LIKE 'room-view:%' ORDER BY at DESC LIMIT 32))",
-    Date.now() - 86400000,
-  );
+  await (await store(c)).pruneRoomViews(current);
 }
 export async function clearCacheEntry(c: Computer, key: string, current = () => true) {
-  const db = await cache(c);
-  if (current()) await db.runAsync("DELETE FROM cache WHERE k=?", key);
+  await (await store(c)).clearEntry(key, current);
 }
 export async function clearRoomContent(c: Computer, roomId: string) {
-  const prefix = assetRoomPrefix(roomId);
-  await (await cache(c)).runAsync(
-    "DELETE FROM cache WHERE k IN (?, ?) OR substr(k,1,?) = ?",
-    "room-view:" + roomId, "draft:" + roomId, prefix.length, prefix,
-  );
+  await (await store(c)).clearRoomContent(roomId);
 }
 
 export async function pruneAssetCache(c: Computer, current: () => boolean) {
-  const db = await cache(c);
-  if (!current()) return;
-  await db.runAsync(`
-    DELETE FROM cache WHERE k IN (
-      SELECT k FROM (
-        SELECT k,at,
-          row_number() OVER (ORDER BY at DESC,k) AS entry_count,
-          sum(length(CAST(v AS BLOB))) OVER (ORDER BY at DESC,k) AS total_bytes
-        FROM cache WHERE k LIKE 'asset:%'
-      ) WHERE at < ? OR entry_count > 240 OR total_bytes > ?
-    )
-  `, Date.now() - 86400000, 24 * 1024 * 1024);
+  await (await store(c)).pruneAssetCache(current);
 }
 export async function savePending(c: Computer, id: string, value: any) {
-  const d = await cache(c);
-  await d.runAsync(
-    "INSERT OR REPLACE INTO cache(k,v,at) VALUES(?,?,?)",
-    "pending:" + id,
-    JSON.stringify(value),
-    Date.now(),
-  );
+  await (await store(c)).savePending(id, value);
 }
 export async function pending(c: Computer) {
-  const d = await cache(c);
-  return (
-    await d.getAllAsync<{ k: string; v: string }>(
-      "SELECT k,v FROM cache WHERE k LIKE 'pending:%' ORDER BY at",
-    )
-  ).map((v) => ({ key: v.k, ...JSON.parse(v.v) }));
+  return (await store(c)).pending();
 }
 export async function clearPending(c: Computer, id: string) {
-  await (
-    await cache(c)
-  ).runAsync("DELETE FROM cache WHERE k=?", "pending:" + id);
+  await (await store(c)).clearPending(id);
 }
 
 export async function clearReadCache(c: Computer) {
-  await (
-    await cache(c)
-  ).execAsync(
-    "DELETE FROM cache WHERE k NOT LIKE 'pending:%' AND k NOT LIKE 'tool-intent:%';",
-  );
+  await (await store(c)).clearReadCache();
 }
 
 export async function selectComputer(c: Computer) {

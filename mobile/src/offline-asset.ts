@@ -30,10 +30,10 @@ export function readMobileAsset(
     return { ...meta, kind: "unsupported", content: "" };
   };
   return resolveMobileAsset(target, {
-    read: () => readCache(computer, key).catch(() => undefined),
+    read: () => readCache(computer, key),
     remote,
-    write: preview => writeCache(computer, key, preview, current).then(() => pruneAssetCache(computer, current)).catch(() => {}),
-    remove: () => clearCacheEntry(computer, key, current).catch(() => {}),
+    write: preview => writeCache(computer, key, preview, current).then(() => pruneAssetCache(computer, current)),
+    remove: () => clearCacheEntry(computer, key, current),
     current,
     online,
   }, options);
