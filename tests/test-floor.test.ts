@@ -12,16 +12,16 @@ test('the real floor checker exits nonzero for lost tests or an uncalibrated flo
  }
 });
 test('CI aggregation rejects missing, duplicate and changed shard inventories and counts every assigned file exactly once',()=>{
- const inventory=['a','b','c','d'].map(name=>({name,sha256:'a'.repeat(64)})),revision='b'.repeat(40),group={platform:'win32',arch:'x64',node:'24.16.0',count:2};
+ const inventory=['a','b','c','d'].map(name=>({name,sha256:'a'.repeat(64)})),revision='b'.repeat(40),group={platform:'win32',arch:'x64',node:'24.24.0',count:2};
  const reports=[1,2].map(index=>({revision,platform:group.platform,arch:group.arch,node:group.node,shard:{index,count:2},inventory,files:partition(inventory.map(i=>i.name),{index,count:2}),stats:{tests:400,pass:390,fail:0,cancelled:0,skipped:10,todo:0}}));
  assert.equal(verifyReports(reports,revision,[group])[0].tests,800);assert.throws(()=>verifyReports(reports.slice(0,1),revision,[group]));assert.throws(()=>verifyReports([reports[0],reports[0]],revision,[group]));assert.throws(()=>verifyReports([reports[0],{...reports[1],arch:'arm64'}],revision,[group]));assert.throws(()=>verifyReports([reports[0],{...reports[1],files:['a','d']}],revision,[group]));assert.throws(()=>verifyReports(reports,'c'.repeat(40),[group]));
 });
 
 test('Windows x64 Node 24 covers all four configured jobs and refuses stale two-way reports',()=>{
  const workflow=readFileSync('.github/workflows/check.yml','utf8');
- const shards=[...workflow.matchAll(/os: windows-2022, arch: x64, node: '24\.16\.0', shard: '([^']+)'/g)].map(match=>match[1]);
+ const shards=[...workflow.matchAll(/os: windows-2022, arch: x64, node: '24\.24\.0', shard: '([^']+)'/g)].map(match=>match[1]);
  assert.deepEqual(shards.sort(),['1/4','2/4','3/4','4/4']);
- const group=GROUPS.find((g:{platform:string;arch:string;node:string})=>g.platform==='win32'&&g.arch==='x64'&&g.node==='24.16.0');
+ const group=GROUPS.find((g:{platform:string;arch:string;node:string})=>g.platform==='win32'&&g.arch==='x64'&&g.node==='24.24.0');
  assert.equal(group.count,4);
  const revision='b'.repeat(40),names=Array.from({length:11},(_,i)=>'test-'+i);
  const inventory=names.map(name=>({name,sha256:'a'.repeat(64)}));

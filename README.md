@@ -261,7 +261,7 @@ KSwarm and intent-broker are vendored at versions locked in [sources.lock.json](
 
 ## Build and Check
 
-Requires Node >= 22.22.0. Place `kswarm` and `intent-broker` as siblings of the KTeam checkout.
+Requires Node >= 22.24.0. Place `kswarm` and `intent-broker` as siblings of the KTeam checkout.
 
 ```sh
 npm ci --ignore-scripts
