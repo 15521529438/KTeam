@@ -207,16 +207,16 @@ function spelledLauncher(name:string,controls:VoiceControl[]){
   if(other===button)continue;
   for(const label of names(clean(other.label))){
    const part=label.replace(/^(?:展开|收起|显示|隐藏|打开|折叠)/u,'').replace(/按钮$/u,'');
-   if(part&&name.includes(part))return;
+   if(/^(?:点击|点按|单击|按钮)$/u.test(label)||part&&name.includes(part))return;
   }
  }
  return button;
 }
 
 function spelledDisclosure(speech:string,controls:VoiceControl[]){
- const match=/^(?:请)?展开[ \t]*([a-zA-Z]+(?:[ \t,]+[a-zA-Z]+){2,23})[。.!！]?$/u.exec(speech.normalize('NFKC').trim());
- if(!match)return;
- const parts=match[1]!.split(/[ \t,]+/u);
+ const match=/^请?(?:(点击|点按|单击)[,。]?[ \t]*)?展开[,。]?[ \t]*([a-zA-Z]+(?:[ \t,]+[a-zA-Z]+){2,23})(?:[ \t]*(?:[,。][ \t]*)?(按钮))?[。.!]?$/u.exec(speech.normalize('NFKC').trim());
+ if(!match||Boolean(match[1])!==Boolean(match[3]))return;
+ const parts=match[2]!.split(/[ \t,]+/u);
  if(parts.filter(p=>p.length===1).length<2||parts.some(p=>p.length!==1&&!/^[A-Z]{2}$/u.test(p)))return;
  const name=parts.join('').toLowerCase();
  const button=spelledLauncher(name,controls);
