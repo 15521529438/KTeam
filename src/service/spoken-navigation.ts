@@ -84,6 +84,29 @@ function names(raw:string){
  const variants=[raw,location,location.replace(direction,''),location.replace(/^[左右](?=侧)/u,'')];
  return new Set(variants.flatMap(v=>[v,v.replace(/(?:按钮|选项卡|标签页|标签|选项)$/u,'')]).filter(Boolean));
 }
+// ASR may render a spoken ordinal as digits. Only equate complete named
+// choices, never a position ("第几个"), a bare number or an identifier.
+const ordinals=new Map<string,string>();
+for(let n=1;n<=99;n++){
+ const digits=' 一二三四五六七八九';
+ const han=(n>=20?digits[Math.floor(n/10)]!:'')+(n>=10?'十':'')+(n%10?digits[n%10]!:'');
+ ordinals.set(String(n),han);
+ ordinals.set(han,String(n));
+}
+function alternateOrdinal(label:string){
+ const match=/^第([0-9一二三四五六七八九十]+)((?![个零〇两百千万亿点一二三四五六七八九十]|(?:按钮|标签|标签页|选项|选项卡)$)\p{Script=Han}{1,24})$/u.exec(label);
+ if(!match)return;
+ const alternate=ordinals.get(match[1]!);
+ if(alternate)return '第'+alternate+match[2];
+}
+function candidates(labels:Set<string>,controls:VoiceControl[]){
+ const aliases=new Set<string>();
+ for(const label of labels){
+  const alternate=alternateOrdinal(label);
+  if(alternate)aliases.add(alternate);
+ }
+ return controls.filter(c=>c.actions.includes('click')&&(labels.has(clean(c.label))||aliases.has(clean(c.label))));
+}
 // ASR can substitute homophones, split a word with punctuation, drop
 // or repeat a syllable in the role suffix. Never guess a syllable in the target name.
 // Only radio choices have both a mandatory confirmation and a checked state.
@@ -296,7 +319,9 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
   const action=direct?undefined:toggle(phrase,targets.at(-1));
   if(!direct&&!action&&!list)return;
   const labels=action?.options??names(phrase.slice(direct?.[0].length??0));
-  const matches=controls.filter(c=>labels.has(clean(c.label))&&c.actions.includes('click'));
+  const matches=candidates(labels,controls);
+  if(matches.length===1&&!labels.has(clean(matches[0]!.label))&&
+     (!direct||phrases.length!==1||!['AXCheckBox','AXRadioButton'].includes(matches[0]!.role)))return unclear();
   if(matches.length>1)return unclear();
   let target:Target|undefined;
   // The leading verb also governs the following names in a spoken list.
@@ -341,7 +366,7 @@ export function navigationStep(plan:Navigation,step:number,controls:VoiceControl
  const answer=(text:string):ControlPlan=>({action:'answer',text});
  if(plan.notice)return answer(plan.notice);
  if(!target)return answer('已逐步核对 '+verified+' 步操作。'+plan.targets.map(t=>'「'+t.label+'」').join(' → '));
- const matching=controls.filter(c=>clean(c.label)===clean(target.label)&&c.actions.includes('click'));
+ const matching=candidates(new Set([clean(target.label)]),controls);
  const current=matching[0];
  if(matching.length!==1||!current||current.role!==target.role||current.label!==target.label||target.checkbox!==undefined&&current.value!==target.checkbox||
     target.panelLauncher&&panelLauncher(clean(target.label),controls)!==current)
