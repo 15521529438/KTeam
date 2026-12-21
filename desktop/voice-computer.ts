@@ -10,7 +10,7 @@ import {controlPlan,controlStepLimit,verifiedControlResult,type PartialControlRe
 import type {AssistText} from '../src/protocol/screen-assist.js';
 import {createAssistCapture,VoiceSelectionChanged,type VideoSink} from './assist-capture.js';
 import type {PanelBounds,InputWatch} from './voice-takeover.js';
-import {canVerifyEntry,canVerifyLocally,describeAction,quickNavigationTarget,webPanelTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyEntry,canVerifyLocally,describeAction,disclosureControl,quickNavigationTarget,webPanelTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
  Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'|'reviewAfter'>>;
@@ -645,8 +645,14 @@ export class VoiceComputer{
     // The local inverse was just observed twice. Keep the last checked frame
     // for its first prompt. The driver still revalidates before dispatch.
     const justSettled=localStep&&action.action==='click'&&settledInverse===action.id;
+    // A local disclosure can be planned from a frame captured while the
+    // speaker was still talking. Recheck an older frame before prompting,
+    // using the same two independent reads as for a visual disclosure.
+    const staleDisclosure=localStep&&observation.capturedAt!==undefined&&
+     performance.now()-observation.capturedAt>=250&&disclosureControl(surface,action)&&
+     !quickNavigationTarget(surface,action)&&!webPanelTarget(surface,action);
     const settleApproval=confirm&&!quick&&!justSettled&&
-     (visualClick||quickNavigationTarget(surface,action)||webPanelTarget(surface,action));
+     (visualClick||staleDisclosure||quickNavigationTarget(surface,action)||webPanelTarget(surface,action));
     let compared=surface;
     const basis=settleApproval?await choiceForConfirmation(surface,action,async()=>{
      while(turn.held)await turn.held;
@@ -659,7 +665,7 @@ export class VoiceComputer{
       compared=latest.surface;
       return compared;
      }finally{latest.frame.png.fill(0);}
-    },signal,visualClick):surface;
+    },signal,visualClick||staleDisclosure):surface;
     while(turn.held)await turn.held;
     guard();
     this.capture.guide?.(windowId,actionGuide(basis,action));
