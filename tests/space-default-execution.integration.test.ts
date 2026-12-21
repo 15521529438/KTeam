@@ -21,6 +21,9 @@ test('Space runs local work once in allocated and selected folders and preserves
  const posix=process.platform==='darwin'||process.platform==='linux';
  const tasks={
   inside:[
+   ...(posix?[{name:'bash',args:{command:"cat > demo.html <<'EOF'\n<div>test</div>\nEOF"}}]:[]),
+   ...(process.platform==='darwin'&&existsSync('/Applications/Google Chrome.app/Contents/MacOS')?
+    [{name:'bash',args:{command:'"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version 2>&1 | head -2; echo ---; ls /Applications/Google\\ Chrome.app/Contents/MacOS/'}}]:[]),
    {name:'write',args:{file_path:'overwrite.md',content:'replaced'}},
    {name:'edit',args:{file_path:'edit.md',old_string:'seed',new_string:'seed updated'}},
    {name:'write',args:{file_path:'nested/fresh.md',content:'fresh'}},
@@ -35,6 +38,7 @@ test('Space runs local work once in allocated and selected folders and preserves
   ],
   outside:[{name:'write',args:{file_path:outside,content:'forbidden'}}],
   denied:[
+   ...(posix?[{name:'bash',args:{command:"cat > denied.html <<'END'\nshould not appear\nEND"}}]:[]),
    {name:'write',args:{file_path:'overwrite.md',content:'forbidden'}},
    {name:'edit',args:{file_path:'edit.md',old_string:'seed',new_string:'forbidden'}},
    ...(posix?[{name:'bash',args:{command:'echo hello > hello.txt && cat hello.txt'}}]:[]),
@@ -107,6 +111,7 @@ test('Space runs local work once in allocated and selected folders and preserves
    assert.fail('no final reply for '+stage+' '+JSON.stringify(jobs));
   };
   const input=await run('inside','a','在工作目录覆盖 overwrite.md，修改 edit.md 并新建 nested/fresh.md。');
+  if(posix)assert.equal(readFileSync(join(workspace.path,'demo.html'),'utf8'),'<div>test</div>\n');
   assert.equal(readFileSync(overwrite,'utf8'),'replaced');
   assert.equal(readFileSync(edit,'utf8'),'seed updated');
   assert.equal(readFileSync(join(workspace.path,'nested/fresh.md'),'utf8'),'fresh');
@@ -118,6 +123,7 @@ test('Space runs local work once in allocated and selected folders and preserves
   writeFileSync(join(models,'settings.json'),JSON.stringify({permissions:{deny:['write:*','edit:*']}}));
   host=await startHost({root,upstream});
   await run('denied','c','再次写入并修改当前目录的文件。');
+  assert.equal(existsSync(join(workspace.path,'denied.html')),false);
   assert.equal(existsSync(join(workspace.path,'hello.txt')),false);
   assert.equal(readFileSync(overwrite,'utf8'),'replaced');
   assert.equal(readFileSync(edit,'utf8'),'seed updated');
