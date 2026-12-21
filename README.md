@@ -24,6 +24,13 @@ Saved history is no longer deleted after 24 hours. KTeam trims it by last access
 
 While the phone is offline or reconnecting, you can open a chat or file you have already viewed.
 
+### Continue, approvals, live screen sharing and file previews
+
+- After an approval wait times out, **Continue** uses the new task’s deadline. The original task and automatic retries still use the original deadline.
+- On Mac and Linux, a text write inside Space with a closed `cat` document can skip a repeat approval. On Mac, a Chrome version check in the default install location reads the app bundle and does not start the browser. Deny and always-ask rules still apply.
+- With local-first mode on, KTeam warms the local model once after the Mac window is ready. Live screen sharing keeps the first frame for each spoken clip. The voice bar’s **听取电脑声音** applies to this session only and starts off.
+- A filename-only reply followed by its file card shows as one card. An acceptance follow-up that cites the same path can open the original preview.
+
 [Full 0.16.1 release notes](release-notes/0.16.1.md)
 
 ## Voice control on Mac
