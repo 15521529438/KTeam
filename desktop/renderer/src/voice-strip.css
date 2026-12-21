@@ -7,11 +7,11 @@
  display:flex;align-items:center;height:54px;padding:0 10px;gap:4px;
  -webkit-app-region:drag;user-select:none;
 }
-.voice-strip button {
+.voice-strip button:where(:not(.settings-switch)) {
  display:grid;place-items:center;flex:none;width:32px;height:32px;padding:0;
  border-radius:50%;color:var(--strip-muted);-webkit-app-region:no-drag;
 }
-.voice-strip button:hover,.strip-member:hover {background:var(--hover-surface);color:var(--green)}
+.voice-strip button:where(:not(.settings-switch)):hover,.strip-member:hover {background:var(--hover-surface);color:var(--green)}
 .voice-strip .strip-mic {
  width:34px;height:34px;color:var(--on-accent);background:var(--green);
 }
@@ -44,6 +44,8 @@
 .strip-confirm strong {flex:none;color:var(--strip-muted);font-weight:500;min-width:50px}
 .strip-confirm>div:last-child {margin-top:5px;justify-content:space-between}
 .strip-confirm p,.strip-transcript,.strip-action small {font-size:12px;color:var(--strip-muted)}
+.strip-sound {justify-content:space-between;padding:3px 0}
+.strip-sound label {display:block;cursor:pointer}
 .strip-transcript {max-height:56px;overflow:auto}
 .strip-error {justify-content:space-between;font-size:12px}
 .strip-output {max-height:310px;overflow-y:auto;user-select:text}

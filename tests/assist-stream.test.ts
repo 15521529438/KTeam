@@ -14,7 +14,7 @@ const posix={skip:process.platform==='win32'};
 const ref:StreamWindow={pid:123,window:45,stamp:'launch',bundle:'test.app',app:'App',
  document:'file:///plan',x:-200,y:40,width:400,height:200};
 const title='视图',signal=new AbortController().signal;
-type Mode='reply'|'split'|'partial'|'eof'|'extra'|'alpha'|'invalid'|'long'|'wait'|'codec'|'button'|'cached';
+type Mode='reply'|'split'|'partial'|'eof'|'extra'|'alpha'|'invalid'|'long'|'wait'|'codec'|'button'|'cached'|'finishing'|'stuck';
 const packet=Buffer.from('000000016780000000016880000000016580','hex');
 
 function fixture(t:TestContext){
@@ -29,11 +29,11 @@ const {mode,patch,log}=require(__filename+'.json');
 let number=0;
 require('node:readline').createInterface({input:process.stdin}).on('line',command=>{
  const requested=command.startsWith('video ');
- const video=command==='video'||requested,image=command==='frame'||video;
+ const video=command==='video'||requested,image=command==='frame'||command==='approval'||video;
  const pixels=image?Buffer.from([30,20,10,255,90,80,70,mode==='alpha'?254:255]):Buffer.alloc(0);
  if(video&&++number>=(patch.changeAt??Infinity))pixels[4]++;
  const cached=requested&&(patch.forge||require('node:crypto').createHash('sha256').update(pixels).digest('base64')===command.slice(6));
- const pin=command.startsWith('pin ')||command.startsWith('exp '),prove=command==='prove';
+ const pin=command.startsWith('pin ')||command.startsWith('exp ')||command.startsWith('pnl '),prove=command==='prove';
  const frame=video&&!cached&&!patch.videoUnavailable?Buffer.from(patch.hex??'${packet.toString("hex")}','hex'):Buffer.alloc(0);
  const header={...${JSON.stringify(ref)},title:${JSON.stringify(title)},
   ...(image?{pixelWidth:2,pixelHeight:1,bytes:8}:{}),
@@ -47,6 +47,16 @@ require('node:readline').createInterface({input:process.stdin}).on('line',comman
  const packet=Buffer.concat([line,pixels,frame]);
  const mark=()=>appendFileSync(log,process.pid+' '+command+'\\n');
  if(mode==='partial')return process.stdout.write(packet.subarray(0,-1),mark);
+ if(mode==='finishing'||mode==='stuck'){
+  if(mode==='stuck')setInterval(()=>{},1000);
+  process.stdin.once('end',()=>{
+   appendFileSync(log,'eof\\n');
+   if(mode==='finishing')setTimeout(()=>{
+    process.stdout.write(Buffer.alloc(1024*1024,5),()=>appendFileSync(log,'finished\\n'));
+   },40);
+  });
+  return mark();
+ }
  mark();
  if(cached&&patch.hold)return setTimeout(()=>process.stdout.write(packet),60);
  if(mode==='button'&&(pin&&patch.stall==='pin'||prove&&patch.stall==='prove'))return;
@@ -365,6 +375,31 @@ test('仅绑定且已启动的窗口流可核验可逆按钮，等待和检查�
   ['check','pin '+encoded,'wait 2','check','prove']);
 });
 
+test('原生面板仅接受具名入口和初始折叠布尔值，更换失败和重复读取均不能沿用旧绑定',posix,async t=>{
+ const create=fixture(t);
+ const {stream,log}=create('button');
+ const target={x:-180.5,y:48,w:44,h:44,label:'Atlas',expanded:false};
+ await assert.rejects(stream.pinLauncher(target,signal),/assist_changed/);
+ await stream.check(signal);
+ assert.equal(await stream.pinLauncher(target,signal),true);
+ assert.equal(await stream.prove(signal),true);
+ await assert.rejects(stream.prove(signal),/assist_changed/);
+ const encoded=Buffer.from(JSON.stringify(target)).toString('base64');
+ assert.deepEqual(readFileSync(log,'utf8').trimEnd().split('\n').map(line=>line.replace(/^\d+ /u,'')),
+  ['check','pnl '+encoded,'prove']);
+ for(const change of [{expanded:true},{label:'A B'},{label:'ab-12'},{label:'保存'},{x:999},{inverse:'收起'}]){
+  assert.equal(await stream.pinLauncher(target,signal),true);
+  await assert.rejects(stream.pinLauncher({...target,...change},signal),/assist_changed/);
+  await assert.rejects(stream.prove(signal),/assist_changed/);
+ }
+ const bad=create('button',{pin:{pinned:true,window:99}}).stream;
+ await bad.check(signal);
+ await assert.rejects(bad.pinLauncher(target,signal),/assist_changed/);
+ await assert.rejects(bad.prove(signal),/assist_changed/);
+ assert.equal(await stream.pinLauncher(target,signal),true);
+ assert.equal(await stream.prove(signal),true);
+});
+
 test('分节展开只发送同窗按钮和预期布尔状态，不能混用逆操作协议、复用或跨窗消费',posix,async t=>{
  const create=fixture(t);
  const {stream,log}=create('button');
@@ -491,6 +526,31 @@ test('单窗流拒绝标题和像素异常、越界、非完整或多余的数�
   await assert.rejects(stream.frame(title,signal),mode==='eof'?/assist_stream_unavailable/:/assist_changed/,mode+JSON.stringify(patch));
   await assert.rejects(stream.check(signal),/assist_stream_unavailable/);
  }
+});
+
+test('取消立即撤销取帧，旧进程收到 EOF 后可完成在途工作，迟到数据丢弃，卡住时限时回收',posix,async t=>{
+ const create=fixture(t);
+ for(const mode of ['finishing','stuck'] as const){
+  const {stream,log}=create(mode);
+  const cancel=new AbortController();
+  const pending=assert.rejects(stream.frame(title,cancel.signal),/assist_cancelled/);
+  await waitUntil(()=>existsSync(log)&&readFileSync(log,'utf8').includes(' frame\n'));
+  const pid=Number(readFileSync(log,'utf8').split(' ')[0]);
+  cancel.abort();
+  await pending;
+  stream.close();
+  await assert.rejects(stream.check(signal),/assist_stream_unavailable/);
+  await waitUntil(()=>{
+   try{process.kill(pid,0);return false;}
+   catch(error){return (error as NodeJS.ErrnoException).code==='ESRCH';}
+  });
+  assert.deepEqual(readFileSync(log,'utf8').trim().split('\n'),
+   [pid+' frame','eof',...mode==='finishing'?['finished']:[]]);
+ }
+ const {stream}=create('reply');
+ const {png}=await stream.frame(title,signal);
+ assert.equal((await sharp(png).metadata()).width,2);
+ png.fill(0);
 });
 
 test('接收半帧时取消、关闭或超时均回收子进程，不会复用残留字节',posix,async t=>{
@@ -635,4 +695,18 @@ test('原生常驻 OCR 对多次离屏输入保留与单次识别相同的完整
   assert.ok(one.text.includes(label));
   assert.equal(await ocr.recognize(png,signal),one.text);
  }
+});
+
+test('分节确认仅用已绑定单窗的独立静帧，拒绝视频混合、取消和换窗',posix,async t=>{
+ const {stream,log}=fixture(t)('split',{frontmost:true});
+ await assert.rejects(stream.frame(title,signal,false,true),/assist_changed/);
+ assert.equal(existsSync(log),false);
+ await stream.check(signal);
+ await assert.rejects(stream.frame(title,signal,true,true),/assist_changed/);
+ await assert.rejects(stream.frame(title,AbortSignal.abort(),false,true),/assist_cancelled/);
+ const first=await stream.frame(title,signal,false,true);
+ assert.equal(first.video,undefined);
+ assert.deepEqual(await stream.frame(title,signal,false,true),first);
+ await assert.rejects(stream.frame(title+'2',signal,false,true),/assist_changed/);
+ assert.match(readFileSync(log,'utf8'),/^(\d+) check\n\1 approval\n\1 approval\n\1 approval\n$/);
 });

@@ -360,3 +360,29 @@ test('转写重复角色首音时仅提议唯一单选项，不能猜名字、�
   else assert.equal(JSON.parse(turn.prompt).readOnly,true,text);
  }
 });
+
+test('具名选项兼容口述序数的两种写法，保留原名和选中状态核验',()=>{
+ const choice={...tab('第二视图',8),role:'AXCheckBox'};
+ const plan=spokenNavigation('请点击第 2 视图按钮。',[choice])!;
+ assert.deepEqual(plan.targets,[{role:'AXCheckBox',label:'第二视图',checkbox:'未选中'}]);
+ assert.deepEqual(navigationStep(plan,1,[choice]),click(8));
+ for(const changed of [[{...choice,label:'第2视图'}],[{...choice,value:'已选中'}],[choice,tab('第2视图',6)],[]]){
+  assert.equal(navigationStep(plan,1,changed).action,'answer');
+ }
+ assert.deepEqual(command('请点击第2视图按钮。',[choice]).step().finish(),click(8));
+ assert.deepEqual(command('选择第十二分组',[tab('第12分组',7)]).step().finish(),click(7));
+});
+
+test('口述序数不按位置猜控件，歧义、敏感动作和无状态按钮均不扩展',()=>{
+ for(const [speech,rows] of [
+  ['点击第2视图',[tab('第二视图',1),tab('第2视图',2)]],
+  ['点击第二视图',[tab('第二视图',1),button('第2视图',2)]],
+  ['点击第2视图',[button('第二视图',1)]],
+  ['点击第2项授权',[tab('第二项授权',1)]],
+  ['点击第02视图',[tab('第二视图',1)]],
+  ['点击第2个按钮',[tab('第二个',1)]],
+  ['点击2号',[tab('二号',1)]],
+  ['点击第2视图，再点击月度',[tab('第二视图',1),tab('月度',2)]],
+  ['不要点击第2视图',[tab('第二视图',1)]]
+ ] as [string,VoiceControl[]][])assert.equal(spokenNavigation(speech,rows)?.targets.length??0,0,speech);
+});

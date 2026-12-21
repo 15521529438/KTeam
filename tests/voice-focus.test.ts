@@ -4,10 +4,10 @@ import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import sharp from 'sharp';
 import {voiceSurface,verifyAction} from '../desktop/voice-controls.js';
-import {planningImage} from '../desktop/voice-focus.js';
+import {cornerButtonIds,planningImage} from '../desktop/voice-focus.js';
 import {voiceFocus} from '../src/protocol/voice-focus.js';
 import {verifiedControlResult,clickLabel,type VoiceControl} from '../src/protocol/voice-control.js';
-import {VoiceControlSession} from '../src/service/voice-control.js';
+import {compactVoiceReadPrompt,VoiceControlSession} from '../src/service/voice-control.js';
 import {readFocus,visualSelection} from '../src/service/voice-focus.js';
 
 const option=(id:number,label:string,value='未选中'):VoiceControl=>({id,label,role:'AXRadioButton',value,actions:['click']});
@@ -84,6 +84,95 @@ test('角落提问移除其他控件和旧会话，跨区域问题仍使用完�
  for(const q of ['请点击右上角','右上角和左下角各是什么','全屏和右上角有什么不同？','左上角和其他区域呢？'])
   assert.equal(readFocus(q),undefined);
  for(const scope of [{ids:[]},{ids:[1,1]},{ids:[0]},{corner:'左上',url:'file:'},{x:1,y:1}])assert.ok(!voiceFocus.safeParse(scope).success);
+});
+
+const bounds={x:-900,y:40,width:900,height:600};
+const button=(label:string,x:number,y:number)=>({role:'AXButton',label,enabled:true,actions:['AXPress'],
+ frame:{x:bounds.x+x,y:bounds.y+y,w:60,h:30},element_token:'snapshot:'+label});
+const cornerSurface=(...rows:unknown[])=>voiceSurface('资料库','面板',bounds,rows,Buffer.from('image')).surface;
+
+test('角落图标问答仅附带同帧该角落的可见短名称，不带输入内容、操作或位置',()=>{
+ const corners=['左上','右上','左下','右下'];
+ const surface=cornerSurface(button('地图',20,30),button('索引',790,30),button('日程',20,510),button('Atlas',790,510),
+  button('上下文内容',530,350),button('邮箱',780,420),button('令牌',680,440),
+  {...button('口令',710,530),is_password:true},{...button('内部',700,470),visible:false},
+  {...button('输入框',640,400),role:'AXTextField',value:'内部备注'});
+ for(const [i,corner] of corners.entries()){
+  const q=corner+'角的图标叫什么名字？';
+  const cornerIds=cornerButtonIds(surface,q);
+  assert.deepEqual(cornerIds,[i+1]);
+  const {session,step}=setup(q,surface.controls);
+  const req={...step,cornerIds,previous:{question:'上轮问题'}};
+  assert.equal(session.claimNavigation(req,0),undefined);
+  assert.deepEqual(session.requestedFocus,{corner});
+  assert.throws(()=>session.claim({...req,cornerIds:[9]},0),/assist_stale/);
+  const offer=session.claim(req,0);
+  assert.ok(offer.readOnly&&offer.cornerRead);
+  const prompt=JSON.parse(compactVoiceReadPrompt(offer.prompt));
+  assert.deepEqual(prompt.controls,[]);
+  assert.deepEqual(prompt.buttonNames,[surface.controls[i]!.label]);
+  assert.doesNotMatch(offer.prompt,/口令|邮箱|令牌|输入框|上下文|内部|上轮|snapshot|frame|actions|"id"/);
+  assert.throws(()=>offer.finish(JSON.stringify({action:'click',id:i+1})),/assist_control_protocol/);
+  assert.throws(()=>session.claim(req,0),/assist_stale/);
+ }
+ assert.equal(cornerButtonIds(surface,'请点击左下角的图标'),undefined);
+ assert.equal(cornerButtonIds(surface,'左上角和右上角有什么区别？'),undefined);
+});
+
+test('角落标签在对应画面缺失、重名、过密或未绑定时不传递，异常控件不能混入',()=>{
+ const q='右下角能打开哪个工具？';
+ const near=button('图例',800,530),far=button('方位',40,120);
+ assert.equal(cornerButtonIds(cornerSurface(far),q),undefined);
+ assert.equal(cornerButtonIds(cornerSurface(near,{...far,label:near.label}),q),undefined);
+ assert.equal(cornerButtonIds(cornerSurface(...['图例','帮助','方向','高度','尺寸'].map((s,i)=>button(s,780,410+i*34))),q),undefined);
+ assert.equal(cornerButtonIds({...cornerSurface(near)},q),undefined);
+ const controls:VoiceControl[]=[{id:1,role:'AXTextField',label:'备注',value:'正文',actions:['setText']},
+  {id:2,role:'AXButton',label:'图例',actions:['click']},{id:3,role:'AXButton',label:'保存密码',actions:['click']}];
+ const unbound=setup(q,controls);
+ assert.equal(JSON.parse(unbound.session.claim({...unbound.step,cornerIds:[2]},0).prompt).buttonNames,undefined);
+ const {session,step}=setup(q,controls);
+ const req={...step,cornerIds:[1,2,3]};
+ session.claimNavigation(req,0);
+ const answer=session.claim(req,0);
+ assert.equal(JSON.parse(answer.prompt).buttonNames,undefined);
+ assert.equal(answer.finish('{"action":"answer","text":"不确定"}').action,'answer');
+});
+
+test('桌面从问题到同帧裁图绑定角落名称，拒绝重领，下一轮能读取新名称',async()=>{
+ const png=await sharp({create:{width:900,height:600,channels:3,background:'white'}}).png().toBuffer();
+ const session=new VoiceControlSession(),id=randomUUID();
+ let name='路线';
+ const computer=new VoiceComputer({
+  async controlList(){return [{id,label:'资料库',app:'资料库',frontmost:true}];},
+  async observe(){return {surface:cornerSurface(button(name,760,500),button('日程',20,30)),app:'资料库',
+   frame:{png:Buffer.from(png),width:900,height:600}};},
+  async perform(){assert.fail('问答不能派发操作');},close(){}
+ });
+ try{
+  await computer.preview();
+  for(const sequence of [1,2]){
+   const question='右下角可以展开哪个工具？请只说名称。';
+   const controlId=session.audio({action:'transcribe',id:randomUUID(),audioBase64:''},sequence-1,sequence).finish({text:question})!;
+   const result=await computer.run({sequence,question,controlId,guard(){},async revalidate(){},localNavigation:true,
+    async request(payload,_,claim){
+     const input=payload as Parameters<typeof session.claim>[0];
+     assert.deepEqual(input.cornerIds,[1]);
+     assert.equal(session.claimNavigation(input,sequence-1),undefined);
+     const focus=session.requestedFocus;
+     assert.deepEqual(focus,{corner:'右下'});
+     const image=Buffer.from(await claim!(focus),'base64');
+     assert.equal((await sharp(image).metadata()).width,522);
+     await assert.rejects(claim!(focus),/assist_invalid/);
+     const turn=session.claim(input,sequence-1);
+     const prompt=JSON.parse(turn.prompt);
+     assert.deepEqual(prompt.buttonNames,[name]);
+     assert.deepEqual(prompt.controls,[]);
+     return turn.finish(JSON.stringify({action:'answer',text:prompt.buttonNames[0]}));
+    }});
+   assert.ok('suggestion' in result&&result.suggestion===name);
+   name='天气';
+  }
+ }finally{computer.close();}
 });
 
 test('实际 PNG 裁剪只依赖本帧有效位置，锚点失效时保留整图，输入不变',async()=>{

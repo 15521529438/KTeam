@@ -93,23 +93,76 @@ function supportSelect(){
  Object.defineProperty(Object.getPrototypeOf(document.createElement('select')),'options',{get(){return this.childNodes;}});
 }
 
-async function previewEvent(event:'onLoad'|'onError'){
+function elementProps(tag:'img'|'select'){
  const queue=[document.body as HTMLElement];
  for(const item of queue){
-  if(item.localName==='img'){
+  if(item.localName===tag){
    const props=Object.keys(item).find(key=>key.startsWith('__reactProps'));
    assert.ok(props);
-   await act(async()=>{(item as any)[props][event]();});
-   return;
+   return (item as any)[props];
   }
   queue.push(...Array.from(item.childNodes) as HTMLElement[]);
  }
- assert.fail('missing preview');
+ assert.fail('missing '+tag);
+}
+async function previewEvent(event:'onLoad'|'onError'){
+ await act(async()=>{elementProps('img')[event]();});
 }
 
 const target={roomId:'r',name:'同事',botId:'b'};
 const destination={stamp:'stamp',model:'vision',provider:'https://image.test',asr:'https://speech.test',streaming:false,
  control:{windows:[{id:'window-1',label:'清单'}],windowId:'window-1',preview:{png:'abcd',width:400,height:320}}};
+
+test('听取电脑声音仅影响本次麦克风，换窗、启动失败、停止和取消后均须重新开启',async t=>{
+ const VoiceStrip=await loadStrip(t);
+ const sessions:{mode:string;hearComputer:boolean;signal:AbortSignal}[]=[];
+ const begins:unknown[]=[];
+ await withClickDom(async dom=>{
+  supportSelect();
+  const windows=[...destination.control.windows,{id:'window-2',label:'日程'}];
+  Object.assign(window,{
+   pointAssist:{onToggle:()=>()=>{},voiceBar:async(input:any)=>{
+    if(input.action==='inspect')return {...destination,control:input.control?
+     {...destination.control,windows,windowId:input.windowId??'window-1'}:undefined};
+    if(input.action==='begin'){begins.push(input);return {id:'live'};}
+    return {ok:true};
+   }},
+   capture:async(signal:AbortSignal,_feed:unknown,_fail:unknown,mode:string,hearComputer:boolean)=>{
+    sessions.push({mode,hearComputer,signal});
+    if(sessions.length===1)throw Error('voice_echo_unavailable');
+   }
+  });
+  await dom.mount(createElement(VoiceStrip,{target}));
+  const off=()=>assert.match(dom.markup(),/role="switch"[^>]*aria-checked="false"/);
+  const enable=async()=>{
+   off();
+   await dom.click('听取电脑声音');
+   assert.match(dom.markup(),/role="switch"[^>]*aria-checked="true"/);
+  };
+  await dom.click('看屏并操作');
+  assert.match(dom.markup(),/仅本次。只用麦克风，开启后外放可能触发操作/);
+  await previewEvent('onLoad');await enable();
+  await act(async()=>elementProps('select').onChange({target:{value:'window-2'}}));
+  off();
+  await dom.click('确认并开始看屏操作');
+  assert.equal(begins.length,0);assert.equal(sessions.length,0);
+  await previewEvent('onLoad');await enable();await dom.click('确认并开始看屏操作');
+  assert.match(dom.markup(),/当前麦克风无法按所选方式处理电脑声音，请检查声音设置或更换麦克风/);
+  await dom.click('看屏并操作');off();
+  await previewEvent('onLoad');await dom.click('确认并开始看屏操作');
+  await dom.click('停止语音');
+  await dom.click('开启语音');await enable();
+  assert.match(dom.markup(),/外放可能写入草稿/);
+  await dom.click('取消开启');await dom.click('开启语音');await enable();
+  await dom.click('确认并开始聆听');await dom.click('停止语音');
+  await dom.click('开启语音');off();
+  assert.deepEqual(sessions.map(s=>[s.mode,s.hearComputer,s.signal.aborted]),[
+   ['control',true,true],['control',false,true],['conversation',true,true],
+  ]);
+  const begin={action:'begin',confirmed:true,stamp:'stamp'};
+  assert.deepEqual(begins,[{...begin,control:true},{...begin,control:true},begin]);
+ });
+});
 
 test('看屏入口展示窗口预览和去向，确认后才开麦，单次确认绑定本轮，改口和停止撤销旧按钮',async t=>{
  const VoiceStrip=await loadStrip(t);

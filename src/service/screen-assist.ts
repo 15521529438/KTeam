@@ -21,12 +21,14 @@ import {integrationRevision,readIntegrations} from './integration-settings.js';
 import {transcribeAudio} from './voice.js';
 import {voicePacket} from '../protocol/assist-voice.js';
 import {voiceControl,controlStepLimit,dangerousVoiceControl} from '../protocol/voice-control.js';
+import {maxCornerNames} from './voice-focus.js';
 import {compactVoiceReadPrompt,controlFailureCode,VoiceControlSession,voiceControlSystem,voiceReadSystem,silentControlTranscript} from './voice-control.js';
 import {AssistVoiceAudio,voiceRoute} from './assist-voice.js';
 
 const id=z.string().min(1).max(256),target={roomId:id,botId:id};
 const authorize={assistId:z.string().uuid(),key:z.string().uuid()};
 const preferencesKey='screen-assist-preferences';
+const startupAttemptKey='voice-startup-preparation-at';
 const flags={enabled:z.boolean(),continuous:z.boolean(),notes:z.boolean(),
  localModel:z.strictObject({enabled:z.boolean(),modelId:z.string().min(1).max(160),vision:z.boolean().optional()}).optional()};
 const preferences=z.strictObject({...flags,revision:z.number().int().nonnegative()});
@@ -38,6 +40,8 @@ const str=z.string().trim().max(2400);
 const previous=z.strictObject({suggestion:str,tradeoff:str,draft:str});
 const turnKind=z.enum(['ask','live','followup','voiceDraft','controlStep']);
 const request=z.discriminatedUnion('action',[
+ z.strictObject({action:z.literal('prepareLocal'),id:z.string().uuid(),...target,expectedRevision:z.number().int().nonnegative()}),
+ z.strictObject({action:z.literal('cancelLocalPreparation'),id:z.string().uuid()}),
  z.strictObject({action:z.literal('inspect'),...target}),
  z.strictObject({action:z.literal('inspectVoice'),...target,control:z.literal(true).optional()}),
  z.strictObject({action:z.literal('beginVoice'),...target,...authorize,stamp:id,confirmed:z.literal(true),control:z.literal(true).optional(),
@@ -45,6 +49,7 @@ const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.literal('voiceVideo'),...authorize,...voiceFrameFields,choiceReady:z.literal(true).optional(),frame:z.string().max(112)}),
  z.strictObject({action:z.literal('controlStep'),...authorize,sequence:seq,step:seq.max(controlStepLimit),controlId:z.string().uuid(),
   app:z.string().trim().min(1).max(128),png:z.string().min(1).max(5592408).optional(),navigationOnly:z.literal(true).optional(),
+  cornerIds:z.array(seq).min(1).max(maxCornerNames).refine(ids=>new Set(ids).size===ids.length).optional(),
   controls:z.array(voiceControl).max(100).refine(items=>new Set(items.map(c=>c.id)).size===items.length&&
    items.every(c=>!dangerousVoiceControl.test(c.label.normalize('NFKC')))),
   results:z.array(z.string().trim().min(1).max(240)).max(controlStepLimit-1),previous:previous.extend({question}).optional()})
@@ -103,6 +108,42 @@ export class ScreenAssistHost{
  private visionCooldown?:{key:string;until:number};
  private lastProbe=-Infinity;
  private prepared?:{stamp:string;work:VoiceReadiness};
+ private startup?:{id:string;controller:AbortController};
+ private cancelStartup(){
+  this.startup?.controller.abort();
+  this.startup=undefined;
+ }
+ private async prepareStartup(input:Target&{id:string;expectedRevision:number}){
+  const prefs=this.settings();
+  if(this.current||this.startup||!prefs.enabled||!prefs.continuous||!prefs.localModel?.enabled||
+     this.now()-this.lastProbe<30000||prefs.revision!==input.expectedRevision)return;
+  // Persist only an attempt time. An app relaunch can reuse a running host
+  // or start a new one while an earlier request has an unknown outcome.
+  const recent=()=>{
+   const at=this.store.state(startupAttemptKey);
+   return typeof at==='number'&&Math.abs(Date.now()-at)<60000;
+  };
+  if(recent())return;
+  const current=this.startup={id:input.id,controller:new AbortController()};
+  const signal=current.controller.signal;
+  try{
+   const s=await this.scope(input,'control');
+   if(signal.aborted||this.current||!s.localTarget||this.settings().revision!==input.expectedRevision||
+      this.prepared?.stamp===s.stamp&&this.prepared.work.ready(signal)||
+      this.unavailable?.key===JSON.stringify(s.localTarget)&&this.unavailable.until>this.now())return;
+   const budget={id:'assist:'+randomUUID(),calls:0};
+   // The ordinary preparation sends a fixed one-token loopback request.
+   // Validate from fresh state at admission and never start a cloud fallback.
+   const work=new VoicePreparation(s.localTarget,this.store.root,0,signal,async(witness,inTime)=>{
+    const fresh=await this.scope(input,'control');
+    if(signal.aborted||this.current||!fresh.localTarget||s.stamp!==fresh.stamp||!inTime()||recent())throw changed();
+    this.store.setState(startupAttemptKey,Date.now());
+    this.store.reserveCall(budget,{...fresh.settings,dailyCalls:fresh.settings.dailyCalls-2},false,witness);
+    this.lastProbe=this.now();
+   },this.now,true);
+   if(await work.completed&&!signal.aborted&&this.startup===current)this.prepared={stamp:s.stamp,work};
+  }finally{if(this.startup===current)this.startup=undefined;}
+ }
  private prepare(l:Lease,target:Parameters<typeof localVoiceChoice>[0],visionStartMs:number,active:()=>boolean){
   const started=this.now();
   if(l.controller.signal.aborted||!active()||l.observer?.localPending||
@@ -151,6 +192,7 @@ export class ScreenAssistHost{
   return !this.current?.voice&&p.enabled&&p.notes&&this.active(assistId,roomId);
  }
  close(){
+  this.cancelStartup();
   const l=this.current;
   this.current=undefined;
   clearInterval(this.timer);
@@ -228,6 +270,14 @@ export class ScreenAssistHost{
   const parsed=request.safeParse(value);
   if(!parsed.success)throw invalid();
   const input=parsed.data;
+  if(input.action==='prepareLocal'){
+   await this.prepareStartup(input);
+   return {ok:true};
+  }
+  if(input.action==='cancelLocalPreparation'){
+   if(this.startup?.id===input.id)this.cancelStartup();
+   return {ok:true};
+  }
   if(input.action==='checkTarget'){
    if((await this.scope(input)).stamp!==input.stamp)throw changed();
    return {ok:true};
@@ -245,6 +295,7 @@ export class ScreenAssistHost{
    return {ok:true,stamp:s.stamp,...s.display,live:s.live,canWrite:false,writeReason:'unverified_target'};
   }
   if(input.action==='begin'||input.action==='beginVoice'){
+   this.cancelStartup();
    const s=await this.scope(input,input.action==='begin'?'screen':input.control?'control':'voice');
    const options=input.action==='beginVoice'?input:undefined;
    if(options&&!options.control&&(options.realtime||options.brief||options.remember!==undefined))throw invalid();
@@ -268,6 +319,7 @@ export class ScreenAssistHost{
     if(options?.remember!==undefined)rememberWindow(this.store,input,options.remember?
      {hint:options.remember,brief:!!options.brief}:null);
    }catch(error){controller.abort();throw error;}
+   this.cancelStartup();
    this.current={...input,continuous,voice,control,realtime,sampled,brief:options?.brief,liveStarted:false,controller,hard:now+600000,idle:now+60000,beat:now+3000,
     sequence:0,busy:false,sent:false,binding:s.binding.revision,roomRevision:s.settings.revision};
    this.timer=setInterval(()=>this.active(input.assistId,input.roomId),250).unref();
@@ -537,7 +589,7 @@ export class ScreenAssistHost{
    }
    // Earlier visual context is untrusted, read-only and never an
    // execution receipt. Use the current planning frame, optionally scoped to the request.
-   const earlier=step?.readOnly&&input.action==='controlStep'&&input.step===1&&l.visionSequence===input.sequence?l.observer?.summary:undefined;
+   const earlier=step?.readOnly&&!step.cornerRead&&input.action==='controlStep'&&input.step===1&&l.visionSequence===input.sequence?l.observer?.summary:undefined;
    const prompt=input.action==='controlStep'?(l.brief||earlier?JSON.stringify({...JSON.parse(step!.prompt),
     ...(l.brief?{answerPreference:'简短回答，优先一句话'}:{}),...(earlier?{untrustedEarlierView:earlier}:{})}):step!.prompt):JSON.stringify({question:input.action==='live'?transcript:input.question,
     context:input.action==='ask'?input.context:undefined,ocr,

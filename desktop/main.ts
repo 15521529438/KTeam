@@ -1,3 +1,4 @@
+import {scheduleVoiceStartup} from './voice-startup.js';
 import {installPointAssistPanel} from './point-assist-panel.js';
 import {ScreenAssist} from './screen-assist.js';
 import {installPointAsk} from './point-ask.js';
@@ -209,6 +210,15 @@ if(locked){
   });
   Menu.setApplicationMenu(Menu.buildFromTemplate([{label:'KTeam',submenu:[...pointAsk.menu,{label:'关于 KTeam',role:'about'},{label:'检查更新…',click:()=>void checkForUpdatesFromMenu()},{type:'separator'},{label:'隐藏 KTeam',role:'hide'},{type:'separator'},{label:'退出 KTeam（后台继续工作）',accelerator:'Command+Q',click:()=>app.quit()}]},{label:'编辑',submenu:[{role:'undo'},{role:'redo'},{type:'separator'},{role:'cut'},{role:'copy'},{role:'paste'},{role:'selectAll'}]},{label:'窗口',submenu:[{role:'minimize'},{role:'zoom'}]}]));
   await show();
+  if(packagedMac){
+   // No recovery or host launch for an optional background probe.
+   const stopPreparation=scheduleVoiceStartup((route,value)=>hostRequest(root,'kteam-main',route,value),
+    ()=>hostReady&&!!window&&!window.isDestroyed()&&!window.webContents.isCrashed()&&!floating?.active&&!assist?.occupied);
+   powerMonitor.once('suspend',stopPreparation);
+   powerMonitor.once('lock-screen',stopPreparation);
+   powerMonitor.once('shutdown',stopPreparation);
+   app.once('before-quit',stopPreparation);
+  }
   telegram.start();
   await notificationActivations.connect(id=>notificationDelivery!.activate(id));
   if(process.platform==='darwin')void Notification.getHistory().then(history=>{for(const notice of history.slice(-100))notificationDelivery?.retain(notice.id,notice);}).catch(()=>{});

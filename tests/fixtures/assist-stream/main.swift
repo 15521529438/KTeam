@@ -1,5 +1,6 @@
 import CoreMedia
 import AppKit
+import Darwin
 import ScreenCaptureKit
 
 #if KTEAM_HOST_DISCLOSURE
@@ -95,6 +96,53 @@ if CommandLine.arguments.dropFirst().first == "--assist" {
     exit(0)
 }
 
+// Synthetic parent transport only. Exercise the write half-close used by
+// child_process as well as a plain pipe, without asking the OS for a frame.
+func checkStreamPeer(socket:Bool,pending:Bool) throws {
+    var pair:[Int32] = [-1,-1]
+    precondition((socket ? socketpair(AF_UNIX,SOCK_STREAM,0,&pair) : pipe(&pair)) == 0)
+    defer {
+        close(pair[0])
+        if pair[1] >= 0 { close(pair[1]) }
+    }
+    let peer = AssistStream.Peer(input:pair[0])
+    try peer.check()
+    var command:UInt8 = 41
+    precondition(write(pair[1],&command,1) == 1)
+    try peer.check()
+    if !pending {
+        var readBack:UInt8 = 0
+        precondition(read(pair[0],&readBack,1) == 1 && readBack == command)
+        try peer.check()
+    }
+    let pixels = Data(repeating:7,count:150000)
+    var copy = Data()
+    try peer.send(pixels) { copy.append($0) }
+    precondition(copy == pixels)
+    var sent = 0
+    do {
+        try peer.send(pixels) { chunk in
+            precondition(sent == 0)
+            sent += chunk.count
+            if socket { precondition(shutdown(pair[1],SHUT_WR) == 0) }
+            else { close(pair[1]); pair[1] = -1 }
+        }
+        fatalError("write continued after EOF")
+    } catch is AssistStream.Peer.Disconnected {}
+    precondition(sent > 0 && sent < pixels.count)
+    do {
+        try peer.check()
+        fatalError("capture allowed after EOF")
+    } catch is AssistStream.Peer.Disconnected {}
+    do {
+        try peer.send(pixels) { _ in fatalError("late pixels after EOF") }
+        fatalError("late reply succeeded")
+    } catch is AssistStream.Peer.Disconnected {}
+}
+for socket in [false,true] {
+    for pending in [false,true] { try checkStreamPeer(socket:socket,pending:pending) }
+}
+
 func picture() -> CVPixelBuffer {
     var image:CVPixelBuffer?
     let options = [kCVPixelBufferBytesPerRowAlignmentKey:64] as CFDictionary
@@ -158,6 +206,41 @@ if #available(macOS 14.2,*) {
     }
     // Budget applies to the entire scan, never to each element.
     precondition(AssistStream.buttonBudget(section:false) == 0.065)
+    do {
+        let bar = AssistStream.Toolbar(frame:CGRect(x:-600,y:30,width:580,height:46),
+            identifier:"toolbar",subrole:nil,buttonIdentifier:"toggle",buttonSubrole:nil,
+            roles:["AXButton","AXMenuButton"])
+        let original = CGRect(x:-591,y:34,width:28,height:30)
+        precondition(bar.accepts(button:original,original:original,after:false))
+        let shifted = original.offsetBy(dx:127.5,dy:0)
+        precondition(!bar.accepts(button:shifted,original:original,after:false))
+        precondition(bar.accepts(button:shifted,original:original,after:true))
+        for bad in [shifted.offsetBy(dx:0,dy:1),shifted.insetBy(dx:1,dy:0),
+                    shifted.insetBy(dx:0,dy:1),original.offsetBy(dx:-10,dy:0)] {
+            precondition(!bar.accepts(button:bad,original:original,after:true))
+        }
+        let changed = AssistStream.Toolbar(frame:bar.frame,identifier:"toolbar",subrole:nil,
+            buttonIdentifier:"toggle",buttonSubrole:nil,roles:["AXButton","AXTextField"])
+        precondition(bar != changed)
+    }
+    for role in ["AXHeading","AXWebArea","AXGroup","AXDialog","AXMenu","AXButton",""] {
+        precondition(AssistStream.expansionContainer(role,launcher:false) == (role == "AXHeading"))
+        precondition(AssistStream.expansionContainer(role,launcher:true) == (role == "AXWebArea" || role == "AXGroup"))
+    }
+    precondition(!AssistStream.expansionContainer(nil,launcher:true))
+    precondition(AssistStream.headingName("  Open  Details\u{a0}\u{a0}详情 ") == "Open Details 详情")
+    precondition(AssistStream.headingName("OpenDetails") != "Open Details")
+    precondition(AssistStream.headingName("Open\u{200b}Details") != "OpenDetails")
+    precondition(AssistStream.headingName(nil) == nil)
+    precondition(AssistStream.headingKey("Ｆoo　页") == AssistStream.headingKey("Foo 页"))
+    precondition(AssistStream.headingName("Ｆoo 页") != AssistStream.headingName("Foo 页"))
+    let pin = AssistStream.headingWindow("document","translated title",focused:true)
+    precondition(pin != nil && pin == AssistStream.headingWindow("document","translated title",focused:true))
+    precondition(pin != AssistStream.headingWindow("other","translated title",focused:true))
+    precondition(pin != AssistStream.headingWindow("document","changed",focused:true))
+    precondition(AssistStream.headingWindow("document","translated title",focused:false) == nil)
+    precondition(AssistStream.headingWindow("","translated title",focused:true) == nil)
+    precondition(AssistStream.headingWindow("document","",focused:true) == nil)
     let sectionBudget = AssistStream.buttonBudget(section:true)
     precondition(sectionBudget > 0.065 && sectionBudget <= 0.125)
     for initial in [true,false] {
@@ -237,6 +320,39 @@ if #available(macOS 14.2,*) {
         precondition(CVPixelBufferLockBaseAddress(next,[]) == kCVReturnSuccess)
         copy[0] ^= 1
         CVPixelBufferUnlockBaseAddress(next,[])
+    }
+    do {
+        let local = WindowFrames()
+        let window = CGRect(x:-200,y:-100,width:200,height:200)
+        let heading = CGRect(x:-190,y:-75,width:80,height:70)
+        precondition(local.sectionWake(heading,window:window) == nil)
+        local.offer(.complete,at:1,image:first)
+        precondition(local.sectionWake(heading.offsetBy(dx:-30,dy:0),window:window) == nil)
+        precondition(local.sectionWake(heading.offsetBy(dx:0,dy:90),window:window) == nil)
+        let hint = local.sectionWake(heading,window:window)!
+        precondition(hint.changed(first) == false)
+        precondition(hint.changed(nil) == nil && hint.changed(first,now:.infinity) == nil)
+        let baseline = local.revision
+        local.notifyChange()
+        precondition(local.revision != baseline && hint.changed(first) == false)
+        func flip(_ offset:Int) {
+            precondition(CVPixelBufferLockBaseAddress(next,[]) == kCVReturnSuccess)
+            copy[offset] ^= 1
+            CVPixelBufferUnlockBaseAddress(next,[])
+        }
+        flip(0) // A press at the heading itself is not a content paint.
+        flip(nextStride+4)
+        precondition(hint.changed(next) == false)
+        flip(nextStride)
+        precondition(hint.changed(next) == true)
+        local.offer(.complete,at:2,image:next)
+        try local.waitForChange(since:baseline,section:hint)
+        flip(0)
+        flip(nextStride+4)
+        flip(nextStride)
+        local.invalidate(.target)
+        do { try local.waitForChange(since:baseline,section:hint); fatalError("stale section") }
+        catch AssistStream.Change.target {}
     }
     precondition(AssistStream.freshFrameBudget >= AssistStream.cadence.seconds * 2)
     precondition(AssistStream.freshFrameBudget < 0.15)
@@ -376,6 +492,31 @@ if #available(macOS 14.2,*) {
         catch let reason as AssistStream.Change { precondition(reason == closed.invalidation) }
         do { try closed.waitForChange(since:0); fatalError("unexpected change") }
         catch let reason as AssistStream.Change { precondition(reason == closed.invalidation) }
+    }
+}
+do {
+    // A cold hardware session may be replaced once. A successful first
+    // packet, invalidated window or failed replacement never gets a retry.
+    for mode in ["cold", "warm", "invalid", "failed"] {
+        var startup = AssistStream.VideoStartup()
+        var attempts = 0, replacements = 0
+        let packet = Data([7])
+        func send() -> Data? {
+            try? startup.encode({
+                attempts += 1
+                if mode == "warm" && attempts == 1 || mode == "cold" && attempts == 2 { return packet }
+                throw AssistStream.Failure.invalid
+            }, replace:{
+                replacements += 1
+                return mode != "invalid"
+            })
+        }
+        let first = send()
+        precondition(first == (mode == "cold" || mode == "warm" ? packet : nil))
+        precondition(attempts == (mode == "cold" || mode == "failed" ? 2 : 1))
+        let prior = attempts
+        precondition(send() == nil && attempts == prior + 1)
+        precondition(replacements == (mode == "warm" ? 0 : 1))
     }
 }
 print("passed")

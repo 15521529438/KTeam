@@ -22,6 +22,13 @@ export class VoiceTiming{
   if(!this.utterance||typeof at!=='number'||!Number.isSafeInteger(at)||at<=0)return;
   (this.utterance.video??={}).visionStartMs=at;
  }
+ // All four milestones use the same speech onset, including time spent
+ // establishing the clip. A transport receipt is not a model response.
+ frame(stage:'videoClipMs'|'videoFirstSampleMs'|'videoFirstTicketMs'|'videoFirstBaseMs'){
+  const current=this.utterance;
+  if(!current||current.stop!==undefined)return;
+  (current.video??={})[stage]??=Math.max(0,this.now()-current.start);
+ }
  video(event:keyof typeof videoFields,bytes=0){
   const current=this.utterance;
   if(!current)return;

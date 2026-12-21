@@ -236,6 +236,7 @@ test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不
  const signal=new AbortController().signal;
  let release!:()=>void;
  const stalled=new Promise<void>(resolve=>{release=resolve;});
+ let opening:(()=>Promise<void>)|undefined,finishing:(()=>Promise<void>)|undefined;
  const hints:unknown[]=[];
  const uploads:{clip:string;bytes:Buffer;tile?:{base:string};base:string}[]=[];
  const bar=new VoiceBar(async(_route,raw)=>{
@@ -245,8 +246,13 @@ test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不
   if(body.action==='beginVoice')return {ok:true,media:'rtc-v1',realtime:true,localNavigation:true};
   if(body.action==='voiceMedia')return {ok:true,answer:await host.answer(body.offer)};
   if(body.action==='voiceAudio'&&body.packet.action==='start'){
+   await opening?.();
    frames.close();frames=new VoiceFrames();
    return {ok:true,id:randomUUID()};
+  }
+  if(body.action==='voiceAudio'&&body.packet.action==='finish'){
+   await finishing?.();
+   return {ok:true,text:''};
   }
   if(body.action==='voiceVideo'){
    hints.push(Object.hasOwn(body,'choiceReady')?body.choiceReady:'absent');
@@ -290,9 +296,37 @@ test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不
  await until(()=>host.ready&&!!session.media?.ready);
  assert.equal(sink,undefined);
  const speech=async()=>{await call({action:'speechStart',id});return sink!;};
+ // Delayed start A and its eventual cancellation cannot give B an
+ // upload ticket or close B. The same holds when B finishes during C.
+ const initial=await speech();
+ let resume!:()=>void;
+ opening=()=>new Promise<void>(resolve=>{resume=resolve;});
+ const slow=call({action:'audio',id,packet:{action:'start'}});
+ await until(()=>!!resume);
+ await call({action:'speechEnd',id,quiet:0});
+ const middle=await speech();
+ resume();opening=undefined;
+ const stale=(await slow).id;
+ assert.equal(initial.ready?.(),false);
+ assert.equal(middle.ready?.(),false);
+ middle(first);
+ assert.equal(uploads.length,0);
+ await call({action:'audio',id,packet:{action:'cancel',id:stale}});
+ assert.equal(sink,middle);
+ const second=(await call({action:'audio',id,packet:{action:'start'}})).id;
+ assert.equal(middle.ready?.(),true);
+ await call({action:'speechEnd',id,quiet:0});
+ let finish!:()=>void;
+ finishing=()=>new Promise<void>(resolve=>{finish=resolve;});
+ const closing=call({action:'audio',id,packet:{action:'finish',id:second,sequence:0,pcm:'AAA='}});
+ await until(()=>!!finish);
  const old=await speech();
+ finish();await closing;
+ assert.equal(sink,old);
+ assert.equal(old.ready?.(),false);
  old(first);
  const clip=(await call({action:'audio',id,packet:{action:'start'}})).id;
+ assert.equal(old.ready?.(),true);
  assert.equal(uploads.length,0);
  old({...first,choiceReady:true});await until(()=>uploads.length===1&&!session.video?.busy);
  assert.equal(uploads[0]!.clip,clip);
@@ -303,11 +337,14 @@ test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不
  assert.equal(uploads[1]!.tile?.base,uploads[0]!.base);
  assert.equal((await sharp(uploads[1]!.bytes).metadata()).format,'png');
  old(first);await until(()=>uploads.length===3&&!!session.video?.busy);
+ assert.equal(old.ready?.(),false);
  await call({action:'speechCancel',id});
  await call({action:'audio',id,packet:{action:'cancel',id:clip}});
  assert.equal(sink,undefined);
  const current=await speech();
  const fresh=(await call({action:'audio',id,packet:{action:'start'}})).id;
+ assert.equal(old.ready?.(),false);
+ assert.equal(current.ready?.(),true);
  old(first);current(next);
  await until(()=>uploads.length===4&&!session.video?.busy);
  assert.equal(uploads[3]!.clip,fresh);
@@ -316,6 +353,7 @@ test('实际 WebRTC 传输限定到本次说话，取消、迟到和打断后不
  current(first);await until(()=>uploads.length===5&&!session.video?.busy);
  assert.equal(uploads[4]!.tile?.base,uploads[3]!.base);
  await call({action:'interrupt',id,sequence:1});
+ assert.equal(current.ready?.(),false);
  current(first);
  assert.equal(sink,undefined);
  assert.equal(uploads.length,5);
