@@ -146,11 +146,17 @@ export class WindowStream{
   const child=this.child;
   this.child=undefined;
   this.reject?.(unavailable());
-  if(child){
-   child.stdin.end();
+  if(!child||child.exitCode!==null||child.signalCode!==null)return;
+  // Retire the caller immediately but let ScreenCaptureKit finish an
+  // in-flight still while its requesting process can still be identified.
+  // EOF stops the helper. Never parse, cache or forward its final bytes.
+  child.stdout.on('data',(bytes:Buffer)=>{bytes.fill(0);});
+  const deadline=setTimeout(()=>{
    child.stdout.destroy();
-   if(child.exitCode===null&&child.signalCode===null)child.kill();
-  }
+   if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');
+  },500).unref();
+  child.once('close',()=>clearTimeout(deadline));
+  child.stdin.end();
  }
  private async request(command:'check'|'frame'|'wait'|'video'|'prewarm'|'pin'|'exp'|'pnl'|'prove'|'web'|'roi',signal:AbortSignal,argument?:string){
   if(signal.aborted)throw Error('assist_cancelled');

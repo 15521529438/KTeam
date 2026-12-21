@@ -14,7 +14,7 @@ const posix={skip:process.platform==='win32'};
 const ref:StreamWindow={pid:123,window:45,stamp:'launch',bundle:'test.app',app:'App',
  document:'file:///plan',x:-200,y:40,width:400,height:200};
 const title='视图',signal=new AbortController().signal;
-type Mode='reply'|'split'|'partial'|'eof'|'extra'|'alpha'|'invalid'|'long'|'wait'|'codec'|'button'|'cached';
+type Mode='reply'|'split'|'partial'|'eof'|'extra'|'alpha'|'invalid'|'long'|'wait'|'codec'|'button'|'cached'|'finishing'|'stuck';
 const packet=Buffer.from('000000016780000000016880000000016580','hex');
 
 function fixture(t:TestContext){
@@ -47,6 +47,16 @@ require('node:readline').createInterface({input:process.stdin}).on('line',comman
  const packet=Buffer.concat([line,pixels,frame]);
  const mark=()=>appendFileSync(log,process.pid+' '+command+'\\n');
  if(mode==='partial')return process.stdout.write(packet.subarray(0,-1),mark);
+ if(mode==='finishing'||mode==='stuck'){
+  if(mode==='stuck')setInterval(()=>{},1000);
+  process.stdin.once('end',()=>{
+   appendFileSync(log,'eof\\n');
+   if(mode==='finishing')setTimeout(()=>{
+    process.stdout.write(Buffer.alloc(1024*1024,5),()=>appendFileSync(log,'finished\\n'));
+   },40);
+  });
+  return mark();
+ }
  mark();
  if(cached&&patch.hold)return setTimeout(()=>process.stdout.write(packet),60);
  if(mode==='button'&&(pin&&patch.stall==='pin'||prove&&patch.stall==='prove'))return;
@@ -516,6 +526,31 @@ test('单窗流拒绝标题和像素异常、越界、非完整或多余的数�
   await assert.rejects(stream.frame(title,signal),mode==='eof'?/assist_stream_unavailable/:/assist_changed/,mode+JSON.stringify(patch));
   await assert.rejects(stream.check(signal),/assist_stream_unavailable/);
  }
+});
+
+test('取消立即撤销取帧，旧进程收到 EOF 后可完成在途工作，迟到数据丢弃，卡住时限时回收',posix,async t=>{
+ const create=fixture(t);
+ for(const mode of ['finishing','stuck'] as const){
+  const {stream,log}=create(mode);
+  const cancel=new AbortController();
+  const pending=assert.rejects(stream.frame(title,cancel.signal),/assist_cancelled/);
+  await waitUntil(()=>existsSync(log)&&readFileSync(log,'utf8').includes(' frame\n'));
+  const pid=Number(readFileSync(log,'utf8').split(' ')[0]);
+  cancel.abort();
+  await pending;
+  stream.close();
+  await assert.rejects(stream.check(signal),/assist_stream_unavailable/);
+  await waitUntil(()=>{
+   try{process.kill(pid,0);return false;}
+   catch(error){return (error as NodeJS.ErrnoException).code==='ESRCH';}
+  });
+  assert.deepEqual(readFileSync(log,'utf8').trim().split('\n'),
+   [pid+' frame','eof',...mode==='finishing'?['finished']:[]]);
+ }
+ const {stream}=create('reply');
+ const {png}=await stream.frame(title,signal);
+ assert.equal((await sharp(png).metadata()).width,2);
+ png.fill(0);
 });
 
 test('接收半帧时取消、关闭或超时均回收子进程，不会复用残留字节',posix,async t=>{

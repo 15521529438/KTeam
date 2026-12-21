@@ -3,6 +3,7 @@ import ApplicationServices
 import Carbon.HIToolbox
 import CoreMedia
 import CryptoKit
+import Darwin
 import ImageIO
 import ScreenCaptureKit
 import VideoToolbox
@@ -80,13 +81,66 @@ enum AssistStream {
         exit(1)
     }
 
+    // The host retires a stream by closing its write end. On Darwin both
+    // pipes and AF_UNIX streams report POLLHUP, even with unread bytes.
+    // Never read ahead into readLine's next command or change its flags.
+    struct Peer {
+        struct Disconnected:Error {}
+        let input:Int32
+
+        func check() throws {
+            var item = pollfd(fd:input,events:Int16(POLLIN),revents:0)
+            while Darwin.poll(&item,1,0) < 0 {
+                if errno != EINTR { throw Disconnected() }
+            }
+            if input < 0 || item.revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 { throw Disconnected() }
+            // Some socket half-closes signal readability alone. A zero-byte
+            // peek is EOF. ENOTSOCK is a readable, still-open pipe.
+            if item.revents & Int16(POLLIN) != 0 {
+                var byte:UInt8 = 0
+                while true {
+                    let count = recv(input,&byte,1,MSG_PEEK | MSG_DONTWAIT)
+                    if count > 0 || (count < 0 && (errno == ENOTSOCK || errno == EAGAIN)) { return }
+                    if count == 0 || errno != EINTR { throw Disconnected() }
+                }
+            }
+        }
+
+        // A frame can exceed the output pipe's capacity. Retest the peer
+        // between chunks so cancellation also stops a partially sent reply.
+        func send(_ data:Data,write:(Data)throws->Void = { try FileHandle.standardOutput.write(contentsOf:$0) }) throws {
+            var start = data.startIndex
+            while start < data.endIndex {
+                try check()
+                let end = min(start + 65536,data.endIndex)
+                try write(data[start..<end])
+                start = end
+            }
+        }
+    }
+
     @available(macOS 14.2,*)
     private static func serve(pid:pid_t,id:CGWindowID) async throws {
-        var owner:NSDictionary?
         var source:WindowFeed?
+        let peer = Peer(input:STDIN_FILENO)
+        do {
+            try await commands(pid:pid,id:id,peer:peer,source:&source)
+        } catch is Peer.Disconnected {
+            // No response is due. Any in-flight capture has returned.
+        } catch {
+            if let source { await source.stop() }
+            throw error
+        }
+        if let source { await source.stop() }
+    }
+
+    @available(macOS 14.2,*)
+    private static func commands(pid:pid_t,id:CGWindowID,peer:Peer,source:inout WindowFeed?) async throws {
+        var owner:NSDictionary?
         var pinned:PinnedButton?
         var sectionWake:WindowFrames.SectionWake?
         while let command = readLine(strippingNewline:false) {
+            try peer.check()
             let requested = mach_absolute_time()
             let wait = waitRevision(command)
             let reference = try videoReference(command)
@@ -138,15 +192,17 @@ enum AssistStream {
             } else if command == "frame\n" || video || prewarm {
                 pinned = nil
                 do {
-                    if source == nil { source = try await WindowFeed.open(pid:pid,id:id,row:row) }
+                    if source == nil { source = try await WindowFeed.open(pid:pid,id:id,row:row,peer:peer) }
+                    try peer.check()
                     guard let feed = source else { throw Failure.invalid }
                     if prewarm {
                         row["videoHardware"] = feed.prepareVideo()
                     } else {
                         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
                         let wait = feed.frames.waitBudget(since:requested,video:video,frontmost:front)
-                        let capture = try await feed.read(since:requested,wait:wait)
+                        let capture = try await feed.read(since:requested,wait:wait,peer:peer)
                         bytes = capture.bytes
+                        try peer.check()
                         if let revision = capture.revision { row["revision"] = String(revision) }
                         row["pixelWidth"] = feed.config.width
                         row["pixelHeight"] = feed.config.height
@@ -163,6 +219,7 @@ enum AssistStream {
                         }
                     }
                 } catch {
+                    try peer.check()
                     _ = try current()
                     throw error
                 }
@@ -172,6 +229,7 @@ enum AssistStream {
                 try feed.frames.waitForChange(since:wait,section:hint)
             }
             if let feed = source {
+                try peer.check()
                 // A notification is just a wakeup. Check the original
                 // target again after a blocking read or wait.
                 if command != "check\n" && !region {
@@ -196,11 +254,10 @@ enum AssistStream {
             var header = try JSONSerialization.data(withJSONObject:row,options:.withoutEscapingSlashes)
             guard header.count < 16384 else { throw Failure.invalid }
             header.append(10)
-            try FileHandle.standardOutput.write(contentsOf:header)
-            if !bytes.isEmpty { try FileHandle.standardOutput.write(contentsOf:bytes) }
-            if !videoBytes.isEmpty { try FileHandle.standardOutput.write(contentsOf:videoBytes) }
+            try peer.send(header)
+            try peer.send(bytes)
+            try peer.send(videoBytes)
         }
-        if let feed = source { await feed.stop() }
     }
 
     // One wall-clock bound across hit testing, the complete window walk
@@ -1379,8 +1436,10 @@ private final class WindowFeed {
         }
     }
 
-    static func open(pid:pid_t,id:CGWindowID,row:[String:Any]) async throws -> WindowFeed {
+    static func open(pid:pid_t,id:CGWindowID,row:[String:Any],peer:AssistStream.Peer) async throws -> WindowFeed {
+        try peer.check()
         let content = try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
+        try peer.check()
         guard let window = content.windows.first(where: { $0.windowID == id }),
               window.isOnScreen,window.windowLayer == 0,window.owningApplication?.processID == pid,
               let bundle = row["bundle"] as? String, window.owningApplication?.bundleIdentifier == bundle,
@@ -1388,7 +1447,10 @@ private final class WindowFeed {
               let width = row["width"] as? CGFloat, let height = row["height"] as? CGFloat,
               window.frame == CGRect(x:x,y:y,width:width,height:height) else { throw AssistStream.Change.owner }
         let feed = try WindowFeed(window)
+        try peer.check()
         try await feed.stream.startCapture()
+        do { try peer.check() }
+        catch { await feed.stop(); throw error }
         feed.monitor(pid:pid,id:id,original:row as NSDictionary)
         if feed.hadAccessibility {
             let bounds = window.frame
@@ -1499,20 +1561,23 @@ private final class WindowFeed {
         try? await stream.stopCapture()
     }
 
-    func read(since requested:UInt64,wait:TimeInterval) async throws -> (bytes:Data,revision:UInt64?) {
+    func read(since requested:UInt64,wait:TimeInterval,peer:AssistStream.Peer) async throws -> (bytes:Data,revision:UInt64?) {
         let buffer:CVPixelBuffer
         if let updated = try frames.next(since:requested,until:Date(timeIntervalSinceNow:wait)) {
             buffer = updated
         } else {
             // A static window need not send callbacks. Take a fresh sample
             // of this exact filter instead of returning an unverified old image.
+            try peer.check()
             let still = try await SCScreenshotManager.captureSampleBuffer(contentFilter:filter,configuration:config)
+            try peer.check()
             guard still.isValid, let image = still.imageBuffer else { throw AssistStream.Failure.invalid }
             // A stream frame may arrive during a still capture. Prefer that
             // fresh native sample: the two pipelines can rasterize identical
             // content differently, changing every pixel hash on a static view.
             buffer = try frames.next(since:requested,until:Date()) ?? image
         }
+        try peer.check()
         let revision = try frames.sampled(buffer,since:requested)
         return (try WindowPixels.copy(buffer,width:config.width,height:config.height),revision)
     }

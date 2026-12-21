@@ -1,5 +1,6 @@
 import CoreMedia
 import AppKit
+import Darwin
 import ScreenCaptureKit
 
 #if KTEAM_HOST_DISCLOSURE
@@ -93,6 +94,53 @@ if CommandLine.arguments.dropFirst().first == "--assist" {
     let result = AssistCapture.run(Array(CommandLine.arguments.dropFirst(2)))
     print(String(data:try JSONSerialization.data(withJSONObject:result),encoding:.utf8)!)
     exit(0)
+}
+
+// Synthetic parent transport only. Exercise the write half-close used by
+// child_process as well as a plain pipe, without asking the OS for a frame.
+func checkStreamPeer(socket:Bool,pending:Bool) throws {
+    var pair:[Int32] = [-1,-1]
+    precondition((socket ? socketpair(AF_UNIX,SOCK_STREAM,0,&pair) : pipe(&pair)) == 0)
+    defer {
+        close(pair[0])
+        if pair[1] >= 0 { close(pair[1]) }
+    }
+    let peer = AssistStream.Peer(input:pair[0])
+    try peer.check()
+    var command:UInt8 = 41
+    precondition(write(pair[1],&command,1) == 1)
+    try peer.check()
+    if !pending {
+        var readBack:UInt8 = 0
+        precondition(read(pair[0],&readBack,1) == 1 && readBack == command)
+        try peer.check()
+    }
+    let pixels = Data(repeating:7,count:150000)
+    var copy = Data()
+    try peer.send(pixels) { copy.append($0) }
+    precondition(copy == pixels)
+    var sent = 0
+    do {
+        try peer.send(pixels) { chunk in
+            precondition(sent == 0)
+            sent += chunk.count
+            if socket { precondition(shutdown(pair[1],SHUT_WR) == 0) }
+            else { close(pair[1]); pair[1] = -1 }
+        }
+        fatalError("write continued after EOF")
+    } catch is AssistStream.Peer.Disconnected {}
+    precondition(sent > 0 && sent < pixels.count)
+    do {
+        try peer.check()
+        fatalError("capture allowed after EOF")
+    } catch is AssistStream.Peer.Disconnected {}
+    do {
+        try peer.send(pixels) { _ in fatalError("late pixels after EOF") }
+        fatalError("late reply succeeded")
+    } catch is AssistStream.Peer.Disconnected {}
+}
+for socket in [false,true] {
+    for pending in [false,true] { try checkStreamPeer(socket:socket,pending:pending) }
 }
 
 func picture() -> CVPixelBuffer {
