@@ -3,6 +3,26 @@ import AppKit
 import Darwin
 import ScreenCaptureKit
 
+// Resolve z-order before filtering by size, sensitivity, visibility or app.
+do {
+    func window(_ owner:pid_t,_ id:CGWindowID,_ layer:Int = 0) -> [String:Any] {
+        [kCGWindowOwnerPID as String:owner,kCGWindowNumber as String:id,kCGWindowLayer as String:layer]
+    }
+    let strip = window(8,1,3), front = window(12,2), other = window(12,3)
+    precondition(AssistCapture.frontWindow([strip,front,other],pid:12) == 2)
+    precondition(AssistCapture.frontWindow([window(9,7),front],pid:12) == nil)
+    precondition(AssistCapture.frontWindow([window(12,0),other],pid:12) == nil)
+    precondition(AssistCapture.frontWindow([strip],pid:12) == nil)
+    var overlay = window(24,5)
+    overlay[kCGWindowName as String] = ""
+    let display = CGRect(x:0,y:0,width:1024,height:768)
+    overlay[kCGWindowBounds as String] = display.dictionaryRepresentation
+    precondition(AssistCapture.frontWindow([overlay,front],pid:12,isCursor:{ _,_ in false }) == nil)
+    precondition(AssistCapture.frontWindow([overlay,front],pid:12,isCursor:{ $0 == 24 && $1 == display }) == 2)
+    overlay[kCGWindowName as String] = "窗格"
+    precondition(AssistCapture.frontWindow([overlay,front],pid:12,isCursor:{ _,_ in true }) == nil)
+}
+
 #if KTEAM_HOST_DISCLOSURE
 // Pure envelope/target checks. No valid request is submitted to the OS.
 do {

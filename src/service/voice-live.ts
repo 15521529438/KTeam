@@ -113,11 +113,17 @@ export class LiveVoiceSession{
   this.send({type:accept&&this.audioBytes>=4800?'input_audio_buffer.commit':'input_audio_buffer.clear'});
   this.audioBytes=0;
  }
+ private hasCapacity(){
+  if(this.count<120)return true;
+  this.close();
+  return false;
+ }
  // Transport write completion alone does not prove that the server
  // accepted a frame. Bind the receipt to this item before using a delta.
  async observe(frame:CheckedPicture){
   if(!this.ready||this.pending||this.staged||!frame.bytes.length||frame.bytes.length>1024*1024)return false;
-  if(++this.count>120){this.close();return false;}
+  if(!this.hasCapacity())return false;
+  this.count++;
   const id='pic_'+randomUUID().replaceAll('-','').slice(0,24);
   return new Promise<boolean>(resolve=>{
    const timer=setTimeout(()=>complete(false),2000).unref();
@@ -132,10 +138,6 @@ export class LiveVoiceSession{
     {type:'input_text',text:frame.position+'只用于了解讲话期间的画面，不能用于确认操作。'}
    ]}}))complete(false);
   });
- }
- private item(content:unknown[],written?:()=>void){
-  if(++this.count>120){this.close();return false;}
-  return this.send({type:'conversation.item.create',item:{type:'message',role:'user',content}},written);
  }
  // Use a base only after the server acknowledged that exact input in this
  // lease. An ID can refer to an entirely different element on the next step.
@@ -153,10 +155,15 @@ export class LiveVoiceSession{
   const delta=JSON.stringify({...scene,controls:undefined,anchor,base:base.anchor,updates,removed});
   return delta.length<full.length?delta:full;
  }
- generate(prompt:string,png:string,signal:AbortSignal,hint?:string){
+ // Only an unsubmitted item can fall through to ordinary vision. Once
+ // admitted, a rejected promise is never permission to submit it again.
+ generate(prompt:string,png:string,signal:AbortSignal,hint?:string,admit?:()=>void){
   signal.throwIfAborted();
   if(!this.ready||this.pending)throw unavailable();
+  if(!this.hasCapacity())return;
+  admit?.();
   const id=randomUUID(),text=this.compact(prompt,id)+(hint?'\n'+hint:'');
+  this.count++;
   return new Promise<Reply>((resolve,reject)=>{
    const cancel=()=>this.close();
    const timer=setTimeout(this.close,15000).unref();
@@ -166,7 +173,8 @@ export class LiveVoiceSession{
     if(result)resolve(result);else reject(unavailable());
    }};
    signal.addEventListener('abort',cancel,{once:true});
-   this.item([{type:'input_image',image_url:'data:image/png;base64,'+png},{type:'input_text',text}],()=>{
+   const content=[{type:'input_image',image_url:'data:image/png;base64,'+png},{type:'input_text',text}];
+   this.send({type:'conversation.item.create',item:{type:'message',role:'user',content}},()=>{
     if(this.pending?.id===id)this.send({type:'response.create',response:{output_modalities:['text'],max_output_tokens:800,metadata:{turn:id}}});
    });
   });

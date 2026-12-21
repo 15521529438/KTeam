@@ -70,6 +70,14 @@ class IncompletePlan extends KTeamError{
  constructor(readonly reason:keyof typeof correction){super('assist_control_protocol',502);}
 }
 
+// A 429 alone cannot distinguish a provider rate limit from an empty balance.
+export function voiceProviderError(error:unknown,category?:string){
+ if(category==='balance'||category==='quota'||category==='rate_limit')return new KTeamError('assist_model_'+category,502);
+ if(error instanceof KTeamError&&error.code==='model_http_429'||error instanceof Error&&'status' in error&&error.status===429)
+  return new KTeamError('assist_model_rate_limit',502);
+ return error;
+}
+
 // Return only the two recoverable planning failures to the desktop. Other
 // lease, permission and budget errors must still fail the host request.
 export function controlFailureCode(error:unknown):'assist_control_protocol'|'assist_control_provider'{
@@ -77,7 +85,7 @@ export function controlFailureCode(error:unknown):'assist_control_protocol'|'ass
   if(['assist_control_protocol','model_response_protocol_invalid','model_response_incomplete',
       'routine_readonly_tool_refused','iteration_budget_exhausted'].includes(error.code))return 'assist_control_protocol';
   if(error.code==='assist_control_provider')return error.code;
-  if(error.code==='team_budget_exhausted'||/^(assist_|voice_)/.test(error.code))throw error;
+  if(error.code==='team_budget_exhausted'||error.code==='team_paused'||/^(assist_|voice_)/.test(error.code))throw error;
  }
  return 'assist_control_provider';
 }
@@ -117,6 +125,11 @@ export class VoiceControlSession{
  private capture?:{id?:string;sequence:number;tentative:boolean};
  private answered?:number;
  private latest?:Instruction;
+ // The desktop may decline a returned step without requesting its successor.
+ // An unclaimed transcript or an in-flight plan must never be dropped.
+ canChangeWindow(committed:number){
+  return !this.capture&&(!this.latest||this.latest.sequence===committed&&this.latest.next>1);
+ }
  audio(packet:VoicePacket,committed:number,sequence?:number,tentative=false){
   const start=packet.action==='start'||packet.action==='transcribe';
   const cancel=packet.action==='cancel'&&(this.latest?.clip===packet.id||
@@ -139,8 +152,10 @@ export class VoiceControlSession{
   }else if(cancel){this.latest=undefined;this.capture=undefined;}
   else if(packet.action==='cancel'&&this.capture?.id===packet.id)this.capture=undefined;
   const capture=this.capture;
-  return {revoke:start&&!tentative||cancel,tentative:!!capture?.tentative,abandon:()=>{
-   if(capture?.tentative&&capture===this.capture&&(start||packet.action==='finish'&&packet.id===capture.id))
+  return {revoke:start&&!tentative||cancel,tentative:!!capture?.tentative,abandon:(inactive=false)=>{
+   // An empty or failed final must not leave a phantom recording that
+   // prevents the next utterance from following a different window.
+   if(capture&&(capture.tentative||inactive)&&capture===this.capture&&(start||packet.action==='finish'&&packet.id===capture.id))
     this.capture=undefined;
   },finish:(result:{id?:unknown;text?:unknown})=>{
    if(packet.action==='audio'||packet.action==='cancel')return;

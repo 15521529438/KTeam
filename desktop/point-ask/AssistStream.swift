@@ -62,12 +62,13 @@ enum AssistStream {
         }
     }
     static func run(_ arguments:[String]) -> Never {
-        guard #available(macOS 14.2,*), arguments.count == 2,
+        let frontOnly = arguments.count == 3 && arguments[2] == "front"
+        guard #available(macOS 14.2,*), arguments.count == 2 || frontOnly,
               let pid = pid_t(arguments[0]), pid > 0,
               let id = CGWindowID(arguments[1]), id > 0 else { fail() }
         Task.detached {
             do {
-                try await serve(pid:pid,id:id)
+                try await serve(pid:pid,id:id,frontOnly:frontOnly)
                 exit(0)
             } catch let reason as Change { fail(reason) }
             catch { fail() }
@@ -120,11 +121,11 @@ enum AssistStream {
     }
 
     @available(macOS 14.2,*)
-    private static func serve(pid:pid_t,id:CGWindowID) async throws {
+    private static func serve(pid:pid_t,id:CGWindowID,frontOnly:Bool) async throws {
         var source:WindowFeed?
         let peer = Peer(input:STDIN_FILENO)
         do {
-            try await commands(pid:pid,id:id,peer:peer,source:&source)
+            try await commands(pid:pid,id:id,frontOnly:frontOnly,peer:peer,source:&source)
         } catch is Peer.Disconnected {
             // No response is due. Any in-flight capture has returned.
         } catch {
@@ -135,7 +136,7 @@ enum AssistStream {
     }
 
     @available(macOS 14.2,*)
-    private static func commands(pid:pid_t,id:CGWindowID,peer:Peer,source:inout WindowFeed?) async throws {
+    private static func commands(pid:pid_t,id:CGWindowID,frontOnly:Bool,peer:Peer,source:inout WindowFeed?) async throws {
         var owner:NSDictionary?
         var pinned:PinnedButton?
         var sectionWake:WindowFrames.SectionWake?
@@ -158,6 +159,7 @@ enum AssistStream {
                 if let reason = source?.invalidation { throw reason }
                 let row = try AssistCapture.checkedTarget(pid:pid,id:id,original:owner).get()
                 if let owner, let reason = difference(owner,row) { throw reason }
+                if frontOnly && !AssistCapture.foreground(pid:pid,id:id) { throw Change.target }
                 return row
             }
             var row = try current()
@@ -255,9 +257,11 @@ enum AssistStream {
                 } else if command != "frame\n" && !video { row["revision"] = String(feed.frames.revision) }
             }
             if command == "check\n" || region { row["webReader"] = AXIsProcessTrusted() }
-            // A display hint only. Keep foreground outside the immutable
-            // binding so background control remains scoped to the same window.
-            if command == "check\n" || region || pin || prove || web {
+            // Explicitly selected windows retain their background behavior.
+            // A foreground-only session must prove the window even for pixels.
+            if frontOnly {
+                row["frontmost"] = true
+            } else if command == "check\n" || region || pin || prove || web {
                 row["frontmost"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
             }
             var header = try JSONSerialization.data(withJSONObject:row,options:.withoutEscapingSlashes)

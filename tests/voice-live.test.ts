@@ -81,7 +81,10 @@ test('本地 WebSocket 实际传输重采样音频、画面和带基准的控件
  client.audio(Buffer.alloc(3200));client.endSpeech(false);
  assert.equal(await client.observe({bytes:Buffer.from('ffd8ffd9','hex'),media:'image/jpeg',position:'完整画面'}),true);
  const controls=Array.from({length:20},(_,id)=>({id,label:'按钮'+id}));
- const ask=()=>client.generate(JSON.stringify({app:'demo',controls}),'eA==',ctrl.signal);
+ const ask=()=>{
+  const pending=client.generate(JSON.stringify({app:'demo',controls}),'eA==',ctrl.signal);
+  assert.ok(pending);return pending;
+ };
  assert.equal((await ask()).usage?.input_tokens,123);
  controls[2]!.label='下一页';controls.pop();
  assert.equal(JSON.parse((await ask()).text).text,'ok');
@@ -95,6 +98,27 @@ test('本地 WebSocket 实际传输重采样音频、画面和带基准的控件
  assert.deepEqual(texts[1].updates,[controls[2]]);
  ctrl.abort();
  assert.equal(client.failed,true);
+});
+
+test('实时画面和生成共用容量，第 121 项在计费及派发前退出以便普通视觉接手',async t=>{
+ const f=await fixture();t.after(f.close);
+ const {client,events,ctrl}=f;
+ await until(()=>client.ready);
+ const frame={bytes:Buffer.from('image'),media:'image/png' as const,position:'完整画面'};
+ for(let i=0;i<119;i++)assert.equal(await client.observe(frame),true);
+ let admitted=0;
+ const ask=()=>client.generate('{}','eA==',ctrl.signal,undefined,()=>{admitted++;});
+ // A denied admission must leave the final slot untouched.
+ assert.throws(()=>client.generate('{}','eA==',ctrl.signal,undefined,()=>{throw Error('denied');}),/denied/);
+ const last=ask();
+ assert.ok(last);
+ assert.equal((await last).usage?.input_tokens,123);
+ assert.equal(ask(),undefined);
+ assert.ok(client.failed);
+ assert.equal(admitted,1);
+ assert.equal(events.filter(e=>e.type==='conversation.item.create').length,120);
+ assert.equal(events.filter(e=>e.type==='response.create').length,1);
+ assert.equal(await client.observe(frame),false);
 });
 
 test('实时画面仅接受对应服务端回执，拒绝重叠和取消后到达的帧',async t=>{
@@ -117,13 +141,17 @@ for(const fault of ['tool','replay','hang'])test('实时通道异常只关闭本
  await until(()=>f.client.ready);
  f.fault(fault);
  const controller=new AbortController();
- const ask=()=>f.client.generate('{}','eA==',controller.signal);
- const rejected=assert.rejects(ask());
+ let admitted=0;
+ const ask=()=>f.client.generate('{}','eA==',controller.signal,undefined,()=>{admitted++;});
+ const pending=ask();
+ assert.ok(pending);
+ const rejected=assert.rejects(pending);
  assert.throws(ask);
  if(fault==='hang')controller.abort();
  await rejected;
  assert.ok(f.client.failed);
  assert.throws(ask);
+ assert.equal(admitted,1);
  assert.ok(f.events.filter(e=>e.type==='response.create').length<=1);
 });
 

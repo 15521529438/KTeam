@@ -5,8 +5,8 @@ import type {AssistPreferences as Preferences} from '../../../src/protocol/scree
 import './screen-assist-settings.css';
 
 const features=[
- ['enabled','窗口协作','在随处问或单聊中选择一个窗口。先在本机预览，确认后再提问。'],
- ['continuous','连续协作','仅支持本机识别语音和画面。每次须手动开启，停止后不会自动恢复。'],
+ ['enabled','窗口协作','允许成员按需查看窗口画面。也可以手动固定一个窗口。'],
+ ['continuous','语音操作当前窗口','唤起语音协作就开始听。先切到想操作的窗口，再说话。会向语音服务发送录音，按需向模型发送截图和控件。展开侧边栏、隐藏工具栏等简单操作默认直接执行。'],
  ['notes','允许追加个人跟进','核对草稿和原目标后，逐条确认保存。不会发消息或更新业务系统。'],
 ] as const;
 type Feature=typeof features[number][0];
@@ -59,10 +59,10 @@ export function AssistLocalModel({preference,catalog,pending,change,test,openMod
   <h3>语音协作</h3>
   <div className="settings-connection-card">
    <SettingToggle label="优先使用本地模型" checked={enabled} disabled={!!pending||!enabled&&!selected}
-    description="本地处理控件选择和简单的只读问题。复杂任务或本地不可用时使用成员原模型。实时看屏仍可能向原模型发送画面。"
+    description="本地处理控件选择和简单的只读问题。复杂任务或本地不可用时使用成员原模型。需要看窗口时，画面仍可能发给原模型。"
     onChange={next=>{const modelId=selected?.id||saved;if(modelId)change({enabled:next,modelId});}}/>
    {enabled&&selected&&<SettingToggle label="本地看屏摘要" checked={preference?.vision===true} disabled={!!pending}
-    description="实时看屏时，先把所选窗口的缩略图交给本地视觉模型。局部变化、复杂问题或本地失败时仍会使用成员原模型。"
+    description="开启「边说边看窗口变化」后，先由本地视觉模型查看窗口缩略图。局部变化、复杂问题或本地失败时仍会使用成员原模型。"
     onChange={vision=>change({enabled,modelId:selected.id,vision})}/>}
    {missing&&<p className="settings-description" role="status">之前选择的本地模型已不可用，当前使用成员原模型。{options.length>0?'请重新选择。':''}</p>}
    {catalog&&options.length===0&&<p className="settings-description">请先在「模型设置」中添加本地模型。{openModels&&<button type="button" className="text-link" onClick={openModels}>打开模型设置</button>}</p>}

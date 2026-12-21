@@ -45,6 +45,7 @@ export class VoiceMedia{
  private channels=new Map<Lane,RTCDataChannel>();
  private pending=new Map<Lane,Pending>();
  private frames=new Map<Lane,Frame>();
+ private windowRevision=0;
  private staged?:{at:number;hash:string;ack:Promise<string|undefined>};
  private dead=false;
  private opening=false;
@@ -117,6 +118,11 @@ export class VoiceMedia{
   const last=this.frames.get(lane);
   if(last){clearTimeout(last.timer);last.data.fill(0);this.frames.delete(lane);}
  }
+ clearWindow(){
+  this.windowRevision++;
+  this.staged=undefined;
+  this.clear('audio');this.clear('screen');
+ }
  // Consume a refused screen ticket without making a base64 copy of its pixels.
  discardScreen(ref:string){
   if(this.dead||this.frames.get('screen')?.ref!==ref)return false;
@@ -154,7 +160,7 @@ export class VoiceMedia{
   // SCTP queues Buffer slices by reference. On timeout the caller wipes its
   // input immediately, but unsent fragments must stay intact until the
   // matching receipt drains or this connection closes. One copy per lane.
-  const queued=Buffer.from(raw);
+  const queued=Buffer.from(raw),revision=this.windowRevision;
   const hash=digest(queued);
   const ref=await new Promise<string|undefined>(resolve=>{
    // An ACK can stall behind desktop load. Fall back inline for this
@@ -176,6 +182,8 @@ export class VoiceMedia{
    this.pending.set(lane,{hash,done});
    try{channel.send(queued);}catch{this.close();}
   });
+  // Drain the exact ACK before freeing the lane, even after a window change.
+  if(revision!==this.windowRevision)return;
   if(ref){
    if(lane==='audio'){this.stats.audioPackets++;this.stats.audioBytes+=raw.length;}
    else{this.stats.screenFrames++;this.stats.screenBytes+=raw.length;}
@@ -184,10 +192,10 @@ export class VoiceMedia{
  }
  close=()=>{
   if(this.dead)return;
-  this.dead=true;this.staged=undefined;clearTimeout(this.timeout);
+  this.dead=true;clearTimeout(this.timeout);
   this.session?.removeEventListener('abort',this.close);
   for(const task of this.pending.values())task.done();
-  this.clear('audio');this.clear('screen');this.channels.clear();
+  this.clearWindow();this.channels.clear();
   void this.peer?.close().catch(()=>{});
   this.peer=undefined;
  };

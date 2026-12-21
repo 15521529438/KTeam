@@ -11,6 +11,7 @@ export type VoiceSurface={
 type Rect={x:number;y:number;width:number;height:number};
 type Data=Record<string,unknown>;
 const hash=(value:string|Buffer)=>createHash('sha256').update(value).digest('hex');
+export const voiceWindowIdentity=(app:string,title:string)=>hash(JSON.stringify([app,title]));
 const record=(value:unknown):value is Data=>!!value&&typeof value==='object'&&!Array.isArray(value);
 const fail=():never=>{throw Error('assist_control_blocked');};
 const safeNavigation=/^(?:[上下前后]一?(?:页|張|张|个|条|步|项)|(?:展开|收起|显示|隐藏)(?:详情|明细|更多|详细信息)?|放大|缩小|返回|前进|后退|刷新视图|(?:show|hide)(?: more| details)?|(?:next|previous)(?: page| item)?|back|forward|expand|collapse|zoom in|zoom out)$/iu;
@@ -341,7 +342,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
    controls[launcher.id-1]!.panelLauncher=true;
   }
  }
- const identity=hash(JSON.stringify([app,title]));
+ const identity=voiceWindowIdentity(app,title);
  const image=hash(png);
  const axRevision=hash(JSON.stringify([identity,stable,controls,fields]));
  const revision=hash(JSON.stringify([axRevision,image]));

@@ -233,3 +233,89 @@ test('普通语音会话不允许暂停电脑操作或冒充候选语音流',asy
  await assert.rejects(f.send({action:'audio',id,tentative:true,packet:{action:'start'}}),/assist_invalid/);
  assert.equal(f.requests.length,2);
 });
+
+function followFixture(streaming:boolean){
+ const requests:any[]=[],actions:any[]=[];
+ let identity='window-A',block=false,waiting:Promise<void>|undefined;
+ const computer={
+  ready:false,
+  async followFront(){
+   await waiting;
+   computer.ready=true;
+   return {identity,label:'Example'};
+  },
+  releaseFront(){computer.ready=false;},
+  close(){computer.ready=false;},clearGuide(){},discardWarm(){},prefetch(){},prepareTurn(){},acceptGuide(){},
+  async run(input:unknown){actions.push(input);computer.ready=false;return answer;}
+ };
+ const bar=new VoiceBar(async(_route,input)=>{
+  const body=input as any;
+  requests.push(body);
+  if(body.action==='inspectVoice')return {ok:true,stamp:'frozen',provider:'https://model.example',model:'voice',
+   asr:'https://audio.example',streaming};
+  if(body.action==='voiceAudio')return body.packet.action==='start'?{ok:true,id:randomUUID()}:
+   {ok:true,text:'本轮',controlId:randomUUID()};
+  if(body.action==='changeVoiceWindow'&&block)throw Error('assist_busy');
+  return {ok:true};
+ },()=>0,()=>computer as unknown as import('../desktop/voice-computer.js').VoiceComputer);
+ const send=(raw:unknown):Promise<any>=>bar.invoke(target,raw);
+ async function begin(){
+  const {stamp,followFront,control}=await send({action:'inspect',control:true,followFront:true});
+  assert.equal(followFront,true);
+  assert.equal(control,undefined);
+  const begin={action:'begin',confirmed:true,control:true,stamp,quickNavigation:true};
+  await assert.rejects(send({...begin,control:undefined}),/assist_changed/);
+  const {id}=await send(begin);
+  return id;
+ }
+ return {bar,send,begin,requests,actions,computer,change:(name:string,deny=false)=>{identity=name;block=deny;},
+  pause:(p:Promise<void>)=>{waiting=p;}};
+}
+
+for(const streaming of [true,false]){
+ test('跟随前台只在开口后绑定，跨窗先隔离上下文，重置失败不发语音 '+(streaming?'流式':'整段'),async t=>{
+  const {bar,requests,actions,computer,send,begin,change}=followFixture(streaming);
+  t.after(()=>bar.close());
+  await assert.rejects(send({action:'inspect',followFront:true}),/assist_invalid/);
+  await assert.rejects(send({action:'inspect',control:true,windowId:randomUUID(),followFront:true}),/assist_invalid/);
+  const id=await begin();
+  assert.equal(computer.ready,false);
+  const audio=(packet:unknown)=>send({action:'audio',id,packet});
+  const beginClip=()=>audio(streaming?{action:'start'}:{action:'transcribe',id:randomUUID(),audioBase64:Buffer.alloc(96).toString('base64')});
+  await assert.rejects(beginClip(),/assist_stale/);
+  for(const sequence of [1,2,3]){
+   if(sequence===3)change('window-B');
+   await send({action:'speechStart',id});
+   const clip=streaming?await beginClip():undefined;
+   await send({action:'speechEnd',id,quiet:480,kind:'default'});
+   if(streaming)await audio({action:'finish',id:clip.id,sequence:0,pcm:'AAAA'});
+   else await beginClip();
+   await send({action:'draft',id,sequence,question:'本轮'});
+   await send({action:'accept',id,sequence});
+   assert.equal(computer.ready,false);
+   assert.equal(actions.at(-1).quickNavigation,true);
+   assert.deepEqual(actions.at(-1).previous,sequence===2?{...answer,question:'本轮'}:undefined);
+  }
+  const changes=requests.filter(r=>r.action==='changeVoiceWindow');
+  assert.equal(changes.length,1);
+  assert.deepEqual(changes[0],{action:'changeVoiceWindow',sequence:2,assistId:id,key:requests[1].key});
+  change('window-C',true);
+  await send({action:'speechStart',id});
+  await assert.rejects(beginClip(),/assist_busy/);
+  assert.equal(requests.at(-1).action,'changeVoiceWindow');
+  assert.equal(actions.length,3);
+ });
+}
+
+test('正在绑定前台时关闭语音，迟到的窗口不能发起识别或操作',async t=>{
+ const {bar,requests,send,begin,pause}=followFixture(true);
+ t.after(()=>bar.close());
+ const id=await begin(),hold=gate();
+ pause(hold.promise);
+ await send({action:'speechStart',id});
+ const pending=send({action:'audio',id,packet:{action:'start'}});
+ await send({action:'stop',id});
+ hold.resume();
+ await assert.rejects(pending,/assist_cancelled/);
+ assert.deepEqual(requests.map(r=>r.action),['inspectVoice','beginVoice','stop']);
+});

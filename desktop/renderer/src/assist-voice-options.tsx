@@ -40,7 +40,7 @@ export function AssistVoiceOptions({view,busy,hasInput,onSettings,onReselect}:Pr
    {unavailable&&<small>暂不可用</small>}
    {selected&&canRecord&&unavailable&&<small>仍可录音提问</small>}
   </div>
-  {disabled&&<div><span>尚未开启「连续协作」。</span>{settings('computer','电脑操作')}</div>}
+  {disabled&&<div><span>请先开启「语音操作当前窗口」。</span>{settings('computer','电脑操作')}</div>}
   {needsVoice?<div><span>录音提问需启用语音输入。连续协作还需本机识别。</span>{settings('voice','语音设置')}</div>:
    remoteVoice&&<div><span>当前使用远程语音识别，连续协作需本机识别。</span>{settings('voice','语音设置')}</div>}
   {modelHint&&<div><span>{modelHint}</span>{settings('models','模型设置')}</div>}

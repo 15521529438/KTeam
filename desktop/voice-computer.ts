@@ -14,7 +14,7 @@ import type {PanelBounds,InputWatch} from './voice-takeover.js';
 import {canVerifyEntry,canVerifyLocally,describeAction,disclosureControl,quickNavigationTarget,webPanelTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
- Partial<Pick<ReturnType<typeof createAssistCapture>,'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'|'reviewAfter'>>;
+ Partial<Pick<ReturnType<typeof createAssistCapture>,'frontControl'|'releaseControl'|'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'|'reviewAfter'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
 type Selection={windowId:string;identity:string;app:string};
 type Warm={selected:Selection;reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
@@ -46,17 +46,22 @@ const answer=(suggestion:string):AssistText=>({suggestion,tradeoff:'',draft:''})
 export class VoiceComputer{
  private choices?:Awaited<ReturnType<Capture['controlList']>>;
  private selected?:Selection;
+ private front?:AbortController;
+ private guideWindow?:string;
  private turn?:Turn;
  private answerHint?:{sequence:number;guide:Guide};
  clearGuide(){
   this.answerHint=undefined;
-  if(this.selected)this.capture.guide?.(this.selected.windowId);
+  const id=this.selected?.windowId??this.guideWindow;
+  if(id)this.capture.guide?.(id);
+  this.guideWindow=undefined;
  }
  acceptGuide(sequence:number){
   const hint=this.answerHint;
   this.answerHint=undefined;
-  if(hint?.sequence===sequence&&this.selected&&this.ready&&!this.turn)
-   this.capture.guide?.(this.selected.windowId,hint.guide);
+  const id=this.selected?.windowId??this.guideWindow;
+  if(hint?.sequence===sequence&&id&&!this.lifetime.signal.aborted&&!this.turn)
+   this.capture.guide?.(id,hint.guide);
  }
  private warm?:Warm;
  private refresh?:Warm;
@@ -269,6 +274,39 @@ export class VoiceComputer{
   }:undefined);
  }
  get ready(){return !!this.selected&&!this.lifetime.signal.aborted;}
+ // Each utterance owns one binding. Window identity is local to the main
+ // process, independent of the one-use selection ID and of the app label.
+ async followFront():Promise<{label:string;identity:string}>{
+  if(this.lifetime.signal.aborted)throw failure('assist_cancelled');
+  if(this.turn||this.choices||this.selected&&!this.front)throw failure('assist_busy');
+  if(!this.capture.frontControl||!this.capture.startControl)throw failure('assist_unavailable');
+  this.clearGuide();
+  this.releaseFront();
+  const owner=this.front=new AbortController();
+  try{
+   const row=await this.capture.frontControl(owner.signal);
+   if(this.front!==owner||owner.signal.aborted||this.lifetime.signal.aborted)throw failure('assist_cancelled');
+   this.selected={windowId:row.id,identity:row.identity,app:row.app};
+   this.capture.startControl(row.id);
+   return {label:row.label,identity:row.windowKey};
+  }catch(error){
+   if(this.front===owner)this.releaseFront();
+   throw error;
+  }
+ }
+ releaseFront(){
+  if(!this.front||this.turn)return;
+  this.front.abort();
+  this.front=undefined;
+  this.lastWarm=-Infinity;
+  this.discardWarm();
+  this.setVideoSink();
+  if(this.selected){
+   if(this.answerHint)this.guideWindow=this.selected.windowId;
+   this.capture.releaseControl?.(this.selected.windowId,!!this.answerHint);
+   this.selected=undefined;
+  }
+ }
  startControl(){
   if(!this.selected||!this.ready||this.turn)throw failure('assist_stale');
   this.capture.startControl?.(this.selected.windowId);
@@ -308,12 +346,14 @@ export class VoiceComputer{
   const turn=this.turn;
   this.turn=undefined;
   turn?.controller.abort();
+  this.releaseFront();
  }
  close(){
   this.setVideoSink();this.interrupt();this.lifetime.abort();this.capture.close();
   this.choices=undefined;this.selected=undefined;
  }
  async preview(requested?:string){
+  if(this.front||this.turn)throw failure('assist_busy');
   this.clearGuide();
   this.discardWarm();
   const signal=this.lifetime.signal;
@@ -775,7 +815,8 @@ export class VoiceComputer{
    if(this.turn===turn){
     this.capture.guide?.(windowId);
     this.turn=undefined;
-    if(completed&&navigating&&!signal.aborted&&this.selected===selected){
+    if(this.front)this.releaseFront();
+    else if(completed&&navigating&&!signal.aborted&&this.selected===selected){
      if(reusable&&reusable.revision!==undefined){
       this.lastWarm=performance.now();
       this.warm={selected,controller:new AbortController(),reading:false,read:Promise.resolve(reusable)};

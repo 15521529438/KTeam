@@ -7,7 +7,7 @@ import {createRequire} from 'node:module';
 import {build} from 'esbuild';
 import {privateTempDir} from './helpers/private-temp.js';
 
-test('Option 在其他应用有焦点时仍能收起可见语音条，换显示器只移窗，语音打断优先',async t=>{
+test('唤起和点击语音条保留前台焦点，重复打开空闲面板自动开始，隐藏时禁止录音',async t=>{
  const folder=privateTempDir(join(process.cwd(),'node_modules/.kteam-voice-panel-'));
  t.after(()=>rmSync(folder,{force:true,recursive:true}));
  const file=join(folder,'panel.cjs');
@@ -22,23 +22,28 @@ test('Option 在其他应用有焦点时仍能收起可见语音条，换显示�
  writeFileSync(file,output.outputFiles[0]!.contents);
  const {installPointAssistPanel,boundary}=createRequire(import.meta.url)(file);
  const actions:string[]=[];
- let display=0,visible=false;
+ let display=0,visible=false,defer=false,focusable=true;
  const ipc=new Map<string,Function>();
  let current:Window;
  class Window extends EventEmitter{
   webContents=Object.assign(new EventEmitter(),{mainFrame:{},setWindowOpenHandler(){},send:(msg:string)=>actions.push(msg)});
-  constructor(public bounds:{x:number;y:number;width:number;height:number}){super();current=this;}
+  constructor(public bounds:{x:number;y:number;width:number;height:number;focusable:boolean;acceptFirstMouse:boolean}){
+   super();current=this;focusable=bounds.focusable;
+   assert.equal(bounds.acceptFirstMouse,true);
+  }
   getBounds(){return this.bounds;}
   setBounds(bounds:Window['bounds']){this.bounds=bounds;}
   isFocused(){return false;}
+  isFocusable(){return focusable;}
+  setFocusable(value:boolean){focusable=value;}
   isVisible(){return visible;}
   isDestroyed(){return false;}
-  destroy(){this.emit('closed');}
+  destroy(){visible=false;this.emit('closed');}
   show(){actions.push('show');visible=true;}
   showInactive(){actions.push('inactive');visible=true;}
   setContentProtection(){}
   setVisibleOnAllWorkspaces(){}
-  async loadFile(){this.emit('ready-to-show');}
+  async loadFile(){if(!defer)this.emit('ready-to-show');}
  }
  boundary({
   BrowserWindow:Window,app:{getAppPath:()=>folder},
@@ -56,23 +61,37 @@ test('Option 在其他应用有焦点时仍能收起可见语音条，换显示�
  assert.deepEqual(actions.splice(0),['kteam:voice-toggle']);
  panel.close();
  panel.open({roomId:'room',botId:'bot',name:'助理'});
+ assert.equal(focusable,false);
  assert.deepEqual(actions.splice(0),['inactive']);
+ panel.open({roomId:'room',botId:'bot',name:'助理'});
+ assert.deepEqual(actions.splice(0),['inactive','kteam:voice-toggle']);
  panel.shortcut();
  assert.deepEqual(actions.splice(0),['kteam:voice-toggle']);
  display=1;
  panel.shortcut();
  assert.equal(current!.bounds.x,1308);assert.equal(current!.bounds.y,42);
- assert.deepEqual(actions.splice(0),['inactive']);
+ assert.deepEqual(actions.splice(0),['inactive','kteam:voice-toggle']);
  const invoke=(input:unknown)=>ipc.get('kteam:point-assist')!({senderFrame:current.webContents.mainFrame},'voiceBar',input);
  const {stamp}=await invoke({action:'inspect'});
+ visible=false;
+ assert.equal((await invoke({action:'begin',stamp,confirmed:true})).code,'desktop_sender_forbidden');
+ visible=true;
  const {id}=await invoke({action:'begin',stamp,confirmed:true});
  assert.ok(id);
+ panel.open();
+ assert.deepEqual(actions.splice(0),['inactive']);
  display=0;
  panel.shortcut();
  assert.deepEqual(actions.splice(0),['kteam:voice-toggle']);
  assert.equal(current!.bounds.x,1308);
  await invoke({action:'stop',id});
  panel.shortcut();
- assert.deepEqual(actions.splice(0),['inactive']);
+ assert.deepEqual(actions.splice(0),['inactive','kteam:voice-toggle']);
  assert.equal(current!.bounds.x,308);
+ panel.close();
+ defer=true;
+ panel.open({roomId:'room',botId:'bot',name:'助理'});
+ const pending=invoke({action:'inspect'});
+ panel.close();
+ assert.equal((await pending).code,'desktop_sender_forbidden');
 });

@@ -6,7 +6,7 @@ import {ScreenAssist} from './screen-assist.js';
 import {trustedFrame,type createDesktopAPI} from './semantic-api.js';
 import {MainMicrophone,panelRequest,panelVoice,sameTarget,voiceAssistChoices,assistSettingsPage,type AssistSettingsPage,type PointAssistTarget} from './point-assist-access.js';
 
-type Panel={window:BrowserWindow;session:ScreenAssist;voice:VoiceBar;fromChat:boolean;target?:PointAssistTarget;choices?:PointAssistTarget[]};
+type Panel={window:BrowserWindow;shown:Promise<void>;session:ScreenAssist;voice:VoiceBar;fromChat:boolean;target?:PointAssistTarget;choices?:PointAssistTarget[]};
 type Dependencies={
  root:string;
  controller:ScreenAssist;
@@ -50,6 +50,10 @@ export function installPointAssistPanel(options:Dependencies){
   if(!active||!trustedFrame(event.senderFrame,active.window.webContents.mainFrame))return deny;
   const {window,target,session,voice}=active;
   try{
+   if(method==='target'||method==='voiceBar'||method==='voice'){
+    await active.shown;
+    if(active!==panel||voice!==active.voice||window.isDestroyed()||!window.isVisible())return deny;
+   }
    switch(method){
     case 'target':{
      if(target)return {target,choices:active.choices,fromChat:active.fromChat};
@@ -75,6 +79,7 @@ export function installPointAssistPanel(options:Dependencies){
     case 'voice':return panelVoice(await options.api().integrationSettings());
     case 'voiceBar':
      if(!target||session.occupied)return deny;
+     if(window.isFocusable())window.setFocusable(false);
      return await voice.invoke(target,input);
     case 'screenInChat':
      if(!target||!active.fromChat||voice.occupied||session.occupied)return deny;
@@ -82,6 +87,8 @@ export function installPointAssistPanel(options:Dependencies){
      return {ok:true};
     case 'screenAssist':
      if(!target||voice.occupied)return deny;
+     // The separate, manual screen editor has text fields and needs keyboard focus.
+     if(!window.isFocusable())window.setFocusable(true);
      return await session.invoke(panelRequest(target,input));
     case 'permission':
      if(input?.permission!=='screen-recording'&&input?.permission!=='accessibility')return deny;
@@ -104,30 +111,42 @@ export function installPointAssistPanel(options:Dependencies){
     default:return deny;
    }
   }catch(error){
-   return {ok:false,code:(error as {code?:string}).code??'assist_unavailable'};
+   const code=(error as {code?:unknown}|null)?.code;
+   if(typeof code==='string'&&/^[a-z][a-z0-9_]{1,79}$/.test(code))return {ok:false,code};
+   const message=error instanceof Error?error.message:'';
+   return {ok:false,code:/^(?:assist_|voice_|team_)[a-z0-9_]{1,64}$/.test(message)?message:'assist_unavailable'};
   }
  });
  function currentDisplay(){
   return screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
  }
+ function showAndStart(active:Panel){
+  const {window,session,voice,target}=active;
+  const wasVisible=window.isVisible();
+  window.showInactive();
+  // A new strip starts itself when the renderer receives its initial target.
+  if(wasVisible&&target&&!session.occupied&&!voice.occupied)window.webContents.send('kteam:voice-toggle');
+ }
  function open(target?:PointAssistTarget,fromChat=false){
   if(panel){
    if(target&&(!panel.target||!sameTarget(panel.target,target)))throw Error('assist_busy');
-   panel.window.showInactive();return;
+   showAndStart(panel);return;
   }
   if(microphone.active)throw Error('voice_busy');
   if(mainVisible||options.controller.occupied)throw Error('assist_busy');
   const area=currentDisplay().workArea;
   const width=Math.min(384,area.width-24);
   const window=new BrowserWindow({
-   type:'panel',frame:false,show:false,alwaysOnTop:true,skipTaskbar:true,resizable:false,
+   type:'panel',frame:false,show:false,focusable:false,acceptFirstMouse:true,alwaysOnTop:true,skipTaskbar:true,resizable:false,
    maximizable:false,minimizable:false,fullscreenable:false,title:'KTeam · 语音协作',
    width,height:54,x:area.x+Math.round((area.width-width)/2),y:area.y+12,
    webPreferences:{preload:join(app.getAppPath(),'build','point-assist-preload.cjs'),
     sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true,devTools:false},
   });
-  panel={window,target,fromChat,voice:newVoice(window),session:new ScreenAssist(options.call)};
-  const release=()=>{if(panel?.window===window)close();};
+  let reveal!:()=>void;
+  const shown=new Promise<void>(resolve=>{reveal=resolve;});
+  panel={window,shown,target,fromChat,voice:newVoice(window),session:new ScreenAssist(options.call)};
+  const release=()=>{reveal();if(panel?.window===window)close();};
   const contents=window.webContents;
   window.setContentProtection(true);
   window.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true,skipTransformProcessType:true});
@@ -147,7 +166,7 @@ export function installPointAssistPanel(options:Dependencies){
   window.once('hide',release);
   window.once('unresponsive',release);
   // Keep the user's working app in front when Option opens the floating panel.
-  window.once('ready-to-show',()=>{if(panel?.window===window)window.showInactive();});
+  window.once('ready-to-show',()=>{if(panel?.window===window)window.showInactive();reveal();});
   void window.loadFile(join(app.getAppPath(),'build','renderer','point-assist.html')).catch(release);
  }
  ipcMain.handle('kteam:open-voice-assist',async(event,roomId)=>{
@@ -176,7 +195,7 @@ export function installPointAssistPanel(options:Dependencies){
   if(screen.getDisplayMatching(bounds).id!==display.id){
    const area=display.workArea;
    window.setBounds({...bounds,x:area.x+Math.round((area.width-bounds.width)/2),y:area.y+12});
-   window.showInactive();
+   showAndStart(panel);
    return;
   }
   if(window.isVisible()&&!session.occupied){

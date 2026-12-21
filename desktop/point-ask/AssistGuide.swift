@@ -1,12 +1,11 @@
 import AppKit
-import Security
 import Carbon.HIToolbox
 
 // The pipe is write-only from the desktop. A binding has to match the
 // already approved capture exactly before any display request is accepted.
 enum GuideCommand {
     struct Binding {
-        let stamp:String, bundle:String, frame:CGRect
+        let stamp:String, bundle:String, frame:CGRect, frontTitle:String?
     }
 
     struct Mark {
@@ -29,11 +28,12 @@ enum GuideCommand {
         }
         switch kind {
         case "bind":
-            guard row.count == 7, let stamp = row["stamp"] as? String, !stamp.isEmpty,
+            let frontTitle = row["frontTitle"] as? String
+            guard row.count == (frontTitle == nil ? 7 : 8), let stamp = row["stamp"] as? String, !stamp.isEmpty,
                   let bundle = row["bundle"] as? String, !bundle.isEmpty,
                   let x = number("x"), let y = number("y"), let w = number("width"), let h = number("height"),
                   w > 0, h > 0 else { return nil }
-            return .bind(Binding(stamp:stamp,bundle:bundle,frame:CGRect(x:x,y:y,width:w,height:h)))
+            return .bind(Binding(stamp:stamp,bundle:bundle,frame:CGRect(x:x,y:y,width:w,height:h),frontTitle:frontTitle))
         case "hide": return row.count == 1 ? .hide : nil
         case "answer","point":
             guard let raw = row["text"] as? String, raw.utf16.count <= 160,
@@ -244,27 +244,11 @@ private final class GuideView:NSView {
 }
 
 enum GuideVisibility {
-    // The signed driver's cursor is drawn on an otherwise transparent
-    // full-display surface. Do not mistake this for an application window.
-    private static func cursorSurface(_ pid:pid_t,_ frame:CGRect) -> Bool {
-        guard NSRunningApplication(processIdentifier:pid)?.bundleIdentifier == "com.trycua.driver",
-              let primary = NSScreen.screens.first,
-              NSScreen.screens.contains(where:{ GuideLayout.flipped($0.frame,height:primary.frame.maxY) == frame })
-        else { return false }
-        let policy = #"identifier "com.trycua.driver" and anchor apple generic and certificate leaf[subject.OU] = "YCK386LBJ7""#
-        let flags = SecCSFlags(rawValue:0)
-        var requirement:SecRequirement?, guest:SecCode?
-        guard SecRequirementCreateWithString(policy as CFString,flags,&requirement) == errSecSuccess, let requirement,
-              SecCodeCopyGuestWithAttributes(nil,[kSecGuestAttributePid:pid] as CFDictionary,flags,&guest) == errSecSuccess,
-              let guest else { return false }
-        return SecCodeCheckValidity(guest,flags,requirement) == errSecSuccess
-    }
-
     // Entries are front-to-back. An unrelated overlay anywhere over the
     // guide, or a different front window of this app, invalidates the mark.
     static func clear(_ rows:[[String:Any]],pid:pid_t,id:CGWindowID,original:CGRect,title:String,
                       coverage:CGRect,helper:pid_t,
-                      isCursor:(pid_t,CGRect)->Bool = cursorSurface,
+                      isCursor:(pid_t,CGRect)->Bool = AssistCapture.cursorSurface,
                       isDock:(pid_t)->Bool = { NSRunningApplication(processIdentifier:$0)?.bundleIdentifier == "com.apple.dock" }) -> Bool {
         for row in rows {
             guard let owner = row[kCGWindowOwnerPID as String] as? pid_t,
@@ -400,7 +384,8 @@ final class AssistGuide:NSObject,NSApplicationDelegate {
                   row["stamp"] as? String == binding.stamp, row["bundle"] as? String == binding.bundle,
                   row["x"] as? CGFloat == binding.frame.minX, row["y"] as? CGFloat == binding.frame.minY,
                   row["width"] as? CGFloat == binding.frame.width, row["height"] as? CGFloat == binding.frame.height,
-                  let title = row["title"] as? String else { stop(); return }
+                  let title = row["title"] as? String,
+                  binding.frontTitle == nil || (binding.frontTitle == title && AssistCapture.foreground(pid:pid,id:id)) else { stop(); return }
             self.title = title
             target = binding.frame
             owner = row as NSDictionary

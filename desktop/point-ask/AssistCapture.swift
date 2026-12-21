@@ -67,12 +67,63 @@ enum AssistCapture {
             !["kteam","密码","钥匙串","系统设置"].contains(where:name.lowercased().contains)
     }
 
-    private static func controlList() -> [String:Any] {
-        guard !IsSecureEventInputEnabled() else { return ["failed":true] }
+    // The signed driver's cursor lives on a transparent display-sized layer.
+    // Match its geometry in the same Quartz coordinates as the window list.
+    static func cursorSurface(_ pid:pid_t,_ frame:CGRect) -> Bool {
+        guard NSRunningApplication(processIdentifier:pid)?.bundleIdentifier == "com.trycua.driver" else { return false }
+        var count:UInt32 = 0
+        guard CGGetActiveDisplayList(0,nil,&count) == .success, count > 0 else { return false }
+        var displays = [CGDirectDisplayID](repeating:0,count:Int(count))
+        guard CGGetActiveDisplayList(count,&displays,&count) == .success,
+              displays.prefix(Int(count)).contains(where:{ CGDisplayBounds($0) == frame }) else { return false }
+        let policy = #"identifier "com.trycua.driver" and anchor apple generic and certificate leaf[subject.OU] = "YCK386LBJ7""#
+        let flags = SecCSFlags(rawValue:0)
+        var requirement:SecRequirement?, guest:SecCode?
+        guard SecRequirementCreateWithString(policy as CFString,flags,&requirement) == errSecSuccess, let requirement,
+              SecCodeCopyGuestWithAttributes(nil,[kSecGuestAttributePid:pid] as CFDictionary,flags,&guest) == errSecSuccess,
+              let guest else { return false }
+        return SecCodeCheckValidity(guest,flags,requirement) == errSecSuccess
+    }
+
+    // Resolve the actual top window before any eligibility filter. A small,
+    // private or unavailable window in front never selects the one behind it.
+    static func frontWindow(_ rows:[[String:Any]],pid:pid_t,
+                            isCursor:(pid_t,CGRect)->Bool = cursorSurface) -> CGWindowID? {
+        for row in rows {
+            guard let layer = row[kCGWindowLayer as String] as? Int else { return nil }
+            if layer != 0 { continue }
+            guard let owner = row[kCGWindowOwnerPID as String] as? pid_t,
+                  let number = row[kCGWindowNumber as String] as? CGWindowID, number > 0 else { return nil }
+            if owner == pid { return number }
+            guard row[kCGWindowName as String] as? String == "",
+                  let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation:bounds),
+                  isCursor(owner,frame) else { return nil }
+        }
+        return nil
+    }
+    static func foreground(pid:pid_t,id:CGWindowID) -> Bool {
+        guard let current = NSWorkspace.shared.frontmostApplication, current.processIdentifier == pid,
+              let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],
+                  kCGNullWindowID) as? [[String:Any]], frontWindow(rows,pid:pid) == id else { return false }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    }
+    private static func controlList(frontOnly:Bool = false) -> [String:Any] {
+        guard !IsSecureEventInputEnabled() else { return frontOnly ? ["sensitive":true] : ["failed":true] }
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        var choices = windows(target:nil,pid:nil,bind:false)
-        if let front, let first = choices.firstIndex(where: { $0["pid"] as? pid_t == front }) {
+        if frontOnly && !CGPreflightScreenCaptureAccess() { return ["permission":false] }
+        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],
+            kCGNullWindowID) as? [[String:Any]] ?? []
+        let number = front.flatMap { frontWindow(rows,pid:$0) }
+        if frontOnly && number == nil { return ["windows":[]] }
+        var choices = windows(target:frontOnly ? number : nil,pid:frontOnly ? front : nil,bind:frontOnly,
+                              includeTitle:frontOnly,snapshot:rows)
+        if let front, let number, let first = choices.firstIndex(where: {
+            $0["pid"] as? pid_t == front && $0["window"] as? CGWindowID == number
+        }), !IsSecureEventInputEnabled(), foreground(pid:front,id:number) {
             choices[first]["frontmost"] = true
+        } else if frontOnly {
+            return ["windows":[]]
         }
         return ["windows":choices]
     }
@@ -101,12 +152,15 @@ enum AssistCapture {
     }
 
     private static func windows(target:CGWindowID?, pid:pid_t?, bind:Bool, includeTitle:Bool = false,
-                                original:NSDictionary? = nil, rejected:(StreamChange)->Void = { _ in }) -> [[String:Any]] {
+                                original:NSDictionary? = nil, snapshot:[[String:Any]]? = nil,
+                                rejected:(StreamChange)->Void = { _ in }) -> [[String:Any]] {
         // Avoid enumerating every other app during each selected-window check.
         // Including a window by ID can also return off-screen windows. If the
         // on-screen flag is unavailable, retain the original visibility filter.
         let rows:[[String:Any]]
-        if let target, target > 0, pid != nil,
+        if let snapshot {
+            rows = snapshot
+        } else if let target, target > 0, pid != nil,
            let subset = CGWindowListCopyWindowInfo([.optionIncludingWindow,.excludeDesktopElements],target) as? [[String:Any]],
            subset.count == 1, let row = subset.first, let visible = row[kCGWindowIsOnscreen as String] as? Bool {
             guard visible else { rejected(.offscreen); return [] }
@@ -240,6 +294,7 @@ enum AssistCapture {
         if arguments == ["takeover"] { AssistInputGuard.run() }
         if arguments == ["ocr-stream"] { serveOCR() }
         if arguments == ["controlList"] { return controlList() }
+        if arguments == ["controlFront"] { return controlList(frontOnly:true) }
         if arguments.first == "controlCheck" {
             guard arguments.count == 3, !IsSecureEventInputEnabled(),
                   let pid = pid_t(arguments[1]), pid > 0, let id = CGWindowID(arguments[2]), id > 0 else { return ["failed":true] }

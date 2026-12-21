@@ -50,7 +50,8 @@ test('窗口协作的预览、录音与本人跟进边界',async t=>{
   assert.throws(()=>ui.assistLocalCatalog({revision:'r',models:[local,local]}));
   const model=(preference?:unknown,pending?:string)=>render('AssistLocalModel',{catalog,preference,pending});
   assert.match(model(),/优先使用本地模型.*aria-checked="false"/);
-  assert.match(model(),/本地处理控件选择和简单的只读问题.*原模型.*实时看屏/);
+  assert.match(model(),/本地处理控件选择和简单的只读问题.*原模型.*画面仍可能发给原模型/);
+  assert.match(render('AssistToggles',{data:{revision:1,enabled:true,continuous:true,notes:false},busy:false}),/唤起语音协作就开始听/);
   assert.match(model(),/本地 A.*测试连接.*固定文字/);
   assert.doesNotMatch(model(),/远程模型|private-|<input/);
   const deleted=model({enabled:true,modelId:'removed'});

@@ -7,7 +7,7 @@ import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame,type VideoEncodingCache} from './assist-stream.js';
 import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
-import {actionStep,webPanelTarget,samePanelLauncher,disclosureControl,localGuideTarget,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,sectionReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,webPanelTarget,samePanelLauncher,disclosureControl,localGuideTarget,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,sectionReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,voiceWindowIdentity,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
@@ -23,7 +23,7 @@ export function videoChoiceHint(frontmost:boolean|undefined,controls:VoiceSurfac
 }
 type Region={crop?:AssistBox;masks?:AssistBox[]};
 type WindowRef={
- pid:number;window:number;bundle:string;stamp:string;app:string;frontmost?:boolean;
+ pid:number;window:number;bundle:string;stamp:string;app:string;frontmost?:boolean;frontTitle?:string;
  x:number;y:number;width:number;height:number;document?:string;
 };
 type Item=Record<string,unknown>;
@@ -140,12 +140,27 @@ export async function getAssistAnchor(frame:AssistFrame,anchor:string,signal?:Ab
 
 async function windows(args:string[],signal?:AbortSignal){
  const value=await point(pointProgram(),args,signal);
+ if(value.permission===false)return fail('assist_permission');
+ if(value.sensitive===true)return fail('assist_capture_sensitive');
  if(!Array.isArray(value.windows))return fail();
- return value.windows.filter((row):row is WindowRef=>record(row)&&typeof row.bundle==='string'&&!!row.bundle&&
+ return value.windows.filter((row):row is WindowRef&{title?:unknown}=>record(row)&&typeof row.bundle==='string'&&!!row.bundle&&
   typeof row.stamp==='string'&&!!row.stamp&&typeof row.app==='string'&&row.app.length<=128&&!/[\p{C}]/u.test(row.app)&&
   Number.isSafeInteger(row.pid)&&Number(row.pid)>0&&Number.isSafeInteger(row.window)&&Number(row.window)>0&&
   [row.width,row.height,row.x,row.y].every(Number.isFinite)&&Number(row.width)>0&&Number(row.height)>0&&
   (!row.document||typeof row.document==='string'));
+}
+
+const controllable=(row:WindowRef)=>!/(?:terminal|iterm|alacritty|wezterm|kitty|ghostty|warp-terminal|keychain|authentication|securityagent|coreauth|loginwindow|controlcenter|systemuiserver)/i.test(row.bundle);
+
+export function frontControlTarget(rows:(WindowRef&{title?:unknown})[]){
+ const row=rows[0];
+ if(rows.length!==1||!row||row.frontmost!==true||!controllable(row)||typeof row.title!=='string')return fail('assist_no_window');
+ if(sensitiveText(row.title))return fail('assist_capture_sensitive');
+ const {title,...window}=row;
+ const ref={...window,frontTitle:title};
+ const identity=voiceWindowIdentity(row.app,title);
+ const windowKey=createHash('sha256').update(JSON.stringify([row.pid,row.stamp,row.bundle,row.window,row.document,identity])).digest('hex');
+ return {ref,identity,windowKey};
 }
 
 function sameFrame(bounds:unknown,ref:Pick<WindowRef,'x'|'y'|'width'|'height'>){
@@ -153,9 +168,11 @@ function sameFrame(bounds:unknown,ref:Pick<WindowRef,'x'|'y'|'width'|'height'>){
 }
 
 async function verify(ref:WindowRef,bind:boolean|'control',signal:AbortSignal){
- const rows=await windows([bind==='control'?'controlCheck':bind?'bind':'check',String(ref.pid),String(ref.window)],signal);
+ const rows=await windows(ref.frontTitle!==undefined?['controlFront']:
+  [bind==='control'?'controlCheck':bind?'bind':'check',String(ref.pid),String(ref.window)],signal);
  const row=rows[0];
  if(rows.length!==1||!row||row.pid!==ref.pid||row.window!==ref.window||row.stamp!==ref.stamp||row.bundle!==ref.bundle||
+    ref.frontTitle!==undefined&&(row.frontmost!==true||row.title!==ref.frontTitle||row.document!==ref.document)||
     !sameFrame(row,ref)||(ref.document&&ref.document!==row.document))return fail('assist_changed');
  return row;
 }
@@ -1347,7 +1364,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      const press=direct&&review.watch&&review.receipt&&stream&&revision!==undefined?
       prepareDisclosure(ref,title,direct,{quick:review.quick===true,front:stream.frontmost,reader:stream.webReader,
        authorized:review.beforeDispatch,signal}):undefined;
-     const baseline=isolated&&stream?(await stream.check(signal,title)).revision:undefined;
+     const baseline=(isolated||ref.frontTitle!==undefined)&&stream?(await stream.check(signal,title)).revision:undefined;
      await review.watch?.check();
      const started=performance.now();
      let submitted=false;
@@ -1692,13 +1709,14 @@ export function createAssistCapture(){
  const controlled=(id:string)=>controlRefs.has(id)?selected(id):fail('assist_changed');
  let feed:ControlStream|undefined;
  let overlay:AssistGuide|undefined;
+ let guideOnly:{id:string;ref:WindowRef}|undefined;
  let videoSink:VideoSink|undefined;
  let videoClip:symbol|undefined;
  let videoUnavailable:(()=>void)|undefined;
- function stopFeed(){overlay?.close();overlay=undefined;feed?.close();feed=undefined;}
+ function stopFeed(){guideOnly=undefined;overlay?.close();overlay=undefined;feed?.close();feed=undefined;}
  function withControl<T extends {frame:AssistFrame|undefined}>(id:string,ref:WindowRef,signal:AbortSignal,
   run:(connection:Connection,active:AbortSignal,stream?:ControlStream)=>Promise<T>,prefetch=false){
-  if(ref!==controlled(id))return fail('assist_changed');
+  if(ref!==controlled(id)||ref.frontTitle!==undefined&&!feed)return fail('assist_changed');
   // Resolve the pipe only when this read owns the queue. An interrupt
   // may retire the preceding turn's pipe while a correction is waiting.
   let stream:ControlStream|undefined;
@@ -1727,6 +1745,26 @@ export function createAssistCapture(){
   return withControl(id,ref,signal,(connection,active,stream)=>sample(ref,connection,active,review,stream),prefetch&&'observe' in review);
  }
  return {
+  async frontControl(signal:AbortSignal){
+   const active=signalFor(signal),version=++generation;
+   stopFeed();refs.clear();controlRefs.clear();void controlDriver.reset();
+   const rows=await windows(['controlFront'],active);
+   check(active);
+   if(generation!==version)return fail('assist_changed');
+   const {ref,identity,windowKey}=frontControlTarget(rows);
+   const id:string=randomUUID();
+   refs.set(id,ref);controlRefs.add(id);
+   return {id,app:ref.app,label:ref.app,identity,windowKey};
+  },
+  releaseControl(id:string,keepGuide=false){
+   const ref=refs.get(id);
+   if(ref?.frontTitle===undefined||!controlRefs.delete(id))return;
+   refs.delete(id);
+   stopFeed();void controlDriver.reset();
+   // A completed answer may still draw a single pointer, without keeping
+   // the window ID in any set that authorizes a read or an action.
+   if(keepGuide)guideOnly={id,ref};
+  },
   setVideoSink(sink?:VideoSink,unavailable?:()=>void){videoSink=sink;videoClip=sink?Symbol():undefined;videoUnavailable=unavailable;},
   watchInput(panel:PanelBounds|undefined,stop:()=>void){
    if(process.platform!=='darwin'||lifetime.signal.aborted)return;
@@ -1739,7 +1777,7 @@ export function createAssistCapture(){
    check(active);
    if(generation!==version)return fail('assist_changed');
    const counts=new Map<string,number>();
-   return rows.filter(row=>!/(?:terminal|iterm|alacritty|wezterm|kitty|ghostty|warp-terminal|keychain|authentication|securityagent|coreauth|loginwindow|controlcenter|systemuiserver)/i.test(row.bundle))
+   return rows.filter(controllable)
     .slice(0,100).map(row=>{
      const id=randomUUID(),ordinal=(counts.get(row.app)??0)+1;
      counts.set(row.app,ordinal);refs.set(id,row);controlRefs.add(id);
@@ -1751,9 +1789,11 @@ export function createAssistCapture(){
    feed=new ControlStream(controlled(id));
   },
   guide(id:string,value?:Guide){
-   if(!value){overlay?.close();return;}
-   const ref=refs.get(id);
-   if(!ref||feed?.ref!==ref||feed.frontmost===false||!controlRefs.has(id)||lifetime.signal.aborted||process.platform!=='darwin')return;
+   if(!value){overlay?.close();guideOnly=undefined;return;}
+   const retired=guideOnly?.id===id&&!feed?guideOnly.ref:undefined;
+   const ref=retired??refs.get(id);
+   if(!ref||!retired&&(feed?.ref!==ref||feed.frontmost===false||!controlRefs.has(id))||lifetime.signal.aborted||process.platform!=='darwin')return;
+   guideOnly=undefined;
    overlay??=new AssistGuide(pointProgram(),ref);
    overlay.show(value);
   },

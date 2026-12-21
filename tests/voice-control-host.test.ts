@@ -2,7 +2,16 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import {controlStepLimit,type VoiceControl} from '../src/protocol/voice-control.js';
-import {compactVoiceReadPrompt,parseControlPlan,silentControlTranscript,VoiceControlSession} from '../src/service/voice-control.js';
+import {compactVoiceReadPrompt,controlFailureCode,parseControlPlan,silentControlTranscript,VoiceControlSession,voiceProviderError} from '../src/service/voice-control.js';
+
+test('服务商明确给出余额或用量时单独提示，单凭 429 不推断余额',()=>{
+ const error=Object.assign(Error('private'),{status:429});
+ for(const category of [undefined,'rate_limit','balance','quota']){
+  const failure=voiceProviderError(error,category);
+  assert.throws(()=>controlFailureCode(failure),{message:'assist_model_'+(category??'rate_limit')});
+ }
+ assert.equal(controlFailureCode(voiceProviderError(Error('private 429'))),'assist_control_provider');
+});
 
 const controls:VoiceControl[]=[
  {id:3,role:'AXButton',label:'明细',actions:['click']},
