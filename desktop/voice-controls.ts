@@ -1,6 +1,7 @@
 import {samePanelEntry,webPanel,openedWebPanel,changedSection,type PanelStage} from './voice-panel.js';
 import {recordPassiveText,recordRemoteClock} from './voice-passive-text.js';
 import {createHash} from 'node:crypto';
+import {sensitiveEntry} from '../src/service/spoken-entry.js';
 import {clickLabel,entryLabel,focusLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
 
 export type VoiceAction=Exclude<ControlPlan,{action:'answer'}>;
@@ -348,7 +349,9 @@ export function voiceSurface(app:string,title:string,bounds:Rect&{frontTitle?:st
     // nonempty value (including whitespace) can never be overwritten.
     const entryCandidate=(node.value==null||node.value==='')&&
      (node.value_description==null||node.value_description==='')&&
-     !danger.test(normal(node.identifier))&&!/(?:secure|password|passcode|secret|token|credential|otp)/iu.test(normal(node.identifier));
+     !/(?:secure|password|passcode|secret|token|credential|otp)/iu.test(normal(node.identifier))&&
+     ![node.identifier,node.title,node.label,node.placeholder,node.description,node.help].map(normal)
+      .some(text=>sensitiveEntry(text)||sensitiveEntry(text.replace(/([a-z])([A-Z])/gu,'$1 $2').replace(/[_-]/gu,' ')));
     const pressable=node.enabled===true&&Array.isArray(node.actions)&&node.actions.includes('AXPress');
     guide.inputs.set(id,{role,frame:{x,y,w,h},key,entryCandidate,pressable});
    }
@@ -453,7 +456,16 @@ export function focusSite(surface:VoiceSurface,plan:VoiceAction){
 export function directEntrySite(surface:VoiceSurface,plan:VoiceAction){
  if(plan.action!=='setText')return;
  const site=fieldSite(surface,plan.id);
- if(site?.entryCandidate&&canVerifyEntry(surface,plan))return site;
+ if(!site?.entryCandidate||!canVerifyEntry(surface,plan))return;
+ // The native reader resolves the centre of this rectangle. A different
+ // editor under that point could otherwise satisfy the empty-value check.
+ const {x,y,w,h}=site.frame;
+ for(const field of surface.fields){
+  if(field.id===plan.id||!field.anchor)continue;
+  const other=fieldSite(surface,field.id)?.frame;
+  if(!other||x+w/2>=other.x&&x+w/2<=other.x+other.w&&y+h/2>=other.y&&y+h/2<=other.y+other.h)return;
+ }
+ return site;
 }
 // A caret can blink without changing the tree, and a repaint cannot
 // establish focus. The caller must also obtain the foreground AX proof.

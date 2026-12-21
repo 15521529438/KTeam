@@ -35,7 +35,7 @@ export function spokenFieldFocus(speech:string,controls:VoiceControl[]):EntryReq
  return {field:field.label,plan:{action:'focus',id:field.id}};
 }
 
-function sensitive(value:string){
+export function sensitiveEntry(value:string){
  const normalized=value.normalize('NFKC');
  return [normalized,normalized.replace(/\s+/gu,'')].some(text=>dangerousVoiceControl.test(text)||
   /口令|令牌|证件号|身份证|校验码|动态码|私钥|秘钥|\b(?:otp|pin|token|secret|passcode|passphrase|api[ _-]?key)\b/iu.test(text));
@@ -50,16 +50,19 @@ const genericEditor=/^(?:(?:当前|这个|该)(?:窗口|页面|界面)?的?)?(?:
 // Only the user's final utterance can supply the literal. Match the whole
 // command, keeping the original spelling and punctuation inside the value.
 function literalEntry(speech:string){
- if(speech.length>200||/[\p{C}\p{Zl}\p{Zp}]/u.test(speech)||sensitive(speech))return;
+ if(speech.length>200||/[\p{C}\p{Zl}\p{Zp}]/u.test(speech)||sensitiveEntry(speech))return;
  // The preposition can be transcribed as its homophone. Only resolve it
  // before an explicit field type and location, never inside the name or value.
  speech=speech.replace(/^(请|麻烦)再(?=[\p{L}\p{N} _-]{1,61}(?:文本框|输入框|编辑框|字段)(?:里|中)(?:填写|填入|输入|写入|键入))/u,'$1在');
- const compact=speech.normalize('NFKC').replace(/\s+/gu,'');
+ // The recognizer can insert a pause between the field name and verb.
+ // Keep every separator inside the dictated value for compound checks.
+ const compact=speech.normalize('NFKC').replace(/\s+/gu,'')
+  .replace(/^(在|[^,]{1,12}在)([\p{L}\p{N}_-]{1,64}?(?:输入框|输入栏|输入区|文本框|编辑框|字段)(?:里面|里|中|内)?),(?=输入|填写|写入)/u,'$1$2');
  if(compound.test(compact)||anotherAction.test(compact))return;
  const phrase=speech.trim().replace(/[。.]$/u,'').replace(/^(?:现在)?(?:请|麻烦|劳驾)?(?:你)?(?:帮我|替我|给我)?(?:直接)?/u,'').trim();
  const into=/^(?:把|将)(.+?)(?:写到|写进|填到|输入到)(.{1,64}?)(?:里面|里|中)?$/u.exec(phrase);
  if(into?narrationOnly(speech):!visualOperationRequested(speech))return;
- const named=/^在(.{1,64}?)(?:里面|里|中|内|(?<=输入框|输入栏|输入区|文本框|编辑框|字段))(?:填写|填入|输入|写入|键入)(.+)$/u.exec(phrase)??
+ const named=/^在(.{1,64}?)(?:里面|里|中|内|(?<=输入框|输入栏|输入区|文本框|编辑框|字段))[，,\s]*(?:填写|填入|输入|写入|键入)(.+)$/u.exec(phrase)??
   /^(?:把|将)(.{1,64}?)(?:(?:里|中)?的(?:内容|文字|值))?(?:改为|改成)(.+)$/u.exec(phrase);
  if(named&&into)return;
  const name=(named?.[1]??into?.[2]??'').trim();
@@ -86,6 +89,6 @@ export function spokenEntry(speech:string,controls:VoiceControl[]):EntryRequest|
  const field=candidates[0];
  if(!field||!field.actions.includes('setText'))return generic?'unavailable':undefined;
  // The complete name and value must fit the verifiedControlResult receipt.
- if(sensitive(field.label)||entryLabel(field.label,text).length>195)return 'unavailable';
+ if(sensitiveEntry(field.label)||entryLabel(field.label,text).length>195)return 'unavailable';
  return {field:field.label,plan:{action:'setText',id:field.id,text}};
 }

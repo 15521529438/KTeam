@@ -738,7 +738,7 @@ export class VoiceComputer{
     },signal,visualClick||staleDisclosure):surface;
     while(turn.held)await turn.held;
     guard();
-    this.capture.guide?.(windowId,actionGuide(basis,action));
+    if(!direct)this.capture.guide?.(windowId,actionGuide(basis,action));
     if((confirm||visualClick)&&!quick&&!direct){
      turn.progress.message='等待确认';
      const allowed=await this.confirm(turn,label,input);

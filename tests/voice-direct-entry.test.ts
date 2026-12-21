@@ -16,12 +16,13 @@ test('直写候选只接受完整、可定位的普通输入框，既有内容�
  assert.ok(candidate(field));
  assert.ok(candidate({...field,role:'AXTextField',value:''}));
  for(const patch of [{value:'草稿'},{value:' '},{value:'\n'},{value:[]},{value_description:'保留'},
-   {identifier:'apiToken'},{help:'密码'},{role:'AXButton'},{is_password:true},{subrole:'AXSecureTextField'},
+   {identifier:'apiToken'},{identifier:'apiKey'},{title:'备注',placeholder:'OTP'},{help:'密码'},{role:'AXButton'},{is_password:true},{subrole:'AXSecureTextField'},
    {enabled:false},{editable:false},{read_only:true},{visible:false},{element_token:'stale:2'}]){
   assert.equal(candidate({...field,...patch}),undefined,JSON.stringify(patch));
  }
  assert.equal(candidate(field,{...field,element_index:2,element_token:undefined}),undefined);
  assert.equal(candidate(field,{...field,element_index:2,element_token:'before:2'}),undefined);
+ assert.equal(candidate(field,{...field,label:'其他',element_index:2,element_token:'before:2',frame:{...field.frame,x:17}}),undefined);
  assert.equal(candidate(field,{...field,role:'AXStaticText'}),undefined);
  assert.equal(directEntrySite(scene([field],'frame',[field]).surface,write),undefined);
 });
@@ -61,7 +62,7 @@ test('直写派发前重新定位同一控件，只用新快照中的令牌，�
 
 test('只有本轮前台授权的字面口述可以直写一次，改口和结果未知不重放，不能再派发提交',async()=>{
  for(const mode of ['ok','draft','unknown','disabled','preview','model','visual','substitution','ambiguous','interrupted',
-  'nonFinal','noSpeech','permission','missing','dispatchError','replay']){
+  'nonFinal','noSpeech','permission','missing','dispatchError','changedAfter','replay']){
   const id=randomUUID(),app='试验',label=app;
   const items=mode==='ambiguous'?[field,{...field,element_index:2,element_token:'before:2',frame:{...field.frame,y:60}}]:
    [mode==='draft'?{...field,value:'已有草稿'}:field];
@@ -82,6 +83,7 @@ test('只有本轮前台授权的字面口述可以直写一次，改口和结�
     dispatch();
     writes++;
     if(mode==='dispatchError')throw Error('assist_effect_unknown');
+    if(mode==='changedAfter')throw Error('assist_changed');
     if(mode!=='missing')receipt(23);
     if(mode==='interrupted')computer.hold(1)();
    },
@@ -105,13 +107,13 @@ test('只有本轮前台授权的字面口述可以直写一次，改口和结�
      return mode==='replay'?write:{action:'answer',text:'已填写'};
     }});
    if(['nonFinal','substitution','ambiguous','noSpeech','replay'].includes(mode))await assert.rejects(pending,/assist_invalid/);
-   else if(['interrupted','missing','dispatchError'].includes(mode))await assert.rejects(pending,/assist_effect_unknown/);
+   else if(['interrupted','missing','dispatchError','changedAfter'].includes(mode))await assert.rejects(pending,/assist_effect_unknown/);
    else if(mode==='permission')await assert.rejects(pending,/assist_permission/);
    else{
     const response=await pending;
     if(mode==='draft'||mode==='unknown')assert.match('suggestion' in response?response.suggestion:'',/未写入/);
    }
-   assert.equal(writes,['ok','missing','interrupted','dispatchError','replay'].includes(mode)?1:0,mode);
+   assert.equal(writes,['ok','missing','interrupted','dispatchError','changedAfter','replay'].includes(mode)?1:0,mode);
    assert.equal(approvals,['disabled','preview','model','visual'].includes(mode)?1:0,mode);
    assert.equal(verified,['ok','replay'].includes(mode)?1:0,mode);
   }finally{computer.close();}

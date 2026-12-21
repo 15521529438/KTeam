@@ -12,7 +12,7 @@ type Props={
 };
 type Control={windows:{id:string;label:string}[];windowId:string;preview?:{png:string;width:number;height:number}};
 type VoiceChoices={quickNavigation?:true;brief?:true;remember?:boolean;realtime?:true};
-type Destination={followFront?:true;realtime?:string;sampled?:boolean;brief?:boolean;remember?:boolean;stamp:string;provider:string;asr:string;model:string;streaming:boolean;control?:Control};
+type Destination={resume?:boolean;followFront?:true;realtime?:string;sampled?:boolean;brief?:boolean;remember?:boolean;stamp:string;provider:string;asr:string;model:string;streaming:boolean;control?:Control};
 export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string};pulse?:true};
 type Recording={
  controller:AbortController;stamp:string;id?:string;interrupt?:()=>void;
@@ -20,7 +20,7 @@ type Recording={
 };
 type Stage='idle'|'checking'|'confirm'|'opening'|'live'|'stopping';
 type ListenMode='current'|'draft';
-type Caption={segment:number;text:string;final:boolean};
+type Caption={segment:string;text:string;final:boolean};
 const labels={
  listening:'正在听',checking:'已暂停，正在听',speaking:'正在听',drafting:'起草中',acting:'正在看屏',preview:'临时草稿',ready:'继续说',unanswered:'继续说',interrupted:'已打断，请继续说',
 };
@@ -146,11 +146,11 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
   if(view&&followEnd.current&&(!selection||selection.isCollapsed||!view.contains(selection.anchorNode)))view.scrollTop=view.scrollHeight;
  },[captions,expanded]);
  const [frontName,setFrontName]=useState('');
- const next=useRef<{mode:ListenMode;options?:boolean}|undefined>(autoStart?{mode:'current'}:undefined);
+ const next=useRef<{mode:ListenMode;options?:boolean;resume?:true}|undefined>(autoStart?{mode:'current'}:undefined);
  const draftOnly=!!destination&&!destination.control&&!destination.followFront;
  const windowName=destination?.followFront?(frontName||'当前窗口'):destination?.control?.windows.find(w=>w.id===destination.control?.windowId)?.label;
  const stop=useCallback((error?:Notice,restart?:typeof next.current)=>{
-  next.current=restart;
+  next.current=restart&&{...restart,resume:true};
   const job=current.current;
   const epoch=++ticket.current;
   current.current=undefined;
@@ -197,11 +197,11 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
  }),[panel,stage,pending,answer,choosing,stop,destination]);
  useEffect(()=>{
   if(stage!=='idle'||choosing||!next.current)return;
-  const {mode,options}=next.current;
+  const {mode,options,resume}=next.current;
   next.current=undefined;
-  void inspect(mode,undefined,options);
+  void inspect(mode,undefined,options,resume);
  },[stage,choosing]);
- async function inspect(mode:ListenMode|'pinned',windowId?:string,options=false){
+ async function inspect(mode:ListenMode|'pinned',windowId?:string,options=false,resume=false){
   if(stage!==(windowId?'confirm':'idle')||choosing||current.current)return;
   const operate=mode!=='draft';
   const epoch=++ticket.current;
@@ -217,10 +217,11 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
     void panel.voiceBar({action:'cancelBegin',stamp:result.stamp}).catch(()=>{});
     throw Error('assist_control_unavailable');
    }
-   setDestination(result);
+   const target={...result,resume};
+   setDestination(target);
    if(mode!=='pinned'&&!options){
     if(document.hidden){void panel.voiceBar({action:'cancelBegin',stamp:result.stamp}).catch(()=>{});stop();return;}
-    await start(result.followFront?{quickNavigation:true,...(result.brief?{brief:true}:{})}:{},false,result);
+    await start(result.followFront?{quickNavigation:true,...(result.brief?{brief:true}:{})}:{},false,target);
    }else setStage('confirm');
   }catch(e){if(ticket.current===epoch)stop(problem(e,operate));}
  }
@@ -279,8 +280,9 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
    };
    const turns=voiceBarTurns({signal,onSpeechStart:()=>mark('speechStart'),onSpeechQuiet:()=>mark('speechQuiet'),
     onSpeechEnd:(ms,kind)=>mark('speechEnd',ms,kind),streaming:destination.streaming,control:!!control,fail,
-    onTranscript:(segment,text,final)=>{
+    onTranscript:(part,text,final)=>{
      if(signal.aborted)return;
+     const segment=id+':'+part;
      // Local display only. Never pass prior captions into the execution lane.
      setCaptions(previous=>{
       const keep=previous.at(-1)?.segment===segment?previous.slice(0,-1):previous.slice(-49);
@@ -319,7 +321,8 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
    },()=>fail(Error('voice_recorder_unavailable')),control?'control':'conversation',hearComputer);
    if(signal.aborted)return;
    last.current=undefined;
-   followEnd.current=true;setCaptions([]);
+   followEnd.current=true;
+   if(!destination.resume)setCaptions([]);
    setSamples(idleBars.map(()=>3));setExpanded(true);setStage('live');
   }catch(e){fail(e);}
  }
@@ -355,7 +358,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
    <Wave ref={wave} samples={live?samples:undefined}/>
    {(stage==='idle'||live&&!destination?.control)&&<IconButton className="strip-draft" aria-pressed={draftOnly}
     hint={draftOnly?'切回操作当前窗口':'只起草，不操作窗口'} disabled={choosing||live&&pending&&!draftOnly}
-    onClick={()=>live?stop(undefined,{mode:draftOnly?'current':'draft'}):void inspect('draft')}><FilePenLine size={17}/></IconButton>}
+    onMouseDown={e=>e.preventDefault()} onClick={()=>live?stop(undefined,{mode:draftOnly?'current':'draft'}):void inspect('draft')}><FilePenLine size={17}/></IconButton>}
    {live&&!destination?.control&&!pending&&<IconButton hint="语音选项" onClick={()=>stop(undefined,{mode:draftOnly?'draft':'current',options:true})}><Settings2 size={16}/></IconButton>}
    {live&&pending&&<IconButton className="strip-interrupt" hint="打断并改口" onClick={()=>current.current?.interrupt?.()}><Hand size={17}/></IconButton>}
    {stage==='idle'&&<>

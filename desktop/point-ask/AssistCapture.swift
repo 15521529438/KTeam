@@ -23,7 +23,18 @@ enum AssistCapture {
         return "\(state.pbi_start_tvsec).\(state.pbi_start_tvusec)-\(hash.base64EncodedString())"
     }
 
-    private static func document(_ app:NSRunningApplication, _ bundle:String) -> String? {
+    // A capture can add a sharing indicator after the original binding.
+    // Only a proven indicator may coexist with the single document.
+    static func documentWindow<T>(_ windows:[T],standard:(T)->Bool,indicator:(T)->Bool) -> T? {
+        guard (1...2).contains(windows.count), let index = windows.firstIndex(where:standard) else { return nil }
+        if windows.count == 2 {
+            let other = windows[1-index]
+            guard !standard(other), indicator(other) else { return nil }
+        }
+        return windows[index]
+    }
+
+    private static func document(_ app:NSRunningApplication, _ bundle:String, _ area:CGRect) -> String? {
         guard ["com.apple.TextEdit","com.apple.Preview"].contains(bundle),
               app.bundleURL?.path.hasPrefix("/System/Applications/") == true,
               AXIsProcessTrusted() else { return nil }
@@ -34,9 +45,14 @@ enum AssistCapture {
             guard AXUIElementCopyAttributeValue(element,name as CFString,&object) == .success else { return nil }
             return object
         }
-        guard let windows = attribute(root,kAXWindowsAttribute) as? [AXUIElement], windows.count == 1,
-              let window = windows.first,
-              attribute(window,kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.25
+        guard let windows = attribute(root,kAXWindowsAttribute) as? [AXUIElement],
+              let window = documentWindow(windows,standard:{ node in
+                  attribute(node,kAXSubroleAttribute) as? String == kAXStandardWindowSubrole
+              },indicator:{ node in
+                  proveIndicator(node,pid:app.processIdentifier,area:area,target:.null,until:deadline)
+              }),
+              let geometry = fields(window,[kAXPositionAttribute,kAXSizeAttribute],deadline), bounds(geometry) == area,
               let file = attribute(window,kAXDocumentAttribute) as? String, let url = URL(string:file),
               url.isFileURL, url.host?.isEmpty != false,
               let resource = try? url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.volumeIsLocalKey,.isUbiquitousItemKey]),
@@ -297,7 +313,7 @@ enum AssistCapture {
             entry["app"] = name
             entry["bundle"] = bundle
             entry["stamp"] = stamp
-            if bind, let doc = document(app,bundle) { entry["document"] = doc }
+            if bind, let doc = document(app,bundle,frame) { entry["document"] = doc }
             results.append(entry)
         }
         return results

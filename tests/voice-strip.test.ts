@@ -548,6 +548,42 @@ test('起草默认关闭，点一次切换并等待旧会话停止；失败、�
  });
 });
 
+test('切换起草和调整选项保留本次转写，新的收音不复用之前的片段或操作',async t=>{
+ const VoiceStrip=await loadStrip(t);
+ await withClickDom(async dom=>{
+  let receive!:(pcm:Int16Array)=>void,opened=0;
+  const questions:string[]=[];
+  Object.assign(window,{
+   pointAssist:{onToggle:()=>()=>{},voiceBar:async(input:any)=>{
+    if(input.action==='inspect')return {...destination,control:undefined,followFront:input.followFront};
+    if(input.action==='begin')return {id:'run-'+(++opened)};
+    if(input.action==='audio')return {text:questions.length?'第二句':'第一句'};
+    if(input.action==='draft'){
+     questions.push(input.question);
+     return {answer:{draft:'',suggestion:'本轮完成',tradeoff:''}};
+    }
+    return {ok:true};
+   }},
+   capture:async(_signal:AbortSignal,feed:typeof receive)=>{receive=feed;}
+  });
+  const say=async()=>act(async()=>{
+   for(let i=0;i<100;i++)receive(new Int16Array(320).fill(i<15?1400:0));
+  });
+  await dom.mount(createElement(VoiceStrip,{target,autoStart:true}));
+  await say();
+  assert.match(dom.markup(),/第一句/);
+  await dom.click('只起草');await dom.click('切回操作当前窗口');
+  await dom.click('语音选项');await dom.click('应用并继续聆听');
+  assert.match(dom.markup(),/第一句/);
+  await say();
+  assert.match(dom.markup(),/第一句.*第二句/);
+  assert.deepEqual(questions,['第一句','第二句']);
+  await dom.click('停止语音');await dom.click('开启语音');
+  assert.doesNotMatch(dom.markup(),/第一句|第二句/);
+  await dom.click('停止语音');
+ });
+});
+
 test('唤起后的授权检查可取消，窗口权限不足时提示设置而不偷换为起草，启动错误不声称已执行',async t=>{
  const VoiceStrip=await loadStrip(t);
  await withClickDom(async dom=>{

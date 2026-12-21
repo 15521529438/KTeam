@@ -153,6 +153,15 @@ do {
                                       title:title,area:area,target:target)
     }
     let separate = CGRect(x:88,y:7,width:32,height:32)
+    func document(_ windows:[String]) -> String? {
+        AssistCapture.documentWindow(windows,standard:{ $0 == "document" },indicator:{ $0 == "indicator" })
+    }
+    precondition(document(["document"]) == "document")
+    precondition(document(["indicator","document"]) == "document")
+    precondition(document(["document","indicator"]) == "document")
+    for list in [[],["indicator"],["document","dialog"],["document","document"],["document","indicator","dialog"]] {
+        precondition(document(list) == nil)
+    }
     precondition(clear(separate))
     precondition(!clear(separate,"显示侧边栏"))
     precondition(!clear(separate,"WindowSharingSessionButton",30))
