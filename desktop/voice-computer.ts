@@ -470,7 +470,7 @@ export class VoiceComputer{
     input.onTakeover?.();
    });
    signal.addEventListener('abort',()=>watch?.close(),{once:true});
-   if(this.front&&watch&&input.question&&input.localNavigation&&input.claimApplication&&this.capture.applicationSource&&this.capture.checkControl){
+   if(this.front&&watch&&input.question&&input.localNavigation&&input.claimApplication&&this.capture.applicationSource){
     const target=spokenApplication(input.question);
     if(target){
      guard();
@@ -490,11 +490,10 @@ export class VoiceComputer{
       }
       turn.progress.message=match.status==='installed'?'正在启动应用':match.status==='running'?'正在切换应用':'正在核对当前应用';
       input.notify?.({...turn.progress});
-      await this.capture.checkControl(windowId,signal);
+      const source=await this.capture.applicationSource(windowId,signal);
       await watch.check();
       guard();
       if(turn.held||turn.generation)throw failure('assist_taken_over');
-      const source=this.capture.applicationSource(windowId);
       input.metric?.('dispatch');
       unverified=true;
       const outcome=await this.applications.perform(target.name,source,match.binding,signal).catch(()=>'unknown' as const);

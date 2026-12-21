@@ -1819,9 +1819,15 @@ export function createAssistCapture(){
   return withControl(id,ref,signal,(connection,active,stream)=>sample(ref,connection,active,review,stream),prefetch&&'observe' in review);
  }
  return {
-  applicationSource(id:string){
+  async applicationSource(id:string,signal:AbortSignal){
    const ref=controlled(id);
    if(ref.frontTitle===undefined)return fail('assist_changed');
+   // Switching apps needs the actual signed foreground window, not the
+   // pixel stream. Dropping speculative image work may retire that stream.
+   const active=signalFor(signal);
+   await verify(ref,'control',active);
+   check(active);
+   if(ref!==controlled(id))return fail('assist_changed');
    return {pid:ref.pid,window:ref.window,stamp:ref.stamp};
   },
   async frontControl(signal:AbortSignal){

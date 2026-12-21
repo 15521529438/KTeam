@@ -13,15 +13,19 @@ test('应用意图只接受独立的肯定口述，带参数、否定、引用�
   assert.equal(spokenApplication(text),undefined,text);
 });
 test('打开应用只核验一次前台和绑定，再次使用、意图不符、被接管、结果未知均不重试',async()=>{
- for(const mode of ['already','activated','launched','ambiguous','blocked','mismatch','changed','unknown','takeover','lost'] as const){
+ for(const mode of ['already','activated','launched','ambiguous','blocked','mismatch','changed','unknown','takeover','lost','staleSource'] as const){
   const source={pid:42,window:37,stamp:'origin'},binding='a'.repeat(64),id=randomUUID(),app='来源',question='请打开日历';
   let dispatched=0,verified=0,checks=0;
   const computer=new VoiceComputer({
    async controlList(){return [];},
    async frontControl(){return {id,label:app,app,identity:'one',windowKey:'first'};},
    startControl(){},watchInput(){return {async check(){if(mode==='takeover')throw Error('assist_taken_over');},close(){}};},
-   applicationSource(current){assert.equal(current,id);return source;},
-   async checkControl(){checks++;return false;},
+   async applicationSource(current,signal){
+    checks++;assert.equal(current,id);signal.throwIfAborted();
+    if(mode==='staleSource')throw Error('assist_changed');
+    return source;
+   },
+   async checkControl(){assert.fail('the retired pixel stream must not determine the foreground app');},
    async perform(){assert.fail('no UI action');},async observe(){throw Error('no frame');},close(){}
   },{
    async check(name){assert.equal(name,'日历');return mode==='ambiguous'||mode==='blocked'?{status:mode}:
@@ -29,7 +33,7 @@ test('打开应用只核验一次前台和绑定，再次使用、意图不符�
    async perform(name,actual,token){
     dispatched++;assert.equal(name,'日历');assert.deepEqual(actual,source);assert.equal(token,binding);
     if(mode==='lost')throw Error('lost');
-    if(mode==='mismatch'||mode==='takeover')assert.fail();
+    if(mode==='mismatch'||mode==='takeover'||mode==='staleSource')assert.fail();
     return mode;
    }
   });
@@ -39,12 +43,12 @@ test('打开应用只核验一次前台和绑定，再次使用、意图不符�
     async claimApplication(){return mode==='mismatch'?'另一个应用':'日历';},
     async request(){assert.fail('must not use visual planner');},metric(event){if(event==='verified')verified++;}});
    if(mode==='lost'||mode==='unknown')await assert.rejects(run,/assist_effect_unknown/);
-   else if(mode==='changed')await assert.rejects(run,/assist_changed/);
+   else if(mode==='changed'||mode==='staleSource')await assert.rejects(run,/assist_changed/);
    else if(mode==='takeover')await assert.rejects(run,/assist_taken_over/);
    else if(mode==='mismatch')await assert.rejects(run,/assist_invalid/);
    else assert.match(JSON.stringify(await run),{already:/已在前台/,activated:/已切换到/,launched:/已启动并打开/,ambiguous:/同名/,blocked:/手动/}[mode]);
-   assert.equal(dispatched,Number(!['mismatch','takeover','ambiguous','blocked'].includes(mode)));
-   assert.equal(checks,dispatched+Number(mode==='takeover'));
+   assert.equal(dispatched,Number(!['mismatch','takeover','ambiguous','blocked','staleSource'].includes(mode)));
+   assert.equal(checks,dispatched+Number(mode==='takeover'||mode==='staleSource'));
    assert.equal(verified,Number(['activated','launched','already'].includes(mode)));
   }finally{computer.close();}
  }

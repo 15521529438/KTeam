@@ -15,7 +15,7 @@ const snapshot=(items:unknown[]=[field,lower],frontTitle='工作区')=>
 const write={action:'setText',id:2,text:'明天上午开会'} as const;
 const proof={role:lower.role,...lower.frame};
 
-test('前台多编辑区按明确的底部位置或原生焦点区分，能力只绑定当前快照和直写',()=>{
+test('前台多编辑区按明确的底部位置或原生焦点区分，能力只绑定当前快照和直写',async()=>{
  for(const focus of [false,true]){
   const {surface,tokens}=snapshot();
   assert.equal(directEntrySite(surface,write),undefined);
@@ -36,7 +36,7 @@ test('前台多编辑区按明确的底部位置或原生焦点区分，能力�
    assert.equal(sameDirectEntry(surface,write,altered.surface),false);
   }
  }
- assert.throws(()=>createAssistCapture().applicationSource('stale'),/assist_changed/);
+ await assert.rejects(createAssistCapture().applicationSource('stale',new AbortController().signal),/assist_changed/);
 });
 
 test('不根据哪个为空猜测目标，焦点证据必须精确，底部候选不能与其他编辑区并排或重叠',()=>{
