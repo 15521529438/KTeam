@@ -137,6 +137,12 @@ import {
   visibleRooms,
 } from "../src/protocol/mobile-message-cache";
 import {
+  mobileDirectoryPlaceholder,
+  mobileFilesPlaceholder,
+  mobileHistoryPlaceholder,
+  restoreMobileOverview,
+} from "../src/protocol/mobile-local-cache";
+import {
   mobileGroupMemberIds,
   mobileOverviewSections,
   mobileOverviewVersions,
@@ -477,6 +483,9 @@ function AppBody() {
       phase: "sending" | "sent";
     }>(),
     [offline, setOffline] = useState(false),
+    [overviewReady, setOverviewReady] = useState(false),
+    [roomCacheReady, setRoomCacheReady] = useState(false),
+    [filesReady, setFilesReady] = useState(false),
     [connecting, setConnecting] = useState(false),
     [scan, setScan] = useState(false),
     [scanError, setScanError] = useState(""),
@@ -549,7 +558,7 @@ function AppBody() {
       setPreview(undefined);
       closeDiff();
     }
-    return clearRoomContent(c, roomId).catch(() => {});
+    return clearRoomContent(c, roomId).catch(tell);
   };
   const returnToAttention = () => {
     restoreInbox.current = inboxOffset.current > 0;
@@ -794,7 +803,7 @@ function AppBody() {
           setRooms([]);
           setRoom(undefined);
           setRoomMembers([]);
-          await clearReadCache(transport.computer).catch(() => {});
+          await clearReadCache(transport.computer).catch(tell);
         }
         throw e;
       }
@@ -813,12 +822,13 @@ function AppBody() {
   }, []);
   const assetScope = useCallback((roomId: string) => {
     const transport = connection.current;
-    const c = transport?.computer;
+    const c = transport?.computer ?? computerRef.current;
     if (!c || blockedAssetRooms.current.has(roomId)) throw Error("当前无法访问此会话");
     const token = writeBarrier.current.token();
-    const current = () => connection.current === transport && computerRef.current?.credentialId === c.credentialId &&
-      writeBarrier.current.accepts(token) && !blockedAssetRooms.current.has(roomId);
-    return { c, current, online: () => transport.isReady && networkAvailable.current !== false };
+    const current = () => computerRef.current?.credentialId === c.credentialId &&
+      writeBarrier.current.accepts(token) && !blockedAssetRooms.current.has(roomId) &&
+      (!transport || connection.current === transport);
+    return { c, current, online: () => !!transport?.isReady && networkAvailable.current !== false };
   }, []);
   const readAsset = useCallback(async (target: AssetTarget, options?: AssetOptions) => {
     const scope = assetScope(target.roomId);
@@ -828,7 +838,7 @@ function AppBody() {
     const { c, current, online } = assetScope(roomId);
     const key = assetIndexKey(roomId);
     if (localOnly || !online()) {
-      const cached = await readCache(c, key).catch(() => undefined);
+      const cached = await readCache(c, key);
       return current() && Array.isArray(cached) ? cached as ArtifactRow[] : [];
     }
     const scopedKey = c.credentialId + ":" + key;
@@ -1205,6 +1215,8 @@ function AppBody() {
     setMessages([]);
     setRooms([]);
     setBots([]);
+    setOverviewReady(!computer);
+    setFilesReady(false);
     setInbox(undefined);
     setAttentionSelection(undefined);
     setAttentionRoom(false);
@@ -1259,26 +1271,29 @@ function AppBody() {
     const canHydrate = () => current() && writeBarrier.current.accepts(cacheToken);
     overviewLoaded.current = (async () => {
       const [cached, portraits] = await Promise.all([
-        readCache(computer, "overview"), readCache(computer, "group-rosters").catch(() => undefined),
+        readCache(computer, "overview"), readCache(computer, "group-rosters"),
       ]);
       const [rooms, bots] = cached ? [undefined, undefined] :
         await Promise.all([readCache(computer, "rooms"), readCache(computer, "bots")]);
       if (!canHydrate()) return;
       groupRosters.current = portraits ?? {};
       setGroupPortraits(groupRosters.current);
-      overview.current = cached ?? {
-        ...(rooms ? { rooms: { value: rooms } } : {}),
-        ...(bots ? { bots: { value: bots } } : {}),
-      };
+      overview.current = restoreMobileOverview(cached, rooms, bots);
       if (overview.current.rooms) setRooms(overview.current.rooms.value);
       if (overview.current.bots) setBots(overview.current.bots.value);
       if (overview.current.inbox) {
         inboxRef.current = overview.current.inbox.value;
         setInbox(inboxRef.current);
       }
-    })().catch(() => {});
-    void pruneRoomViews(computer, canHydrate).catch(() => {});
-    void pruneAssetCache(computer, canHydrate).catch(() => {});
+    })().catch((error) => {
+      if (canHydrate()) tell(error);
+    }).finally(() => {
+      if (canHydrate()) setOverviewReady(true);
+    });
+    void overviewLoaded.current.then(() => {
+      void pruneRoomViews(computer, canHydrate).catch(tell);
+      void pruneAssetCache(computer, canHydrate).catch(tell);
+    });
     void getPending(computer);
     const handleNetwork = (state: Network.NetworkState) => {
       if (!current() || typeof state.isConnected !== "boolean" || state.type === Network.NetworkStateType.UNKNOWN) return;
@@ -1339,6 +1354,7 @@ function AppBody() {
     setLoadingEarlier(false);
     setEarlierFailed(false);
     setHistoryState("loading");
+    setRoomCacheReady(!room);
     setStaleWork(false);
     setCatchingUp(false);
     setDraftReady(false);
@@ -1359,15 +1375,22 @@ function AppBody() {
     const current = () => g === generation.current && roomRef.current?.roomId === key &&
       computerRef.current?.credentialId === computer.credentialId;
     roomLoaded.current = readCache(computer, "room-view:" + key).then((cached: MobileRoomView | undefined) => {
-      if (!cached || !current()) return;
-      roomView.current = cached;
-      messagesRef.current = cached.messages;
-      setMessages(cached.messages);
-      const first = cached.messages[0]?.roomSequence;
-      if (first > 1) updateEarlier(first);
-      setWork(cached.work);
-      setRoomMembers(cached.members ?? []);
-    }).catch(() => {});
+      if (!current()) return;
+      if (cached) {
+        roomView.current = cached;
+        messagesRef.current = cached.messages;
+        setMessages(cached.messages);
+        const first = cached.messages[0]?.roomSequence;
+        if (first > 1) updateEarlier(first);
+        setWork(cached.work);
+        setRoomMembers(cached.members ?? []);
+        if (cached.messages.length) setHistoryState("ready");
+      }
+    }).catch((error) => {
+      if (current()) tell(error);
+    }).finally(() => {
+      if (current()) setRoomCacheReady(true);
+    });
     void readCache(computer, "draft:" + key)
       .then((v) => {
         if (!current()) return;
@@ -1938,30 +1961,43 @@ function AppBody() {
     }
   };
   const visibleDirectory = useMemo(() => visibleRooms(rooms), [rooms]);
+  const directoryPlaceholder = mobileDirectoryPlaceholder(overviewReady, visibleDirectory.length);
   const requestFiles = async () => {
-    const selected = visibleDirectory;
     const owner = computerRef.current;
     const token = writeBarrier.current.token();
     const request = ++filesRequest.current;
     const current = () => request === filesRequest.current && computerRef.current?.credentialId === owner?.credentialId &&
       writeBarrier.current.accepts(token);
+    await overviewLoaded.current;
+    if (!current()) return;
+    const selected = visibleRooms(overview.current.rooms?.value ?? []);
     const project = (source: any, items: ArtifactRow[]) => items
       .filter(() => !blockedAssetRooms.current.has(source.roomId))
       .map(file => ({ ...file, roomId: source.roomId, roomTitle: source.title }));
-    const cached = await Promise.all(selected.map(source => loadArtifactIndex(source.roomId, true)
-      .then(items => project(source, items)).catch(() => [])));
-    if (!current()) return;
-    const rows = new Map(selected.map((source, index) => [source.roomId, cached[index] ?? []]));
-    const show = () => setFiles([...rows.values()].flat().filter(file => !blockedAssetRooms.current.has(file.roomId))
-      .sort((a,b) => b.createdAt - a.createdAt));
-    show();
-    if (!connection.current?.isReady || networkAvailable.current === false) return;
-    for (let offset = 0; offset < selected.length && current() && connection.current?.isReady; offset += 4) {
-      await Promise.all(selected.slice(offset, offset + 4).map(async source => {
-        const result = await loadArtifactIndex(source.roomId).catch(() => undefined);
-        if (result && current()) rows.set(source.roomId, project(source, result));
-      }));
-      if (current()) show();
+    try {
+      const cached = await Promise.all(selected.map(source => loadArtifactIndex(source.roomId, true)
+        .then(items => project(source, items))));
+      if (!current()) return;
+      const rows = new Map(selected.map((source, index) => [source.roomId, cached[index] ?? []]));
+      const show = () => {
+        setFiles([...rows.values()].flat().filter(file => !blockedAssetRooms.current.has(file.roomId))
+          .sort((a,b) => b.createdAt - a.createdAt));
+        setFilesReady(true);
+      };
+      show();
+      if (!connection.current?.isReady || networkAvailable.current === false) return;
+      for (let offset = 0; offset < selected.length && current() && connection.current?.isReady; offset += 4) {
+        await Promise.all(selected.slice(offset, offset + 4).map(async source => {
+          const result = await loadArtifactIndex(source.roomId).catch(() => undefined);
+          if (result && current()) rows.set(source.roomId, project(source, result));
+        }));
+        if (current()) show();
+      }
+    } catch (error) {
+      if (current()) {
+        tell(error);
+        setFilesReady(true);
+      }
     }
   };
   const loadFiles = useRef(requestFiles);
@@ -2515,6 +2551,12 @@ function AppBody() {
               </TouchButton>
             </ScrollView>
           ) : (
+            <>
+            {directoryPlaceholder && (
+              <Text style={[s.caption, { color: colors.muted, marginHorizontal: 18, marginTop: 22 }]}>
+                {directoryPlaceholder}
+              </Text>
+            )}
             <FlatList
               contentContainerStyle={{
                 paddingHorizontal: 18,
@@ -2581,6 +2623,7 @@ function AppBody() {
                 </View>
               )}
             />
+            </>
           )}
         </View>
       )}
@@ -2615,10 +2658,9 @@ function AppBody() {
               ListFooterComponent={messages.length ? historyFooter ?? undefined : undefined}
               ListEmptyComponent={
                 <View style={s.historyEmpty}>
-                  {historyState === "loading" && !offline && <ActivityIndicator color={colors.green} />}
+                  {(!roomCacheReady || historyState === "loading" && !offline) && <ActivityIndicator color={colors.green} />}
                   <Text style={{ color: colors.muted, textAlign: "center" }}>
-                    {offline ? "没有已缓存的消息" : historyState === "loading" ? "正在读取消息…" :
-                      historyState === "failed" ? "暂时无法读取消息" : availableHistory ? "当前页没有可显示的消息" : "还没有消息"}
+                    {mobileHistoryPlaceholder({ cacheReady: roomCacheReady, offline, historyState, availableHistory: !!availableHistory })}
                   </Text>
                   {historyFooter ?? (historyState === "failed" && !offline ? button("重试", () => {
                     setHistoryState("loading");
@@ -3109,7 +3151,7 @@ function AppBody() {
             <Text
               style={[s.caption, { color: colors.muted, marginVertical: 22 }]}
             >
-              {offline ? "手机还没有保存产物。连接电脑后可同步最近的文件。" : "生成的报告、文档和图片会显示在这里。"}
+              {mobileFilesPlaceholder({ overviewReady, filesReady, offline })}
             </Text>
           )}
           {files.map((f) => (
