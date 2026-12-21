@@ -16,6 +16,54 @@ do {
     }
     let valid = HostDisclosure.decode(payload())!
     precondition(valid.matches(row))
+    // An incomplete, non-conflicting app record can be read again. A
+    // replacement owner or document must not survive the second lookup.
+    var partial = row
+    partial.removeValue(forKey:"bundle")
+    partial.removeValue(forKey:"app")
+    let incomplete = AssistCapture.incompleteApp(original:valid.expectedOwner,observed:partial,
+                                                 bundle:nil,name:nil,missing:true)
+    precondition(incomplete == .appMissing)
+    for replaced in [false,true] {
+        var reads = 0
+        let result = AssistCapture.readTarget(original:valid.expectedOwner) {
+            reads += 1
+            if reads == 1 { return .failure(incomplete) }
+            var current = row
+            if replaced { current["stamp"] = "replacement" }
+            return .success(current)
+        }
+        precondition(reads == 2)
+        switch result {
+        case .failure(let error): precondition(replaced && error == .owner)
+        case .success(let current): precondition(!replaced && valid.matches(current))
+        }
+    }
+    let file = HostDisclosure.decode(payload(["document":"file"]))!
+    precondition(AssistCapture.incompleteApp(original:file.expectedOwner,observed:partial,
+                                             bundle:nil,name:nil,missing:true) == .app)
+    func preflight(_ first:AXError?,active:Bool = true,second:Bool = true,reads:Int) -> Bool {
+        var attempts = 0
+        let result = HostDisclosure.preflight(active:{ active }) { failed in
+            attempts += 1
+            if attempts > 1 {
+                if !second { failed(.cannotComplete) }
+                return second
+            }
+            if let first { failed(first) }
+            return first == .success
+        }
+        precondition(attempts == reads)
+        return result
+    }
+    precondition(preflight(.success,reads:1))
+    precondition(preflight(.cannotComplete,reads:2))
+    precondition(!preflight(.cannotComplete,second:false,reads:2))
+    precondition(!preflight(.cannotComplete,active:false,reads:1))
+    precondition(!preflight(nil,reads:1))
+    for reason in [AXError.invalidUIElement,.apiDisabled,.illegalArgument,.failure,.attributeUnsupported] {
+        precondition(!preflight(reason,reads:1))
+    }
     let frame = CGRect(x:-99.5,y:16,width:25,height:23)
     precondition(valid.matchesButton(["显示侧边栏",""],frame:frame))
     precondition(!valid.matchesButton(["隐藏侧边栏"],frame:frame))
@@ -243,7 +291,34 @@ if #available(macOS 14.2,*) {
     precondition(AssistStream.headingWindow("document","",focused:true) == nil)
     let sectionBudget = AssistStream.buttonBudget(section:true)
     precondition(sectionBudget > 0.065 && sectionBudget <= 0.125)
+    var walk = HeadingRead()
+    precondition(!walk.retry(.invalidUIElement,remaining:sectionBudget))
+    precondition(!walk.retry(.apiDisabled,remaining:sectionBudget))
+    precondition(!walk.retry(.cannotComplete,remaining:0.001))
+    precondition(walk.retry(.cannotComplete,remaining:sectionBudget))
+    precondition(!walk.retry(.cannotComplete,remaining:sectionBudget))
+    func transition(_ initial:Bool,_ values:[Any?],_ expectedReads:Int,remaining:TimeInterval = 0.125) -> Bool {
+        var reads = 0, waits = 0
+        let result = HeadingRead.settled(values[0],initial:initial,remaining:{ remaining },read:{
+            reads += 1
+            precondition(reads < values.count)
+            return values[reads]
+        },pause:{ delay in
+            precondition(delay > 0 && delay <= 0.004)
+            waits += 1
+        })
+        precondition(reads == expectedReads && waits == reads)
+        return result
+    }
     for initial in [true,false] {
+        precondition(transition(initial,[!initial],0))
+        precondition(transition(initial,[initial,initial,!initial],2))
+        precondition(!transition(initial,[initial,initial,initial,initial,!initial],3))
+        precondition(!transition(initial,[initial,!initial],0,remaining:0.05))
+        for bad in [nil,NSNull(),1,"false"] as [Any?] {
+            precondition(!transition(initial,[bad,!initial],0))
+            precondition(!transition(initial,[initial,bad,!initial],1))
+        }
         for after in [true,false] {
             let expected = after ? !initial : initial
             precondition(AssistStream.expansionMatches(expected,initial:initial,after:after))
@@ -340,10 +415,18 @@ if #available(macOS 14.2,*) {
             copy[offset] ^= 1
             CVPixelBufferUnlockBaseAddress(next,[])
         }
+        let corner = CGRect(x:-200,y:-100,width:50,height:50)
+        precondition(local.panelWake(corner.offsetBy(dx:-1,dy:0),window:window).isEmpty)
+        let panel = local.panelWake(corner,window:window)
+        precondition(panel.count == 2 && panel.allSatisfy { $0.changed(first) == false })
+        precondition(panel.allSatisfy { $0.changed(first,now:.infinity) == nil })
+        precondition(local.panelWake(corner.offsetBy(dx:150,dy:150),window:window).count == 2)
         flip(0) // A press at the heading itself is not a content paint.
         flip(nextStride+4)
+        precondition(panel.allSatisfy { $0.changed(next) == false })
         precondition(hint.changed(next) == false)
         flip(nextStride)
+        precondition(panel.filter { $0.changed(next) == true }.count == 1)
         precondition(hint.changed(next) == true)
         local.offer(.complete,at:2,image:next)
         try local.waitForChange(since:baseline,section:hint)

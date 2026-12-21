@@ -2,7 +2,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {hasVoiceChoices} from '../src/service/voice-focus.js';
 import {canAwaitApprovedRevision,canResampleNavigation,recordBackgroundToolbar,recordControlRegions,sameControlRegion} from './voice-region.js';
 import {prepareDisclosure} from './voice-disclosure.js';
-import type {PanelStage} from './voice-panel.js';
+import type {PanelStage,PanelReadStage} from './voice-panel.js';
 import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame,type VideoEncodingCache} from './assist-stream.js';
@@ -307,7 +307,7 @@ export async function dispatchVoiceStep(signal:AbortSignal,beforeDispatch:(()=>v
 }
 
 type ReceiptStage='driverAck'|'repaintWait'|'axRead'|'receiptCheck';
-type ReceiptMetric=(event:ReceiptStage|PanelStage|'accepted'|'nativePinned'|'nativeProven'|'webInverse'|'earlyReceipt'|'nativeDispatch',value:number)=>void;
+type ReceiptMetric=(event:ReceiptStage|PanelStage|PanelReadStage|'accepted'|'nativePinned'|'nativeProven'|'webInverse'|'earlyReceipt'|'nativeDispatch',value:number)=>void;
 
 // Concurrent waits overlap. Each span belongs to one action and records no
 // text, control identity, coordinates or pixels. Never shift a dispatch mark.
@@ -938,13 +938,23 @@ function panelToken(tree:ToolbarTree,token:string|undefined){
  return rows.length===1&&token===tree.entrySnapshot+':'+rows[0]!.element_index;
 }
 
-type PanelTiming={start:number;seen:Set<PanelStage>};
+type PanelTiming={start:number;seen:Set<PanelStage>;priorRead?:number};
 type PanelMiss={source:string;observed:string;paint:string;timing?:PanelTiming};
-function panelProgress(timing?:PanelTiming,metric?:ReceiptMetric){
+type PanelWalk={start:number;end:number};
+function panelProgress(timing?:PanelTiming,metric?:ReceiptMetric,walk?:PanelWalk){
  if(!timing)return;
+ const previous=timing.priorRead;
+ if(walk)timing.priorRead=walk.start;
  return (event:PanelStage)=>{
   if(timing.seen.has(event))return;
   timing.seen.add(event);
+  // A full walk is not instantaneous. Bound the first read containing a
+  // body separately from the later same-tree proof and the action clock.
+  if(event==='panelBody'&&walk){
+   if(previous!==undefined)metric?.('panelPriorRead',previous-timing.start);
+   metric?.('panelBodyReadStart',walk.start-timing.start);
+   metric?.('panelBodyReadEnd',walk.end-timing.start);
+  }
   metric?.(event,performance.now()-timing.start);
  };
 }
@@ -953,19 +963,18 @@ function panelProgress(timing?:PanelTiming,metric?:ReceiptMetric){
 // After the first miss, follow the bound window for a short time. Only a
 // fresh semantic match proves the result. Never redispatch the input here.
 export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,
- read:()=>Promise<{tree:ToolbarTree;revision?:string}>,wait:(revision:string)=>Promise<boolean>,miss?:PanelMiss,metric?:ReceiptMetric){
+ read:()=>Promise<{tree:ToolbarTree;revision?:string;walk?:PanelWalk}>,wait:(revision:string)=>Promise<boolean>,miss?:PanelMiss,metric?:ReceiptMetric){
  if(!opensNamedPanel(before,action))return false;
  const seen=new Set<string>(miss?[miss.source,miss.observed]:[]),end=performance.now()+550,maxReads=6;
- const progress=panelProgress(miss?.timing,metric);
  // A launcher can disappear just as the web view starts mounting.
  // Permit one final bounded AX walk instead of immediately switching to
  // a much more expensive full capture. Never extend a stalled old state.
  const mounting=()=>miss?.timing?.seen.has('panelLauncherGone')===true;
  let lastTree=before.axRevision,lastPaint=miss?.paint;
- for(let attempt=1;attempt<=maxReads;attempt++){
+ for(let attempt=1;attempt<=maxReads+1;attempt++){
   check(signal);
   const start=performance.now();
-  const {tree,revision}=await read();
+  const {tree,revision,walk}=await read();
   check(signal);
   if(tree.bounds!=null&&!sameFrame(tree.bounds,ref))fail('assist_changed');
   const {surface,tokens}=voiceSurface(ref.app,tree.title,ref,tree.nodes,Buffer.alloc(0),tree.observations);
@@ -973,9 +982,18 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
   const id=tree.entrySnapshot;
   if(!id||seen.has(id))return false;
   seen.add(id);
-  const target=verifiedLocalTarget(before,action,surface,progress);
+  const timing=miss?.timing,seenBefore=timing?.seen.size;
+  const target=verifiedLocalTarget(before,action,surface,panelProgress(timing,metric,walk));
   if(target!==undefined)return panelToken(tree,tokens.get(target));
-  if(!revision||attempt===maxReads)return false;
+  if(!revision||attempt>maxReads)return false;
+  if(attempt===maxReads){
+   // The inverse and the editor can appear on the final scheduled read
+   // before their geometry settles. Spend at most one more read, only on
+   // fresh progress, under the same time cap. Never join the two trees.
+   if(!timing||!mounting()||timing.seen.size===seenBefore||
+      !(timing.seen.has('panelInverse')||timing.seen.has('panelBody'))||performance.now()>=end+160)return false;
+   continue;
+  }
   if(performance.now()>=end){
    if(!mounting()||start>=end||performance.now()>=end+160)return false;
    continue;
@@ -988,7 +1006,11 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
   lastTree=surface.axRevision;
   lastPaint=revision;
   const slow=performance.now()-start>=60;
-  if(repeated){
+  if(mounting()&&timing?.seen.size===1){
+   // While only the launcher is gone, let a nearby paint wake the read.
+   // The helper also times out on invisible or unrelated changes.
+   await wait(revision);
+  }else if(repeated){
    if(!changedPaint||!slow){
     const painted=await wait(revision);
     check(signal);
@@ -1006,10 +1028,15 @@ async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:Abor
  ready:Promise<Awaited<ReturnType<typeof guardTools>>|undefined>,
  repaint:Promise<unknown>=Promise.resolve(),isolated?:()=>Promise<Item|undefined>|undefined,
  remember?:(revision?:string)=>void,path?:ReturnType<typeof receiptPath>,entrySnapshot?:string,panel?:{snapshot:string;plan:VoiceSurface;timing:PanelTiming;native:boolean}){
- let projection=false;
+ let projection=false,walk:PanelWalk|undefined;
  const [tree]=await together(ready.then(call=>measure(metric,'axRead',async()=>{
   const pending=isolated?.();
-  if(!pending)return call&&readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
+  if(!pending){
+   const start=performance.now();
+   const tree=call&&await readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
+   if(panel)walk={start,end:performance.now()};
+   return tree;
+  }
   const value=await pending;
   if(value){
    projection=value.elements_complete!==true;
@@ -1029,7 +1056,7 @@ async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:Abor
  if(panel){
   if(projection||!current.revision||!tree.entrySnapshot||tree.entrySnapshot===panel.snapshot||
      tree.bounds!=null&&!sameFrame(tree.bounds,ref))return false;
-  const target=verifiedLocalTarget(before,action,surface,panelProgress(panel.timing,metric));
+  const target=verifiedLocalTarget(before,action,surface,panelProgress(panel.timing,metric,walk));
   if(target!==undefined)return panelToken(tree,tokens.get(target));
   if(panel.native&&action.action==='click'&&stream.frontmost===true&&stream.webReader&&
      nativePanelTarget(before,action,ref,surface)&&panelToken(tree,tokens.get(action.id))&&
@@ -1709,10 +1736,12 @@ export function createAssistCapture(){
     if(opensNamedPanel(before,action)){
      const verified=await verifyOpeningPanel(ref,before,action,active,async()=>{
       const call=await guardTools(client,active);
+      const start=performance.now();
       const tree=await measure(metric,'axRead',()=>readAssistTree(ref,
        async args=>(await call('get_window_state',args)).data,treeText));
+      const walk={start,end:performance.now()};
       const {revision}=await measure(metric,'receiptCheck',()=>stream.check(active,tree.title));
-      return {tree,revision};
+      return {tree,revision,walk};
      },revision=>measure(metric,'repaintWait',()=>stream.receiptWindow(revision,active)),stream.consumeMiss(before,action),metric);
      return {frame:undefined,verified};
     }

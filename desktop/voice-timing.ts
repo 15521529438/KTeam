@@ -112,6 +112,7 @@ export class VoiceTiming{
     case 'approval':n.approvalMs+=ms;if(values.stopToDispatchMs===undefined)values.firstApprovalMs=n.approvalMs;break;
     case 'native':values.nativeObservations=(values.nativeObservations??0)+1;break;
     case 'localPlan':values.localPlans=(values.localPlans??0)+1;break;
+    case 'panelPriorRead':case 'panelBodyReadStart':case 'panelBodyReadEnd':
     case 'panelLauncherGone':case 'panelInverse':case 'panelBody':
      if(dispatch!==undefined)values[event+'Ms']??=ms;
      break;

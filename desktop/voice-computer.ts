@@ -1,3 +1,4 @@
+import type {PanelStage,PanelReadStage} from './voice-panel.js';
 import {cornerButtonIds,planningImage} from './voice-focus.js';
 import type {VoiceFocus} from '../src/protocol/voice-focus.js';
 import {canWaitForRepaint,choiceForConfirmation,disclosureSample,sameControlRegion} from './voice-region.js';
@@ -18,7 +19,7 @@ type Observation=Awaited<ReturnType<Capture['observe']>>;
 type Selection={windowId:string;identity:string;app:string};
 type Warm={selected:Selection;reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
  video?:symbol;queued?:symbol;probing?:boolean;invalid?:boolean;probe?:Promise<{error:unknown}|undefined>};
-export type StepEvent='target'|'accepted'|'plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan'|'driverAck'|'repaintWait'|'axRead'|'receiptCheck'|'nativePinned'|'nativeProven'|'earlyReceipt'|'nativeDispatch'|'webInverse'|'panelLauncherGone'|'panelInverse'|'panelBody';
+export type StepEvent='target'|'accepted'|'plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan'|'driverAck'|'repaintWait'|'axRead'|'receiptCheck'|'nativePinned'|'nativeProven'|'earlyReceipt'|'nativeDispatch'|'webInverse'|PanelStage|PanelReadStage;
 export type Progress={sequence:number;step:number;message:string;pulse?:true;approval?:{id:string;label:string}};
 type Turn={generation:number;held?:Promise<void>;controller:AbortController;progress:Progress;decide?:(allow:boolean)=>void};
 type Input={
@@ -558,9 +559,10 @@ export class VoiceComputer{
        while(turn.held)await turn.held;
        guard();
       };
-      // During a quick reversal only the read's setup may overlap the
-      // delay. No new pixels, tree or token may predate the gate.
-      const overlap=quickReverse&&changed&&this.capture.reviewAfter;
+      // Once the dispatch has a receipt, prepare the reader even if the
+      // inverse hasn't painted yet. Keep the entire settling interval:
+      // permissions, recording status, pixels and AX must follow the gate.
+      const overlap=confirmed&&settle&&wait>0&&!turn.held&&this.capture.reviewAfter;
       if(!overlap)await ready();
       const retry=performance.now();
       observation=settle?await review(current,overlap?ready:undefined):await this.capture.observe(windowId,signal);

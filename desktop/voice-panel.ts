@@ -150,6 +150,7 @@ export function samePanelEntry(before:Panel|undefined,after:Panel|undefined,id:n
 }
 
 export type PanelStage='panelLauncherGone'|'panelInverse'|'panelBody';
+export type PanelReadStage='panelPriorRead'|'panelBodyReadStart'|'panelBodyReadEnd';
 export function openedWebPanel(before:Panel|undefined,after:Panel|undefined,target:number,progress?:(stage:PanelStage)=>void){
  const old=before?.launcher;
  if(!old||!after||old.id!==target||before.scope!==after.scope||!same(before.area,after.area))return;
