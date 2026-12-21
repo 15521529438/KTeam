@@ -150,6 +150,27 @@ test('混排口述不拼接断开的单词，不猜测同名、敏感、否定�
 });
 
 const launcher=(label:string,id=7):VoiceControl=>({...button(label,id),panelLauncher:true});
+test('完整拼读只解析为一个原名入口，分段冲突、问句、否定和过期控件不能触发操作',()=>{
+ const site=launcher('Aria');
+ for(const text of ['请展开 A r，IA。','请展开Ａ R Ｉ A','展开 a，R，i，a。','请展开 AR I A']){
+  const step=command(text,[site]).step();
+  assert.equal(JSON.parse(step.prompt).question,text);
+  assert.deepEqual(step.finish(),click(7));
+  assert.throws(()=>step.finish(),/assist_stale/);
+ }
+ const text='请展开 A r，IA。';
+ const plan=spokenNavigation(text,[site])!;
+ for(const alt of [button('展开 Ar',3),button('IA',9),button('R',9),tab('Ari',10),launcher('图集')]){
+  assert.equal(command(text,[site,alt]).step().finish().action,'answer');
+  assert.equal(navigationStep(plan,1,[site,alt]).action,'answer');
+ }
+ assert.equal(navigationStep(plan,1,[button('Aria',7)]).action,'answer');
+ for(const phrase of ['不要展开 A R I A。','请展开 A R I A？','请展开 A R I A 然后关闭','请展开 A ria','请展开 A R I B']){
+  const candidate=spokenNavigation(phrase,[site]);
+  assert.ok(!candidate?.targets.length,phrase);
+ }
+ assert.equal(command('请展开 S E N D。',[launcher('Send')]).step().finish().action,'answer');
+});
 test('具备面板入口证据的原名按钮只按单步完整词展开，保留原名确认和结果核对',()=>{
  for(const text of ['请展开 Alpha。','展开 alpha','请展开 ALPHA！','请点击展开 Alpha 按钮。','点按展开 alpha 按钮','单击展开 ALPHA 按钮']){
   const {step}=command(text,[launcher('Alpha')]);

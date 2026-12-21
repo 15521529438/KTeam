@@ -1,7 +1,7 @@
 import {pinyin} from 'pinyin-pro';
 import {controlStepLimit,dangerousVoiceControl,type VoiceControl,type ControlPlan} from '../protocol/voice-control.js';
 
-type Target={label:string;role:string;panelLauncher?:true;checkbox?:string};
+type Target={label:string;role:string;panelLauncher?:true;spelled?:true;checkbox?:string};
 export type Navigation={targets:Target[];notice?:string;missing?:true};
 const blocked=(notice:string):Navigation=>({targets:[],notice});
 const unclear=()=>blocked('没有找到唯一匹配的控件。请说出窗口上的完整名称。');
@@ -197,6 +197,33 @@ function panelLauncher(name:string,controls:VoiceControl[]){
  return button;
 }
 
+// Dictation can separate individually pronounced letters with commas and
+// group a pair as an initialism. A fragment that is itself a control or a
+// disclosure target makes the spelling ambiguous, including on refresh.
+function spelledLauncher(name:string,controls:VoiceControl[]){
+ const button=panelLauncher(name,controls);
+ if(!button)return;
+ for(const other of controls){
+  if(other===button)continue;
+  for(const label of names(clean(other.label))){
+   const part=label.replace(/^(?:展开|收起|显示|隐藏|打开|折叠)/u,'').replace(/按钮$/u,'');
+   if(part&&name.includes(part))return;
+  }
+ }
+ return button;
+}
+
+function spelledDisclosure(speech:string,controls:VoiceControl[]){
+ const match=/^(?:请)?展开[ \t]*([a-zA-Z]+(?:[ \t,]+[a-zA-Z]+){2,23})[。.!！]?$/u.exec(speech.normalize('NFKC').trim());
+ if(!match)return;
+ const parts=match[1]!.split(/[ \t,]+/u);
+ if(parts.filter(p=>p.length===1).length<2||parts.some(p=>p.length!==1&&!/^[A-Z]{2}$/u.test(p)))return;
+ const name=parts.join('').toLowerCase();
+ const button=spelledLauncher(name,controls);
+ if(!button)return unclear();
+ return {targets:[{role:button.role,label:button.label,panelLauncher:true,spelled:true}]} satisfies Navigation;
+}
+
 // Only a named, reversible button can offer its actual label for confirmation.
 // Keep the original transcript and use the visible name for the approval.
 function disclosureCandidate(verb:string,heard:string,controls:VoiceControl[]):Navigation{
@@ -252,6 +279,8 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
   return blocked('只听到了操作，没听清目标。请再说一次操作和控件名称。');
  // Composite requests involving content, input or scrolling need the full scene.
  if(/填写|输入|写入|勾选|滚动|查找|搜索|阅读|并告诉/u.test(text))return;
+ const spelled=spelledDisclosure(speech,controls);
+ if(spelled)return spelled;
  // A pause can separate a disclosure verb and a complete Latin name.
  // Do not join a split word, a list of controls or two instructions.
  const named=/^(?:请)?(?:展开([\p{L}\p{M}]{2,24})|(?:点击|点按|单击)展开([\p{L}\p{M}]{2,24})按钮)$/u.exec(text);
@@ -369,7 +398,7 @@ export function navigationStep(plan:Navigation,step:number,controls:VoiceControl
  const matching=candidates(new Set([clean(target.label)]),controls);
  const current=matching[0];
  if(matching.length!==1||!current||current.role!==target.role||current.label!==target.label||target.checkbox!==undefined&&current.value!==target.checkbox||
-    target.panelLauncher&&panelLauncher(clean(target.label),controls)!==current)
+    target.panelLauncher&&(target.spelled?spelledLauncher:panelLauncher)(clean(target.label),controls)!==current)
   return answer('已核对 '+verified+' 步。下一项控件已变化，已停止。');
  if(current.role==='AXRadioButton'&&current.value!=='未选中'){
   if(current.value==='已选中'&&plan.targets.length===1)return answer('「'+target.label+'」已经选中，无需切换。');
