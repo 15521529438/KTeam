@@ -37,7 +37,7 @@ export function VoiceAssistEntry({roomId,open,notice}:Props){
   }catch{/* The panel did not acknowledge this request. */}
   notice('暂时无法打开语音协作，请重试。');
  }
- const hint=open||roomId?'语音协作':'语音协作 · 选择内置成员，不带入此会话内容';
+ const hint=open||roomId?'语音协作':'语音协作 · 唤起后直接说话，不带入此会话内容';
  return <button type="button" className="icon-button voice-assist-entry" aria-haspopup="dialog" aria-label="语音协作"
   aria-keyshortcuts={hotkey} title={hint+(label?' · 全局快捷键 '+label:'')} onClick={()=>void choose()}>
   <AudioLines size={18} aria-hidden="true"/>

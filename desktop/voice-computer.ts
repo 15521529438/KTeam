@@ -353,7 +353,7 @@ export class VoiceComputer{
   this.choices=undefined;this.selected=undefined;
  }
  async preview(requested?:string){
-  if(this.front||this.turn)throw failure('assist_busy');
+  if(this.front)throw failure('assist_busy');
   this.clearGuide();
   this.discardWarm();
   const signal=this.lifetime.signal;

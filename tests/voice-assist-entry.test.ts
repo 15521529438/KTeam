@@ -68,7 +68,7 @@ test('语音入口只显示图标，提示当前快捷键，单聊与浮窗各�
   shortcut='off';
   await dom.mount(createElement(VoiceAssistEntry,{notice}));
   assert.doesNotMatch(dom.markup(),/aria-keyshortcuts|全局快捷键/);
-  assert.match(dom.markup(),/title="语音协作 · 选择内置成员，不带入此会话内容"/);
+  assert.match(dom.markup(),/title="语音协作 · 唤起后直接说话，不带入此会话内容"/);
   await dom.click('语音协作');
   assert.match(actions.at(-1)!,/先结束/);
   busy=false;
