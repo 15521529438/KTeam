@@ -366,7 +366,8 @@ test('点击输入框只放入光标，优先于旁边的按钮，复核绑定�
   ['按你这个界面的输入按钮',field],['点一下这个输入框',field],['请帮我点下面的文字输入框',field],
   ['按这个输入按钮',field],['请把光标放到这个页面的输入框里',field],['点击底部的文本框',field],
   ['请在这个窗口中点一下底部的输入框',field],['按这个界面最下面那个输入框',field],
-  ['请聚焦搜索框',search],['请点击备注输入框',{...field,label:'备注'}]
+  ['请聚焦搜索框',search],['请点击备注输入框',{...field,label:'备注'}],
+  ['点一下消息输入框',{...field,label:'消息'}]
  ] as const){
   const session=new VoiceControlSession(),controlId=speak(session,speech);
   const visible=[inputButton,{...inputButton,id:10,label:'发送'},search,target===search?field:target];
@@ -403,6 +404,11 @@ test('聚焦拒绝歧义、越权、否定、询问、陈述、取消与模型�
  assert.deepEqual(controlPlan.parse(action),action);
  assert.equal(controlPlan.safeParse({...action,text:'不可携带文本'}).success,false);
  assert.throws(()=>parseControlPlan(JSON.stringify(action),[field],false),/assist_control_protocol/);
+ for(const [speech,label] of [['点击消息输入框','收件人'],['点击聊天输入框','邮件标题'],['点击对话输入框','备注'],['点击消息搜索框','消息']] as const){
+  const host=new VoiceControlSession();
+  const stepOne=host.claimNavigation({...step(speak(host,speech)),controls:[{...field,label}]},0);
+  assert.equal(stepOne?.finish().action,'answer',speech);
+ }
  for(const list of [[],[field,{...field,id:6}],[{...field,role:'AXSearchField'}],[{...field,label:'密码'}],
   [{...field,actions:['setText'] as VoiceControl['actions']}],[field,{...field,role:'AXButton'}],
   [{...field,role:'AXButton',label:'输入'}]]){

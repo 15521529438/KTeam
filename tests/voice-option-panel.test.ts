@@ -101,6 +101,11 @@ test('唤起和点击语音条保留前台焦点，重复打开空闲面板自�
  assert.equal(current!.bounds.x,1308);
  await invoke({action:'stop',id});
  assert.equal((await copy('本轮草稿')).ok,true);
+ // A microphone failure while restarting can leave the last draft visible.
+ const next=await invoke({action:'inspect'});
+ const restart=await invoke({action:'begin',stamp:next.stamp,confirmed:true});
+ await invoke({action:'stop',id:restart.id});
+ assert.equal((await copy('本轮草稿')).ok,true);
  panel.shortcut();
  assert.deepEqual(actions.splice(0),['inactive','kteam:voice-toggle']);
  assert.equal(current!.bounds.x,308);

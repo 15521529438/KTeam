@@ -15,7 +15,7 @@ export function spokenFieldFocus(speech:string,controls:VoiceControl[]):EntryReq
  if(!match)return;
  const name=match[1]!.replace(/的$/u,'');
  const search=match[2]==='搜索框';
- const generic=!name||/^(?:文字|文本|消息|聊天|对话|消息文字)$/u.test(name);
+ const generic=!name||/^(?:文字|文本)$/u.test(name);
  if(!generic&&/^输入按/u.test(match[2]!))return;
  // At the inventory limit only the desktop can attest to uniqueness in
  // the full accessibility tree. Never infer focus from setText.
@@ -23,7 +23,9 @@ export function spokenFieldFocus(speech:string,controls:VoiceControl[]):EntryReq
  const fields=controls.filter(c=>{
   if(!['AXTextArea','AXTextField','AXSearchField'].includes(c.role))return false;
   const label=c.label.normalize('NFKC').replace(/\s+/gu,'').toLowerCase();
-  if(generic)return search===(c.role==='AXSearchField'||/搜索|查找|\bsearch\b/iu.test(label));
+  const searchField=c.role==='AXSearchField'||/搜索|查找|\bsearch\b/iu.test(label);
+  if(search&&!searchField)return false;
+  if(generic)return search===searchField;
   return label===name||label===target;
  });
  if(fields.length>1)return 'ambiguous';

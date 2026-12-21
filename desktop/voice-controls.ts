@@ -338,7 +338,8 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
       Array.isArray(node.actions)&&node.actions.includes('AXPress')&&!duplicates.has(token)&&
       Number.isSafeInteger(node.element_index)&&token.endsWith(':'+node.element_index)){
     const {x,y,w,h}=box;
-    const key=hash(JSON.stringify([role,subrole,node.identifier,index(node.parent_index),x,y,w,h,label,value]));
+    const key=hash(JSON.stringify([role,subrole,node.identifier,index(node.parent_index),x,y,w,h,label,value,
+     node.help,node.description,node.title,node.placeholder,node.actions,node.in_web_content,node.value_description]));
     guide.inputs.set(id,{role,frame:{x,y,w,h},key});
    }
    if(action==='click')anchor(guide,label,location);

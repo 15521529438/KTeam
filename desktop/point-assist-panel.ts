@@ -87,7 +87,6 @@ export function installPointAssistPanel(options:Dependencies){
      if(!target||session.occupied)return deny;
      const reply=await voice.invoke(target,input);
      if(active===panel&&voice===active.voice&&!window.isDestroyed()){
-      if(input.action==='begin')active.result=undefined;
       if(input.action==='accept'){
        active.result=voice.acceptedText;
        // A nonactivating macOS panel can receive ⌘C on text selection.

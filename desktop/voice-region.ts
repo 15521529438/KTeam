@@ -143,10 +143,11 @@ export async function choiceForConfirmation(plan:VoiceSurface,action:VoiceAction
 // must pass the original approval checks, including the full AX revision
 // when the image is identical.
 export function canResampleNavigation(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
- if(action.action!=='click'||before.identity!==current.identity)return false;
+ if((action.action!=='click'&&action.action!=='focus')||before.identity!==current.identity)return false;
  const region=fingerprints.get(before)?.get(action.id);
  if(!region||region.digest!==fingerprints.get(current)?.get(action.id)?.digest||
     !isDeepStrictEqual(before.controls,current.controls)||!isDeepStrictEqual(before.fields,current.fields))return false;
+ if(action.action==='focus')return sameFocusSite(before,action,current);
  return quickNavigationTarget(before,action)&&quickNavigationTarget(current,action)||
   webPanelTarget(before,action)&&webPanelTarget(current,action);
 }

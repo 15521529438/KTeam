@@ -1670,10 +1670,18 @@ export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,
    if(action.action==='focus'){
     // A blinking caret may change the image of an already focused
     // field. Never click it again and collapse the user's selection.
-    if(preceding||current.axRevision!==before.axRevision||!focused)return fail('assist_changed');
+    if(!focused)return fail('assist_changed');
+    // A changing status elsewhere in the window can invalidate the first
+    // tree. Require another complete, consistent read before any press.
+    const basis=alternate??before;
+    if(preceding||current.axRevision!==basis.axRevision){
+     if(resampled||!canResampleNavigation(before,action,current)||
+        preceding&&!canResampleNavigation(before,action,preceding))return fail('assist_changed');
+     alternate=current;unstable=true;return;
+    }
     if(await focused(current))return;
     check(signal);
-    if(current.revision!==before.revision&&!sameControlRegion(before,action,current))return fail('assist_changed');
+    if(current.revision!==basis.revision&&!sameControlRegion(basis,action,current))return fail('assist_changed');
     return send(action);
    }
    if(preceding||current.image===before.image&&current.axRevision!==before.axRevision){

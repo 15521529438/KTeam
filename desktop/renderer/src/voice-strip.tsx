@@ -23,9 +23,10 @@ const labels={
  listening:'正在听',checking:'已暂停，正在听',speaking:'正在听',drafting:'起草中',acting:'正在看屏',preview:'临时草稿',ready:'继续说',unanswered:'继续说',interrupted:'已打断，请继续说',
 };
 function IconButton({hint,children,...props}:ButtonHTMLAttributes<HTMLButtonElement>&{hint:string}){
- return <button type="button" {...props} aria-label={hint}>
-  {children}<span className="strip-hint" role="tooltip">{hint}</span>
- </button>;
+ return <span className="strip-icon">
+  <button type="button" {...props} aria-label={hint}>{children}</button>
+  <span className="strip-hint" role="tooltip">{hint}</span>
+ </span>;
 }
 type Notice={message:string;page?:AssistSettingsPage};
 function problem(error:unknown,control=false,acting=false):Notice{

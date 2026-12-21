@@ -75,13 +75,14 @@ test('已聚焦时保留选区，需按下时只用新令牌，缺少复核或�
 
 test('聚焦容忍其他区域重绘，输入框边缘、控件树或原内容变化均阻止派发',async()=>{
  const signal=new AbortController().signal;
- const picture=async(y:number,patch:Record<string,unknown>={})=>{
+ const picture=async(y:number,patch:Record<string,unknown>={},status?:string)=>{
   const {width,height}=bounds;
   const raw={width,height,channels:3 as const};
   const bytes=Buffer.alloc(width*height*3);
   bytes[(y*width+90)*3]=255;
   const png=await sharp(bytes,{raw}).png().toBuffer();
-  const {surface}=voiceSurface('试验','会话',bounds,[{...fresh,...patch}],png);
+  const extra=status?[{role:'AXStaticText',label:status,frame:{x:15,y:25,w:40,h:24}}]:[];
+  const {surface}=voiceSurface('试验','会话',bounds,[{...fresh,...patch},...extra],png);
   await recordControlRegions(surface,{width,height,png},bounds,signal);
   return surface;
  };
@@ -94,11 +95,26 @@ test('聚焦容忍其他区域重绘，输入框边缘、控件树或原内容�
  const remote=await picture(9);
  assert.equal(sameControlRegion(initial,plan,remote),true);
  await run(remote);
+ // A status label updated while reading. Only the second matching,
+ // complete tree may issue input, and it must keep the same field.
+ const stable=await picture(9,{},'就绪');
+ const repeat=async(next:typeof remote)=>{
+  let reads=0;
+  await performWithRecheck(initial,plan,signal,async inspect=>{
+   const changed=reads++===0;
+   await inspect(changed?stable:next,async()=>{assert.equal(reads,2);sent++;},changed?initial:undefined);
+   return {width:640,height:480,png:Buffer.from('frame')};
+  },undefined,async()=>false);
+  assert.equal(reads,2);
+ };
+ await repeat(await picture(10,{},'就绪'));
+ await assert.rejects(repeat(await picture(10,{},'移动中')),/assist_changed/);
+ await assert.rejects(repeat(await picture(413,{},'就绪')),/assist_changed/);
  for(const change of [await picture(405),await picture(414),await picture(9,{value:'变动'}),await picture(9,{help:'新描述'})]){
   assert.equal(sameControlRegion(initial,plan,change),false);
   await assert.rejects(run(change),/assist_changed/);
  }
- assert.equal(sent,1);
+ assert.equal(sent,2);
 });
 
 test('语音聚焦仅接受本地单步方案，须通过原生焦点复核，延迟或失败均不再点击',async()=>{

@@ -358,21 +358,20 @@ enum AssistCapture {
               info[kAXRoleAttribute] as? String == kAXWindowRole, info[kAXSubroleAttribute] as? String == kAXStandardWindowSubrole,
               info[kAXMinimizedAttribute] as? Bool == false, info[kAXModalAttribute] as? Bool == false, bounds(info) == area
               else { return ["windows":[]] }
-        var focused = false
-        if let raw = state[kAXFocusedUIElementAttribute] {
-            guard CFGetTypeID(raw as CFTypeRef) == AXUIElementGetTypeID() else { return ["windows":[]] }
-            let element = raw as! AXUIElement
-            guard AXUIElementGetPid(element,&owner) == .success, owner == pid,
-                  let field = fields(element,[kAXRoleAttribute,kAXSubroleAttribute,kAXFocusedAttribute,kAXEnabledAttribute,
-                                              kAXWindowAttribute,kAXPositionAttribute,kAXSizeAttribute],deadline),
-                  field[kAXSubroleAttribute] as? String != kAXSecureTextFieldSubrole else { return ["windows":[]] }
-            if field[kAXRoleAttribute] as? String == role, bounds(field) == frame {
-                guard let parent = field[kAXWindowAttribute], CFEqual(parent as CFTypeRef,window),
-                      field[kAXEnabledAttribute] as? Bool == true, field[kAXFocusedAttribute] as? Bool == true
-                      else { return ["windows":[]] }
-                focused = true
-            }
-        }
+        // Missing focus data cannot prove a new press is safe for an existing selection.
+        guard let focusedElement = state[kAXFocusedUIElementAttribute],
+              CFGetTypeID(focusedElement as CFTypeRef) == AXUIElementGetTypeID() else { return ["windows":[]] }
+        let element = focusedElement as! AXUIElement
+        guard AXUIElementGetPid(element,&owner) == .success, owner == pid,
+              let field = fields(element,[kAXRoleAttribute,kAXSubroleAttribute,kAXFocusedAttribute,kAXEnabledAttribute,
+                                          kAXWindowAttribute,kAXPositionAttribute,kAXSizeAttribute],deadline),
+              let fieldRole = field[kAXRoleAttribute] as? String, !fieldRole.isEmpty,
+              field[kAXSubroleAttribute] as? String != kAXSecureTextFieldSubrole,
+              let fieldBounds = bounds(field), !fieldBounds.isEmpty,
+              let parent = field[kAXWindowAttribute], CFEqual(parent as CFTypeRef,window),
+              field[kAXFocusedAttribute] as? Bool == true else { return ["windows":[]] }
+        let focused = fieldRole == role && fieldBounds == frame
+        if focused && field[kAXEnabledAttribute] as? Bool != true { return ["windows":[]] }
         guard !IsSecureEventInputEnabled(), foreground(pid:pid,id:id),
               var fresh = streamTarget(pid:pid,id:id), (row as NSDictionary).isEqual(to:fresh) else { return ["windows":[]] }
         fresh["focused"] = focused
