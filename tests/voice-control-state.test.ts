@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {readAssistTree,verifyOpeningPanel} from '../desktop/assist-capture.js';
+import {readAssistTree,sectionReadAfterAck,verifyOpeningPanel} from '../desktop/assist-capture.js';
 import {canVerifyLocally,describeAction,sectionReceiptTarget,verifiedLocalTarget,verifyAction,voiceSurface} from '../desktop/voice-controls.js';
 
 const click={action:'click',id:1} as const;
@@ -124,6 +124,19 @@ test('未知网页无展开标记时，固定标题下多个可操作目标整�
  assert.equal(verifyAction(expanded,click,section(true,2)),false);
  assert.equal(verifyAction(expanded,click,section(true,0)),false);
  assert.equal(verifyAction(expanded,click,section(true,4,rows=>{rows[2]!.selected=true;})),false);
+});
+
+test('分节收起和展开都先等应答后的画面，按压高亮、未移动标题与未清空内容均不能算生效',()=>{
+ const open=section(true),closed=section(false);
+ for(const before of [open,closed]){
+  assert.equal(sectionReadAfterAck(before,click),true);
+  assert.equal(verifiedLocalTarget(before,click,before),undefined);
+ }
+ for(const unchanged of [section(true,1),section(true,0),section(true,2)]){
+  assert.equal(verifiedLocalTarget(open,click,unchanged),undefined);
+ }
+ assert.equal(sectionReadAfterAck(section(true,1),click),false);
+ assert.equal(sectionReadAfterAck(read([button]),click),false);
 });
 
 test('原生分节复核只绑定边界清楚的同名按钮，缺失内容、标题或令牌时保持完整回读',()=>{

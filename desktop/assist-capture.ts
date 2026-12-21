@@ -872,6 +872,13 @@ export async function verifiedBatchEntry(response:Item,ref:ToolbarWindow,before:
  return verifiedEntryObservation(ref,before,action,previous,tree);
 }
 
+// A mouse-down highlight can change the window before the disclosure
+// changes in either direction. Only use an acknowledged revision to wake
+// the original structural check. The wait itself never proves a result.
+export function sectionReadAfterAck(surface:VoiceSurface,action:VoiceAction){
+ return sectionReceiptTarget(surface,action)!==undefined;
+}
+
 export function opensNamedPanel(before:VoiceSurface,action:VoiceAction){
  return action.action==='click'&&canVerifyLocally(before,action)&&!quickNavigationTarget(before,action)&&
   (webPanelTarget(before,action)||before.controls.some(c=>c.id===action.id&&c.role==='AXButton'&&/^(展开|显示)/u.test(c.label)));
@@ -1410,13 +1417,11 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       // wait before checking the same pipe again.
       const wake=isolated&&baseline!==undefined?
        measure(metric,'repaintWait',()=>stream.receiptWindow(baseline,signal)):undefined;
-      // A press can generate an AX notification before it expands the
-      // section. Only on expansion, start the single bounded wait from
-      // the acknowledged window. This does not consume the pre-click
-      // revision used by later visual checks or prove a layout change.
-      const expanding=!wake&&step.tool==='click'&&sectionReceiptTarget(surface,action)?.expanded===false;
-      const redraw:Promise<unknown>=wake??(expanding?ack.then(()=>measure(metric,'repaintWait',async()=>{
+      const disclosure=!wake&&step.tool==='click'&&sectionReadAfterAck(surface,action);
+      const redraw:Promise<unknown>=wake??(disclosure?ack.then(()=>measure(metric,'repaintWait',async()=>{
+       check(signal);
        const current=await stream.check(signal,title);
+       check(signal);
        if(current.revision!==undefined)await stream.receiptWindow(current.revision,signal);
       })):measure(metric,'repaintWait',()=>stream.afterDispatch(signal,true)));
       // Text is read only after a successful write and fresh permissions.
