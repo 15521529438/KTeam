@@ -37,6 +37,28 @@ function discoveryLabel(id:string,local:boolean){
 }
 const protocolName=(value:string)=>value==='anthropic'?'Anthropic':value==='openai_responses'?'OpenAI Responses':'OpenAI 兼容 Chat';
 const providerName=(model:any)=>{if(model.providerLabel&&!/^(kteam-|import-)/.test(model.providerLabel))return model.providerLabel;try{return new URL(model.baseUrl).hostname;}catch{return model.providerLabel??'自定义服务';}};
+const modelTitle=(model:any)=>model?.local&&model.label===model.model?shortName(model.model,true):model?.label;
+export function currentDefaultModel(data?:{defaultModelId?:string;models?:any[]}){
+ const id=data?.defaultModelId;
+ if(!id)return undefined;
+ return data?.models?.find((model:any)=>model.id===id);
+}
+export function DefaultModelSummary({data,onReveal}:{data?:{defaultModelId?:string;models?:any[]};onReveal?:(providerId:string)=>void}){
+ const current=currentDefaultModel(data),stale=!!data?.defaultModelId&&!current,hasModels=!!data?.models?.length;
+ return <div className={'model-default-summary'+(current?'':' empty')} role="status" aria-live="polite" aria-label="当前默认模型">
+  <div>
+   <small>当前默认模型</small>
+   {current?<>
+    <strong>{providerName(current)} · {modelTitle(current)}</strong>
+    <span>{current.model}</span>
+   </>:<>
+    <strong>未设置默认模型</strong>
+    <span>{!hasModels?'添加模型后，请选择一个作为默认模型。':stale?'原先的默认模型已不可用，请在下方列表中重新选择。':'请在下方模型列表中选择一个模型，并设为默认。'}</span>
+   </>}
+  </div>
+  {current&&onReveal&&<button type="button" className="text-link" onClick={()=>onReveal(current.providerId)}>查看</button>}
+ </div>;
+}
 export function ProviderModelSettings({onSaved,onFinished,renderImport,needsAssistant}:{needsAssistant?:boolean;renderImport:(data:any,busy:boolean,editing:any,run:(work:()=>Promise<any>)=>Promise<any>)=>import('react').ReactNode;onSaved?:(result?:any)=>void|Promise<void>;onFinished?:(roomId:string)=>void|Promise<void>}){
  const [data,setData]=useState<any>(),[selected,setSelected]=useState(''),[query,setQuery]=useState(''),[draft,setDraft]=useState<any>(),[apiKey,setKey]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState(''),[message,setMessage]=useState(''),[remove,setRemove]=useState<any>(),[discovered,setDiscovered]=useState<string[]>([]),[tests,setTests]=useState<Record<string,string>>({});
  const importFile=useRef<HTMLInputElement>(null),abort=useRef<AbortController|undefined>(undefined),lock=useRef(false);
@@ -52,8 +74,9 @@ export function ProviderModelSettings({onSaved,onFinished,renderImport,needsAssi
   if(lock.current)return null;lock.current=true;setBusy(true);setError('');setMessage('');
   try{const result=await work();if(result.models&&result.revision){setData(result);setTests({});await onSaved?.(result);if(result.assistantSetup?.state==='needs_attention')setError('模型已保存，小K助理尚未就绪：'+explain(Error(result.assistantSetup.code)));}setMessage(success);return result;}catch(e){setError(settingsError(e));return null;}finally{lock.current=false;setBusy(false);}
  }
+ const current=currentDefaultModel(data);
  const groups=new Map<string,any[]>();for(const model of data?.models??[]){const key=model.providerId;groups.set(key,[...(groups.get(key)??[]),model]);}
- const visible=[...groups].filter(([,models])=>models.some(m=>(providerName(m)+' '+m.label+' '+m.model+' '+m.baseUrl+(m.local?' 本地模型':'')).toLowerCase().includes(query.toLowerCase()))),active=visible.find(([id])=>id===selected)??visible[0],models=active?.[1]??[];
+ const visible=[...groups].filter(([,models])=>models.some(m=>(providerName(m)+' '+m.label+' '+m.model+' '+m.baseUrl+(m.local?' 本地模型':'')).toLowerCase().includes(query.toLowerCase()))),active=visible.find(([id])=>id===selected)??visible.find(([id])=>id===current?.providerId)??visible[0],models=active?.[1]??[];
  const local=localAddress(draft);
  function edit(model?:any,provider?:any){
   setDiscovered([]);setKey('');setError('');setMessage('');
@@ -89,17 +112,18 @@ export function ProviderModelSettings({onSaved,onFinished,renderImport,needsAssi
   {needsAssistant&&!!data?.models.length&&<button className="primary full" disabled={busy||!data.defaultModelId} onClick={()=>void run(async()=>{const result=await api.ensureAssistant();if(result.state!=='ready')throw Error('model_binding_not_found');await onSaved?.();await onFinished?.(result.roomId);return result;},'模型设置已完成，小K助理已就绪')}>使用默认模型并开始</button>}
   {error&&<div role="alert" className="settings-error"><p>{error}</p><button className="secondary" disabled={busy} onClick={()=>void load()}>重新读取</button></div>}{message&&<p role="status" className="settings-success"><Check size={15}/>{message}</p>}
   {!data?<SettingsLoading/>:<>
+   <DefaultModelSummary data={data} onReveal={id=>{setQuery('');setSelected(id);}}/>
    <div className="settings-toolbar"><SettingsSearch label="搜索服务商或模型" value={query} onChange={setQuery}/><button className="secondary" disabled={busy||!!draft} onClick={()=>edit()}><Plus size={15}/>添加服务商 / 模型</button><button className="icon-button" aria-label="刷新模型配置" disabled={busy||!!draft} onClick={()=>void load()}><RefreshCw size={16}/></button></div>
    <p className="settings-description">{groups.size} 个服务商 · {data.models.length} 个模型。默认模型用于新成员；已有成员保留自己的绑定。</p>
-   {!!visible.length&&<div className="settings-split"><div className="settings-provider-list" aria-label="模型服务商">{visible.map(([id,rows])=><button key={id} disabled={!!draft} aria-pressed={active?.[0]===id} onClick={()=>setSelected(id)}><span className="provider-monogram">{providerName(rows[0]).slice(0,1).toUpperCase()}</span><span><strong>{providerName(rows[0])}</strong><small>{rows.length} 个模型{rows[0].local===true?' · 本地':''}</small></span><ChevronRight size={14}/></button>)}</div><div className="settings-provider-detail"><header><div><h3>{providerName(models[0])}</h3><p>{models[0]?.baseUrl}</p></div><span className="settings-badge">{protocolName(models[0]?.protocol)}</span></header><div className="settings-list">{models.map(model=><div className="settings-model" key={model.id}>
+   {!!visible.length&&<div className="settings-split"><div className="settings-provider-list" aria-label="模型服务商">{visible.map(([id,rows])=><button key={id} disabled={!!draft} aria-pressed={active?.[0]===id} onClick={()=>setSelected(id)}><span className="provider-monogram">{providerName(rows[0]).slice(0,1).toUpperCase()}</span><span><strong>{providerName(rows[0])}</strong><small>{rows.length} 个模型{rows[0].local===true?' · 本地':''}</small>{rows.some(model=>model.id===data.defaultModelId)&&<span className="settings-badge ready"><Star size={11}/>当前默认</span>}</span><ChevronRight size={14}/></button>)}</div><div className="settings-provider-detail"><header><div><h3>{providerName(models[0])}</h3><p>{models[0]?.baseUrl}</p></div><span className="settings-badge">{protocolName(models[0]?.protocol)}</span></header><div className="settings-list">{models.map(model=><div className={'settings-model'+(model.id===data.defaultModelId?' is-default':'')} key={model.id}>
      <div>
-      <div className="model-title"><strong title={model.label}>{model.local&&model.label===model.model?shortName(model.model,true):model.label}</strong>
+      <div className="model-title"><strong title={model.label}>{modelTitle(model)}</strong>
        {model.local===true&&<span className="settings-badge"><Monitor size={11}/>本地</span>}
       </div>
       <small className="model-wire-id" title={model.model}>{model.model}</small>
       <small aria-live="polite">{model.hasKey?'凭证已配置':model.local?'未配置密钥 · 本机服务可免密':'未配置密钥'}{tests[model.id]?' · '+tests[model.id]:''}</small>
      </div>
-     {model.id===data.defaultModelId?<span className="settings-badge ready"><Star size={11}/>默认</span>:<button className="text-link" disabled={busy||!!draft} onClick={()=>void run(()=>api.saveModel({expectedRevision:data.revision,...modelValue(model)}),'默认模型已更新')}>设为默认</button>}<button className="text-link" disabled={busy||!!draft} onClick={()=>void test(model)}>测试连接</button><button className="text-link" disabled={busy||!!draft} onClick={()=>edit(model)}>编辑</button><button className="icon-button" aria-label={'移除模型 '+model.label} disabled={busy||!!draft} onClick={()=>setRemove(model)}><Trash2 size={14}/></button></div>)}</div><button className="secondary" disabled={busy||!!draft} onClick={()=>edit(undefined,models[0])}><Plus size={14}/>添加此服务商的模型</button></div></div>}
+     {model.id===data.defaultModelId?<span className="settings-badge ready"><Star size={11}/>当前默认</span>:<button className="text-link" disabled={busy||!!draft} onClick={()=>void run(()=>api.saveModel({expectedRevision:data.revision,...modelValue(model)}),'默认模型已更新').then(result=>{if(result)setSelected(model.providerId);})}>设为默认</button>}<button className="text-link" disabled={busy||!!draft} onClick={()=>void test(model)}>测试连接</button><button className="text-link" disabled={busy||!!draft} onClick={()=>edit(model)}>编辑</button><button className="icon-button" aria-label={'移除模型 '+model.label} disabled={busy||!!draft} onClick={()=>setRemove(model)}><Trash2 size={14}/></button></div>)}</div><button className="secondary" disabled={busy||!!draft} onClick={()=>edit(undefined,models[0])}><Plus size={14}/>添加此服务商的模型</button></div></div>}
    {!visible.length&&<div className="settings-empty"><strong>{data.models.length?'未找到匹配的模型':'添加第一个模型服务商'}</strong><p>{data.models.length?'试试服务商名称或模型 ID。':'选择服务商后可获取模型列表，也可手动填写模型 ID。'}</p>{!data.models.length&&<button className="primary" disabled={busy||!!draft} onClick={()=>edit()}><Plus size={15}/>添加模型</button>}</div>}
    {remove&&<ConfirmRemove name={remove.label} busy={busy} onCancel={()=>setRemove(undefined)} onConfirm={()=>void run(()=>api.removeModel({expectedRevision:data.revision,id:remove.id}),'模型已移除；使用它的成员需重新选择模型').then(result=>{if(result)setRemove(undefined);})}/>}
    {draft&&<form className="settings-editor" onSubmit={e=>{e.preventDefault();void run(()=>api.saveModel({expectedRevision:data.revision,...(draft.id?{id:draft.id}:{}),...(draft.providerId?{providerId:draft.providerId}:{}),providerLabel:draft.providerLabel||draft.label,label:draft.label,model:draft.model,protocol:draft.protocol,baseUrl:draft.baseUrl,makeDefault:draft.makeDefault,...(apiKey?{apiKey}:{})}),'模型配置已保存').then(result=>{if(result){
