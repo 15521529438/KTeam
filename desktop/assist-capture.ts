@@ -7,7 +7,7 @@ import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame,type VideoEncodingCache} from './assist-stream.js';
 import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
-import {actionStep,webPanelTarget,samePanelLauncher,disclosureControl,localGuideTarget,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,sectionReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,voiceWindowIdentity,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,focusSite,webPanelTarget,samePanelLauncher,disclosureControl,localGuideTarget,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,sectionReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,voiceWindowIdentity,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
@@ -143,7 +143,7 @@ async function windows(args:string[],signal?:AbortSignal){
  if(value.permission===false)return fail('assist_permission');
  if(value.sensitive===true)return fail('assist_capture_sensitive');
  if(!Array.isArray(value.windows))return fail();
- return value.windows.filter((row):row is WindowRef&{title?:unknown}=>record(row)&&typeof row.bundle==='string'&&!!row.bundle&&
+ return value.windows.filter((row):row is WindowRef&{title?:unknown;focused?:unknown}=>record(row)&&typeof row.bundle==='string'&&!!row.bundle&&
   typeof row.stamp==='string'&&!!row.stamp&&typeof row.app==='string'&&row.app.length<=128&&!/[\p{C}]/u.test(row.app)&&
   Number.isSafeInteger(row.pid)&&Number(row.pid)>0&&Number.isSafeInteger(row.window)&&Number(row.window)>0&&
   [row.width,row.height,row.x,row.y].every(Number.isFinite)&&Number(row.width)>0&&Number(row.height)>0&&
@@ -175,6 +175,20 @@ async function verify(ref:WindowRef,bind:boolean|'control',signal:AbortSignal){
     ref.frontTitle!==undefined&&(row.frontmost!==true||row.title!==ref.frontTitle||row.document!==ref.document)||
     !sameFrame(row,ref)||(ref.document&&ref.document!==row.document))return fail('assist_changed');
  return row;
+}
+
+// AXPress can succeed without moving focus. The native helper only reads
+// the front window's focused field, never the field contents.
+async function fieldFocused(ref:WindowRef,surface:VoiceSurface,action:VoiceAction,signal:AbortSignal){
+ const site=focusSite(surface,action)??fail('assist_control_blocked');
+ const {x,y,w,h}=site.frame;
+ const rows=await windows(['fieldFocus',String(ref.pid),String(ref.window),site.role,...[x,y,w,h].map(String)],signal);
+ check(signal);
+ const row=rows[0];
+ if(rows.length!==1||!row||row.pid!==ref.pid||row.window!==ref.window||row.stamp!==ref.stamp||row.bundle!==ref.bundle||
+    row.frontmost!==true||typeof row.title!=='string'||voiceWindowIdentity(row.app,row.title)!==surface.identity||
+    !sameFrame(row,ref)||ref.document!==row.document||typeof row.focused!=='boolean')return fail('assist_changed');
+ return row.focused;
 }
 
 // Tree notifications can precede a redraw. Always check every role and
@@ -1646,13 +1660,22 @@ async function waitForRepaint(before:VoiceSurface,first:VoiceSurface,action:Voic
 // Only the newly approved image can authorize a click, even if a caret cycles
 // back to the old picture. Never retain a sender or token between samples.
 export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,signal:AbortSignal,
- read:(inspect:Inspect)=>Promise<AssistFrame>,supersededImage?:string){
+ read:(inspect:Inspect)=>Promise<AssistFrame>,supersededImage?:string,focused?:(current:VoiceSurface)=>Promise<boolean>){
  let alternate:VoiceSurface|undefined,settling=false,resampled=false;
  for(let pass=0;pass<3;){
   check(signal);
   let changed:VoiceSurface|undefined,unstable=false;
   const frame=await read(async (current,send,preceding)=>{
    check(signal);
+   if(action.action==='focus'){
+    // A blinking caret may change the image of an already focused
+    // field. Never click it again and collapse the user's selection.
+    if(preceding||current.axRevision!==before.axRevision||!focused)return fail('assist_changed');
+    if(await focused(current))return;
+    check(signal);
+    if(current.revision!==before.revision&&!sameControlRegion(before,action,current))return fail('assist_changed');
+    return send(action);
+   }
    if(preceding||current.image===before.image&&current.axRevision!==before.axRevision){
     if(pass!==0||resampled||supersededImage!==undefined||!canResampleNavigation(before,action,current)||
        preceding&&!canResampleNavigation(before,action,preceding))fail('assist_changed');
@@ -1834,6 +1857,12 @@ export function createAssistCapture(){
    return result.current;
 
   },
+  async fieldFocused(id:string,surface:VoiceSurface,action:VoiceAction,signal:AbortSignal){
+   const ref=controlled(id);
+   const focused=await fieldFocused(ref,surface,action,signalFor(signal));
+   if(ref!==controlled(id))return fail('assist_changed');
+   return focused;
+  },
   reviewAfter(id:string,signal:AbortSignal,previous:VoiceSurface,beforeRead:()=>Promise<void>){
    return this.observe(id,signal,false,false,previous,undefined,beforeRead);
   },
@@ -1862,7 +1891,7 @@ export function createAssistCapture(){
      await inspect(current,send,preceding);
     }});
     return frame;
-   },supersededImage);
+   },supersededImage,current=>fieldFocused(ref,current,action,active));
   },
   async list(signal?:AbortSignal):Promise<{id:string;app:string;ordinal:number}[]>{
    const active=signalFor(signal);

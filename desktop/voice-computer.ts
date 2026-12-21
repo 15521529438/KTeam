@@ -11,10 +11,10 @@ import {controlPlan,controlStepLimit,verifiedControlResult,type PartialControlRe
 import type {AssistText} from '../src/protocol/screen-assist.js';
 import {createAssistCapture,VoiceSelectionChanged,type VideoSink} from './assist-capture.js';
 import type {PanelBounds,InputWatch} from './voice-takeover.js';
-import {canVerifyEntry,canVerifyLocally,describeAction,disclosureControl,quickNavigationTarget,webPanelTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyEntry,canVerifyLocally,describeAction,disclosureControl,quickNavigationTarget,sameFocusSite,webPanelTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
- Partial<Pick<ReturnType<typeof createAssistCapture>,'frontControl'|'releaseControl'|'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'|'reviewAfter'>>;
+ Partial<Pick<ReturnType<typeof createAssistCapture>,'frontControl'|'releaseControl'|'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'|'reviewAfter'|'fieldFocused'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
 type Selection={windowId:string;identity:string;app:string};
 type Warm={selected:Selection;reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
@@ -522,8 +522,10 @@ export class VoiceComputer{
       }
      }
     }
+    let focused:VoiceSurface|undefined;
     const effect=(current:VoiceSurface)=>{
      if(!pending)return false;
+     if(pending.action.action==='focus')return focused===current;
      return navigating&&canVerifyLocally(pending.before,pending.action)?
       verifyLocalChange(pending.before,pending.action,current):verifyAction(pending.before,pending.action,current);
     };
@@ -542,6 +544,16 @@ export class VoiceComputer{
     try{
      for(let attempt=0;pending&&observation.surface.identity===identity;attempt++){
       const current=observation.surface;
+      if(pending.action.action==='focus'&&sameFocusSite(pending.before,pending.action,current)){
+       try{
+        const generation=turn.generation;
+        const active=await this.capture.fieldFocused?.(windowId,current,pending.action,signal);
+        await watch?.check();
+        while(turn.held)await turn.held;
+        guard();
+        if(active&&generation===turn.generation)focused=current;
+       }catch(error){observation.frame.png.fill(0);throw error;}
+      }
       const confirmed=pending.verifiedByReceipt&&pending.dispatchGeneration===turn.generation;
       if(extraReads&&!confirmed){
        observation.frame.png.fill(0);
@@ -677,6 +689,9 @@ export class VoiceComputer{
      return answer(action.text);
     }
     if(receiptOnly)throw failure('assist_invalid');
+    // Only a single, terminal instruction resolved from the user's words
+    // on the host can focus a field. No model-authored focus or follow-up.
+    if(action.action==='focus'&&(!localStep||!last||step!==1||!this.capture.fieldFocused))throw failure('assist_invalid');
     const {label,confirm}=describeAction(surface,action);
     const target=surface.controls.find(c=>c.id===action.id)!;
     if(step===controlStepLimit||used.has(controlKey(target)))return answer('已停止重复操作，请核对当前窗口。');

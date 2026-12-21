@@ -1,12 +1,12 @@
 import {VoicePerformance} from './voice-performance.js';
-import {app,BrowserWindow,ipcMain,screen} from 'electron';
+import {app,BrowserWindow,clipboard,ipcMain,Menu,screen} from 'electron';
 import {join} from 'node:path';
 import {VoiceBar} from './voice-bar.js';
 import {ScreenAssist} from './screen-assist.js';
 import {trustedFrame,type createDesktopAPI} from './semantic-api.js';
 import {MainMicrophone,panelRequest,panelVoice,sameTarget,voiceAssistChoices,assistSettingsPage,type AssistSettingsPage,type PointAssistTarget} from './point-assist-access.js';
 
-type Panel={window:BrowserWindow;shown:Promise<void>;session:ScreenAssist;voice:VoiceBar;fromChat:boolean;target?:PointAssistTarget;choices?:PointAssistTarget[]};
+type Panel={window:BrowserWindow;shown:Promise<void>;session:ScreenAssist;voice:VoiceBar;fromChat:boolean;target?:PointAssistTarget;choices?:PointAssistTarget[];result?:string};
 type Dependencies={
  root:string;
  controller:ScreenAssist;
@@ -50,7 +50,7 @@ export function installPointAssistPanel(options:Dependencies){
   if(!active||!trustedFrame(event.senderFrame,active.window.webContents.mainFrame))return deny;
   const {window,target,session,voice}=active;
   try{
-   if(method==='target'||method==='voiceBar'||method==='voice'){
+   if(method==='target'||method==='voiceBar'||method==='voice'||method==='copyVoiceResult'){
     await active.shown;
     if(active!==panel||voice!==active.voice||window.isDestroyed()||!window.isVisible())return deny;
    }
@@ -69,7 +69,7 @@ export function installPointAssistPanel(options:Dependencies){
      const chosen=active.choices?.find(choice=>choice.roomId===input);
      if(!chosen||session.occupied||voice.occupied)return deny;
      if(chosen!==target){
-      voice.close();active.voice=newVoice(window);
+      voice.close();active.voice=newVoice(window);active.result=undefined;
       session.close();
       active.session=new ScreenAssist(options.call);
       active.target=chosen;
@@ -77,16 +77,33 @@ export function installPointAssistPanel(options:Dependencies){
      return chosen;
     }
     case 'voice':return panelVoice(await options.api().integrationSettings());
-    case 'voiceBar':
+    case 'copyVoiceResult':{
+     // Only the last accepted result can be copied, even after the mic stops.
+     if(!active.result||active.result!==input||session.occupied)return deny;
+     clipboard.writeText(active.result);
+     return {ok:true};
+    }
+    case 'voiceBar':{
      if(!target||session.occupied)return deny;
-     if(window.isFocusable())window.setFocusable(false);
-     return await voice.invoke(target,input);
+     const reply=await voice.invoke(target,input);
+     if(active===panel&&voice===active.voice&&!window.isDestroyed()){
+      if(input.action==='begin')active.result=undefined;
+      if(input.action==='accept'){
+       active.result=voice.acceptedText;
+       // A nonactivating macOS panel can receive ⌘C on text selection.
+       // Never explicitly focus the panel or reset keyboard handling on heartbeat.
+       if(active.result&&process.platform==='darwin'&&!window.isFocusable())window.setFocusable(true);
+      }
+     }
+     return reply;
+    }
     case 'screenInChat':
      if(!target||!active.fromChat||voice.occupied||session.occupied)return deny;
      close();options.screenInChat(target.roomId);
      return {ok:true};
     case 'screenAssist':
      if(!target||voice.occupied)return deny;
+     active.result=undefined;
      // The separate, manual screen editor has text fields and needs keyboard focus.
      if(!window.isFocusable())window.setFocusable(true);
      return await session.invoke(panelRequest(target,input));
@@ -153,7 +170,17 @@ export function installPointAssistPanel(options:Dependencies){
   contents.setWindowOpenHandler(()=>({action:'deny'}));
   contents.on('will-navigate',event=>event.preventDefault());
   contents.on('will-frame-navigate',event=>event.preventDefault());
+  contents.on('context-menu',(_event,params)=>{
+   if(!params.selectionText||params.isEditable||panel?.window!==window)return;
+   Menu.buildFromTemplate([{label:'复制',click:()=>{
+    if(panel?.window===window&&window.isVisible())contents.copy();
+   }}]).popup({window});
+  });
   contents.on('before-input-event',(event,input)=>{
+   if(input.type==='keyDown'&&!input.isComposing&&input.key.toLowerCase()==='c'&&
+      (process.platform==='darwin'?input.meta:input.control)&&!input.alt&&!input.shift){
+    event.preventDefault();contents.copy();return;
+   }
    if(input.type!=='keyDown'||input.key!=='Escape'||input.isComposing)return;
    event.preventDefault();
    if(input.isAutoRepeat)return;

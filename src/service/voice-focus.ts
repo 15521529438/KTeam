@@ -1,6 +1,6 @@
 import {dangerousVoiceControl,type VoiceControl} from '../protocol/voice-control.js';
 import type {VoiceFocus} from '../protocol/voice-focus.js';
-import {narrationOnly,visualOperationRequested} from './spoken-navigation.js';
+import {narrationOnly,spokenButtonName,visualOperationRequested} from './spoken-navigation.js';
 
 const canonical=(s:string)=>s.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu,' ');
 const refusal=/停止|拒绝|取消|禁止|不要|别|不|暂停|勿|等等|或|以及|然后|接着|再|并|改为|而是|先|[,。、;:!?“”"']|\b(?:and|or|then|stop|deny|cancel|no|never|pause|skip|undo|not)\b/iu;
@@ -28,9 +28,10 @@ export function resolveSelection(speech:string,controls:VoiceControl[]){
  if(!visualOperationRequested(speech)||narrationOnly(speech)||controls.length>=100)return;
  const text=canonical(speech).replace(/[。.!]+$/u,'');
  if(dangerousVoiceControl.test(text)||refusal.test(text)||new Set(controls.map(c=>c.id)).size!==controls.length)return;
+ const button=spokenButtonName(text);
  const phrase=/^(?:请|麻烦)?(?:帮我)?(?:点击|点按|单击|选择|选中|切换至|切换到|切到)\s*(.+?)\s*(按钮|选项卡|标签页|标签|选项)?$/u.exec(text);
- if(!phrase)return;
- const raw=phrase[1]!,kind=phrase[2];
+ const raw=button??phrase?.[1],kind=button?'按钮':phrase?.[2];
+ if(!raw)return;
  const descriptor=/^(?:关于|表示|用于|代表|用来|可以查看|展示|显示|查看)(.{2,32})的$/u.exec(raw);
  const fragment=canonical(raw.replace(/^(?:带有|包含|写着|文字中有)/u,'').replace(/(?:对应的|那一项|的)$/u,''));
  if(!/^(?:[\p{Script=Han}]{2,24}|[\p{L}][\p{L}\p{M} -]{2,38})$/u.test(fragment)||
@@ -55,6 +56,7 @@ export function resolveSelection(speech:string,controls:VoiceControl[]){
    visible.filter(c=>c.role==='AXTab'||c.role==='AXRadioButton'):visible;
  const target=match[0];
  if(match.length!==1||!target||!safe(target,controls)||(!choice(target)&&target.role!=='AXButton'&&target.role!=='AXTab'))return;
+ if(button&&target.role!=='AXButton')return;
  if(kind&&kind!=='按钮'&&target.role==='AXButton')return;
  // An explicit role and a standalone first word may name a unique
  // control. Keep the full label for the ordinary approval and receipt path.

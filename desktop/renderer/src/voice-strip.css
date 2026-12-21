@@ -12,6 +12,16 @@
  border-radius:50%;color:var(--strip-muted);-webkit-app-region:no-drag;
 }
 .voice-strip button:where(:not(.settings-switch)):hover,.strip-member:hover {background:var(--hover-surface);color:var(--green)}
+/* Draw inside the panel. Inactive panels don't reliably show native title tips. */
+.voice-strip button[aria-label]:not(.settings-switch) {position:relative;overflow:visible}
+.voice-strip .strip-hint {
+ display:none;position:absolute;z-index:3;right:calc(100% + 6px);
+ top:50%;transform:translateY(-50%);padding:5px 9px;border-radius:7px;
+ color:var(--paper);background:var(--text-primary);box-shadow:0 2px 8px #0002;
+ white-space:nowrap;font-size:12px;line-height:18px;font-weight:500;pointer-events:none;user-select:none;
+}
+.voice-strip button:is(:hover,:focus-visible)>.strip-hint,.strip-member:is(:hover,:focus-within)>.strip-hint {display:block}
+.voice-strip .strip-head>button:first-child>.strip-hint,.voice-strip .strip-member>.strip-hint {left:calc(100% + 6px);right:auto}
 .voice-strip .strip-mic {
  width:34px;height:34px;color:var(--on-accent);background:var(--green);
 }
@@ -26,7 +36,7 @@
 .strip-member select {position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
 .strip-member svg {flex:none;color:var(--strip-muted)}
 .strip-member:focus-within {outline:2px solid var(--green)}
-.strip-name strong,.strip-member span,.strip-name small {
+.strip-name strong,.strip-member>span:first-child,.strip-name small {
  display:block;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;
 }
 .strip-name small {font-size:11px;line-height:16px;color:var(--green);font-weight:500}
@@ -48,7 +58,8 @@
 .strip-sound label {display:block;cursor:pointer}
 .strip-transcript {max-height:56px;overflow:auto}
 .strip-error {justify-content:space-between;font-size:12px}
-.strip-output {max-height:310px;overflow-y:auto;user-select:text}
+.strip-output {max-height:310px;overflow-y:auto;user-select:text;-webkit-app-region:no-drag}
+.strip-result p,.strip-transcript {cursor:text;user-select:text}
 .strip-result p {white-space:pre-wrap;margin-top:7px;font-size:14px;line-height:1.6}
 .strip-result details {margin-top:8px;color:var(--strip-muted);font-size:12px}
 .strip-result details summary {cursor:pointer}

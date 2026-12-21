@@ -15,6 +15,7 @@ declare global{
    target():Promise<Selection>;
    onVoiceProgress?(callback:(value:{id:string;progress:import('./voice-strip').Progress})=>void):()=>void;
    voiceBar(input:unknown):Promise<any>;
+   copyVoiceResult(result:string):Promise<void>;
    screenInChat():Promise<void>;
    onToggle(callback:()=>void):()=>void;
    choose(roomId:string):Promise<PointAssistTarget>;

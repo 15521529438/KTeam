@@ -44,7 +44,7 @@ type Session=Target&{
  localNavigation?:boolean;media?:VoiceMedia;timing?:VoiceTiming;endTurn?:(failed:boolean,interrupted:boolean)=>void;
  followFront?:true;front?:{identity:string;label:string};
  speech?:{ended:boolean;probing?:boolean;binding?:Promise<void>;bound?:boolean};
- assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;idle:number;hard:number;
+ assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;
  sequence:number;failedControl?:number;turn?:{question:string;answer?:AssistText;hold?:Hold};previous?:Context;interrupting:boolean;
  computer?:VoiceComputer;instruction?:{question:string;controlId:string;clip:string;sequence:number};
  stream?:{id?:string;next:number;pending:boolean;sequence:number;hold?:Hold;speech?:Session['speech']};segments:Set<string>;
@@ -68,6 +68,10 @@ export class VoiceBar{
  constructor(private call:(route:string,input:unknown)=>Promise<any>,private now=()=>performance.now(),private createComputer=()=>new VoiceComputer(),
   private events?:{panelBounds?:()=>{x:number;y:number;width:number;height:number}|undefined;notify:(id:string,progress:Progress)=>void;performance?:VoicePerformance}){}
  get occupied(){return !!this.current;}
+ get acceptedText(){
+  const answer=this.current?.previous;
+  return answer?.draft||answer?.suggestion;
+ }
  private async remote(s:Session,action:string,payload:Record<string,unknown>={}){
   const result=await this.call(route,{...payload,action,assistId:s.assistId,key:s.key});
   if(result?.ok!==true)throw fail('assist_unavailable');
@@ -87,7 +91,8 @@ export class VoiceBar{
   return ok;
  }
  close(){void this.stop().catch(()=>{});}
- private expired(s:Session){return this.now()>=Math.min(s.beat,s.hard,s.idle);}
+ // Silence is not a disconnect. Only the visible panel can renew this lease.
+ private expired(s:Session){return this.now()>=s.beat;}
  private check(s:Session){
   if(this.current!==s)throw fail('assist_cancelled');
   if(this.expired(s)){this.close();throw fail('assist_expired');}
@@ -128,7 +133,7 @@ export class VoiceBar{
      options.remember&&!c.hint||options.realtime&&!c.realtime)throw fail('assist_invalid');
   this.candidate=undefined;
   const s:Session={roomId,botId,assistId:randomUUID(),key:randomUUID(),stamp,ready:false,computer:c.computer,sampled:c.sampled,quickNavigation:options.quickNavigation,streaming:c.streaming,segments:new Set(),
-   followFront:c.followFront,sequence:0,interrupting:false,beat:now+15000,idle:now+60000,hard:now+600000};
+   followFront:c.followFront,sequence:0,interrupting:false,beat:now+15000};
   this.current=s;
   this.timer=setInterval(()=>{if(this.current===s&&this.expired(s))this.close();},250).unref();
   try{
@@ -276,7 +281,6 @@ export class VoiceBar{
    if(s.speech!==speech||!speech.bound||!s.computer?.ready)throw fail('assist_cancelled');
   }
   const send=async()=>{
-   if(packet.action!=='cancel')s.idle=this.now()+60000;
    if(tentative&&hold)hold.started=true;
    const capture=s.stream;
    let encoded=packet;
@@ -434,7 +438,7 @@ export class VoiceBar{
   const instruction=s.instruction;
   if(s.computer&&(instruction?.question!==question||instruction.sequence!==sequence))throw fail('assist_stale');
   s.instruction=undefined;
-  s.sequence=sequence;s.idle=this.now()+60000;
+  s.sequence=sequence;
   const turn:Session['turn']={question};
   s.turn=turn;
   const guard=()=>{
@@ -473,7 +477,7 @@ export class VoiceBar{
    revalidate:async()=>{await this.remote(s,'heartbeat');guard();},
    request:async(payload,signalLocal,claimImage)=>{
     guard();
-    let reply;
+    let reply,localFocus=false;
     if(s.localNavigation&&(payload.step===1||navigating)){
      const {png,...scene}=payload;
      const candidate=await this.remote(s,'controlStep',{...scene,navigationOnly:true});
@@ -499,17 +503,18 @@ export class VoiceBar{
      }else{
       const local=navigationResult.safeParse(candidate).data;
       if(!local)throw fail('assist_invalid');
-      if(local.plan.action==='click'||local.plan.action==='setText'){
-       if(local.plan.action==='setText'&&(!local.finalAction||payload.step!==1))throw fail('assist_invalid');
+      if(local.plan.action==='click'||local.plan.action==='setText'||local.plan.action==='focus'){
+       if(local.plan.action!=='click'&&(!local.finalAction||payload.step!==1))throw fail('assist_invalid');
+       localFocus=local.plan.action==='focus';
        navigating=true;
        signalLocal?.(local.finalAction);
       }else if(local.plan.action!=='answer'||local.finalAction)throw fail('assist_invalid');
       reply=local;
      }
     }else reply=await this.visualStep(s,payload,guard);
-    if(reply.mediaMissing!==undefined||reply.needsFrame!==undefined)throw fail('assist_invalid');
+    if(reply.mediaMissing!==undefined||reply.needsFrame!==undefined||reply.plan?.action==='focus'&&!localFocus)throw fail('assist_invalid');
     timing?.usage(reply.metrics);
-    guard();s.idle=this.now()+60000;
+    guard();
     if(reply.controlError!==undefined){
      if(reply.plan!==undefined||!['assist_control_protocol','assist_control_provider'].includes(reply.controlError))throw fail('assist_invalid');
      throw fail(reply.controlError);
@@ -546,7 +551,7 @@ export class VoiceBar{
   s.endTurn?.(true,true);s.computer?.interrupt();s.turn=undefined;s.sequence=sequence;s.interrupting=true;
   try{
    await this.remote(s,'interrupt',{kind:s.computer?'controlStep':'voiceDraft',sequence});
-   this.check(s);s.idle=this.now()+60000;
+   this.check(s);
    return ok;
   }catch(error){
    if(s===this.current)this.close();

@@ -1,7 +1,7 @@
 import {samePanelEntry,webPanel,openedWebPanel,changedSection,type PanelStage} from './voice-panel.js';
 import {recordPassiveText,recordRemoteClock} from './voice-passive-text.js';
 import {createHash} from 'node:crypto';
-import {clickLabel,entryLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
+import {clickLabel,entryLabel,focusLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
 
 export type VoiceAction=Exclude<ControlPlan,{action:'answer'}>;
 export type VoiceSurface={
@@ -35,7 +35,8 @@ type Box={x:number;y:number;w:number;h:number};
 // exact local matches; the index retains no text, tokens or node references.
 type Choice={key:string;index:number;rows:(Box&{selected:boolean})[]};
 type State={key:string;kind:'selected'|'expanded';value:boolean;choice?:Choice};
-type Guides={panel?:ReturnType<typeof webPanel>;states:Map<number,State>;actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
+type FocusSite={role:string;frame:Box;key:string};
+type Guides={panel?:ReturnType<typeof webPanel>;states:Map<number,State>;inputs:Map<number,FocusSite>;actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
 // Web toggle buttons expose their pressed state in AXValue. Their row
 // selection may stay false across both states. Bind that representation
 // across reads so a change of state channel cannot count as a click.
@@ -198,7 +199,7 @@ function wheelTarget(area:Data,nodes:Data[]){
 // visible descriptions go to the planner. Field contents stay in the image.
 export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknown[],png:Buffer,observations:unknown[]=[]){
  const controls:VoiceControl[]=[],fields:VoiceSurface['fields']=[],tokens=new Map<number,string>();
- const guide:Guides={states:new Map(),actions:new Map(),anchors:new Map(),groups:new Map()};
+ const guide:Guides={states:new Map(),inputs:new Map(),actions:new Map(),anchors:new Map(),groups:new Map()};
  const stable:unknown[]=[];
  const links=new Map<number,{row:number;node:Data}>();
  const variants:{parent:number;child:number;name:string;link:Box;width:number}[]=[];
@@ -244,6 +245,9 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   if(seen.has(token))duplicates.add(token);
   seen.add(token);
  }
+ const candidates:{node:Data;role:string;subrole:unknown;label:string;value:string;token:string;
+  action:VoiceControl['actions'][number];wheel:ReturnType<typeof wheelTarget>}[]=[];
+ let visibleInputs=0,remainingInputs=0;
  for(const node of [...nodes,...regions]){
   const {role,subrole}=node;
   if(typeof role!=='string')continue;
@@ -282,6 +286,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
    if(box)guide.send=guide.send===undefined?box:null;
   }
   const action=allowedRole(role);
+  if(action==='setText'&&node.enabled!==false&&node.hidden!==true&&node.visible!==false)visibleInputs++;
   const wheel=action==='scroll'?wheelTarget(node,nodes):undefined;
   const token=wheel?.token??node.element_token;
   if(!action||(action==='scroll'?(!wheel||node.enabled===false):node.enabled!==true)||node.hidden===true||node.visible===false||node.is_password===true||
@@ -289,6 +294,16 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
      (action==='click'&&(!label||!Array.isArray(node.actions)||!node.actions.includes('AXPress')))||
      /(?:Close|Zoom|Minimize|FullScreen|Secure|Toolbar|Window|Menu)/i.test(String(subrole))||
      danger.test([label,node.title,node.description,node.placeholder,node.help].map(normal).join(' ')))continue;
+  if(action==='setText')remainingInputs++;
+  candidates.push({node,role,subrole,label,value,action,wheel,token});
+ }
+ // Preserve reading order, reserving room for editors near the end of
+ // a long window. A partial set of fields cannot establish uniqueness.
+ const completeInputs=visibleInputs===remainingInputs&&remainingInputs<=100&&
+  !observations.some(n=>record(n)&&typeof n.role==='string'&&allowedRole(n.role)==='setText'&&inside(n.frame,bounds));
+ for(const {node,role,subrole,label,value,action,wheel,token} of candidates){
+  if(action==='setText')remainingInputs--;
+  const include=controls.length<100&&(action==='setText'||controls.length+remainingInputs<100);
   // Keep checking uniqueness after the planner's 100-control limit.
   let duplicate=false;
   if(action==='click'||action==='setText'&&label){
@@ -298,14 +313,15 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
     guide.actions.delete(prior);
     tokens.delete(prior);
     duplicate=true;
-   }else if(controls.length<100)targets.set(key,controls.length+1);
+   }else if(include)targets.set(key,controls.length+1);
   }
-  if(controls.length>=100)continue;
+  if(!include)continue;
   const id=controls.length+1;
   const checked=role==='AXCheckBox'||role==='AXRadioButton'?selected(node):undefined;
   const blank=node.value===''&&role!=='AXTextArea';
   const display=action==='setText'?(blank?'空白':'需确认填写'):checked===undefined?undefined:checked?'已选中':'未选中';
-  controls.push({id,role,label:label||(action==='scroll'?'滚动区':'文本框'),actions:[action],...(display?{value:display}:{})});
+  const controlRole=role==='AXTextField'&&subrole==='AXSearchField'?'AXSearchField':role;
+  controls.push({id,role:controlRole,label:label||(action==='scroll'?'滚动区':'文本框'),actions:[action],...(display?{value:display}:{})});
   // Keep the full inventory so an overlay never looks like a successful
   // navigation. Withhold the token if the target might be obscured.
   const box=node.frame as Box;
@@ -315,6 +331,16 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const location=tokens.has(id)&&guidanceBox(box,bounds,tip);
   if(location){
    guide.actions.set(id,location);
+   // A pressable field can receive focus without a write. Keep absolute
+   // bounds local to the read-only macOS focus check.
+   if(completeInputs&&action==='setText'&&
+      node.editable!==false&&node.read_only!==true&&node.focusable!==false&&
+      Array.isArray(node.actions)&&node.actions.includes('AXPress')&&!duplicates.has(token)&&
+      Number.isSafeInteger(node.element_index)&&token.endsWith(':'+node.element_index)){
+    const {x,y,w,h}=box;
+    const key=hash(JSON.stringify([role,subrole,node.identifier,index(node.parent_index),x,y,w,h,label,value]));
+    guide.inputs.set(id,{role,frame:{x,y,w,h},key});
+   }
    if(action==='click')anchor(guide,label,location);
    if(role==='AXButton'||role==='AXRadioButton'||role==='AXCheckBox'||role==='AXTab'||role==='AXDisclosureTriangle'){
     const kind=role==='AXDisclosureTriangle'||role==='AXButton'&&node.expanded!=null?'expanded':'selected';
@@ -330,10 +356,13 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
    }
   }
   const anchorKey=action==='setText'?hash(JSON.stringify([role,subrole,node.identifier,box.x,box.y])):undefined;
-  fields.push({id,role,label,digest:hash(value),blank,checked,scroll:wheel?.scroll,anchor:anchorKey});
+  fields.push({id,role:controlRole,label,digest:hash(value),blank,checked,scroll:wheel?.scroll,anchor:anchorKey});
  }
  // Duplicates found past the inventory limit also invalidate the receipt.
  for(const field of fields)if(field.anchor&&!tokens.has(field.id))delete field.anchor;
+ for(const [id] of guide.inputs){
+  if(tokens.has(id))controls[id-1]!.actions.push('focus');
+ }
  if(controls.length<100){
   if(controls.some(c=>c.role==='AXRadioButton'||c.role==='AXTab'))recordChoices(tree,guide,tokens,bounds);
   guide.panel=webPanel(nodes,controls,tokens,panelGroups);
@@ -385,6 +414,10 @@ function find(surface:VoiceSurface,plan:VoiceAction){
 export function describeAction(surface:VoiceSurface,plan:VoiceAction){
  const {field,control}=find(surface,plan);
  const label='「'+control.label+'」';
+ if(plan.action==='focus'){
+  if(!focusSite(surface,plan))return fail();
+  return {label:focusLabel(control.label),confirm:false};
+ }
  if(plan.action==='scroll')return {label:'向'+(plan.direction==='down'?'下':'上')+'滚动'+label,confirm:false};
  if(plan.action==='setText'){
   if(!plan.text.trim()||/[\p{C}]/u.test(plan.text)||field.digest===hash(plan.text))return fail();
@@ -392,6 +425,18 @@ export function describeAction(surface:VoiceSurface,plan:VoiceAction){
  }
  const toggle=['AXDisclosureTriangle','AXTab'].includes(control.role);
  return {label:clickLabel(control.label),confirm:!toggle&&(control.role!=='AXButton'||!safeNavigation.test(control.label))};
+}
+export function focusSite(surface:VoiceSurface,plan:VoiceAction){
+ if(plan.action!=='focus'||!surface.controls.some(c=>c.id===plan.id&&c.actions.includes('focus')))return;
+ const field=surface.fields.find(f=>f.id===plan.id);
+ if(!field?.anchor||surface.fields.filter(f=>f.anchor===field.anchor||f.role===field.role&&f.label===field.label).length!==1)return;
+ return guides.get(surface)?.inputs.get(plan.id);
+}
+// A caret can blink without changing the tree, and a repaint cannot
+// establish focus. The caller must also obtain the foreground AX proof.
+export function sameFocusSite(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
+ const site=focusSite(before,plan);
+ return !!site&&before.identity===after.identity&&site.key===focusSite(after,plan)?.key;
 }
 export function actionStep(surface:VoiceSurface,tokens:Map<number,string>,plan:VoiceAction){
  describeAction(surface,plan);
@@ -401,6 +446,7 @@ export function actionStep(surface:VoiceSurface,tokens:Map<number,string>,plan:V
  return {tool:'click',args:{element_token,delivery_mode:'background'}};
 }
 export function verifyAction(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
+ if(plan.action==='focus')return false;
  if(before.identity!==after.identity||before.revision===after.revision)return false;
  const {field,control}=find(before,plan);
  const matches=after.fields.filter(f=>f.role===field.role&&f.label===field.label);

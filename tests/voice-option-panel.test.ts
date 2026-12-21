@@ -16,17 +16,18 @@ test('唤起和点击语音条保留前台焦点，重复打开空闲面板自�
   platform:'node',format:'cjs',bundle:true,packages:'external',write:false,define:{'import.meta.url':JSON.stringify(import.meta.url)},
   plugins:[{name:'test-electron',setup(builder){
    builder.onResolve({filter:/^electron$/},()=>({path:'electron',namespace:'test'}));
-   builder.onLoad({filter:/.*/,namespace:'test'},()=>({contents:'export let app,BrowserWindow,ipcMain,screen; export function boundary(value){({app,BrowserWindow,ipcMain,screen}=value);}'}));
+   builder.onLoad({filter:/.*/,namespace:'test'},()=>({contents:'export let app,BrowserWindow,clipboard,ipcMain,Menu,screen; export function boundary(value){({app,BrowserWindow,clipboard,ipcMain,Menu,screen}=value);}'}));
   }}],
  });
  writeFileSync(file,output.outputFiles[0]!.contents);
  const {installPointAssistPanel,boundary}=createRequire(import.meta.url)(file);
  const actions:string[]=[];
+ const copied:string[]=[];
  let display=0,visible=false,defer=false,focusable=true;
  const ipc=new Map<string,Function>();
  let current:Window;
  class Window extends EventEmitter{
-  webContents=Object.assign(new EventEmitter(),{mainFrame:{},setWindowOpenHandler(){},send:(msg:string)=>actions.push(msg)});
+  webContents=Object.assign(new EventEmitter(),{mainFrame:{},setWindowOpenHandler(){},send:(msg:string)=>actions.push(msg),copy:()=>copied.push('选区')});
   constructor(public bounds:{x:number;y:number;width:number;height:number;focusable:boolean;acceptFirstMouse:boolean}){
    super();current=this;focusable=bounds.focusable;
    assert.equal(bounds.acceptFirstMouse,true);
@@ -47,12 +48,14 @@ test('唤起和点击语音条保留前台焦点，重复打开空闲面板自�
  }
  boundary({
   BrowserWindow:Window,app:{getAppPath:()=>folder},
+  clipboard:{writeText:(value:string)=>copied.push(value)},
   ipcMain:{on(){},handle:(name:string,callback:Function)=>ipc.set(name,callback)},
   screen:{getCursorScreenPoint:()=>({x:0,y:0}),getDisplayMatching:({x}:{x:number})=>({id:x<1000?0:1}),
    getDisplayNearestPoint:()=>({id:display,workArea:{x:display*1000,y:30,width:1000,height:750}})}
  });
  const panel=installPointAssistPanel({controller:{occupied:false},call:async(_:string,input:{action:string})=>
-  input.action==='inspectVoice'?{ok:true,stamp:'host',asr:'https://audio.test',provider:'https://model.test',model:'fixture',streaming:true}:{ok:true}
+  input.action==='inspectVoice'?{ok:true,stamp:'host',asr:'https://audio.test',provider:'https://model.test',model:'fixture',streaming:true}:
+  input.action==='voiceDraft'?{ok:true,answer:{draft:'本轮草稿',suggestion:'建议',tradeoff:''}}:{ok:true}
  });
  t.after(()=>panel.close());
  panel.shortcut();
@@ -78,6 +81,18 @@ test('唤起和点击语音条保留前台焦点，重复打开空闲面板自�
  visible=true;
  const {id}=await invoke({action:'begin',stamp,confirmed:true});
  assert.ok(id);
+ const copy=(value:string,senderFrame=current.webContents.mainFrame)=>ipc.get('kteam:point-assist')!({senderFrame},'copyVoiceResult',value);
+ await invoke({action:'draft',sequence:1,id,question:'生成草稿'});
+ assert.equal((await copy('本轮草稿')).code,'desktop_sender_forbidden');
+ await invoke({action:'accept',sequence:1,id});
+ assert.equal((await copy('建议')).code,'desktop_sender_forbidden');
+ assert.equal((await copy('本轮草稿',{})).code,'desktop_sender_forbidden');
+ assert.deepEqual(copied,[]);
+ await invoke({action:'heartbeat',id});
+ assert.equal(focusable,process.platform==='darwin');
+ assert.equal((await copy('本轮草稿')).ok,true);
+ current!.webContents.emit('before-input-event',{preventDefault(){}},{type:'keyDown',key:'c',meta:process.platform==='darwin',control:process.platform!=='darwin'});
+ assert.deepEqual(copied,['本轮草稿','选区']);
  panel.open();
  assert.deepEqual(actions.splice(0),['inactive']);
  display=0;
@@ -85,6 +100,7 @@ test('唤起和点击语音条保留前台焦点，重复打开空闲面板自�
  assert.deepEqual(actions.splice(0),['kteam:voice-toggle']);
  assert.equal(current!.bounds.x,1308);
  await invoke({action:'stop',id});
+ assert.equal((await copy('本轮草稿')).ok,true);
  panel.shortcut();
  assert.deepEqual(actions.splice(0),['inactive','kteam:voice-toggle']);
  assert.equal(current!.bounds.x,308);

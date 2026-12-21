@@ -1,4 +1,4 @@
-import {useCallback,useEffect,useId,useLayoutEffect,useRef,useState,type Ref} from 'react';
+import {useCallback,useEffect,useId,useLayoutEffect,useRef,useState,type ButtonHTMLAttributes,type Ref} from 'react';
 import {flushSync} from 'react-dom';
 import {ArrowLeft,Check,ChevronDown,ChevronUp,Copy,FilePenLine,Hand,LoaderCircle,Mic,Monitor,MousePointerClick,Settings2,Square,X} from 'lucide-react';
 import type {AssistSettingsPage,PointAssistTarget} from '../../point-assist-access';
@@ -22,7 +22,11 @@ type Stage='idle'|'checking'|'confirm'|'opening'|'live'|'stopping';
 const labels={
  listening:'正在听',checking:'已暂停，正在听',speaking:'正在听',drafting:'起草中',acting:'正在看屏',preview:'临时草稿',ready:'继续说',unanswered:'继续说',interrupted:'已打断，请继续说',
 };
-const caption=(label:string)=>({'aria-label':label,title:label});
+function IconButton({hint,children,...props}:ButtonHTMLAttributes<HTMLButtonElement>&{hint:string}){
+ return <button type="button" {...props} aria-label={hint}>
+  {children}<span className="strip-hint" role="tooltip">{hint}</span>
+ </button>;
+}
 type Notice={message:string;page?:AssistSettingsPage};
 function problem(error:unknown,control=false,acting=false):Notice{
  const code=String(error);
@@ -50,7 +54,7 @@ function problem(error:unknown,control=false,acting=false):Notice{
  if(/NotAllowedError|NotReadableError|NotFoundError|voice_recorder/.test(code))return {message:'无法使用麦克风，请检查输入设备和系统麦克风权限。'};
  if(/assist_changed|assist_stale|integration_changed/.test(code))return {message:control?'窗口或设置已变化，已停止。请切到目标窗口后重新说。':'成员或设置已变化，请重新开启语音。'};
  if(/assist_busy|voice_stream_busy/.test(code))return {message:'语音或窗口协作正在使用中，请稍后重试。'};
- if(/assist_expired/.test(code))return {message:'协作已到时，请重新开启。'};
+ if(/assist_expired/.test(code))return {message:'语音连接已断开，麦克风已关闭。点麦克风重新开始。'};
  if(/voice_audio_too_long|voice_transcript_too_long/.test(code))return {message:'这段话太长，请分段说，每段少于 30 秒。'};
  if(/voice_no_speech/.test(code))return {message:'没有听清，请重新说。'};
  if(/voice_/.test(code))return {message:'语音识别中断，请检查语音设置后重试。',page:'voice'};
@@ -99,10 +103,10 @@ function Confirm({to,select,start}:{to:Destination;select:(id:string)=>void;star
   {operate&&<>
    <label className="strip-option"><input type="checkbox" checked={quick} onChange={e=>setQuick(e.currentTarget.checked)}/>展开侧边栏、隐藏工具栏时不再询问</label>
    {to.realtime&&<>
-    <label className="strip-option"><input type="checkbox" checked={realtime} onChange={e=>setRealtime(e.currentTarget.checked)}/>边说边看窗口变化</label>
-    <p>关闭时，等你说完再按需发图。开启后，{to.sampled?
-     <>说话时就会向模型发送窗口画面和变化的局部，每段最多 4 次，可能产生图片费用。</>:
-     <>说话时将语音和窗口画面持续发往 {to.provider}。</>}</p>
+    <label className="strip-option"><input type="checkbox" checked={realtime} onChange={e=>setRealtime(e.currentTarget.checked)}/>说话时就把窗口画面发给模型</label>
+    <p>默认等你说完再按需发图。开启后，{to.sampled?
+     <>模型可以提前看到窗口画面和变化的区域，可能更快回应。每段最多发 4 次，可能产生图片费用。</>:
+     <>说话时会把语音和窗口画面持续发给 {to.provider}，可能更快回应。</>}</p>
    </>}
    <details className="strip-prefs">
     <summary>回答和窗口偏好</summary>
@@ -113,8 +117,8 @@ function Confirm({to,select,start}:{to:Destination;select:(id:string)=>void;star
   </>}
   <div><p>{operate?(c?'只操作这个窗口。':'切到哪个窗口再说话，就操作哪个窗口。')+'按需向模型发送截图和控件。每轮最多 6 步。发送、删除请手动操作。':
     (to.streaming?'说话时就会提交转写片段起草，改口可能再次调用模型。':'停顿后提交本段录音，识别完再起草。')+'起草可参考上一轮文字，不读屏、不操作电脑。'}</p>
-   <button className="strip-mic" {...caption(to.followFront?'应用并继续聆听':c?'确认并开始看屏操作':'确认并开始聆听')} disabled={!allowed} onClick={()=>{if(allowed)start(operate?{...(quick?{quickNavigation:true}:{}),...(brief?{brief:true}:{}),
-     ...(realtime?{realtime:true}:{}),...(c&&(remember||to.remember)?{remember}:{})}:{},hearComputer);}}><Check size={18}/></button></div>
+   <IconButton className="strip-mic" hint={to.followFront?'应用并继续聆听':c?'确认并开始看屏操作':'确认并开始聆听'} disabled={!allowed} onClick={()=>{if(allowed)start(operate?{...(quick?{quickNavigation:true}:{}),...(brief?{brief:true}:{}),
+     ...(realtime?{realtime:true}:{}),...(c&&(remember||to.remember)?{remember}:{})}:{},hearComputer);}}><Check size={18}/></IconButton></div>
  </div>;
 }
 
@@ -311,34 +315,35 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
  }
  async function copy(){
   if(!ready||!answer)return;
-  try{await navigator.clipboard.writeText(answer.draft||answer.suggestion);if(state===last.current)setCopied('已复制');}
-  catch{setCopied('请选中文字手动复制');}
+  try{await panel.copyVoiceResult(answer.draft||answer.suggestion);if(state===last.current)setCopied('已复制');}
+  catch{if(state===last.current)setCopied('复制失败，请选中文字后右键复制');}
  }
  const responseName=state?.control?'结果':'草稿';
  const action=active?'停止语音':stage==='checking'||stage==='confirm'?'取消开启':stage==='stopping'?'正在停止':'开启语音协作';
  const status=live&&state?(progress?.approval?'等待确认':progress?(progress.step>6?'核对结果':'看屏中 · 第 '+progress.step+' 步'):labels[state.phase]):stage==='opening'?'正在接通':stage==='stopping'?'正在停止':stage==='checking'?'正在检查':'';
  return <section className={'voice-strip'+(live?' is-live':'')} aria-label="语音协作">
   <div className="strip-head">
-   <button className={active?'strip-mic is-on':stage==='idle'?'strip-mic':''} {...caption(action)} disabled={choosing||stage==='stopping'}
+   <IconButton className={active?'strip-mic is-on':stage==='idle'?'strip-mic':''} hint={action} disabled={choosing||stage==='stopping'}
     onClick={()=>stage==='idle'?void inspect(true,undefined,'listen'):cancel()}>
     {active?<Square size={14} fill="currentColor"/>:stage==='checking'||stage==='stopping'?<LoaderCircle size={17}/>:stage==='confirm'?<ArrowLeft size={17}/>:<Mic size={18}/>}
-   </button>
+   </IconButton>
    {choices&&choices.length>1&&stage==='idle'?<label className="strip-member">
     <span>{choices.find(c=>c.roomId===target.roomId)?.name??target.name}</span><ChevronDown size={14}/>
     <select disabled={choosing} aria-label="协作成员" value={target.roomId} onChange={e=>choose(e.target.value)}>
      {choices.map(c=><option key={c.roomId} value={c.roomId}>{c.name}</option>)}
     </select>
+    <span className="strip-hint" role="tooltip">切换协作成员</span>
    </label>:<div className="strip-name"><strong>{windowName??target.name}</strong>{status&&<small role="status">{status}</small>}</div>}
    <Wave ref={wave} samples={live?samples:undefined}/>
-   {live&&destination?.followFront&&!pending&&<button {...caption('语音选项')} onClick={()=>{openOptions.current=true;stop();}}><Settings2 size={16}/></button>}
-   {live&&pending&&<button className="strip-interrupt" {...caption('打断并改口')} onClick={()=>current.current?.interrupt?.()}><Hand size={17}/></button>}
+   {live&&destination?.followFront&&!pending&&<IconButton hint="语音选项" onClick={()=>{openOptions.current=true;stop();}}><Settings2 size={16}/></IconButton>}
+   {live&&pending&&<IconButton className="strip-interrupt" hint="打断并改口" onClick={()=>current.current?.interrupt?.()}><Hand size={17}/></IconButton>}
    {stage==='idle'&&<>
-    <button {...caption('仅语音起草')} disabled={choosing} onClick={()=>void inspect()}><FilePenLine size={17}/></button>
-    <button {...caption('固定窗口看屏并操作')} disabled={choosing} onClick={()=>void inspect(true)}><MousePointerClick size={17}/></button>
-    <button {...caption('选择窗口协作')} disabled={choosing} onClick={screen}><Monitor size={17}/></button>
+    <IconButton hint="仅语音起草" disabled={choosing} onClick={()=>void inspect()}><FilePenLine size={17}/></IconButton>
+    <IconButton hint="固定窗口看屏并操作" disabled={choosing} onClick={()=>void inspect(true)}><MousePointerClick size={17}/></IconButton>
+    <IconButton hint="选择窗口协作" disabled={choosing} onClick={screen}><Monitor size={17}/></IconButton>
    </>}
-   {answer&&stage!=='confirm'&&<button {...caption((expanded?'收起':'展开')+responseName)} aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?<ChevronUp size={16}/>:<ChevronDown size={16}/>}</button>}
-   <button {...caption('关闭语音条')} onClick={dismiss}><X size={17}/></button>
+   {answer&&stage!=='confirm'&&<IconButton hint={(expanded?'收起':'展开')+responseName} aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?<ChevronUp size={16}/>:<ChevronDown size={16}/>}</IconButton>}
+   <IconButton hint="关闭语音条" onClick={dismiss}><X size={17}/></IconButton>
   </div>
   {stage==='confirm'&&destination?<Confirm key={destination.control?.windowId} to={destination} select={id=>void inspect(true,id)} start={(o,h)=>void start(o,h,destination)}/>:<>
    {state?.phase==='unanswered'&&<div className="strip-detail strip-error" role="alert">
@@ -349,13 +354,13 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
     </>}
    </div>}
    {notice&&<div className="strip-detail strip-error" role="alert">{notice.message}
-    {notice.page&&<button {...caption('打开设置')} onClick={()=>notice.page&&settings(notice.page)}><Settings2 size={16}/></button>}
+    {notice.page&&<IconButton hint="打开设置" onClick={()=>notice.page&&settings(notice.page)}><Settings2 size={16}/></IconButton>}
    </div>}
    {progress&&<div className="strip-detail strip-progress" role="status">
     <p>{progress.approval?.label??progress.message}</p>
     {progress.approval&&<div>
-     <button {...caption('拒绝')} onClick={()=>void decide(false)}><X size={16}/></button>
-     <button className="strip-mic" {...caption('允许本次')} onClick={()=>void decide(true)}><Check size={18}/></button>
+     <IconButton hint="拒绝" onClick={()=>void decide(false)}><X size={16}/></IconButton>
+     <IconButton className="strip-mic" hint="允许本次" onClick={()=>void decide(true)}><Check size={18}/></IconButton>
     </div>}
    </div>}
    {(state?.text||answer)&&(!answer||expanded)&&<div className="strip-detail strip-output">
@@ -365,7 +370,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
      {(answer.tradeoff||answer.draft&&answer.suggestion)&&<details><summary>建议与取舍</summary>
       {answer.draft&&<p>{answer.suggestion}</p>}<p>{answer.tradeoff}</p></details>}
      <div className="strip-action"><small role="status">{copied||(state?.control?'本轮结果':ready?'已完成 · 未发送':'临时草稿 · 还在听')}</small>
-      {ready&&<button {...caption('复制结果')} onClick={()=>void copy()}><Copy size={15}/></button>}
+      {ready&&<IconButton hint="复制结果" onMouseDown={e=>e.preventDefault()} onClick={()=>void copy()}><Copy size={15}/></IconButton>}
      </div>
     </div>}
    </div>}

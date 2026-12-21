@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('kteam',Object.freeze({
 contextBridge.exposeInMainWorld('pointAssist',Object.freeze({
  target:()=>invoke('target'),
  voiceBar:(input:unknown)=>invoke('voiceBar',input),
+ copyVoiceResult:(result:string)=>invoke('copyVoiceResult',result),
  screenInChat:()=>invoke('screenInChat'),
  onVoiceProgress:(callback:(value:unknown)=>void)=>{
   const accept=(_event:unknown,value:unknown)=>callback(value);

@@ -1,7 +1,7 @@
 import {remoteClockTicked,remoteTextMoved} from './voice-passive-text.js';
 import {isDeepStrictEqual} from 'node:util';
 import {createHash} from 'node:crypto';
-import {canVerifyLocally,describeAction,disclosureControl,localGuideTarget,quickNavigationTarget,remoteCounterChanged,samePanelLauncher,webPanelTarget,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyLocally,describeAction,disclosureControl,focusSite,localGuideTarget,quickNavigationTarget,remoteCounterChanged,sameFocusSite,samePanelLauncher,webPanelTarget,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 // Geometry and digests are never serialized to the planner.
 type Frame={width:number;height:number;png:Buffer};
@@ -19,12 +19,16 @@ export async function recordControlRegions(surface:VoiceSurface,frame:Frame,
  window:{width:number;height:number},signal:AbortSignal,prior?:VoiceSurface){
  const {width,height,png}=frame;
  if(signal.aborted||!(width>0&&height>0&&window.width>0&&window.height>0))return;
- const regions=surface.controls.flatMap(({id,role,label})=>{
+ const regions=surface.controls.flatMap(({id,role,label,actions})=>{
   const box=localGuideTarget(surface,{id});
-  if(!box||!['AXButton','AXRadioButton'].includes(role)||
-     surface.controls.some(c=>c.id!==id&&c.label===label))return [];
-  const click={action:'click',id} as const;
-  if(!canVerifyLocally(surface,click)||!describeAction(surface,click).confirm)return [];
+  if(!box)return [];
+  if(actions.includes('focus')){
+   if(!focusSite(surface,{action:'focus',id}))return [];
+  }else{
+   if(!['AXButton','AXRadioButton'].includes(role)||surface.controls.some(c=>c.id!==id&&c.label===label))return [];
+   const click={action:'click',id} as const;
+   if(!canVerifyLocally(surface,click)||!describeAction(surface,click).confirm)return [];
+  }
   // Include borders and neighbouring pixels, rounding outwards in backing pixels.
   const padX=8/window.width,padY=8/window.height;
   const left=Math.max(0,Math.floor((box.x-padX)*width));
@@ -148,9 +152,10 @@ export function canResampleNavigation(before:VoiceSurface,action:VoiceAction,cur
 }
 
 export function sameControlRegion(before:VoiceSurface,action:VoiceAction,current:VoiceSurface){
- if(action.action!=='click'||before.identity!==current.identity)return false;
+ if((action.action!=='click'&&action.action!=='focus')||before.identity!==current.identity)return false;
  const a=fingerprints.get(before)?.get(action.id);
  if(!a||a.digest!==fingerprints.get(current)?.get(action.id)?.digest)return false;
+ if(action.action==='focus')return before.axRevision===current.axRevision&&sameFocusSite(before,action,current);
  if(before.axRevision===current.axRevision||remoteCounterChanged(before,action.id,current))return true;
  if(webPanelTarget(before,action)&&webPanelTarget(current,action)&&remoteClockTicked(before,current))return true;
  const box=localGuideTarget(current,action);

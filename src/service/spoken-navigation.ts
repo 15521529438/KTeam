@@ -34,6 +34,29 @@ export function narrationOnly(speech:string){
   /^["'「“【<]|(?:例如|比如|原话|示例|假设|写着|提到|转述|描述|读出|念出|说的是|意思是|这句|刚才|刚刚|已经|试想|就会|会不会|的话|以后|之后会|的时候|好像|是不是|对不对)/u.test(text);
 }
 
+// The verb 按 can also introduce a criterion (按日期排序). Callers must require
+// a complete control noun. Only strip references to the current surface.
+const currentSurface=/^(?:你)?(?:这个|当前(?:这个)?|现在的|该)?(?:界面|页面|窗口|屏幕)(?:[里中上]的?|的|(?=最?(?:底部|下方|下边|下面|底下)))/u;
+export function spokenControlNoun(speech:string){
+ const text=clean(speech).replace(end,'');
+ if(text.length>160||narrationOnly(text))return;
+ const command=text.replace(/^(?:现在)?(?:请|麻烦|劳驾)?(?:你)?(?:帮我|替我|给我)?(?:先|直接)?/u,'');
+ const phrase=command.startsWith('在')&&currentSurface.test(command.slice(1))?command.slice(1).replace(currentSurface,''):command;
+ const verb=/^(?:按一下|按一按|按下(?!方|边|面|一[页项步])|按(?!照|顺序|次序|住|着|了|过)|点击|点按|单击|点一下|点下(?!方|边|面|一[页项步])|点|聚焦到?|把光标放到|把光标移到)/u.exec(phrase)?.[0];
+ if(!verb)return;
+ const raw=phrase.slice(verb.length).replace(/吧$/u,'');
+ if(!/^[\p{L}\p{N}_-]{1,76}$/u.test(raw)||/^(?:了|过|的是)|别|勿|取消|再按|再点|然后|接着|并且|或|还是|不想|暂缓|先停/u.test(raw))return;
+ const target=raw.replace(currentSurface,'');
+ return {verb,target,scoped:raw!==target||phrase!==command};
+}
+export function spokenButtonName(speech:string){
+ const phrase=spokenControlNoun(speech);
+ if(!phrase||/^(?:聚焦|把光标)/u.test(phrase.verb)||!phrase.verb.startsWith('按')&&!phrase.scoped)return;
+ const name=/^(.+?)(?:按钮|按键)$/u.exec(phrase.target)?.[1];
+ if(!name||/^(?:这个|那个|哪个|任意|随便|一个|一下|一按|下|了|过)$|按钮|按键/u.test(name))return;
+ return name;
+}
+
 // A prefix is sufficient to block an operation, but never sufficient to
 // skip observing a correction, an explanation or a second instruction.
 export function pureNavigationStop(speech:string){
@@ -74,7 +97,7 @@ export function operationRequested(speech:string,step:number){
 }
 function imperative(phrase:string){
  const verb=phrase.replace(/^(?:现在)?(?:请|麻烦|劳驾)?(?:你)?(?:帮我|替我|给我)?(?:先|依次|直接)?/u,'');
- return change.test(verb)||expand.test(verb)||
+ return change.test(verb)||expand.test(verb)||!!spokenButtonName(phrase)||
   /^(?:按一下|勾选|选取|填写|填入|输入|键入|写入|滚动|滑动|翻到|翻页|下拉|上滑|下滑|[向往][上下](?:滚|滑|翻))/u.test(verb)||
   /^(?:把|将|在).{1,100}(?:点击|点一下|切换|切到|展开|收起|勾选|选中|滚动|填写|填入|输入|键入|写入|改成|改为)/u.test(verb);
 }
@@ -273,6 +296,15 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
   text=correction[1]!;
  }
  if(narrationOnly(text))return;
+ const buttonName=spokenButtonName(text);
+ if(buttonName){
+  if(dangerousVoiceControl.test(buttonName)||controls.length>=100)return unclear();
+  const matches=controls.filter(c=>c.role==='AXButton'&&[buttonName,buttonName+'按钮',buttonName+'按键'].includes(clean(c.label)));
+  const target=matches[0];
+  if(!target)return {...unclear(),missing:true};
+  if(matches.length!==1||!target.actions.includes('click')||dangerousVoiceControl.test(target.label))return unclear();
+  return {targets:[{role:target.role,label:target.label}]};
+ }
  // A clipped utterance may contain only the verb. It does not identify
  // a target, even when there is only one likely match in this window.
  if(/^(?:请|麻烦)?(?:你)?(?:帮我)?(?:先)?(?:展开|显示|打开|隐藏|切换到|切换至|选择|点击|点按|单击)$/u.test(text))

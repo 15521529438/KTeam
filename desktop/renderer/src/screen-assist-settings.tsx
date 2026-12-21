@@ -62,7 +62,7 @@ export function AssistLocalModel({preference,catalog,pending,change,test,openMod
     description="本地处理控件选择和简单的只读问题。复杂任务或本地不可用时使用成员原模型。需要看窗口时，画面仍可能发给原模型。"
     onChange={next=>{const modelId=selected?.id||saved;if(modelId)change({enabled:next,modelId});}}/>
    {enabled&&selected&&<SettingToggle label="本地看屏摘要" checked={preference?.vision===true} disabled={!!pending}
-    description="开启「边说边看窗口变化」后，先由本地视觉模型查看窗口缩略图。局部变化、复杂问题或本地失败时仍会使用成员原模型。"
+    description="开启「说话时就把窗口画面发给模型」后，先由本地视觉模型查看窗口缩略图。局部变化、复杂问题或本地失败时仍会使用成员原模型。"
     onChange={vision=>change({enabled,modelId:selected.id,vision})}/>}
    {missing&&<p className="settings-description" role="status">之前选择的本地模型已不可用，当前使用成员原模型。{options.length>0?'请重新选择。':''}</p>}
    {catalog&&options.length===0&&<p className="settings-description">请先在「模型设置」中添加本地模型。{openModels&&<button type="button" className="text-link" onClick={openModels}>打开模型设置</button>}</p>}

@@ -91,7 +91,7 @@ type Lease=Target&{assistId:string;key:string;stamp:string;continuous:boolean;li
  realtime?:LiveVoiceSession;sampled?:boolean;observer?:VoiceObserver;liveClip?:string;visionSequence?:number;frames?:VoiceFrames;brief?:boolean;
  voice?:AssistVoiceAudio;media?:VoiceMedia;control?:VoiceControlSession;turn?:{kind:z.infer<typeof turnKind>;controller:AbortController};
  windowStart?:number;audioPending?:number;
- hard:number;idle:number;beat:number;sequence:number;busy:boolean;sent:boolean;binding:number;roomRevision:number};
+ screen?:{hard:number;idle:number};beat:number;sequence:number;busy:boolean;sent:boolean;binding:number;roomRevision:number};
 export function parseAssistAnswer(text:string,hasImage:boolean){
  try{
   const parsed=answer.parse(JSON.parse(text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1')));
@@ -203,11 +203,15 @@ export class ScreenAssistHost{
   const l=this.current;
   if(!l||l.assistId!==assistId||l.roomId!==roomId)return false;
   const team=this.store.settings(roomId);
-  if(this.now()>=Math.min(l.hard,l.idle,l.beat)||team?.revision!==l.roomRevision||team?.paused||
+  const deadline=l.screen?Math.min(l.screen.hard,l.screen.idle,l.beat):l.beat;
+  if(this.now()>=deadline||team?.revision!==l.roomRevision||team?.paused||
     this.store.binding(l.botId)?.revision!==l.binding||this.store.workPaused()||this.store.state('deleted-conversation:'+roomId)){
    this.close();return false;
   }
   return true;
+ }
+ private touchScreen(l:Lease){
+  if(l.screen)l.screen.idle=this.now()+60000;
  }
  private verify(l:Lease){
   if(this.current!==l||!this.active(l.assistId,l.roomId))throw new KTeamError('assist_expired',409);
@@ -322,7 +326,9 @@ export class ScreenAssistHost{
      {hint:options.remember,brief:!!options.brief}:null);
    }catch(error){controller.abort();throw error;}
    this.cancelStartup();
-   this.current={...input,continuous,voice,control,realtime,sampled,brief:options?.brief,liveStarted:false,controller,hard:now+600000,idle:now+60000,beat:now+3000,
+   this.current={...input,continuous,voice,control,realtime,sampled,brief:options?.brief,liveStarted:false,controller,beat:now+3000,
+    // Voice follows the authenticated panel heartbeat, including while waiting for speech.
+    screen:voice?undefined:{hard:now+600000,idle:now+60000},
     sequence:0,busy:false,sent:false,binding:s.binding.revision,roomRevision:s.settings.revision};
    this.timer=setInterval(()=>this.active(input.assistId,input.roomId),250).unref();
    return {ok:true,...(control?{media:'rtc-v1',localNavigation:true}:{}),...(realtime||sampled?{realtime:true}:{})};
@@ -452,7 +458,6 @@ export class ScreenAssistHost{
      try{l.realtime.audio(samples);}finally{samples.fill(0);}
     }
     if(input.packet.action==='finish'||input.packet.action==='transcribe')await this.revalidate(l);
-    if(input.packet.action!=='cancel')l.idle=this.now()+60000;
     // A punctuation-only ASR final is silence. Return the same empty text
     // to the desktop so it can unhold the predecessor without redispatch.
     if(l.control&&(input.packet.action==='finish'||input.packet.action==='transcribe')&&
@@ -530,11 +535,11 @@ export class ScreenAssistHost{
    l.busy=true;
    try{
     if(!(await this.revalidate(l)).live)throw changed();
-    l.liveStarted=true;l.idle=this.now()+60000;
+    l.liveStarted=true;this.touchScreen(l);
     return {ok:true};
    }finally{l.busy=false;}
   }
-  if(input.action==='extend'){l.idle=this.now()+60000;return {ok:true};}
+  if(input.action==='extend'){this.touchScreen(l);return {ok:true};}
   if(input.action==='interrupt'){
    // Independent IPC requests can arrive out of order. Consume the cancelled sequence
    // even if its larger image request is still in transit.
@@ -548,7 +553,7 @@ export class ScreenAssistHost{
     l.realtime?.endSpeech(false);
    }
    l.turn?.controller.abort();
-   l.turn=undefined;l.busy=false;l.idle=this.now()+60000;
+   l.turn=undefined;l.busy=false;this.touchScreen(l);
    return {ok:true};
   }
   if(!('sequence' in input)||l.busy||!this.allowed(l,input.action)||
@@ -568,7 +573,7 @@ export class ScreenAssistHost{
   if((input.action==='live')!==l.liveStarted)throw invalid();
   l.sequence=input.sequence;
   l.busy=true;
-  if(input.action!=='live')l.idle=this.now()+60000;
+  if(input.action!=='live')this.touchScreen(l);
   if(input.action==='ask')l.sent=true;
   const turn=l.turn=input.action==='transcribe'?undefined:{kind:input.action,controller:new AbortController()};
   const signal=AbortSignal.any([l.controller.signal,AbortSignal.timeout(45000),...(turn?[turn.controller.signal]:[])]);

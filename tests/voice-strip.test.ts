@@ -57,6 +57,9 @@ test('顶部语音条在确认前不打开麦克风或选窗，开启途中取�
   await dom.mount(createElement(VoiceStrip,{target:{roomId:'r',name:'助理',botId:'bot'},screen:()=>actions.push('screen')}));
   assert.equal(actions.length,0);
   assert.doesNotMatch(dom.markup(),/转写|录音|草稿|<select/);
+  for(const action of ['开启语音协作','仅语音起草','固定窗口看屏并操作','选择窗口协作','关闭语音条']){
+   assert.ok(dom.markup().includes('role="tooltip">'+action+'<'));
+  }
   await dom.click('仅语音起草');
   assert.deepEqual(actions,['inspect']);
   assert.match(dom.markup(),/speech.test/);assert.match(dom.markup(),/model.test/);
@@ -73,6 +76,7 @@ test('顶部语音条在确认前不打开麦克风或选窗，开启途中取�
   assert.match(dom.markup(),/无法使用麦克风/);
   await dom.click('仅语音起草');await dom.click('确认并开始');
   assert.match(dom.markup(),/正在听/);
+  assert.match(dom.markup(),/role="tooltip">停止语音/);
   await act(async()=>{for(let i=0;i<9;i++)receive!(new Int16Array(320).fill(1500));});
   await act(async()=>toggle());
   assert.match(dom.markup(),/已打断/);
@@ -292,7 +296,10 @@ test('看屏模型异常时清空旧答案与审批，继续收音到下一句�
    for(let i=0;i<45;i++)receive(new Int16Array(320).fill(i<12?1500:0));
   });
   Object.assign(window,{
-   pointAssist:{onToggle:()=>()=>{},voiceBar:async({action,sequence}:{action:string;sequence:number})=>{
+   pointAssist:{onToggle:()=>()=>{},copyVoiceResult:async(value:string)=>{
+    if(value==='原来的回答')throw Error('desktop_sender_forbidden');
+    calls.push('copy '+value);
+   },voiceBar:async({action,sequence}:{action:string;sequence:number})=>{
     calls.push(action);
     if(action==='inspect')return destination;
     if(action==='begin')return {id:'current'};
@@ -312,6 +319,7 @@ test('看屏模型异常时清空旧答案与审批，继续收音到下一句�
   await dom.mount(createElement(VoiceStrip,{target}));
   await dom.click('看屏并操作');await previewEvent('onLoad');await dom.click('确认并开始看屏操作');
   await say();assert.match(dom.markup(),/原来的回答/);
+  await dom.click('复制结果');assert.match(dom.markup(),/复制失败/);
   for(const message of [/模型回复格式异常/,/模型请求失败/]){
    await say();
    assert.match(dom.markup(),message);
@@ -334,6 +342,8 @@ test('看屏模型异常时清空旧答案与审批，继续收音到下一句�
   assert.equal(signal.aborted,false);
   await say();
   assert.match(dom.markup(),/新的回答/);assert.match(dom.markup(),/复制结果/);
+  await dom.click('复制结果');assert.equal(calls.at(-1),'copy 新的回答');
+  assert.match(dom.markup(),/已复制/);
   assert.doesNotMatch(dom.markup(),/本轮未能取得结果|已核对/);
   assert.equal(calls.filter(action=>action==='draft').length,7);
   assert.equal(calls.filter(action=>action==='accept').length,2);
@@ -422,7 +432,7 @@ test('唤起即听并跟随前台，未说话不选窗，默认简单导航，�
   assert.doesNotMatch(dom.markup(),/选择窗口|操作窗口|确认并开始|<select|<img|可逆导航|实时看屏/);
   await dom.click('语音选项');
   assert.ok(recordings[0]!.aborted);
-  assert.match(dom.markup(),/边说边看窗口变化.*等你说完再按需发图/);
+  assert.match(dom.markup(),/说话时就把窗口画面发给模型.*等你说完再按需发图/);
   assert.doesNotMatch(dom.markup(),/操作窗口|<select|可逆导航|实时看屏/);
   await dom.click('应用并继续聆听');
   assert.equal(recordings.length,2);

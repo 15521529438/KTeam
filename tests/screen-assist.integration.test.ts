@@ -514,6 +514,57 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    await assert.rejects(call(route,{...begin,stamp:voiceInfo.stamp,control:true}),/assist_changed/);
    await assert.rejects(call(route,{...begin,stamp:controlInfo.stamp}),/assist_changed/);
    await assert.rejects(call(route,{...begin,stamp:controlInfo.stamp,control:true,confirmed:false}),/assist_invalid/);
+   await controlTest.test('语音条持续心跳可静默等待，停止、断联、撤权仍生效，普通看屏仍有期限',async()=>{
+    const db=new TeamStore(root),stopped:string[]=[];
+    let clock=0;
+    const local=new ScreenAssistHost(f.upstream,db,new TeamCoordinator(f.upstream,db,host!.epoch),id=>stopped.push(id),()=>clock);
+    const initial=calls.length;
+    const open=async(options:object)=>{
+     const auth=authorize();
+     await local.invoke({...target,...auth,...options});
+     const invoke=(action:string)=>local.invoke({...auth,action});
+     const pulse=async(times:number)=>{
+      for(let i=0;i<times;i++){clock+=2500;await invoke('heartbeat');}
+     };
+     return {auth,invoke,pulse};
+    };
+    try{
+     const voice={action:'beginVoice',confirmed:true,stamp:voiceInfo.stamp};
+     const live=await open({...voice,control:true,stamp:controlInfo.stamp});
+     await live.pulse(241);
+     assert.equal(stopped.length,0);
+     await assert.rejects(local.invoke({...live.auth,key:randomUUID(),action:'heartbeat'}),/assist_expired/);
+     await live.invoke('stop');
+     await assert.rejects(live.invoke('heartbeat'),/assist_expired/);
+     const dictation=await open(voice);
+     await dictation.pulse(25);
+     clock+=3000;
+     await assert.rejects(dictation.invoke('heartbeat'),/assist_expired/);
+     const revoked=await open(voice);
+     integrations(true,{asrEnabled:false});
+     await assert.rejects(revoked.invoke('heartbeat'),/assist_changed/);
+     integrations(true);
+     await assert.rejects(revoked.invoke('heartbeat'),/assist_expired/);
+     const rebound=await open(voice),path=join(modelRoot,'config.json'),saved=readFileSync(path);
+     try{
+      const changed=JSON.parse(saved.toString());
+      changed.models.fixture.model='replacement';
+      writeFileSync(path,JSON.stringify(changed));
+      await assert.rejects(rebound.invoke('heartbeat'),/assist_changed/);
+     }finally{writeFileSync(path,saved);}
+     await assert.rejects(rebound.invoke('heartbeat'),/assist_expired/);
+     const screen={action:'begin',continuous:false,stamp:(await call(route,{action:'inspect',...target})).stamp};
+     const idle=await open(screen);
+     await idle.pulse(23);clock+=2500;
+     await assert.rejects(idle.invoke('heartbeat'),/assist_expired/);
+     const extended=await open(screen);
+     for(let i=0;i<12;i++){await extended.pulse(19);await extended.invoke('extend');}
+     await extended.pulse(11);clock+=2500;
+     await assert.rejects(extended.invoke('heartbeat'),/assist_expired/);
+     assert.deepEqual(stopped,[live,dictation,revoked,rebound,idle,extended].map(s=>s.auth.assistId));
+     assert.equal(calls.length,initial);
+    }finally{local.close();db.close();integrations(true);}
+   });
    await controlTest.test('切窗只在空闲时生效，保留录音防重和序号，隔离旧画面和指令',async()=>{
     const session=await start(),client=new VoiceMedia();
     try{

@@ -198,6 +198,24 @@ test('取消开启绑定一次性确认，确认前后均可停止，旧请求�
  assert.equal(requests.filter(r=>r.action==='stop').length,2);
 });
 
+test('语音条持续心跳时安静超过十分钟仍可起草，失联后不自动重连或重放',async t=>{
+ const {bar,requests,begin,send,advance}=fixture();
+ t.after(()=>bar.close());
+ const id=await begin();
+ for(let i=0;i<241;i++){
+  advance(2500);
+  await send({action:'heartbeat',id});
+ }
+ assert.deepEqual(requests.filter(r=>r.action!=='heartbeat').map(r=>r.action),['inspectVoice','beginVoice']);
+ assert.deepEqual(await send({action:'draft',id,sequence:1,question:'第一版'}),{ok:true,answer});
+ await send({action:'accept',id,sequence:1});
+ advance(3000);
+ await assert.rejects(send({action:'heartbeat',id}),/assist_expired/);
+ assert.equal(bar.occupied,false);
+ await assert.rejects(send({action:'draft',id,sequence:2,question:'第二版'}),/assist_expired/);
+ assert.deepEqual(requests.filter(r=>r.action!=='heartbeat').map(r=>r.action),['inspectVoice','beginVoice','voiceDraft','stop']);
+});
+
 test('关闭途中创建的租约、心跳过期、打断失败均可重新开启，不重放旧请求',async t=>{
  const hold=gate();
  const {bar,requests,send,begin,inspect,advance}=fixture(async body=>{
@@ -234,9 +252,9 @@ test('普通语音会话不允许暂停电脑操作或冒充候选语音流',asy
  assert.equal(f.requests.length,2);
 });
 
-function followFixture(streaming:boolean){
+function followFixture(streaming:boolean,plan?:(step:number,navigationOnly:boolean)=>object){
  const requests:any[]=[],actions:any[]=[];
- let identity='window-A',block=false,waiting:Promise<void>|undefined;
+ let now=0,identity='window-A',block=false,waiting:Promise<void>|undefined;
  const computer={
   ready:false,
   async followFront(){
@@ -255,9 +273,11 @@ function followFixture(streaming:boolean){
    asr:'https://audio.example',streaming};
   if(body.action==='voiceAudio')return body.packet.action==='start'?{ok:true,id:randomUUID()}:
    {ok:true,text:'本轮',controlId:randomUUID()};
+  if(body.action==='beginVoice'&&plan)return {ok:true,localNavigation:true};
+  if(body.action==='controlStep'&&plan)return {ok:true,...plan(body.step,!!body.navigationOnly)};
   if(body.action==='changeVoiceWindow'&&block)throw Error('assist_busy');
   return {ok:true};
- },()=>0,()=>computer as unknown as import('../desktop/voice-computer.js').VoiceComputer);
+ },()=>now,()=>computer as unknown as import('../desktop/voice-computer.js').VoiceComputer);
  const send=(raw:unknown):Promise<any>=>bar.invoke(target,raw);
  async function begin(){
   const {stamp,followFront,control}=await send({action:'inspect',control:true,followFront:true});
@@ -268,9 +288,40 @@ function followFixture(streaming:boolean){
   const {id}=await send(begin);
   return id;
  }
- return {bar,send,begin,requests,actions,computer,change:(name:string,deny=false)=>{identity=name;block=deny;},
+ return {bar,send,begin,requests,actions,computer,advance:(ms:number)=>{now+=ms;},change:(name:string,deny=false)=>{identity=name;block=deny;},
   pause:(p:Promise<void>)=>{waiting=p;}};
 }
+
+test('静默后仍跟随前台，聚焦输入框只接受本地首步的最终动作',async t=>{
+ for(const mode of ['local','unfinished','late','visual']){
+  const focus={action:'focus',id:7};
+  const {bar,send,begin,requests,computer,advance}=followFixture(false,(step,local)=>{
+   if(mode==='visual')return local?{needsFrame:true}:{plan:focus};
+   if(mode==='late'&&step===1)return {localNavigation:true,finalAction:false,plan:{action:'click',id:2}};
+   return {localNavigation:true,finalAction:mode!=='unfinished',plan:focus};
+  });
+  t.after(()=>bar.close());
+  const id=await begin();
+  for(let i=0;i<241;i++){advance(2500);await send({action:'heartbeat',id});}
+  assert.equal(computer.ready,false);
+  assert.equal(requests.some(r=>r.action==='voiceAudio'||r.action==='controlStep'),false);
+  const signals:boolean[]=[];
+  computer.run=async input=>{
+   const {request}=input as Parameters<import('../desktop/voice-computer.js').VoiceComputer['run']>[0];
+   const ask=(step:number)=>request({step},final=>signals.push(final),async()=>'AAAA');
+   if(mode==='late')await ask(1);
+   assert.deepEqual(await ask(mode==='late'?2:1),focus);
+   return answer;
+  };
+  await send({action:'speechStart',id});
+  await send({action:'audio',id,packet:{action:'transcribe',id:randomUUID(),audioBase64:Buffer.alloc(96).toString('base64')}});
+  const draft=send({action:'draft',id,sequence:1,question:'本轮'});
+  if(mode==='local')await draft;
+  else await assert.rejects(draft,/assist_invalid/);
+  assert.deepEqual(signals,mode==='local'?[true]:mode==='late'?[false]:[]);
+  await send({action:'stop',id});
+ }
+});
 
 for(const streaming of [true,false]){
  test('跟随前台只在开口后绑定，跨窗先隔离上下文，重置失败不发语音 '+(streaming?'流式':'整段'),async t=>{

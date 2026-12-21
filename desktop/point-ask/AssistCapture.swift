@@ -336,6 +336,50 @@ enum AssistCapture {
         return second
     }
 
+    // The driver exposes AXPress on some editors but omits AXFocused.
+    // Read the actual key window and focused control. Never ask for its
+    // text, selected range, clipboard, or a focus change.
+    private static func fieldFocus(pid:pid_t,id:CGWindowID,role:String,frame:CGRect) -> [String:Any] {
+        guard AXIsProcessTrusted() else { return ["permission":false] }
+        guard let row = streamTarget(pid:pid,id:id), foreground(pid:pid,id:id),
+              let x = row["x"] as? CGFloat, let y = row["y"] as? CGFloat,
+              let w = row["width"] as? CGFloat, let h = row["height"] as? CGFloat else { return ["windows":[]] }
+        let area = CGRect(x:x,y:y,width:w,height:h)
+        let app = AXUIElementCreateApplication(pid)
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.12
+        var owner:pid_t = 0
+        guard area.contains(frame), let state = fields(app,[kAXFocusedWindowAttribute,kAXFocusedUIElementAttribute],deadline),
+              let raw = state[kAXFocusedWindowAttribute], CFGetTypeID(raw as CFTypeRef) == AXUIElementGetTypeID()
+              else { return ["windows":[]] }
+        let window = raw as! AXUIElement
+        guard AXUIElementGetPid(window,&owner) == .success, owner == pid,
+              let info = fields(window,[kAXRoleAttribute,kAXSubroleAttribute,kAXMinimizedAttribute,kAXModalAttribute,
+                                        kAXPositionAttribute,kAXSizeAttribute],deadline),
+              info[kAXRoleAttribute] as? String == kAXWindowRole, info[kAXSubroleAttribute] as? String == kAXStandardWindowSubrole,
+              info[kAXMinimizedAttribute] as? Bool == false, info[kAXModalAttribute] as? Bool == false, bounds(info) == area
+              else { return ["windows":[]] }
+        var focused = false
+        if let raw = state[kAXFocusedUIElementAttribute] {
+            guard CFGetTypeID(raw as CFTypeRef) == AXUIElementGetTypeID() else { return ["windows":[]] }
+            let element = raw as! AXUIElement
+            guard AXUIElementGetPid(element,&owner) == .success, owner == pid,
+                  let field = fields(element,[kAXRoleAttribute,kAXSubroleAttribute,kAXFocusedAttribute,kAXEnabledAttribute,
+                                              kAXWindowAttribute,kAXPositionAttribute,kAXSizeAttribute],deadline),
+                  field[kAXSubroleAttribute] as? String != kAXSecureTextFieldSubrole else { return ["windows":[]] }
+            if field[kAXRoleAttribute] as? String == role, bounds(field) == frame {
+                guard let parent = field[kAXWindowAttribute], CFEqual(parent as CFTypeRef,window),
+                      field[kAXEnabledAttribute] as? Bool == true, field[kAXFocusedAttribute] as? Bool == true
+                      else { return ["windows":[]] }
+                focused = true
+            }
+        }
+        guard !IsSecureEventInputEnabled(), foreground(pid:pid,id:id),
+              var fresh = streamTarget(pid:pid,id:id), (row as NSDictionary).isEqual(to:fresh) else { return ["windows":[]] }
+        fresh["focused"] = focused
+        fresh["frontmost"] = true
+        return ["windows":[fresh]]
+    }
+
     private static func recognize(_ data:Data) -> [String:Any]? {
         guard data.count <= 4*1024*1024, let source = CGImageSourceCreateWithData(data as CFData,nil),
               let image = CGImageSourceCreateImageAtIndex(source,0,nil),
@@ -392,6 +436,13 @@ enum AssistCapture {
         if arguments == ["ocr-stream"] { serveOCR() }
         if arguments == ["controlList"] { return controlList() }
         if arguments == ["controlFront"] { return controlList(frontOnly:true) }
+        if arguments.first == "fieldFocus" {
+            guard arguments.count == 8, let pid = pid_t(arguments[1]), pid > 0, let id = CGWindowID(arguments[2]), id > 0,
+                  [kAXTextAreaRole,kAXTextFieldRole,"AXSearchField"].contains(arguments[3]),
+                  let x = Double(arguments[4]), let y = Double(arguments[5]), let w = Double(arguments[6]), let h = Double(arguments[7]),
+                  [x,y,w,h].allSatisfy({ $0.isFinite }), w >= 4, h >= 4 else { return ["failed":true] }
+            return fieldFocus(pid:pid,id:id,role:arguments[3],frame:CGRect(x:x,y:y,width:w,height:h))
+        }
         if arguments.first == "controlCheck" {
             guard arguments.count == 3, !IsSecureEventInputEnabled(),
                   let pid = pid_t(arguments[1]), pid > 0, let id = CGWindowID(arguments[2]), id > 0 else { return ["failed":true] }

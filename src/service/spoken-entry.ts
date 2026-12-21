@@ -1,7 +1,36 @@
 import {dangerousVoiceControl,type VoiceControl} from '../protocol/voice-control.js';
-import {visualOperationRequested} from './spoken-navigation.js';
+import {spokenControlNoun,visualOperationRequested} from './spoken-navigation.js';
 
-export type SpokenEntry={field:string;plan:{action:'setText';id:number;text:string}};
+export type SpokenEntry={field:string;plan:{action:'setText';id:number;text:string}|{action:'focus';id:number}};
+export type EntryRequest=SpokenEntry|'ambiguous'|'unavailable';
+
+// Clicking an input means placing the caret, not filling the field or
+// pressing a nearby button. Never infer a target from existing field text.
+export function spokenFieldFocus(speech:string,controls:VoiceControl[]):EntryRequest|undefined{
+ const phrase=spokenControlNoun(speech);
+ if(!phrase)return;
+ const target=phrase.target.replace(/(?:里面|里|中)$/u,'')
+  .replace(/^(?:这个|那个|当前的?)?(?:最?(?:底部|下方|下边|下面|底下))的?/u,'').replace(/^(?:这个|那个|当前的?)/u,'');
+ const match=/^(.*?)(输入框|输入栏|输入区|文本框|编辑框|搜索框|输入按钮|输入按键)$/u.exec(target);
+ if(!match)return;
+ const name=match[1]!.replace(/的$/u,'');
+ const search=match[2]==='搜索框';
+ const generic=!name||/^(?:文字|文本|消息|聊天|对话|消息文字)$/u.test(name);
+ if(!generic&&/^输入按/u.test(match[2]!))return;
+ // At the inventory limit only the desktop can attest to uniqueness in
+ // the full accessibility tree. Never infer focus from setText.
+ if(dangerousVoiceControl.test(target)||new Set(controls.map(c=>c.id)).size!==controls.length)return 'unavailable';
+ const fields=controls.filter(c=>{
+  if(!['AXTextArea','AXTextField','AXSearchField'].includes(c.role))return false;
+  const label=c.label.normalize('NFKC').replace(/\s+/gu,'').toLowerCase();
+  if(generic)return search===(c.role==='AXSearchField'||/搜索|查找|\bsearch\b/iu.test(label));
+  return label===name||label===target;
+ });
+ if(fields.length>1)return 'ambiguous';
+ const field=fields[0];
+ if(!field||!field.actions.includes('focus')||dangerousVoiceControl.test(field.label.normalize('NFKC')))return 'unavailable';
+ return {field:field.label,plan:{action:'focus',id:field.id}};
+}
 
 // A literal field name and a single, short value can be checked without a
 // model inventing a field ID or rewriting the value. No fuzzy matches for
