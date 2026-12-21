@@ -32,7 +32,7 @@ import {conversationWindow,mergeConversationWindow,acceptsConversationUpdate,typ
 import {MemberProfile,type MemberSettingsTab,type MemberProfileTab} from './member-profile';
 import {GrokBotDraft} from './grok-bot-draft';
 import {ComposerAttachmentList,useComposerAttachments} from './composer-attachments';
-import {attachmentMessageView,messageDisplayText} from '../../../src/protocol/message-attachments';
+import {messageDisplayText} from '../../../src/protocol/message-attachments';
 import {TeamRecipeDialog} from './team-recipes';
 import {executionFailure} from '../../../src/protocol/execution-failure';
 import React,{useCallback,useEffect,useLayoutEffect,useRef,useState,useMemo} from 'react';
@@ -50,7 +50,8 @@ import {createSendRecheck,isUnknownSendReceipt} from './send-recheck';
 import {ConversationWorkspace,type WorkspaceTab} from './conversation-workspace';
 import {TeamCoordinatorPicker} from './team-roles';
 import type {TeamRolesState} from '../../../src/service/team-roles';
-import {Markdown,type MessageFile} from './Markdown';
+import {messageFilesByReply} from './message-files';
+import {Markdown} from './Markdown';
 import {BotQuestionCard,ToolApprovalCard,ToolTrace,ApprovalReceiptNotice} from './harness-status';
 import {WelcomeFlow,AgentConnect,BotEditor,GroupEditor} from './flows';
 import {DueFollowups,useFollowupDue} from './business-followup-due';
@@ -410,22 +411,7 @@ function App(){
   staged:message.sender.kind==='user'?jobs.filter(job=>job.stagedDelivery&&job.roomId===message.roomId&&job.originId===message.messageId):[],
  })),[messages,jobs,stagedInputReceipts]);
  const messageMap=useMemo(()=>new Map(messages.map(m=>[m.messageId,m])),[messages]);
- const attachedFiles=useMemo(()=>{
-  const byReply=new Map<string,MessageFile[]>();
-  for(const message of messages){
-   const source=message.artifactReplyMessageId??(message.sender.kind==='user'?message.replyToMessageId:undefined);
-   if(!source||!message.roomId)continue;
-   const roomId=message.roomId;
-   const files=byReply.get(source)??[];
-   for(const file of attachmentMessageView(message)?.attachments??[]){
-    if(files.some(entry=>entry.id===file.fileId))continue;
-    files.push({id:file.fileId,file:{name:file.name,roomId},
-     attachment:{roomId,messageId:message.messageId,fileId:file.fileId,name:file.name,extension:file.extension}});
-   }
-   if(files.length)byReply.set(source,files);
-  }
-  return byReply;
- },[messages]);
+ const attachedFiles=useMemo(()=>messageFilesByReply(messages,jobs,inputReceipts),[messages,jobs,inputReceipts]);
  const messageStates=useMemo(()=>new Map<string,any>((conversationData?.messageState??[]).map((m:any)=>[m.messageId,m])),[conversationData]);
  const act=async(action:()=>Promise<unknown>)=>{setBusy(true);setError('');try{await action();await load();await refresh();}catch(error){setError(explain(error));}finally{setBusy(false);}};
  const refreshRef=useRef(refresh);refreshRef.current=refresh;

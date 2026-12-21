@@ -18,6 +18,7 @@ const dataLink='[周报.html](data:text/html;base64,'+Buffer.from(page).toString
 async function buildUI(t:TestContext){
  const output=await build({
   stdin:{resolveDir:join(process.cwd(),'desktop/renderer/src'),contents:[
+   "export {messageFilesByReply} from './message-files';",
    "export {MessageRow} from './components';",
    "export {htmlVersions} from './artifact-history';",
    "export {RuntimeMessageContent} from './harness-status';",
@@ -306,5 +307,31 @@ test('生成网页按本机来源区分，旧文件变化时仅允许手动选�
   await dom.click('查看会话副本');
   assert.deepEqual(calls.at(-1),{roomId,messageId:'posted',fileId});
   assert.match(dom.markup(),/会话副本[\s\S]*sandbox="allow-scripts"/);
+ });
+});
+
+test('验收回复点击同路径时使用原文件消息，独立请求、同名异路径和跨成员不借用附件',async t=>{
+ const bundle=await buildUI(t);
+ await withClickDom(async dom=>{
+  const {messageFilesByReply,RuntimeMessageContent}=await import(bundle);
+  const {roomId}=id,botId=agent.sender.logicalAgentId;
+  const file={fileId:'b'.repeat(64),sha256:'c'.repeat(64),hostId:'host',name:'index.html',bytes:128,extension:'html'};
+  const original={...agent,text:'[index.html](/work/demo/index.html)'};
+  const posted={...agent,messageId:'file',roomSequence:7,attachmentView:true,artifactReplyMessageId:agent.messageId,
+   text:JSON.stringify({kind:'kteam_message_with_attachments',version:1,text:'',attachments:[file]})};
+  const final={...agent,messageId:'final',roomSequence:8,text:'交付 [demo/index.html](/work/demo/index.html)'};
+  const jobs=[{id:'first',roomId,state:'delivered',results:[{botId,messageId:agent.messageId,taskRef:'task'}]},
+   {id:'last',roomId,state:'delivered',originId:'accept',results:[{botId,messageId:final.messageId}]}];
+  const input={messageId:'accept',jobId:'first',queuedJobId:'last',botId,status:'queued'};
+  const rows=(change={},receipt={},source={})=>messageFilesByReply([original,{...posted,...source},{...final,...change}],jobs,[{...input,...receipt}]).get('final');
+  assert.equal(rows({text:'[index.html](/other/index.html)'}),undefined);
+  assert.equal(rows({},{independentAt:1}),undefined);
+  assert.equal(rows({},{},{sender:{kind:'agent',logicalAgentId:'other'}}),undefined);
+  assert.equal(rows({},{},{roomId:'other'}),undefined);
+  const opened:unknown[]=[];
+  window.dispatchEvent=event=>{opened.push((event as CustomEvent).detail);return true;};
+  await dom.mount(createElement(RuntimeMessageContent,{message:final,text:final.text,files:rows()}));
+  await dom.click('demo/index.html');
+  assert.deepEqual(opened,[{roomId,messageId:'file',fileId:file.fileId,name:file.name,extension:file.extension}]);
  });
 });
