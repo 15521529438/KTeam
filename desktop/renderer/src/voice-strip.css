@@ -57,7 +57,9 @@
 .strip-confirm p,.strip-transcript,.strip-action small {font-size:12px;color:var(--strip-muted)}
 .strip-sound {justify-content:space-between;padding:3px 0}
 .strip-sound label {display:block;cursor:pointer}
-.strip-transcript {max-height:56px;overflow:auto}
+.strip-transcript {max-height:78px;overflow:auto;white-space:pre-wrap;overscroll-behavior:contain}
+.strip-transcript>div+div {margin-top:3px}
+.strip-transcript small {margin-left:6px;font-size:11px}
 .strip-error {justify-content:space-between;font-size:12px}
 .strip-output {max-height:310px;overflow-y:auto;user-select:text;-webkit-app-region:no-drag}
 .strip-result p,.strip-transcript {cursor:text;user-select:text}

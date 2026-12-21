@@ -19,6 +19,7 @@ type Recording={
  sequence?:number;progress?:Progress;decided?:string;
 };
 type Stage='idle'|'checking'|'confirm'|'opening'|'live'|'stopping';
+type Caption={segment:number;text:string;final:boolean};
 const labels={
  listening:'正在听',checking:'已暂停，正在听',speaking:'正在听',drafting:'起草中',acting:'正在看屏',preview:'临时草稿',ready:'继续说',unanswered:'继续说',interrupted:'已打断，请继续说',
 };
@@ -128,6 +129,8 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
  const [stage,setStage]=useState<Stage>('idle'),[destination,setDestination]=useState<Destination>();
  const [state,setState]=useState<VoiceBarState>(),[notice,setNotice]=useState<Notice>(),[copied,setCopied]=useState('');
  const [progress,setProgress]=useState<Progress>();
+ const [captions,setCaptions]=useState<Caption[]>([]);
+ const transcript=useRef<HTMLDivElement>(null),followEnd=useRef(true);
  const [expanded,setExpanded]=useState(true),[samples,setSamples]=useState<number[]>([]);
  const current=useRef<Recording|undefined>(undefined),ticket=useRef(0);
  const last=useRef<VoiceBarState|undefined>(undefined);
@@ -135,6 +138,12 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
  const live=stage==='live',active=live||stage==='opening';
  const pending=!!state&&['drafting','acting','preview','speaking','checking'].includes(state.phase);
  const answer=state?.answer,ready=state?.phase==='ready';
+ const hasOutput=!!answer||captions.length>0;
+ useLayoutEffect(()=>{
+  const view=transcript.current;
+  const selection=window.getSelection?.();
+  if(view&&followEnd.current&&(!selection||selection.isCollapsed||!view.contains(selection.anchorNode)))view.scrollTop=view.scrollHeight;
+ },[captions,expanded]);
  const [frontName,setFrontName]=useState('');
  const openOptions=useRef(false),wake=useRef(autoStart);
  const windowName=destination?.followFront?(frontName||'当前窗口'):destination?.control?.windows.find(w=>w.id===destination.control?.windowId)?.label;
@@ -271,6 +280,14 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
    };
    const turns=voiceBarTurns({signal,onSpeechStart:()=>mark('speechStart'),onSpeechQuiet:()=>mark('speechQuiet'),
     onSpeechEnd:(ms,kind)=>mark('speechEnd',ms,kind),streaming:destination.streaming,control:!!control,fail,
+    onTranscript:(segment,text,final)=>{
+     if(signal.aborted)return;
+     // Local display only. Never pass prior captions into the execution lane.
+     setCaptions(previous=>{
+      const keep=previous.at(-1)?.segment===segment?previous.slice(0,-1):previous.slice(-49);
+      return [...keep,{segment,text,final}];
+     });
+    },
     request:input=>panel.voiceBar({...input,id}),
     update:next=>{
      if(signal.aborted)return;
@@ -303,6 +320,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
    },()=>fail(Error('voice_recorder_unavailable')),control?'control':'conversation',hearComputer);
    if(signal.aborted)return;
    last.current=undefined;
+   followEnd.current=true;setCaptions([]);
    setSamples(idleBars.map(()=>3));setExpanded(true);setStage('live');
   }catch(e){fail(e);}
  }
@@ -319,7 +337,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
   try{await panel.copyVoiceResult(answer.draft||answer.suggestion);if(state===last.current)setCopied('已复制');}
   catch{if(state===last.current)setCopied('复制失败，请选中文字后右键复制');}
  }
- const responseName=state?.control?'结果':'草稿';
+ const responseName=!answer?'转写':state?.control?'结果':'草稿';
  const action=active?'停止语音':stage==='checking'||stage==='confirm'?'取消开启':stage==='stopping'?'正在停止':'开启语音协作';
  const status=live&&state?(progress?.approval?'等待确认':progress?(progress.step>6?'核对结果':'看屏中 · 第 '+progress.step+' 步'):labels[state.phase]):stage==='opening'?'正在接通':stage==='stopping'?'正在停止':stage==='checking'?'正在检查':'';
  return <section className={'voice-strip'+(live?' is-live':'')} aria-label="语音协作">
@@ -343,7 +361,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
     <IconButton hint="固定窗口看屏并操作" disabled={choosing} onClick={()=>void inspect(true)}><MousePointerClick size={17}/></IconButton>
     <IconButton hint="选择窗口协作" disabled={choosing} onClick={screen}><Monitor size={17}/></IconButton>
    </>}
-   {answer&&stage!=='confirm'&&<IconButton hint={(expanded?'收起':'展开')+responseName} aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?<ChevronUp size={16}/>:<ChevronDown size={16}/>}</IconButton>}
+   {hasOutput&&stage!=='confirm'&&<IconButton hint={(expanded?'收起':'展开')+responseName} aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?<ChevronUp size={16}/>:<ChevronDown size={16}/>}</IconButton>}
    <IconButton hint="关闭语音条" onClick={dismiss}><X size={17}/></IconButton>
   </div>
   {stage==='confirm'&&destination?<Confirm key={destination.control?.windowId} to={destination} select={id=>void inspect(true,id)} start={(o,h)=>void start(o,h,destination)}/>:<>
@@ -364,8 +382,13 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
      <IconButton className="strip-mic" hint="允许本次" onClick={()=>void decide(true)}><Check size={18}/></IconButton>
     </div>}
    </div>}
-   {(state?.text||answer)&&(!answer||expanded)&&<div className="strip-detail strip-output">
-    {state?.text&&<div className="strip-transcript" title={state.text}>{state.text.slice(-120)}</div>}
+   {hasOutput&&expanded&&<div className="strip-detail strip-output">
+    {!!captions.length&&<div ref={transcript} className="strip-transcript" aria-label="本次语音转写" tabIndex={0}
+     onScroll={e=>{const v=e.currentTarget;followEnd.current=v.scrollHeight-v.scrollTop-v.clientHeight<4;}}>
+     {captions.map(({segment,text,final},index)=><div key={segment}>
+      {text}{!final&&(index<captions.length-1||!live||!pending)&&<small>未确认</small>}
+     </div>)}
+    </div>}
     {answer&&<div className="strip-result">
      <p>{answer.draft||answer.suggestion}</p>
      {(answer.tradeoff||answer.draft&&answer.suggestion)&&<details><summary>建议与取舍</summary>

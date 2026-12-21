@@ -354,6 +354,53 @@ test('看屏模型异常时清空旧答案与审批，继续收音到下一句�
  });
 });
 
+test('转写按段保留全文，空终稿和新起音不抹去旧字，修订替换原行且不重放',async t=>{
+ const VoiceStrip=await loadStrip(t);
+ const first='保留开头'+('很长的内容'.repeat(30))+'末尾';
+ const questions:string[]=[];
+ let receive!:(pcm:Int16Array)=>void,segment=0,partial='';
+ await withClickDom(async dom=>{
+  supportSelect();
+  const feed=async(count:number,volume:number)=>act(async()=>{
+   for(let i=0;i<count;i++)receive(new Int16Array(320).fill(volume));
+  });
+  Object.assign(window,{
+   pointAssist:{onToggle:()=>()=>{},voiceBar:async(input:any)=>{
+    if(input.action==='inspect')return {...destination,streaming:true};
+    if(input.action==='begin')return {id:'live'};
+    if(input.action==='audio'){
+     if(input.packet.action==='start')return {id:String(++segment)};
+     if(input.packet.action==='finish')return {text:segment===1?'':'新的终稿'};
+     return {text:partial};
+    }
+    if(input.action==='draft'){
+     questions.push(input.question);
+     return {answer:{draft:'',suggestion:'新的回答',tradeoff:''}};
+    }
+    return {ok:true};
+   }},
+   capture:async(_signal:AbortSignal,feed:typeof receive)=>{receive=feed;}
+  });
+  const open=async()=>{
+   await dom.click('看屏并操作');await previewEvent('onLoad');await dom.click('确认并开始看屏操作');
+  };
+  await dom.mount(createElement(VoiceStrip,{target}));await open();
+  partial=first;
+  await feed(16,1200);await feed(74,0);
+  assert.ok(dom.markup().includes(first));assert.match(dom.markup(),/未确认/);
+  assert.deepEqual(questions,[]);
+  partial='';await feed(10,1200);assert.ok(dom.markup().includes(first));
+  partial='临时片段';await feed(10,1200);assert.match(dom.markup(),/临时片段/);
+  await feed(80,0);assert.doesNotMatch(dom.markup(),/临时片段/);
+  assert.equal(dom.markup().split(first).length,2);assert.match(dom.markup(),/新的终稿/);
+  assert.deepEqual(questions,['新的终稿']);
+  await dom.click('收起结果');assert.doesNotMatch(dom.markup(),/保留开头/);
+  await dom.click('展开结果');await dom.click('停止语音');assert.ok(dom.markup().includes(first));
+  await open();assert.doesNotMatch(dom.markup(),/保留开头|新的终稿|新的回答/);
+  await dom.click('停止语音');
+ });
+});
+
 test('插话在当前音频帧暂停派发并移除旧批准，不等心跳、暂停回执或转写',async t=>{
  const VoiceStrip=await loadStrip(t);
  t.mock.timers.enable({apis:['setInterval']});

@@ -92,6 +92,10 @@ test('复合、未完、变动及滞后转写均保留长停顿',async()=>{
   await s.feed(45,980);hold=true;await s.feed(50,0);
   assert.deepEqual(s.edges,['start']);assert.deepEqual(s.model(),[]);
   await s.feed(10,920);await s.feed(65,0);release({text});await flush();
+  if(text==='打开第一个，然后。'||text==='Open the report and.'){
+   assert.deepEqual(s.edges,['start']);assert.deepEqual(s.model(),[]);
+   await s.feed(45,0);assert.deepEqual(s.ends,[2200]);
+  }
   assert.deepEqual(s.edges,['start','end']);
   assert.deepEqual(s.model(),['draft','accept']);assert.deepEqual(s.errors,[]);
   s.controller.abort();
@@ -192,6 +196,22 @@ test('句中停顿后续说即作废前半句提示，滞后的短句不能抢�
   await s.feed(1,0);
   assert.deepEqual(s.ends,[1300]);assert.deepEqual(s.quiet,[1,1]);
   assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:end}]);
+  assert.deepEqual(s.errors,[]);s.controller.abort();
+ }
+});
+
+test('未说完时允许换气两秒，续说只交付本段终稿，未续说也有明确的等待上限',async()=>{
+ for(const resume of [true,false]){
+  let partial='先帮我看一下';
+  const s=session(action=>{
+   if(action.action==='audio'&&['audio','finish'].includes(action.packet.action))return Promise.resolve({text:partial});
+  });
+  await s.feed(40,1100);await s.feed(100,0);
+  assert.deepEqual(s.edges,['start']);assert.deepEqual(s.model(),[]);
+  if(resume){partial+='左下角';await s.feed(30,1200);}
+  await s.feed(110,0);
+  assert.deepEqual(s.ends,[resume?1300:2200]);
+  assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:partial}]);
   assert.deepEqual(s.errors,[]);s.controller.abort();
  }
 });
@@ -434,7 +454,8 @@ test('停声后收到新的完整词才缩短复核，空包、撤回换词和�
   }else{
    assert.deepEqual(s.ends,[],mode);
    if(mode==='unfinished'){
-    await s.feed(51,0);assert.deepEqual(s.ends,[1300]);assert.deepEqual(s.kinds,['open']);
+    await s.feed(95,0);assert.deepEqual(s.ends,[]);
+    await s.feed(1,0);assert.deepEqual(s.ends,[2200]);assert.deepEqual(s.kinds,['open']);
    }
   }
   assert.deepEqual(s.errors,[]);s.controller.abort();final({text:''});await flush();

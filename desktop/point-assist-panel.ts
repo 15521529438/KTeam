@@ -87,12 +87,11 @@ export function installPointAssistPanel(options:Dependencies){
      if(!target||session.occupied)return deny;
      const reply=await voice.invoke(target,input);
      if(active===panel&&voice===active.voice&&!window.isDestroyed()){
-      if(input.action==='accept'){
-       active.result=voice.acceptedText;
-       // A nonactivating macOS panel can receive ⌘C on text selection.
-       // Never explicitly focus the panel or reset keyboard handling on heartbeat.
-       if(active.result&&process.platform==='darwin'&&!window.isFocusable())window.setFocusable(true);
-      }
+      if(input.action==='accept')active.result=voice.acceptedText;
+      // Allow selection of interim transcripts as well as accepted results.
+      // Never explicitly focus the panel or reset keyboard handling on heartbeat.
+      if(process.platform==='darwin'&&(active.result||input.action==='audio'&&'text' in reply&&reply.text)&&
+         !window.isFocusable())window.setFocusable(true);
      }
      return reply;
     }
