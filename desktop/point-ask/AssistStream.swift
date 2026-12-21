@@ -443,17 +443,6 @@ struct HostDisclosure:Decodable {
         expectedOwner.isEqual(to:row)
     }
 
-    // ScreenCaptureKit may attach a small nonmodal sharing indicator
-    // to the selected window. It is outside the document tree. Never
-    // accept the indicator as a target or allow it to overlap one.
-    static func clearIndicator(_ badge:CGRect,button:CGRect,title:String,area:CGRect,target:CGRect) -> Bool {
-        let content = badge.insetBy(dx:-2,dy:-2)
-        return title == "WindowSharingSessionButton" && badge.width > 0 && badge.height > 0 &&
-            badge.width <= 160 && badge.height <= 44 && area.contains(badge) &&
-            badge.minY <= area.minY + 32 && badge.minX <= area.minX + 32 &&
-            button.width > 0 && button.height > 0 && content.contains(button) &&
-            !content.intersects(target)
-    }
 
     func matchesButton(_ labels:[String],frame:CGRect) -> Bool {
         // Account only for the normalized-coordinate round trip.
@@ -667,35 +656,11 @@ private struct PinnedButton {
     var bar:AssistStream.Toolbar?
     var headingWindow:SHA256.Digest?
 
-    // A batch avoids one IPC round-trip per attribute. Unsupported optional
-    // attributes are absent. A timeout or any other AX failure rejects all.
     private static func fields(_ element:AXUIElement,_ keys:[String],_ deadline:TimeInterval,
                                failed:(AXError) -> Void = { _ in }) -> [String:Any]? {
-        let time = deadline - ProcessInfo.processInfo.systemUptime
-        guard time > 0, AXUIElementSetMessagingTimeout(element,Float(min(0.015,time))) == .success else { return nil }
-        var array:CFArray?
-        let status = AXUIElementCopyMultipleAttributeValues(element,keys as CFArray,[],&array)
-        guard status == .success else { failed(status); return nil }
-        guard let values = array as? [AnyObject], values.count == keys.count else { return nil }
-        var result = [String:Any]()
-        for (key,value) in zip(keys,values) {
-            if value is NSNull { continue }
-            if CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError {
-                var error = AXError.failure
-                guard AXValueGetValue(value as! AXValue,.axError,&error),
-                      error == .attributeUnsupported || error == .noValue else { return nil }
-            } else { result[key] = value }
-        }
-        return result
+        AssistCapture.fields(element,keys,deadline,failed:failed)
     }
-
-    private static func bounds(_ row:[String:Any]) -> CGRect? {
-        var point = CGPoint.zero, size = CGSize.zero
-        guard let p = row[kAXPositionAttribute], let s = row[kAXSizeAttribute],
-              CFGetTypeID(p as CFTypeRef) == AXValueGetTypeID(), CFGetTypeID(s as CFTypeRef) == AXValueGetTypeID(),
-              AXValueGetValue(p as! AXValue,.cgPoint,&point), AXValueGetValue(s as! AXValue,.cgSize,&size) else { return nil }
-        return CGRect(origin:point,size:size)
-    }
+    private static func bounds(_ row:[String:Any]) -> CGRect? { AssistCapture.bounds(row) }
 
     private static func name(_ fields:[String:Any]) -> String? {
         for key in [kAXTitleAttribute,"AXLabel",kAXDescriptionAttribute] {
@@ -869,26 +834,8 @@ private struct PinnedButton {
             guard list.count == 1 || list.count == 2,
                   list.filter({ CFEqual($0,window) }).count == 1 else { return false }
             if list.count == 1 { return true }
-            var appID:pid_t = 0
-            guard let badge = list.first(where:{ !CFEqual($0,window) }),
-                  AXUIElementGetPid(badge,&appID) == .success, appID == pid,
-                  let panel = fields(badge,position + [kAXRoleAttribute,kAXSubroleAttribute,kAXModalAttribute,
-                      kAXMinimizedAttribute,kAXMainAttribute,kAXFocusedAttribute,kAXChildrenAttribute],until),
-                  panel[kAXRoleAttribute] as? String == kAXWindowRole,
-                  panel[kAXSubroleAttribute] as? String == kAXDialogSubrole,
-                  panel[kAXModalAttribute] as? Bool == false, panel[kAXMinimizedAttribute] as? Bool == false,
-                  panel[kAXMainAttribute] as? Bool == false, panel[kAXFocusedAttribute] as? Bool == false,
-                  let frame = bounds(panel),
-                  let items = panel[kAXChildrenAttribute] as? [AXUIElement], items.count == 1,
-                  AXUIElementGetPid(items[0],&appID) == .success, appID == pid,
-                  let child = fields(items[0],position + [kAXRoleAttribute,kAXParentAttribute,kAXTitleAttribute,
-                      kAXFocusedAttribute,kAXChildrenAttribute],until),
-                  let parent = child[kAXParentAttribute], CFEqual(parent as CFTypeRef,badge),
-                  child[kAXRoleAttribute] as? String == kAXButtonRole,
-                  child[kAXFocusedAttribute] as? Bool == false,
-                  child[kAXChildrenAttribute] == nil || (child[kAXChildrenAttribute] as? [AXUIElement])?.isEmpty == true,
-                  let name = child[kAXTitleAttribute] as? String, let button = bounds(child) else { return false }
-            return HostDisclosure.clearIndicator(frame,button:button,title:name,area:area,target:target.frame)
+            guard let badge = list.first(where:{ !CFEqual($0,window) }) else { return false }
+            return AssistCapture.proveIndicator(badge,pid:pid,area:area,target:target.frame,until:until)
         }
         func soleBackgroundWindow(_ until:TimeInterval) -> Bool {
             // An app-local AXFrontmost can be true for both windows after

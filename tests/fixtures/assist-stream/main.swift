@@ -21,6 +21,45 @@ do {
     precondition(AssistCapture.frontWindow([overlay,front],pid:12,isCursor:{ $0 == 24 && $1 == display }) == 2)
     overlay[kCGWindowName as String] = "窗格"
     precondition(AssistCapture.frontWindow([overlay,front],pid:12,isCursor:{ _,_ in true }) == nil)
+
+    // The sharing indicator is a separate layer-zero window. Only a verified
+    // indicator may yield to its immediate owner window, including on a second display.
+    func placed(_ owner:pid_t,_ id:CGWindowID,_ rect:CGRect) -> [String:Any] {
+        var row = window(owner,id)
+        row[kCGWindowBounds as String] = rect.dictionaryRepresentation
+        row[kCGWindowName as String] = ""
+        row[kCGWindowAlpha as String] = 1.0
+        row[kCGWindowSharingState as String] = 1
+        return row
+    }
+    let area = CGRect(x:-1120,y:60,width:960,height:700)
+    let badge = CGRect(x:area.minX+16,y:area.minY+16,width:66,height:20)
+    let actual = placed(12,21,area), indicator = placed(12,22,badge)
+    let duplicate = placed(12,23,badge), external = placed(13,24,badge)
+    let otherWindow = placed(12,25,area.offsetBy(dx:90,dy:60))
+    func resolve(_ rows:[[String:Any]],_ proof:(pid_t,CGRect,CGRect)->Bool) -> CGWindowID? {
+        AssistCapture.frontWindow(rows,pid:12,isCursor:{ _,_ in false },isIndicator:proof)
+    }
+    precondition(resolve([strip,indicator,actual,otherWindow],{ $0 == 12 && $1 == badge && $2 == area }) == 21)
+    precondition(resolve([indicator,actual],{ _,_,_ in false }) != 21)
+    precondition(resolve([otherWindow,actual],{ _,_,_ in true }) == 25)
+    precondition(resolve([indicator,otherWindow,actual],{ _,_,_ in true }) != 21)
+    precondition(resolve([indicator,duplicate,actual],{ _,_,_ in true }) != 21)
+    precondition(resolve([external,actual],{ _,_,_ in true }) != 21)
+    precondition(resolve([indicator,external,actual],{ _,_,_ in true }) != 21)
+    precondition(resolve([indicator,placed(13,26,area)],{ _,_,_ in true }) != 26)
+    let limit = CGRect(x:badge.minX,y:badge.minY,width:160,height:44)
+    precondition(resolve([placed(12,27,limit),actual],{ _,_,_ in true }) == 21)
+    for shape in [
+        CGRect(x:badge.minX,y:badge.minY,width:161,height:20),
+        CGRect(x:badge.minX,y:badge.minY,width:66,height:45),
+        CGRect(x:badge.minX,y:badge.minY,width:0,height:20),
+        CGRect(x:badge.minX,y:badge.minY,width:66,height:0),
+        badge.offsetBy(dx:-17,dy:0),badge.offsetBy(dx:0,dy:-17),
+        badge.offsetBy(dx:17,dy:0),badge.offsetBy(dx:0,dy:17)
+    ] {
+        precondition(resolve([placed(12,28,shape),actual],{ _,_,_ in true }) != 21)
+    }
 }
 
 #if KTEAM_HOST_DISCLOSURE
@@ -110,7 +149,7 @@ do {
     let badge = CGRect(x:6,y:6,width:66,height:20)
     let area = CGRect(x:0,y:0,width:840,height:600)
     func clear(_ target:CGRect,_ title:String = "WindowSharingSessionButton",_ shift:CGFloat = 0) -> Bool {
-        HostDisclosure.clearIndicator(badge,button:badge.insetBy(dx:-1,dy:-1).offsetBy(dx:shift,dy:0),
+        AssistCapture.clearIndicator(badge,button:badge.insetBy(dx:-1,dy:-1).offsetBy(dx:shift,dy:0),
                                       title:title,area:area,target:target)
     }
     let separate = CGRect(x:88,y:7,width:32,height:32)

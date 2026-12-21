@@ -85,16 +85,113 @@ enum AssistCapture {
         return SecCodeCheckValidity(guest,flags,requirement) == errSecSuccess
     }
 
+    // A batch avoids one IPC round-trip per attribute. Unsupported optional
+    // attributes are absent. A timeout or any other AX failure rejects all.
+    static func fields(_ element:AXUIElement,_ keys:[String],_ deadline:TimeInterval,
+                               failed:(AXError) -> Void = { _ in }) -> [String:Any]? {
+        let time = deadline - ProcessInfo.processInfo.systemUptime
+        guard time > 0, AXUIElementSetMessagingTimeout(element,Float(min(0.015,time))) == .success else { return nil }
+        var array:CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(element,keys as CFArray,[],&array)
+        guard status == .success else { failed(status); return nil }
+        guard let values = array as? [AnyObject], values.count == keys.count else { return nil }
+        var result = [String:Any]()
+        for (key,value) in zip(keys,values) {
+            if value is NSNull { continue }
+            if CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError {
+                var error = AXError.failure
+                guard AXValueGetValue(value as! AXValue,.axError,&error),
+                      error == .attributeUnsupported || error == .noValue else { return nil }
+            } else { result[key] = value }
+        }
+        return result
+    }
+
+    static func bounds(_ row:[String:Any]) -> CGRect? {
+        var point = CGPoint.zero, size = CGSize.zero
+        guard let p = row[kAXPositionAttribute], let s = row[kAXSizeAttribute],
+              CFGetTypeID(p as CFTypeRef) == AXValueGetTypeID(), CFGetTypeID(s as CFTypeRef) == AXValueGetTypeID(),
+              AXValueGetValue(p as! AXValue,.cgPoint,&point), AXValueGetValue(s as! AXValue,.cgSize,&size) else { return nil }
+        return CGRect(origin:point,size:size)
+    }
+
+    // ScreenCaptureKit may attach a small nonmodal sharing indicator
+    // to the selected window. It is outside the document tree. Never
+    // accept the indicator as a target or allow it to overlap one.
+    static func clearIndicator(_ badge:CGRect,button:CGRect,title:String,area:CGRect,target:CGRect) -> Bool {
+        let content = badge.insetBy(dx:-2,dy:-2)
+        return title == "WindowSharingSessionButton" && badge.width > 0 && badge.height > 0 &&
+            badge.width <= 160 && badge.height <= 44 && area.contains(badge) &&
+            badge.minY <= area.minY + 32 && badge.minX <= area.minX + 32 &&
+            button.width > 0 && button.height > 0 && content.contains(button) &&
+            !content.intersects(target)
+    }
+
+    static func proveIndicator(_ badge:AXUIElement,pid:pid_t,area:CGRect,target:CGRect,until:TimeInterval,
+                               expected:CGRect? = nil) -> Bool {
+        let position = [kAXPositionAttribute,kAXSizeAttribute]
+        var appID:pid_t = 0
+        guard AXUIElementGetPid(badge,&appID) == .success, appID == pid,
+              let panel = fields(badge,position + [kAXRoleAttribute,kAXSubroleAttribute,kAXModalAttribute,
+                  kAXMinimizedAttribute,kAXMainAttribute,kAXFocusedAttribute,kAXChildrenAttribute],until),
+              panel[kAXRoleAttribute] as? String == kAXWindowRole,
+              panel[kAXSubroleAttribute] as? String == kAXDialogSubrole,
+              panel[kAXModalAttribute] as? Bool == false, panel[kAXMinimizedAttribute] as? Bool == false,
+              panel[kAXMainAttribute] as? Bool == false, panel[kAXFocusedAttribute] as? Bool == false,
+              let frame = bounds(panel), expected == nil || expected == frame,
+              let items = panel[kAXChildrenAttribute] as? [AXUIElement], items.count == 1,
+              AXUIElementGetPid(items[0],&appID) == .success, appID == pid,
+              let child = fields(items[0],position + [kAXRoleAttribute,kAXParentAttribute,kAXTitleAttribute,
+                  kAXFocusedAttribute,kAXChildrenAttribute],until),
+              let parent = child[kAXParentAttribute], CFEqual(parent as CFTypeRef,badge),
+              child[kAXRoleAttribute] as? String == kAXButtonRole,
+              child[kAXFocusedAttribute] as? Bool == false,
+              child[kAXChildrenAttribute] == nil || (child[kAXChildrenAttribute] as? [AXUIElement])?.isEmpty == true,
+              let name = child[kAXTitleAttribute] as? String, let button = bounds(child) else { return false }
+        return clearIndicator(frame,button:button,title:name,area:area,target:target)
+    }
+
+    static func sharingIndicator(_ pid:pid_t,_ expected:CGRect,_ area:CGRect) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        let end = ProcessInfo.processInfo.systemUptime + 0.045
+        guard let windows = fields(app,[kAXWindowsAttribute],end)?[kAXWindowsAttribute] as? [AXUIElement],
+              windows.count <= 64 else { return false }
+        for window in windows {
+            guard let geometry = fields(window,[kAXPositionAttribute,kAXSizeAttribute],end) else { return false }
+            if bounds(geometry) == expected {
+                return proveIndicator(window,pid:pid,area:area,target:.null,until:end,expected:expected)
+            }
+        }
+        return false
+    }
+
     // Resolve the actual top window before any eligibility filter. A small,
     // private or unavailable window in front never selects the one behind it.
     static func frontWindow(_ rows:[[String:Any]],pid:pid_t,
-                            isCursor:(pid_t,CGRect)->Bool = cursorSurface) -> CGWindowID? {
+                            isCursor:(pid_t,CGRect)->Bool = cursorSurface,
+                            isIndicator:(pid_t,CGRect,CGRect)->Bool = sharingIndicator) -> CGWindowID? {
+        var candidate:CGRect?
         for row in rows {
             guard let layer = row[kCGWindowLayer as String] as? Int else { return nil }
             if layer != 0 { continue }
             guard let owner = row[kCGWindowOwnerPID as String] as? pid_t,
                   let number = row[kCGWindowNumber as String] as? CGWindowID, number > 0 else { return nil }
-            if owner == pid { return number }
+            if owner == pid {
+                guard let data = row[kCGWindowBounds as String] as? NSDictionary,
+                      let rect = CGRect(dictionaryRepresentation:data) else { return candidate == nil ? number : nil }
+                if let badge = candidate {
+                    guard rect.width >= 100, rect.height >= 64, rect.contains(badge),
+                          badge.minX <= rect.minX + 32, badge.minY <= rect.minY + 32,
+                          isIndicator(pid,badge,rect) else { return nil }
+                    return number
+                }
+                if rect.width > 0, rect.height > 0, rect.width <= 160, rect.height <= 44 {
+                    candidate = rect
+                    continue
+                }
+                return number
+            }
             guard row[kCGWindowName as String] as? String == "",
                   let bounds = row[kCGWindowBounds as String] as? NSDictionary,
                   let frame = CGRect(dictionaryRepresentation:bounds),
