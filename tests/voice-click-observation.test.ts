@@ -469,7 +469,7 @@ test('仅已开始加载的新面板可在耗时首读后再核一次，首现�
   const verified=await verifyOpeningPanel(ref,source,click,cancel.signal,async()=>{
    const start=now,tail=mode.startsWith('tail');
    reads++;
-   now+=tail?70:reads===1?560:90;
+   now+=mode==='tailBudget'&&reads<6?112:tail?70:reads===1?560:90;
    const snapshot=reads===2&&mode==='stale'||reads===7&&mode==='tailOld'?'first':'snap'+reads;
    const controls=tail?(reads<6||mode==='tailEmpty'?[]:reads===6?[back,menu]:
     mode==='tailSplit'?[{...body,element_index:3}]:[back,menu,body]):mode==='stalled'?[button]:
@@ -479,7 +479,10 @@ test('仅已开始加载的新面板可在耗时首读后再核一次，首现�
     returned_element_count:elements.length,total_element_count:elements.length,snapshot_id:snapshot}));
    if(reads===2&&mode==='abort'||reads===7&&mode==='tailAbort')cancel.abort();
    return {tree,revision:'p'+reads,walk:tail?{start,end:now-10}:undefined};
-  },async()=>true,miss,(event,elapsed)=>marks.push(event+'-'+elapsed));
+  },async revision=>{
+   if(mode==='tailReady')assert.equal(revision,'p'+(reads-1));
+   return true;
+  },miss,(event,elapsed)=>marks.push(event+'-'+elapsed));
   return {verified,reads,marks};
  };
  const initial=['panelLauncherGone-560','panelInverse-560'];
@@ -491,6 +494,7 @@ test('仅已开始加载的新面板可在耗时首读后再核一次，首现�
  assert.deepEqual(await run('tailReady'),{verified:true,reads:7,marks:published});
  assert.deepEqual(await run('tailSplit'),{verified:false,reads:7,marks:published});
  assert.deepEqual(await run('tailEmpty'),{verified:false,reads:6,marks:published.slice(0,1)});
+ assert.deepEqual(await run('tailBudget'),{verified:false,reads:6,marks:['panelLauncherGone-112','panelInverse-630']});
  assert.deepEqual(await run('tailOld'),{verified:false,reads:7,marks:published.slice(0,2)});
  await assert.rejects(run('tailAbort'),/assist_cancelled/);
 });

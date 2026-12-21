@@ -990,7 +990,7 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
    // The inverse and the editor can appear on the final scheduled read
    // before their geometry settles. Spend at most one more read, only on
    // fresh progress, under the same time cap. Never join the two trees.
-   if(!timing||!mounting()||timing.seen.size===seenBefore||
+   if(start>=end||!timing||!mounting()||timing.seen.size===seenBefore||
       !(timing.seen.has('panelInverse')||timing.seen.has('panelBody'))||performance.now()>=end+160)return false;
    continue;
   }
@@ -1002,14 +1002,14 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
   // Back off on a repeated intermediate tree too. If a new frame already
   // arrived during a slow walk, sample it now without waiting for another.
   const repeated=surface.axRevision===lastTree;
-  const changedPaint=lastPaint!==undefined&&lastPaint!==revision;
+  const previous=lastPaint,changedPaint=previous!==undefined&&previous!==revision;
   lastTree=surface.axRevision;
   lastPaint=revision;
   const slow=performance.now()-start>=60;
   if(mounting()&&timing?.seen.size===1){
-   // While only the launcher is gone, let a nearby paint wake the read.
-   // The helper also times out on invisible or unrelated changes.
-   await wait(revision);
+   // Do not lose a nearby paint that arrived during the walk. The helper
+   // ignores button-only changes and still bounds a completely quiet page.
+   await wait(changedPaint&&slow?previous:revision);
   }else if(repeated){
    if(!changedPaint||!slow){
     const painted=await wait(revision);
