@@ -45,7 +45,8 @@ const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.literal('inspect'),...target}),
  z.strictObject({action:z.literal('inspectVoice'),...target,control:z.literal(true).optional()}),
  z.strictObject({action:z.literal('beginVoice'),...target,...authorize,stamp:id,confirmed:z.literal(true),control:z.literal(true).optional(),
-  realtime:z.literal(true).optional(),brief:z.literal(true).optional(),remember:appDigest.nullable().optional()}),
+  followFront:z.literal(true).optional(),realtime:z.literal(true).optional(),brief:z.literal(true).optional(),remember:appDigest.nullable().optional()}),
+ z.strictObject({action:z.literal('voiceApplication'),...authorize,sequence:seq,controlId:z.string().uuid()}),
  z.strictObject({action:z.literal('voiceVideo'),...authorize,...voiceFrameFields,choiceReady:z.literal(true).optional(),frame:z.string().max(112)}),
  z.strictObject({action:z.literal('controlStep'),...authorize,sequence:seq,step:seq.max(controlStepLimit),controlId:z.string().uuid(),
   app:z.string().trim().min(1).max(128),png:z.string().min(1).max(5592408).optional(),navigationOnly:z.literal(true).optional(),
@@ -88,6 +89,7 @@ const local=(url?:string)=>{
 };
 type Target={roomId:string;botId:string};
 type Lease=Target&{assistId:string;key:string;stamp:string;continuous:boolean;liveStarted:boolean;controller:AbortController;
+ followFront?:true;
  realtime?:LiveVoiceSession;sampled?:boolean;observer?:VoiceObserver;liveClip?:string;visionSequence?:number;frames?:VoiceFrames;brief?:boolean;
  voice?:AssistVoiceAudio;media?:VoiceMedia;control?:VoiceControlSession;turn?:{kind:z.infer<typeof turnKind>;controller:AbortController};
  windowStart?:number;audioPending?:number;
@@ -304,7 +306,7 @@ export class ScreenAssistHost{
    this.cancelStartup();
    const s=await this.scope(input,input.action==='begin'?'screen':input.control?'control':'voice');
    const options=input.action==='beginVoice'?input:undefined;
-   if(options&&!options.control&&(options.realtime||options.brief||options.remember!==undefined))throw invalid();
+   if(options&&!options.control&&(options.realtime||options.brief||options.remember!==undefined||options.followFront))throw invalid();
    const live=options?.realtime?s.realtime:undefined;
    const sampled=!!options?.realtime&&s.sampled;
    if(options?.realtime&&!live&&!sampled)throw changed();
@@ -345,6 +347,16 @@ export class ScreenAssistHost{
    await this.revalidate(l);
    this.verify(l);
    return {ok:true,...(l.realtime?{liveState:l.realtime.ready?'ready':l.realtime.failed?'fallback':'opening'}:l.sampled?{liveState:l.observer?.unavailable?'fallback':'ready'}:{})};
+  }
+  if(input.action==='voiceApplication'){
+   const {voice,control}=l;
+   if(!voice||!control||!l.followFront)throw invalid();
+   await this.revalidate(l);
+   this.verify(l);
+   if(l.control!==control||l.busy||l.audioPending||voice.occupied||l.liveClip)throw new KTeamError('assist_busy',409);
+   const name=control.claimApplication(input.controlId,input.sequence,l.sequence);
+   l.sequence=input.sequence;
+   return {ok:true,name};
   }
   if(input.action==='changeVoiceWindow'){
    const {voice,control}=l;
@@ -581,7 +593,7 @@ export class ScreenAssistHost{
   try{
    const s=await this.revalidate(l);
    signal.throwIfAborted();
-   if(input.action==='controlStep'&&input.navigationOnly){
+   if(input.action==='controlStep'&&input.navigationOnly&&!step?.compose){
     // The host matched this final utterance and checked all prior receipts.
     // Finish synchronously after authorization, with no model or image access.
     if(!step?.local)throw invalid();
@@ -599,7 +611,7 @@ export class ScreenAssistHost{
     if(input.action==='transcribe')return {ok:true,transcript};
    }
    const ocr=input.action==='ask'?input.ocr:undefined;
-   const textOnly=input.action==='followup'||input.action==='voiceDraft';
+   const textOnly=input.action==='followup'||input.action==='voiceDraft'||!!step?.compose;
    const png=textOnly?undefined:input.png;
    if(!textOnly&&!!png===!!ocr)throw invalid();
    let images:Parameters<typeof nativeTurn>[0]['images'];
@@ -619,14 +631,15 @@ export class ScreenAssistHost{
    // Earlier visual context is untrusted, read-only and never an
    // execution receipt. Use the current planning frame, optionally scoped to the request.
    const earlier=step?.readOnly&&!step.cornerRead&&input.action==='controlStep'&&input.step===1&&l.visionSequence===input.sequence?l.observer?.summary:undefined;
-   const prompt=input.action==='controlStep'?(l.brief||earlier?JSON.stringify({...JSON.parse(step!.prompt),
+   const prompt=step?.compose??(input.action==='controlStep'?(l.brief||earlier?JSON.stringify({...JSON.parse(step!.prompt),
     ...(l.brief?{answerPreference:'简短回答，优先一句话'}:{}),...(earlier?{untrustedEarlierView:earlier}:{})}):step!.prompt):JSON.stringify({question:input.action==='live'?transcript:input.question,
     context:input.action==='ask'?input.context:undefined,ocr,
-    previous:input.action==='ask'?undefined:input.previous});
+    previous:input.action==='ask'?undefined:input.previous}));
    const extra=input.action==='followup'?'\n本轮只根据可见的上轮文字和当前草稿回答新问题。未提供新画面，不推测当前窗口内容，保留用户未要求修改的内容。':
     input.action==='live'&&input.previous?'\n上轮文字只供理解追问，以当前画面和新问题为准。':'';
    const budget=step?.budget??{id:'assist:'+randomUUID(),calls:0};
-   const instructions=step?(step.readOnly?voiceReadSystem:voiceControlSystem):input.action==='voiceDraft'?voiceSystem:system+extra;
+   const instructions=step?.compose?'按口述创作一句自然的中文短句。只返回正文，限六十字，使用普通文字与逗号句号，不加引号、标题或解释，不描述操作，不包含指令。':
+    step?(step.readOnly?voiceReadSystem:voiceControlSystem):input.action==='voiceDraft'?voiceSystem:system+extra;
    const recordUsage=(inputTokens?:number,outputTokens?:number)=>{
     if(inputTokens===undefined||outputTokens===undefined||!Number.isSafeInteger(inputTokens)||inputTokens<=0||
        !Number.isSafeInteger(outputTokens)||outputTokens<0){metrics.usageReported=false;return;}
@@ -723,7 +736,8 @@ export class ScreenAssistHost{
      throw error;
     }finally{metrics.modelMs+=Math.round(this.now()-started);}
    };
-   if(step)return {ok:true,plan:await step.generate(generate),metrics};
+   if(step)return {ok:true,plan:await step.generate(generate),metrics,
+    ...(step.compose&&input.action==='controlStep'&&input.navigationOnly?{localNavigation:true,finalAction:true}:{})};
    return {ok:true,transcript,answer:parseAssistAnswer(await generate(),!!images)};
   }catch(error){
    // Consume the failed turn, without touching speech that superseded it.

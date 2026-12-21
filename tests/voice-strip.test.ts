@@ -95,10 +95,10 @@ function supportSelect(){
  Object.defineProperty(Object.getPrototypeOf(document.createElement('select')),'options',{get(){return this.childNodes;}});
 }
 
-function elementProps(tag:'img'|'select'){
+function elementProps(tag:'img'|'select'|'input',label?:string){
  const queue=[document.body as HTMLElement];
  for(const item of queue){
-  if(item.localName===tag){
+  if(item.localName===tag&&(!label||item.parentNode?.textContent?.includes(label))){
    const props=Object.keys(item).find(key=>key.startsWith('__reactProps'));
    assert.ok(props);
    return (item as any)[props];
@@ -490,6 +490,59 @@ test('唤起即听并跟随前台，未说话不选窗，默认简单导航，�
   assert.equal(recordings.length,3);
   await dom.click('停止语音');
   assert.ok(recordings.every(r=>r.aborted));
+ });
+});
+
+test('当前窗口选项重新打开时还原，切回操作和重建沿用，取消的改动及听电脑声音不沿用',async t=>{
+ const VoiceStrip=await loadStrip(t);
+ await withClickDom(async dom=>{
+  const starts:any[]=[],heard:boolean[]=[];
+  const saved={quickNavigation:false,realtime:true,brief:true};
+  let restored=false,available=true;
+  Object.assign(window,{
+   pointAssist:{onToggle:()=>()=>{},voiceBar:async(input:any)=>{
+    if(input.action==='inspect')return {...destination,control:undefined,followFront:input.followFront,
+     realtime:available?'vision':undefined,windowOptions:input.followFront&&restored?saved:undefined};
+    if(input.action==='begin'){starts.push(input);return {id:'run-'+starts.length};}
+    return {ok:true};
+   }},
+   capture:async(_signal:AbortSignal,_feed:unknown,_fail:unknown,_mode:string,hear:boolean)=>{heard.push(hear);}
+  });
+  const option=(label:string)=>elementProps('input',label);
+  const change=async(label:string,checked:boolean)=>act(async()=>option(label).onChange({currentTarget:{checked}}));
+  const quick='展开侧边栏',realtime='说话时就把窗口画面发给模型',brief='优先简短回答';
+  const expected={action:'begin',confirmed:true,control:true,stamp:'stamp',brief:true,realtime:true};
+  const start=()=>dom.mount(createElement(VoiceStrip,{target,autoStart:true}));
+  await start();
+  await dom.click('语音选项');
+  assert.deepEqual([quick,realtime,brief].map(key=>option(key).checked),[true,false,false]);
+  await change(quick,false);await change(realtime,true);await change(brief,true);
+  await dom.click('听取电脑声音');
+  await dom.click('应用并继续聆听');
+  assert.deepEqual(starts.at(-1),expected);
+  assert.deepEqual(heard,[false,true]);
+  restored=true;
+  await dom.click('语音选项');
+  assert.deepEqual([quick,realtime,brief].map(key=>option(key).checked),[false,true,true]);
+  assert.match(dom.markup(),/role="switch"[^>]*aria-checked="false"/);
+  await change(realtime,false);await change(brief,false);
+  await dom.click('取消开启');
+  assert.equal(starts.length,2);
+  await dom.click('开启语音协作');
+  assert.deepEqual(starts.at(-1),expected);
+  await dom.click('只起草');
+  assert.deepEqual(starts.at(-1),{action:'begin',confirmed:true,stamp:'stamp'});
+  await dom.click('切回操作当前窗口');
+  assert.deepEqual(starts.at(-1),expected);
+  await dom.click('停止语音');await start();
+  assert.deepEqual(starts.at(-1),expected);
+  assert.deepEqual(heard,[false,true,false,false,false,false]);
+  await dom.click('停止语音');
+  available=false;
+  await start();
+  assert.deepEqual(starts.at(-1),{action:'begin',confirmed:true,control:true,stamp:'stamp',brief:true});
+  await dom.click('语音选项');
+  assert.doesNotMatch(dom.markup(),/说话时就把窗口画面发给模型/);
  });
 });
 

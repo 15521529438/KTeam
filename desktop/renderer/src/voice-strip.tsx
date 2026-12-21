@@ -12,7 +12,7 @@ type Props={
 };
 type Control={windows:{id:string;label:string}[];windowId:string;preview?:{png:string;width:number;height:number}};
 type VoiceChoices={quickNavigation?:true;brief?:true;remember?:boolean;realtime?:true};
-type Destination={resume?:boolean;followFront?:true;realtime?:string;sampled?:boolean;brief?:boolean;remember?:boolean;stamp:string;provider:string;asr:string;model:string;streaming:boolean;control?:Control};
+type Destination={windowOptions?:{quickNavigation:boolean;brief:boolean;realtime:boolean};resume?:boolean;followFront?:true;realtime?:string;sampled?:boolean;brief?:boolean;remember?:boolean;stamp:string;provider:string;asr:string;model:string;streaming:boolean;control?:Control};
 export type Progress={sequence:number;step:number;message:string;approval?:{id:string;label:string};pulse?:true};
 type Recording={
  controller:AbortController;stamp:string;id?:string;interrupt?:()=>void;
@@ -56,6 +56,7 @@ function problem(error:unknown,control=false,acting=false):Notice{
  if(/voice_echo_unavailable/.test(code))return {message:'当前麦克风无法按所选方式处理电脑声音，请检查声音设置或更换麦克风。'};
  if(/NotAllowedError|NotReadableError|NotFoundError|voice_recorder/.test(code))return {message:'无法使用麦克风，请检查输入设备和系统麦克风权限。'};
  if(/assist_changed|assist_stale|integration_changed/.test(code))return {message:control?'窗口或设置已变化，已停止。请切到目标窗口后重新说。':'成员或设置已变化，请重新开启语音。'};
+ if(/assist_preferences/.test(code))return {message:'语音选项保存失败，已停止聆听。请检查磁盘空间和写入权限。'};
  if(/assist_busy|voice_stream_busy/.test(code))return {message:'语音或窗口协作正在使用中，请稍后重试。'};
  if(/assist_expired/.test(code))return {message:'语音连接已断开，麦克风已关闭。点麦克风重新开始。'};
  if(/voice_audio_too_long|voice_transcript_too_long/.test(code))return {message:'这段话太长，请分段说，每段少于 30 秒。'};
@@ -75,9 +76,9 @@ function Wave({samples,ref}:{samples?:number[];ref:Ref<HTMLDivElement>}){
 function Confirm({to,select,start}:{to:Destination;select:(id:string)=>void;start:(options:VoiceChoices,hearComputer:boolean)=>void}){
  const c=to.control,selected=c?.windows.find(w=>w.id===c.windowId);
  const [preview,setPreview]=useState<'loading'|'ready'|'failed'>('loading');
- const [quick,setQuick]=useState(true),[remember,setRemember]=useState(!!to.remember);
+ const [quick,setQuick]=useState(to.windowOptions?.quickNavigation??true),[remember,setRemember]=useState(!!to.remember);
  const operate=!!(c||to.followFront);
- const [brief,setBrief]=useState(!!to.brief),[realtime,setRealtime]=useState(false);
+ const [brief,setBrief]=useState(to.windowOptions?.brief??!!to.brief),[realtime,setRealtime]=useState(!!to.realtime&&!!to.windowOptions?.realtime);
  const [hearComputer,setHearComputer]=useState(false);
  const soundSwitch=useId(),soundHint=useId();
  const allowed=!c||!!(selected&&c.preview?.png&&preview==='ready');
@@ -109,7 +110,7 @@ function Confirm({to,select,start}:{to:Destination;select:(id:string)=>void;star
     <label className="strip-option"><input type="checkbox" checked={realtime} onChange={e=>setRealtime(e.currentTarget.checked)}/>说话时就把窗口画面发给模型</label>
     <p>默认等你说完再按需发图。开启后，{to.sampled?
      <>模型可以提前看到窗口画面和变化的区域，可能更快回应。每段最多发 4 次，可能产生图片费用。</>:
-     <>说话时会把语音和窗口画面持续发给 {to.provider}，可能更快回应。</>}</p>
+     <>说话时会把语音和窗口画面持续发给 {to.provider}，可能更快回应。</>}{to.followFront&&'本机会为此成员和模型记住这项选择。'}</p>
    </>}
    <details className="strip-prefs">
     <summary>回答和窗口偏好</summary>
@@ -221,7 +222,9 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
    setDestination(target);
    if(mode!=='pinned'&&!options){
     if(document.hidden){void panel.voiceBar({action:'cancelBegin',stamp:result.stamp}).catch(()=>{});stop();return;}
-    await start(result.followFront?{quickNavigation:true,...(result.brief?{brief:true}:{})}:{},false,target);
+    const saved=result.windowOptions;
+    await start(result.followFront?{...(saved?.quickNavigation!==false?{quickNavigation:true}:{}),
+     ...((saved?.brief??result.brief)?{brief:true}:{}),...(result.realtime&&saved?.realtime?{realtime:true}:{})}:{},false,target);
    }else setStage('confirm');
   }catch(e){if(ticket.current===epoch)stop(problem(e,operate));}
  }
@@ -357,9 +360,9 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
    </label>:<div className="strip-name"><strong>{draftOnly?'仅起草，不操作窗口':windowName??target.name}</strong>{status&&<small role="status">{status}</small>}</div>}
    <Wave ref={wave} samples={live?samples:undefined}/>
    {(stage==='idle'||live&&!destination?.control)&&<IconButton className="strip-draft" aria-pressed={draftOnly}
-    hint={draftOnly?'切回操作当前窗口':'只起草，不操作窗口'} disabled={choosing||live&&pending&&!draftOnly}
-    onMouseDown={e=>e.preventDefault()} onClick={()=>live?stop(undefined,{mode:draftOnly?'current':'draft'}):void inspect('draft')}><FilePenLine size={17}/></IconButton>}
-   {live&&!destination?.control&&!pending&&<IconButton hint="语音选项" onClick={()=>stop(undefined,{mode:draftOnly?'draft':'current',options:true})}><Settings2 size={16}/></IconButton>}
+    hint={draftOnly?'仅起草中，切回操作当前窗口':live?'当前可操作窗口，切为只起草':'只起草，不操作窗口'} disabled={choosing||live&&pending&&!draftOnly}
+    onMouseDown={e=>e.preventDefault()} onClick={()=>live?stop(undefined,{mode:draftOnly?'current':'draft'}):void inspect('draft')}>{live&&!draftOnly?<MousePointerClick size={17}/>:<FilePenLine size={17}/>}</IconButton>}
+   {live&&!destination?.control&&!pending&&<IconButton hint="语音选项" onMouseDown={e=>e.preventDefault()} onClick={()=>stop(undefined,{mode:draftOnly?'draft':'current',options:true})}><Settings2 size={16}/></IconButton>}
    {live&&pending&&<IconButton className="strip-interrupt" hint="打断并改口" onClick={()=>current.current?.interrupt?.()}><Hand size={17}/></IconButton>}
    {stage==='idle'&&<>
     <IconButton hint="固定窗口看屏并操作" disabled={choosing} onClick={()=>void inspect('pinned')}><MousePointerClick size={17}/></IconButton>
@@ -382,8 +385,8 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
    {progress&&<div className="strip-detail strip-progress" role="status">
     <p>{progress.approval?.label??progress.message}</p>
     {progress.approval&&<div>
-     <IconButton hint="拒绝" onClick={()=>void decide(false)}><X size={16}/></IconButton>
-     <IconButton className="strip-mic" hint="允许本次" onClick={()=>void decide(true)}><Check size={18}/></IconButton>
+     <IconButton hint="拒绝" onMouseDown={e=>e.preventDefault()} onClick={()=>void decide(false)}><X size={16}/></IconButton>
+     <IconButton className="strip-mic" hint="允许本次" onMouseDown={e=>e.preventDefault()} onClick={()=>void decide(true)}><Check size={18}/></IconButton>
     </div>}
    </div>}
    {hasOutput&&expanded&&<div className="strip-detail strip-output">

@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {test} from 'node:test';
+import {test,type TestContext} from 'node:test';
+import {existsSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {privateTempDir} from './helpers/private-temp.js';
+import {VoiceWindowPreferences} from '../desktop/voice-window-preferences.js';
+import {VoiceMedia} from '../src/service/voice-media.js';
 import {VoiceBar} from '../desktop/voice-bar.js';
 
 const target={roomId:'direct',botId:'assistant'};
@@ -250,6 +256,104 @@ test('普通语音会话不允许暂停电脑操作或冒充候选语音流',asy
  await assert.rejects(f.send({action:'hold',id,sequence:1}),/assist_stale/);
  await assert.rejects(f.send({action:'audio',id,tentative:true,packet:{action:'start'}}),/assist_invalid/);
  assert.equal(f.requests.length,2);
+});
+
+function preferenceFixture(t:TestContext){
+ const root=privateTempDir(join(tmpdir(),'kteam-window-options-'));
+ t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const file=join(root,'voice-window-options.json');
+ const route={provider:'https://model.example',model:'vision',asr:'https://audio.example',realtime:'live',sampled:true};
+ let next:()=>Promise<object>=async()=>({ok:true,media:'rtc-v1',realtime:true});
+ const starts:any[]=[];
+ const open=()=>{
+  const host=new VoiceMedia();
+  const bar=new VoiceBar(async(_path,raw)=>{
+   const body=raw as any;
+   if(body.action==='inspectVoice')return {...route,ok:true,streaming:true,stamp:'service-stamp'};
+   if(body.action==='beginVoice'){starts.push(body);return next();}
+   if(body.action==='voiceMedia')return {ok:true,answer:await host.answer(body.offer)};
+   return {ok:true};
+  },undefined,undefined,{preferences:new VoiceWindowPreferences(root),notify(){}});
+  t.after(()=>{bar.close();host.close();});
+  const send=(input:unknown,who=target):Promise<any>=>bar.invoke(who,input);
+  const inspect=(who=target)=>send({action:'inspect',control:true,followFront:true},who);
+  const begin=(stamp:string)=>send({action:'begin',stamp,control:true,confirmed:true,brief:true,realtime:true});
+  return {send,inspect,begin,bar};
+ };
+ return {open,route,starts,file,respond(fn:typeof next){next=fn;}};
+}
+
+test('跟随前台的偏好仅在成功开启后持久化，重建可恢复，起草、成员及模型路由相互隔离',async t=>{
+ const {open,route,file,starts}=preferenceFixture(t);
+ const first=open();
+ const original=await first.inspect();
+ assert.equal(original.windowOptions,undefined);
+ const {id}=await first.begin(original.stamp);
+ assert.equal(starts[0].followFront,true);
+ assert.equal(starts[0].realtime,true);
+ assert.equal(starts[0].brief,true);
+ await first.send({action:'stop',id});
+ first.bar.close();
+ const saved={quickNavigation:false,brief:true,realtime:true};
+ const contents=readFileSync(file,'utf8');
+ const [row]=JSON.parse(contents);
+ assert.match(row.scope,/^[a-f0-9]{64}$/);
+ assert.deepEqual(JSON.parse(contents),[{scope:row.scope,...saved}]);
+ const {send,inspect}=open();
+ assert.deepEqual((await inspect()).windowOptions,saved);
+ assert.equal((await inspect(other)).windowOptions,undefined);
+ assert.equal((await inspect({...target,botId:'another'})).windowOptions,undefined);
+ for(const key of ['provider','asr','model','realtime','sampled'] as const){
+  const previous={...route};
+  Object.assign(route,{[key]:key==='sampled'?undefined:'https://other.example'});
+  assert.equal((await inspect()).windowOptions,undefined,key);
+  Object.assign(route,previous);
+ }
+ const draft=await send({action:'inspect'});
+ assert.equal(draft.windowOptions,undefined);
+ const opened=await send({action:'begin',confirmed:true,stamp:draft.stamp});
+ assert.equal(starts.at(-1).followFront,undefined);
+ await send({action:'stop',id:opened.id});
+ const again=await inspect();
+ assert.deepEqual(again.windowOptions,saved);
+ assert.equal(readFileSync(file,'utf8'),contents);
+ const reset=await send({action:'begin',confirmed:true,control:true,stamp:again.stamp,quickNavigation:true});
+ await send({action:'stop',id:reset.id});
+ assert.deepEqual((await inspect()).windowOptions,{quickNavigation:true,brief:false,realtime:false});
+ writeFileSync(file,JSON.stringify([{...row,hearComputer:true}]));
+ assert.equal((await inspect()).windowOptions,undefined);
+ writeFileSync(file,'{');
+ assert.equal((await inspect()).windowOptions,undefined);
+});
+
+test('取消、迟到、服务失败或画面能力未生效都不记住选项，下一次可以恢复',async t=>{
+ const {file,open,respond,starts}=preferenceFixture(t);
+ const {send,inspect,begin,bar}=open();
+ const cancelled=await inspect();
+ await send({action:'cancelBegin',stamp:cancelled.stamp});
+ await assert.rejects(begin(cancelled.stamp),/assist_changed/);
+ const candidate=await inspect();
+ await assert.rejects(send({action:'begin',stamp:candidate.stamp,confirmed:true,control:true,hearComputer:true}),/assist_invalid/);
+ assert.equal(starts.length,0);
+ const wait=gate();
+ respond(async()=>{await wait.promise;return {ok:true,media:'rtc-v1',realtime:true};});
+ const pending=begin(candidate.stamp);
+ await send({action:'cancelBegin',stamp:candidate.stamp});
+ wait.resume();
+ await assert.rejects(pending,/assist_cancelled/);
+ for(const result of [{ok:false},{ok:true},{ok:true,realtime:true}]){
+  respond(async()=>result);
+  await assert.rejects(begin((await inspect()).stamp),/assist_unavailable|assist_changed/);
+  assert.equal(bar.occupied,false);
+  assert.equal(existsSync(file),false);
+ }
+ respond(async()=>({ok:true,media:'rtc-v1',realtime:true}));
+ const {id}=await begin((await inspect()).stamp);
+ await send({action:'stop',id});
+ const prior=readFileSync(file,'utf8');
+ respond(async()=>({ok:false}));
+ await assert.rejects(send({action:'begin',confirmed:true,control:true,stamp:(await inspect()).stamp,quickNavigation:true}),/assist_unavailable/);
+ assert.equal(readFileSync(file,'utf8'),prior);
 });
 
 function followFixture(streaming:boolean,plan?:(step:number,navigationOnly:boolean)=>object){

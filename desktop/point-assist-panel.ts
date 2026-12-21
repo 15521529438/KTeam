@@ -2,6 +2,8 @@ import {VoicePerformance} from './voice-performance.js';
 import {app,BrowserWindow,clipboard,ipcMain,Menu,screen} from 'electron';
 import {join} from 'node:path';
 import {VoiceBar} from './voice-bar.js';
+import {voicePanelInput} from './voice-takeover.js';
+import {VoiceWindowPreferences} from './voice-window-preferences.js';
 import {ScreenAssist} from './screen-assist.js';
 import {trustedFrame,type createDesktopAPI} from './semantic-api.js';
 import {MainMicrophone,panelRequest,panelVoice,sameTarget,voiceAssistChoices,assistSettingsPage,type AssistSettingsPage,type PointAssistTarget} from './point-assist-access.js';
@@ -20,14 +22,25 @@ type Dependencies={
 export function installPointAssistPanel(options:Dependencies){
  let panel:Panel|undefined;
  const microphone=new MainMicrophone();
- const newVoice=(window:BrowserWindow)=>new VoiceBar(options.call,undefined,undefined,{
-  panelBounds:()=>window.isDestroyed()?undefined:window.getBounds(),
-  notify:(id,progress)=>{
-   if(panel?.window===window&&!window.isDestroyed()&&!window.webContents.isDestroyed())
+ const preferences=new VoiceWindowPreferences(options.root);
+ const newVoice=(window:BrowserWindow)=>{
+  const input=voicePanelInput(window,()=>panel?.window===window?panel.voice.pendingApproval:undefined);
+  return new VoiceBar(options.call,undefined,undefined,{
+   preferences,
+   panelBounds:input.panelBounds,
+   notify:(id,progress)=>{
+    if(panel?.window!==window||window.isDestroyed()||window.webContents.isDestroyed())return;
+    if(progress.approval){
+     // A transcript can be selectable, but clicking the approval must not
+     // take key-window status away from the application being controlled.
+     if(process.platform==='darwin'&&window.isFocusable())window.setFocusable(false);
+     input.approval(progress.approval.id);
+    }
     window.webContents.send('kteam:voice-progress',{id,progress});
-  },
-  performance:new VoicePerformance(options.root)
- });
+   },
+   performance:new VoicePerformance(options.root)
+  });
+ };
  let mainVisible=false;
  ipcMain.on('kteam:assist-visible',(event,visible)=>{
   if(trustedFrame(event.senderFrame,options.main()?.webContents.mainFrame)&&typeof visible==='boolean')mainVisible=visible;
@@ -90,7 +103,7 @@ export function installPointAssistPanel(options:Dependencies){
       if(input.action==='accept')active.result=voice.acceptedText;
       // Allow selection of interim transcripts as well as accepted results.
       // Never explicitly focus the panel or reset keyboard handling on heartbeat.
-      if(process.platform==='darwin'&&(active.result||input.action==='audio'&&'text' in reply&&reply.text)&&
+      if(process.platform==='darwin'&&!voice.pendingApproval&&(active.result||input.action==='audio'&&'text' in reply&&reply.text)&&
          !window.isFocusable())window.setFocusable(true);
      }
      return reply;

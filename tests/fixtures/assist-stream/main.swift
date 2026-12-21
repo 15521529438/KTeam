@@ -3,6 +3,80 @@ import AppKit
 import Darwin
 import ScreenCaptureKit
 
+do {
+    func range(_ location:Int,_ length:Int) -> AXValue {
+        var value = CFRange(location:location,length:length)
+        return AXValueCreate(.cfRange,&value)!
+    }
+    let editor:[String:Any] = [kAXRoleAttribute:kAXTextAreaRole,kAXValueAttribute:"\n",
+        kAXNumberOfCharactersAttribute:1,kAXChildrenAttribute:[1],"AXDOMClassList":["example"],
+        kAXSelectedTextRangeAttribute:range(0,0),kAXVisibleCharacterRangeAttribute:range(0,1)]
+    let paragraph:[String:Any] = [kAXRoleAttribute:kAXGroupRole,kAXValueAttribute:"",
+        kAXNumberOfCharactersAttribute:0,kAXChildrenAttribute:[]]
+    precondition(AssistCapture.blankParagraph(editor,paragraph))
+    for key in editor.keys {
+        var missing = editor
+        missing.removeValue(forKey:key)
+        precondition(!AssistCapture.blankParagraph(missing,paragraph))
+    }
+    let edits:[(String,Any)] = [(kAXRoleAttribute,kAXTextFieldRole),(kAXValueAttribute," "),
+        (kAXValueAttribute,"\n\n"),(kAXNumberOfCharactersAttribute,2),(kAXChildrenAttribute,[1,2]),
+        (kAXSelectedTextRangeAttribute,range(1,0)),(kAXSelectedTextRangeAttribute,range(0,1)),
+        (kAXVisibleCharacterRangeAttribute,range(1,0))]
+    for (key,value) in edits {
+        var draft = editor
+        draft[key] = value
+        precondition(!AssistCapture.blankParagraph(draft,paragraph))
+    }
+    let contents:[(String,Any)] = [(kAXRoleAttribute,kAXImageRole),(kAXChildrenAttribute,[1]),
+        (kAXValueAttribute," "),(kAXNumberOfCharactersAttribute,1)]
+    for (key,value) in contents {
+        var draft = paragraph
+        draft[key] = value
+        precondition(!AssistCapture.blankParagraph(editor,draft))
+    }
+}
+
+// HID sampling may precede Electron delivery or run after the row collapsed.
+do {
+    let none = AssistClickGuard.Counts(down:6,up:6,drag:1)
+    let held = AssistClickGuard.Counts(down:7,up:6,drag:1)
+    let released = AssistClickGuard.Counts(down:7,up:7,drag:2)
+    let repeated = AssistClickGuard.Counts(down:8,up:7,drag:2)
+    var guardState = AssistClickGuard(none)
+    precondition(!guardState.accept(.sample,held,now:0))
+    precondition(!guardState.accept(.down,held,now:0))
+    precondition(!guardState.accept(.approval,held,now:0))
+    precondition(!guardState.accept(.sample,.init(down:6,up:6,drag:2),now:0))
+    precondition(guardState.accept(.approval,none,now:1))
+    precondition(!guardState.accept(.up,released,now:1))
+    precondition(!guardState.accept(.check,held,now:1))
+    precondition(guardState.accept(.sample,held,now:1))
+    var outside = guardState
+    precondition(!outside.accept(.sample,held,now:1.2))
+    precondition(!outside.accept(.down,held,now:1.2))
+    precondition(guardState.accept(.down,held,now:1.01))
+    precondition(!guardState.accept(.down,held,now:1.01))
+    precondition(!guardState.accept(.check,released,now:1.02))
+    precondition(!guardState.accept(.up,held,now:1.03))
+    precondition(!guardState.accept(.sample,repeated,now:1.04))
+    precondition(guardState.accept(.sample,released,now:1.05))
+    precondition(guardState.accept(.up,released,now:1.06))
+    precondition(!guardState.accept(.up,released,now:1.07))
+    precondition(guardState.accept(.check,released,now:1.08))
+    precondition(!guardState.accept(.sample,repeated,now:1.09))
+    precondition(guardState.accept(.approval,released,now:2))
+    precondition(guardState.accept(.down,released,now:2.01))
+    precondition(!guardState.accept(.up,repeated,now:2.02))
+    precondition(guardState.accept(.up,released,now:2.03))
+    precondition(guardState.accept(.check,released,now:2.04))
+    var fast = AssistClickGuard(none)
+    precondition(fast.accept(.approval,none,now:0))
+    precondition(fast.accept(.down,released,now:0.1))
+    precondition(fast.accept(.up,released,now:0.1))
+    precondition(fast.accept(.check,released,now:0.1))
+}
+
 // Resolve z-order before filtering by size, sensitivity, visibility or app.
 do {
     func window(_ owner:pid_t,_ id:CGWindowID,_ layer:Int = 0) -> [String:Any] {

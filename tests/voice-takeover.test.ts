@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
+import {EventEmitter} from 'node:events';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {setImmediate as tick} from 'node:timers/promises';
-import {watchVoiceInput} from '../desktop/voice-takeover.js';
+import {voicePanelInput,watchVoiceInput} from '../desktop/voice-takeover.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {voiceSurface} from '../desktop/voice-controls.js';
 
@@ -40,6 +41,69 @@ test('接管管道只接受明确放行，保留窗口负坐标，接管、掉�
    assert.equal(count,event==='close'?0:1);
   }finally{watch.close();}
  }
+});
+
+test('只接受本轮审批浮窗的独立左键点击，收起后不回查位置，撤销、隐藏、拖动和离窗均失效',()=>{
+ for(const mode of ['click','stale','hidden','outside','drag','leave','other','late']){
+  const webContents=new EventEmitter();
+  const window={webContents,isDestroyed:()=>false,isVisible:()=>visible,getBounds:()=>({x:-50,y:10,width:140,height})};
+  let id:string|undefined=randomUUID(),visible=true,height=100;
+  const input=voicePanelInput(window as unknown as Parameters<typeof voicePanelInput>[0],()=>id);
+  const sent:string[]=[];
+  const stop=input.panelBounds.monitor!(message=>sent.push(message));
+  const mouse=(type:string,x=56,button='left')=>webContents.emit('before-mouse-event',{}, {type,button,x,y:80});
+  input.approval(randomUUID());
+  mouse('mouseDown');mouse('mouseUp');
+  assert.deepEqual(sent,[]);
+  input.approval(id);
+  input.approval(id);
+  mouse('mouseLeave');
+  mouse('mouseDown',mode==='outside'?-1:56,mode==='other'?'right':'left');
+  if(mode==='hidden')visible=false;
+  if(mode==='stale')id=undefined;
+  if(mode==='late')id=randomUUID();
+  if(mode==='drag')mouse('mouseMove',66);
+  if(mode==='leave')mouse('mouseLeave');
+  mouse('mouseUp',57);
+  height=42;
+  mouse('mouseUp');
+  stop();
+  assert.equal(webContents.listenerCount('before-mouse-event'),0);
+  input.approval(randomUUID());
+  const expected=['approval'];
+  if(mode!=='other'&&mode!=='outside')expected.push('down');
+  if(mode==='click')expected.push('up');
+  assert.deepEqual(sent,expected,mode);
+ }
+});
+
+test('确认点击匹配信号先于派发检查，隐藏后的尺寸不能抹去点击，结束时移除监听',{skip:process.platform==='win32'},async t=>{
+ const root=mkdtempSync(join(tmpdir(),'kteam-approval-input-'));
+ t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const path=join(root,'monitor');
+ writeFileSync(path,[
+  '#!/usr/bin/env node',
+  'const expected=["approval","down","up","0 20 120 42"];',
+  'console.log("ready");',
+  'require("node:readline").createInterface({input:process.stdin}).on("line",line=>{',
+  ' if(line!==expected.shift())console.log("takeover");else if(!expected.length)console.log("ok");',
+  '});'
+ ].join('\n'),{mode:0o700});
+ const webContents=new EventEmitter();
+ let height=90;
+ const window={webContents,isDestroyed:()=>false,isVisible:()=>true,getBounds:()=>({x:0,y:20,width:120,height})};
+ let approval:string|undefined=randomUUID();
+ const input=voicePanelInput(window as unknown as Parameters<typeof voicePanelInput>[0],()=>approval);
+ let taken=0;
+ const watch=watchVoiceInput(path,input.panelBounds,()=>taken++);
+ try{
+  input.approval(approval);
+  for(const type of ['mouseDown','mouseUp'])webContents.emit('before-mouse-event',{}, {type,button:'left',x:20,y:74});
+  height=42;approval=undefined;
+  await watch.check();
+  assert.equal(taken,0);
+ }finally{watch.close();}
+ assert.equal(webContents.listenerCount('before-mouse-event'),0);
 });
 
 test('用户接管立即中断规划、审批和派发，已派发未核验按未知处理，后续新指令仍可工作',async()=>{

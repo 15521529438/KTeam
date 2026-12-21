@@ -37,7 +37,11 @@ type Box={x:number;y:number;w:number;h:number};
 type Choice={key:string;index:number;rows:(Box&{selected:boolean})[]};
 type State={key:string;kind:'selected'|'expanded';value:boolean;choice?:Choice};
 type FocusSite={role:string;frame:Box;key:string;entryCandidate:boolean;pressable:boolean};
-type Guides={panel?:ReturnType<typeof webPanel>;states:Map<number,State>;inputs:Map<number,FocusSite>;nativeEntries:Set<number>;actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
+type Guides={
+ front:boolean;editor?:{id:number;source:'focus'|'bottom'};
+ panel?:ReturnType<typeof webPanel>;states:Map<number,State>;inputs:Map<number,FocusSite>;nativeEntries:Set<number>;
+ actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null;
+};
 // Web toggle buttons expose their pressed state in AXValue. Their row
 // selection may stay false across both states. Bind that representation
 // across reads so a change of state channel cannot count as a click.
@@ -200,7 +204,7 @@ function wheelTarget(area:Data,nodes:Data[]){
 // visible descriptions go to the planner. Field contents stay in the image.
 export function voiceSurface(app:string,title:string,bounds:Rect&{frontTitle?:string},elements:unknown[],png:Buffer,observations:unknown[]=[]){
  const controls:VoiceControl[]=[],fields:VoiceSurface['fields']=[],tokens=new Map<number,string>();
- const guide:Guides={states:new Map(),inputs:new Map(),nativeEntries:new Set(),actions:new Map(),anchors:new Map(),groups:new Map()};
+ const guide:Guides={front:bounds.frontTitle===title,states:new Map(),inputs:new Map(),nativeEntries:new Set(),actions:new Map(),anchors:new Map(),groups:new Map()};
  const stable:unknown[]=[];
  const links=new Map<number,{row:number;node:Data}>();
  const variants:{parent:number;child:number;name:string;link:Box;width:number}[]=[];
@@ -325,7 +329,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect&{frontTitle?:st
   const checked=role==='AXCheckBox'||role==='AXRadioButton'?selected(node):undefined;
   const blank=node.value===''&&role!=='AXTextArea';
   const display=action==='setText'?(blank?'空白':'需确认填写'):checked===undefined?undefined:checked?'已选中':'未选中';
-  const controlRole=role==='AXTextField'&&subrole==='AXSearchField'?'AXSearchField':role;
+  const controlRole=action==='setText'&&subrole==='AXSearchField'?'AXSearchField':role;
   controls.push({id,role:controlRole,label:label||(action==='scroll'?'滚动区':'文本框'),actions:[action],...(display?{value:display}:{})});
   // Keep the full inventory so an overlay never looks like a successful
   // navigation. Withhold the token if the target might be obscured.
@@ -345,9 +349,10 @@ export function voiceSurface(app:string,title:string,bounds:Rect&{frontTitle?:st
     const {x,y,w,h}=box;
     const key=hash(JSON.stringify([role,subrole,node.identifier,index(node.parent_index),x,y,w,h,label,value,
      node.help,node.description,node.title,node.placeholder,node.actions,node.in_web_content,node.value_description]));
-    // Missing AXValue is only a candidate for a native read. A known
-    // nonempty value (including whitespace) can never be overwritten.
-    const entryCandidate=(node.value==null||node.value==='')&&
+    // A web editor can expose its empty paragraph as a single newline.
+    // Only the native reader may verify that structure before dispatch.
+    const paragraph=guide.front&&role==='AXTextArea'&&node.in_web_content===true&&node.value==='\n';
+    const entryCandidate=(node.value==null||node.value===''||paragraph)&&
      (node.value_description==null||node.value_description==='')&&
      !/(?:secure|password|passcode|secret|token|credential|otp)/iu.test(normal(node.identifier))&&
      ![node.identifier,node.title,node.label,node.placeholder,node.description,node.help].map(normal)
@@ -419,14 +424,15 @@ export function voiceSurface(app:string,title:string,bounds:Rect&{frontTitle?:st
  guides.set(surface,guide);
  return {surface,tokens};
 }
-function find(surface:VoiceSurface,plan:VoiceAction){
+function find(surface:VoiceSurface,plan:VoiceAction,direct=false){
  const field=surface.fields.find(f=>f.id===plan.id)??fail();
  const control=surface.controls.find(c=>c.id===plan.id)??fail();
- if(!control.actions.includes(plan.action)||surface.fields.filter(f=>f.role===field.role&&f.label===field.label).length!==1)fail();
+ const selected=direct&&plan.action==='setText'&&guides.get(surface)?.editor?.id===plan.id;
+ if(!control.actions.includes(plan.action)||!selected&&surface.fields.filter(f=>f.role===field.role&&f.label===field.label).length!==1)fail();
  return {field,control};
 }
 export function describeAction(surface:VoiceSurface,plan:VoiceAction,direct=false){
- const {field,control}=find(surface,plan);
+ const {field,control}=find(surface,plan,direct);
  const label='「'+control.label+'」';
  if(plan.action==='focus'){
   if(!focusSite(surface,plan))return fail();
@@ -441,28 +447,76 @@ export function describeAction(surface:VoiceSurface,plan:VoiceAction,direct=fals
  const toggle=['AXDisclosureTriangle','AXTab'].includes(control.role);
  return {label:clickLabel(control.label),confirm:!toggle&&(control.role!=='AXButton'||!safeNavigation.test(control.label))};
 }
-function fieldSite(surface:VoiceSurface,id:number){
+function fieldSite(surface:VoiceSurface,id:number,direct=false){
  const field=surface.fields.find(f=>f.id===id);
- if(!field?.anchor||surface.fields.filter(f=>f.anchor===field.anchor||f.role===field.role&&f.label===field.label).length!==1)return;
+ const selected=direct&&guides.get(surface)?.editor?.id===id;
+ if(!field?.anchor||surface.fields.filter(f=>f.anchor===field.anchor||!selected&&f.role===field.role&&f.label===field.label).length!==1)return;
  return guides.get(surface)?.inputs.get(id);
 }
 export function focusSite(surface:VoiceSurface,plan:VoiceAction){
  if(plan.action!=='focus'||!surface.controls.some(c=>c.id===plan.id&&c.actions.includes('focus')))return;
  return fieldSite(surface,plan.id);
 }
+// Bind the user's spatial phrase or the native caret to one editor. The
+// binding lives on this host snapshot only. Do not rank by emptiness.
+function chooseEditor(surface:VoiceSurface,source:'focus'|'bottom',matches:(site:FocusSite,id:number,guide:Guides)=>boolean){
+ const guide=guides.get(surface);
+ if(!guide?.front||!guide.inputs.size)return;
+ const fields=surface.controls.filter(c=>c.actions.includes('setText'));
+ if(fields.length!==guide.inputs.size)return;
+ const candidates=[...guide.inputs].filter(([id,site])=>matches(site,id,guide));
+ if(candidates.length!==1)return;
+ const [id,site]=candidates[0]!;
+ const control=fields.find(c=>c.id===id);
+ if(!control||control.role==='AXSearchField'||/搜\s*索|查\s*找|\b(?:search|find)\b/iu.test(control.label.normalize('NFKC'))||
+    !site.entryCandidate||guide.editor&&(guide.editor.id!==id||guide.editor.source!==source))return;
+ const {x,y,w,h}=site.frame;
+ for(const [otherId,{frame:b}] of guide.inputs){
+  if(otherId!==id&&x<b.x+b.w&&y<b.y+b.h&&x+w>b.x&&y+h>b.y)return;
+ }
+ guide.editor={id,source};
+ return id;
+}
+export function bottomEditor(surface:VoiceSurface){
+ return chooseEditor(surface,'bottom',({frame},id,guide)=>{
+  const box=guide.actions.get(id);
+  return !!box&&box.y>=0.5&&[...guide.inputs].every(([otherId,{frame:b}])=>otherId===id||b.y+b.h<=frame.y);
+ });
+}
+export function bindFocusedEditor(surface:VoiceSurface,proof:unknown){
+ if(!record(proof))return;
+ return chooseEditor(surface,'focus',({role,frame:{x,y,w,h}})=>
+  role===proof.role&&x===proof.x&&y===proof.y&&w===proof.w&&h===proof.h);
+}
+export function needsEditorFocus(surface:VoiceSurface){
+ return guides.get(surface)?.editor?.source==='focus';
+}
+export function sameDirectEntry(before:VoiceSurface,plan:VoiceAction,current:VoiceSurface){
+ const site=directEntrySite(before,plan),a=guides.get(before),b=guides.get(current);
+ if(!site||!a||!b||before.identity!==current.identity||before.axRevision!==current.axRevision||
+    a.front!==b.front||a.inputs.size!==b.inputs.size)return false;
+ for(const [id,field] of a.inputs)if(b.inputs.get(id)?.key!==field.key)return false;
+ if(a.editor){
+  const id=a.editor.source==='bottom'?bottomEditor(current):bindFocusedEditor(current,{role:site.role,...site.frame});
+  if(id!==plan.id)return false;
+ }
+ return directEntrySite(current,plan)?.key===site.key;
+}
 // The complete editor inventory, token uniqueness, visibility and
 // sensitivity checks that gate focus also gate direct entry. The native
 // reader must still prove that this exact editor is empty before dispatch.
 export function directEntrySite(surface:VoiceSurface,plan:VoiceAction){
  if(plan.action!=='setText')return;
- const site=fieldSite(surface,plan.id);
- if(!site?.entryCandidate||!canVerifyEntry(surface,plan))return;
+ const guide=guides.get(surface);
+ if(!guide||guide.editor&&guide.editor.id!==plan.id)return;
+ const site=fieldSite(surface,plan.id,true);
+ if(!site?.entryCandidate||!canVerifyEntry(surface,plan,true))return;
  // The native reader resolves the centre of this rectangle. A different
  // editor under that point could otherwise satisfy the empty-value check.
  const {x,y,w,h}=site.frame;
  for(const field of surface.fields){
   if(field.id===plan.id||!field.anchor)continue;
-  const other=fieldSite(surface,field.id)?.frame;
+  const other=guide.inputs.get(field.id)?.frame;
   if(!other||x+w/2>=other.x&&x+w/2<=other.x+other.w&&y+h/2>=other.y&&y+h/2<=other.y+other.h)return;
  }
  return site;
@@ -548,9 +602,9 @@ export function webPanelTarget(before:VoiceSurface,plan:VoiceAction){
 
 // A text receipt is a terminal read after explicit approval. Keep this
 // separate from click eligibility, which also controls image rechecks.
-export function canVerifyEntry(before:VoiceSurface,plan:VoiceAction){
+export function canVerifyEntry(before:VoiceSurface,plan:VoiceAction,direct=false){
  if(plan.action!=='setText')return false;
- const {field}=find(before,plan);
+ const {field}=find(before,plan,direct);
  return !!field.anchor&&!!localGuideTarget(before,plan)&&field.digest!==hash(plan.text)&&
   before.fields.filter(f=>f.anchor===field.anchor).length===1;
 }

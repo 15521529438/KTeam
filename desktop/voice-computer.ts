@@ -6,7 +6,11 @@ import {actionGuide,answerGuide,type Guide} from './voice-guidance.js';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as pause} from 'node:timers/promises';
 import {KTeamError} from '../src/errors.js';
-import {spokenEntry} from '../src/service/spoken-entry.js';
+import {genericEntryTarget,spokenComposition,spokenEntry} from '../src/service/spoken-entry.js';
+import {safeComposedLine} from '../src/service/voice-control.js';
+import {spokenApplication} from '../src/service/spoken-application.js';
+import {voiceApplication} from './voice-application.js';
+import {bottomEditor} from './voice-controls.js';
 import {pureNavigationStop} from '../src/service/spoken-navigation.js';
 import {controlPlan,controlStepLimit,verifiedControlResult,type PartialControlResult} from '../src/protocol/voice-control.js';
 import type {AssistText} from '../src/protocol/screen-assist.js';
@@ -15,7 +19,7 @@ import type {PanelBounds,InputWatch} from './voice-takeover.js';
 import {canVerifyEntry,canVerifyLocally,describeAction,directEntrySite,disclosureControl,quickNavigationTarget,sameFocusSite,webPanelTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
- Partial<Pick<ReturnType<typeof createAssistCapture>,'frontControl'|'releaseControl'|'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'|'reviewAfter'|'fieldFocused'>>;
+ Partial<Pick<ReturnType<typeof createAssistCapture>,'frontControl'|'releaseControl'|'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'|'reviewAfter'|'fieldFocused'|'focusedEditor'|'applicationSource'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
 type Selection={windowId:string;identity:string;app:string};
 type Warm={selected:Selection;reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
@@ -30,6 +34,7 @@ type Input={
  localNavigation?:boolean;
  quickNavigation?:boolean;
  directEntry?:boolean;
+ claimApplication?:()=>Promise<string>;
  panelBounds?:PanelBounds;
  onTakeover?:()=>void;
  guard:()=>void;revalidate:()=>Promise<void>;
@@ -264,7 +269,7 @@ export class VoiceComputer{
   return this.capture.observe(windowId,signal);
  }
  private lifetime=new AbortController();
- constructor(private capture:Capture=createAssistCapture()){}
+ constructor(private capture:Capture=createAssistCapture(),private applications=voiceApplication){}
  setVideoSink(sink?:VideoSink,unavailable?:()=>void){
   if(this.lifetime.signal.aborted)return;
   this.videoSink=sink;
@@ -465,6 +470,44 @@ export class VoiceComputer{
     input.onTakeover?.();
    });
    signal.addEventListener('abort',()=>watch?.close(),{once:true});
+   if(this.front&&watch&&input.question&&input.localNavigation&&input.claimApplication&&this.capture.applicationSource&&this.capture.checkControl){
+    const target=spokenApplication(input.question);
+    if(target){
+     guard();
+     const match=await this.applications.check(target.name,signal);
+     guard();
+     if(target.explicit||match.status!=='notFound'){
+      this.discardWarm();
+      while(turn.held)await turn.held;
+      guard();
+      if(await input.claimApplication()!==target.name)throw failure('assist_invalid');
+      guard();
+      input.metric?.('localPlan');input.metric?.('plan');
+      if(!('binding' in match)){
+       if(match.status==='ambiguous')return answer('有多个同名应用，未切换。请说出完整的应用名称。');
+       if(match.status==='blocked')return answer('无法安全打开这个应用，请手动打开。');
+       return answer('没有找到这个应用，请核对应用名称。');
+      }
+      turn.progress.message=match.status==='installed'?'正在启动应用':match.status==='running'?'正在切换应用':'正在核对当前应用';
+      input.notify?.({...turn.progress});
+      await this.capture.checkControl(windowId,signal);
+      await watch.check();
+      guard();
+      if(turn.held||turn.generation)throw failure('assist_taken_over');
+      const source=this.capture.applicationSource(windowId);
+      input.metric?.('dispatch');
+      unverified=true;
+      const outcome=await this.applications.perform(target.name,source,match.binding,signal).catch(()=>'unknown' as const);
+      guard();
+      if(outcome==='takenOver')throw failure('assist_taken_over');
+      if(outcome==='changed')throw failure('assist_changed');
+      if(outcome!=='activated'&&outcome!=='launched'&&outcome!=='already')throw failure('assist_effect_unknown');
+      unverified=false;
+      input.metric?.('verified');
+      return answer(outcome==='activated'?'已切换到'+target.name+'。':outcome==='launched'?'已启动并打开'+target.name+'。':target.name+'已在前台。');
+     }
+    }
+   }
    // A pure stop has no target. Recheck the selected window and let the
    // host consume its own final transcript. Offer no image or action.
    if(input.localNavigation&&input.question&&this.capture.checkControl&&pureNavigationStop(input.question)){
@@ -628,6 +671,7 @@ export class VoiceComputer{
     const {surface,frame,app}=observation;
     if(observation.native)input.metric?.('native');
     let response:unknown,last=false,localStep=false;
+    let controls=receiptOnly?[]:surface.controls.filter(c=>!used.has(controlKey(c)));
     try{
      guard();
      if(surface.identity!==identity)throw failure('assist_changed');
@@ -641,7 +685,14 @@ export class VoiceComputer{
      while(turn.held)await turn.held;
      guard();
      turn.progress.message=step===1?'正在理解画面':'正在核对下一步';
-     const controls=receiptOnly?[]:surface.controls.filter(c=>!used.has(controlKey(c)));
+     if(input.directEntry&&this.front&&step===1&&input.question){
+      const position=genericEntryTarget(input.question);
+      if(position&&(spokenEntry(input.question,controls)==='ambiguous'||spokenComposition(input.question,controls)==='ambiguous')){
+       const id=position==='bottom'?bottomEditor(surface):await this.capture.focusedEditor?.(windowId,surface,signal);
+       guard();
+       if(id!==undefined)controls=controls.filter(c=>c.id===id||!['AXTextField','AXTextArea','AXSearchField'].includes(c.role));
+      }
+     }
      const cornerIds=input.localNavigation&&step===1&&input.question?cornerButtonIds(surface,input.question):undefined;
      // Keep the original checked frame local. Only an unclaimed first step
      // can request its bytes, exactly once, within this live request.
@@ -696,13 +747,15 @@ export class VoiceComputer{
     // Only a single, terminal instruction resolved from the user's words
     // on the host can focus a field. No model-authored focus or follow-up.
     if(action.action==='focus'&&(!localStep||!last||step!==1||!this.capture.fieldFocused))throw failure('assist_invalid');
-    // A direct write requires both a foreground session and a verbatim
-    // match against this turn's final transcript. The model cannot opt in.
+    // Only the host's terminal plan and an independent match against the
+    // current transcript may bind the editor. Composition supplies text only.
     const direct=input.directEntry===true&&!!this.front&&localStep&&action.action==='setText';
     if(direct){
-     const literal=step===1&&last&&input.question?spokenEntry(input.question,surface.controls):undefined;
-     if(typeof literal!=='object'||literal.plan.action!=='setText'||literal.plan.id!==action.id||
-        literal.plan.text!==action.text||!watch||!this.capture.localReceipt)throw failure('assist_invalid');
+     if(step!==1||!last||!input.question||!watch||!this.capture.localReceipt)throw failure('assist_invalid');
+     const literal=spokenEntry(input.question,controls);
+     const compose=!literal&&spokenComposition(input.question,controls);
+     if(!(typeof literal==='object'&&literal.plan.action==='setText'&&literal.plan.id===action.id&&literal.plan.text===action.text||
+        typeof compose==='object'&&compose.id===action.id&&safeComposedLine(action.text)))throw failure('assist_invalid');
      if(!directEntrySite(surface,action))return answer('输入框已有内容或无法确认可以安全填写，未写入。');
     }
     const {label,confirm}=describeAction(surface,action,direct);
@@ -764,7 +817,7 @@ export class VoiceComputer{
      const visualChoice=visualClick&&last&&confirm&&!quick&&target.role==='AXRadioButton'&&
       canWaitForRepaint(surface,action,approved);
      const checkReceipt=!!this.capture.localReceipt&&(visualChoice||localStep&&(canVerifyLocally(approved,action)||
-      last&&confirm&&!quick&&canVerifyEntry(approved,action)));
+      last&&confirm&&!quick&&canVerifyEntry(approved,action,direct)));
      pending={before:approved,action,label,app,last,checkReceipt,directEntry:direct};
      const current=pending;
      try{

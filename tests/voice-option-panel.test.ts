@@ -53,7 +53,7 @@ test('唤起和点击语音条保留前台焦点，重复打开空闲面板自�
   screen:{getCursorScreenPoint:()=>({x:0,y:0}),getDisplayMatching:({x}:{x:number})=>({id:x<1000?0:1}),
    getDisplayNearestPoint:()=>({id:display,workArea:{x:display*1000,y:30,width:1000,height:750}})}
  });
- const panel=installPointAssistPanel({controller:{occupied:false},call:async(_:string,input:{action:string})=>
+ const panel=installPointAssistPanel({root:folder,controller:{occupied:false},call:async(_:string,input:{action:string})=>
   input.action==='inspectVoice'?{ok:true,stamp:'host',asr:'https://audio.test',provider:'https://model.test',model:'fixture',streaming:true}:
   input.action==='voiceDraft'?{ok:true,answer:{draft:'本轮草稿',suggestion:'建议',tradeoff:''}}:{ok:true}
  });

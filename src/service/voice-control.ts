@@ -6,7 +6,8 @@ import {KTeamError} from '../errors.js';
 import {parseJson} from '../protocol/json.js';
 import type {VoicePacket} from '../protocol/assist-voice.js';
 import {navigationStep,operationRequested,spokenNavigation,visualOperationRequested,type Navigation} from './spoken-navigation.js';
-import {spokenEntry,spokenFieldFocus,type EntryRequest} from './spoken-entry.js';
+import {spokenEntry,spokenFieldFocus,spokenComposition,sensitiveEntry,type EntryRequest} from './spoken-entry.js';
+import {spokenApplication} from './spoken-application.js';
 import {verifiedControlResult,clickLabel,entryLabel,focusLabel,controlPlan,controlStepLimit,type ControlPlan,type VoiceControl} from '../protocol/voice-control.js';
 
 export const voiceControlSystem=[
@@ -111,11 +112,15 @@ export function parseControlPlan(raw:string,controls:VoiceControl[],readOnly:boo
 
 type Step={controlId:string;sequence:number;step:number;app:string;controls:VoiceControl[];cornerIds?:number[];results:string[];previous?:unknown};
 type Instruction={id:string;clip:string;question:string;sequence:number;next:number;results:string[];navigation?:Navigation;entry?:EntryRequest;manualSend?:boolean;corrected?:boolean;
- focus?:VoiceFocus;awaitingFrame?:string;budget:{id:string;calls:number}};
+ compose?:{id:number};focus?:VoiceFocus;awaitingFrame?:string;budget:{id:string;calls:number}};
+export function safeComposedLine(value:string){
+ return value.length<=80&&/^[\p{L}\p{N}][\p{L}\p{N} ，、。！？,.!?]*$/u.test(value)&&
+  !sensitiveEntry(value)&&!/(?:https?|www\.|\.[a-z]{2,}\b|点[击按]|打开|回车|转发)/iu.test(value.normalize('NFKC').replace(/\s+/gu,''));
+}
 const scene=(input:Step)=>createHash('sha256').update(JSON.stringify([input.app,input.controls,input.previous,input.cornerIds])).digest('hex');
 const stale=()=>new KTeamError('assist_stale',409);
 function entryStep(entry:EntryRequest,step:number):ControlPlan{
- if(entry==='ambiguous')return {action:'answer',text:'有多个输入框符合描述。请说出要操作的输入框名称。'};
+ if(entry==='ambiguous')return {action:'answer',text:'有多个输入框，未写入。请说出要操作的输入框名称。填写时也可以说「在底部的输入框里输入明天开会」。'};
  if(entry==='unavailable')return {action:'answer',text:'当前窗口找不到可用的输入框。请确认输入框已显示。'};
  if(step===1)return entry.plan;
  return {action:'answer',text:entry.plan.action==='focus'?'光标已放入输入框。':'已核对「'+entry.field+'」中的文字。未提交。'};
@@ -196,10 +201,19 @@ export class VoiceControlSession{
   const focus=this.latest?.awaitingFrame?this.latest.focus:undefined;
   return focus&&('ids' in focus?{ids:[...focus.ids]}:{...focus});
  }
+ claimApplication(controlId:string,sequence:number,committed:number){
+  const item=this.latest;
+  if(this.capture||!item||item.id!==controlId||item.next!==1||item.awaitingFrame||
+     item.sequence!==sequence||sequence!==committed+1)throw stale();
+  const app=spokenApplication(item.question);
+  if(!app)throw stale();
+  this.latest=undefined;this.answered=sequence;
+  return app.name;
+ }
  claimNavigation(input:Step,sequence:number){
   const item=this.check(input,sequence);
   if(item.awaitingFrame)throw stale();
-  if(!item.navigation&&!item.manualSend&&!item.entry){
+  if(!item.navigation&&!item.manualSend&&!item.entry&&!item.compose){
    if(input.step!==1)throw stale();
    item.awaitingFrame=scene(input);
    return;
@@ -226,6 +240,12 @@ export class VoiceControlSession{
      item.entry=spokenFieldFocus(item.question,input.controls);
      if(!item.entry)item.navigation=spokenNavigation(item.question,input.controls);
      if(!item.navigation&&!item.entry)item.entry=spokenEntry(item.question,input.controls);
+     if(!item.entry&&!item.navigation){
+      const compose=spokenComposition(item.question,input.controls);
+      if(typeof compose==='string')item.entry=compose;
+      else if(compose)item.compose=compose;
+     }
+     if(item.compose)return item;
      if(item.navigation?.missing||(!item.navigation&&!item.entry&&visualOperationRequested(item.question))){
       const selection=resolveSelection(item.question,input.controls);
       if(selection){
@@ -252,6 +272,7 @@ export class VoiceControlSession{
   const readOnly=input.step===controlStepLimit||typeof item.entry==='string'||(!item.navigation&&!item.entry&&!visualOperationRequested(item.question));
   const local:ControlPlan|undefined=item.entry?entryStep(item.entry,input.step):
    item.manualSend?{action:'answer',text:manualSendHint}:item.navigation&&navigationStep(item.navigation,input.step,input.controls);
+  const compose=item.compose;
   const focus=item.focus;
   const cornerRead=readOnly&&!!focus&&'corner' in focus;
   // A name is evidence for this crop, never an action candidate. Ignore
@@ -292,7 +313,16 @@ export class VoiceControlSession{
   };
   const complete=(raw?:string)=>{
    current();
-   const plan=local??parseControlPlan(raw??'',offered,readOnly);
+   let plan:ControlPlan;
+   if(compose){
+    // The model supplies a short line, never a target, tool or action.
+    const field=input.controls.find(c=>c.id===compose.id&&c.actions.includes('setText'));
+    const text=raw?.trim()??'';
+    if(!field||!safeComposedLine(text)||entryLabel(field.label,text).length>195)throw new KTeamError('assist_control_protocol',502);
+    plan={action:'setText',id:compose.id,text};
+    item.entry={field:field.label,plan};
+    item.compose=undefined;
+   }else plan=local??parseControlPlan(raw??'',offered,readOnly);
    if(plan.action==='answer'){
     if(operation&&input.step===1&&focus&&'ids' in focus&&focus.ids.length===1&&
        offered.length===1&&offered[0]?.role==='AXButton'&&readOnlyMismatch.test(plan.text)){
@@ -315,7 +345,7 @@ export class VoiceControlSession{
    }
    return plan;
   };
-  return {budget:item.budget,local:!!local,readOnly,cornerRead,selection,textChoice,textRead,
+  return {budget:item.budget,local:!!local,compose:compose?item.question:undefined,readOnly,cornerRead,selection,textChoice,textRead,
    get prompt(){
     // A read-only answer needs visible context, never a dispatch handle.
     // Keep duplicate labels in order. Editable values stay out of both forms.
@@ -329,7 +359,7 @@ export class VoiceControlSession{
       (buttonNames?'。buttonNames 是该角落可见按钮的辅助功能名称。图标无文字时结合画面核对，名称照录，证据不足时说明。':''):
       (byPurpose?purposeHint:'候选区域。')+'只可提议唯一明确符合口述的一次点击，不确定时说明原因。')});
    },
-   finalAction:local?.action==='setText'||local?.action==='focus'||local?.action==='click'&&item.navigation?.targets.length===input.step,
+   finalAction:!!compose||local?.action==='setText'||local?.action==='focus'||local?.action==='click'&&item.navigation?.targets.length===input.step,
    finish:(raw?:string)=>{begin();return complete(raw);},
    generate:async(request:(hint?:string)=>Promise<string>)=>{
     begin();

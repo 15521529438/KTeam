@@ -1,4 +1,5 @@
 import {voiceFocus} from '../src/protocol/voice-focus.js';
+import {windowScope,type VoiceWindowPreferences} from './voice-window-preferences.js';
 import {voiceAppHint,windowPreference} from '../src/service/voice-preferences.js';
 import type {VideoSink} from './assist-capture.js';
 import {VoiceObservationPolicy} from './voice-observation-policy.js';
@@ -36,7 +37,7 @@ const request=z.discriminatedUnion('action',[
 ]);
 type Target={roomId:string;botId:string};
 type Options={quickNavigation?:true;remember?:boolean;brief?:true;realtime?:true};
-type Candidate=Target&{hint?:string;sampled?:true;realtime?:string;computer?:VoiceComputer;followFront?:true;stamp:string;hostStamp:string;streaming:boolean;expires:number};
+type Candidate=Target&{scope?:string;hint?:string;sampled?:true;realtime?:string;computer?:VoiceComputer;followFront?:true;stamp:string;hostStamp:string;streaming:boolean;expires:number};
 type Context=AssistText&{question:string};
 type Hold={release:()=>void;started:boolean};
 type Session=Target&{
@@ -66,7 +67,8 @@ export class VoiceBar{
  private current?:Session;
  private timer?:NodeJS.Timeout;
  constructor(private call:(route:string,input:unknown)=>Promise<any>,private now=()=>performance.now(),private createComputer=()=>new VoiceComputer(),
-  private events?:{panelBounds?:()=>{x:number;y:number;width:number;height:number}|undefined;notify:(id:string,progress:Progress)=>void;performance?:VoicePerformance}){}
+  private events?:{preferences?:VoiceWindowPreferences;panelBounds?:()=>{x:number;y:number;width:number;height:number}|undefined;notify:(id:string,progress:Progress)=>void;performance?:VoicePerformance}){}
+ get pendingApproval(){return this.current?.computer?.progress?.approval?.id;}
  get occupied(){return !!this.current;}
  get acceptedText(){
   const answer=this.current?.previous;
@@ -120,8 +122,10 @@ export class VoiceBar{
     const rank=(label:string)=>{const i=preference.recent.indexOf(voiceAppHint(target,label));return i<0?100:i;};
     selection.windows.sort((a,b)=>rank(a.label)-rank(b.label));
    }
-   this.candidate={roomId,botId,stamp,hostStamp:info.stamp,streaming:info.streaming,expires:this.now()+60000,computer,hint,sampled:info.sampled,realtime:info.realtime,followFront};
-   return {...display,stamp,...(followFront?{followFront:true}:selection?{control:selection}:{}),...(preference?{remember:true,brief:preference.brief}:{})};
+   const scope=followFront?windowScope(target,info):undefined;
+   const windowOptions=scope&&this.events?.preferences?.get(scope);
+   this.candidate={roomId,botId,scope,stamp,hostStamp:info.stamp,streaming:info.streaming,expires:this.now()+60000,computer,hint,sampled:info.sampled,realtime:info.realtime,followFront};
+   return {...display,stamp,...(windowOptions?{windowOptions}:{}),...(followFront?{followFront:true}:selection?{control:selection}:{}),...(preference?{remember:true,brief:preference.brief}:{})};
   }catch(error){computer?.close();throw error;}
  }
  private async begin({roomId,botId}:Target,stamp:string,control?:true,options:Options={}){
@@ -138,6 +142,7 @@ export class VoiceBar{
   this.timer=setInterval(()=>{if(this.current===s&&this.expired(s))this.close();},250).unref();
   try{
    const started=await this.remote(s,'beginVoice',{roomId,botId,stamp:c.hostStamp,confirmed:true,...(control?{control}:{}),
+    ...(c.followFront?{followFront:true}:{}),
     ...(options.remember===undefined?{}:{remember:options.remember?c.hint:null}),
     ...(options.brief?{brief:true}:{}),...(options.realtime?{realtime:true}:{})});
    this.check(s);
@@ -155,6 +160,14 @@ export class VoiceBar{
       this.check(s);
       return result.answer;
      }).catch(()=>media.close());
+    }
+   }
+   if(c.scope&&this.events?.preferences){
+    if(options.realtime&&!s.video)throw fail('assist_changed');
+    const prior=this.events.preferences.get(c.scope);
+    const next={quickNavigation:!!options.quickNavigation,brief:!!options.brief,realtime:!!options.realtime};
+    if(next.quickNavigation!==(prior?.quickNavigation??true)||next.brief!==!!prior?.brief||next.realtime!==!!prior?.realtime){
+     try{this.events.preferences.set(c.scope,next);}catch{throw fail('assist_preferences');}
     }
    }
    return {...ok,id:s.assistId};
@@ -460,6 +473,12 @@ export class VoiceBar{
   }
   const result=s.computer?await s.computer.run({
    directEntry:s.followFront===true&&s.localNavigation===true,
+   claimApplication:s.followFront?async()=>{
+    guard();
+    const result=await this.remote(s,'voiceApplication',{sequence,controlId:instruction!.controlId});
+    guard();
+    return result.name;
+   }:undefined,
    localNavigation:s.localNavigation,quickNavigation:s.quickNavigation,panelBounds:this.events?.panelBounds,
    onTakeover:()=>{
     if(this.current===s&&s.turn===turn)

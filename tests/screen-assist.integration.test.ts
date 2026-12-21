@@ -466,10 +466,10 @@ test('isolated screen and voice turns refuse the other client, discard late resu
   await t.test('控制租约校验窗口授权和转写，仅对最终口述按序给出经过约束的单步计划',async controlTest=>{
    const inspect={...voiceTarget,control:true};
    const setting=async(continuous:boolean)=>api.assistPreferences({...enable,continuous,expectedRevision:(await api.assistPreferences()).revision});
-   const start=async()=>{
+   const start=async(followFront=false)=>{
     const {stamp}=await call(route,inspect);
     const auth=authorize();
-    const lease=await call(route,{...auth,...target,action:'beginVoice',control:true,stamp,confirmed:true});
+    const lease=await call(route,{...auth,...target,action:'beginVoice',control:true,stamp,confirmed:true,...(followFront?{followFront:true}:{})});
     assert.equal(lease.localNavigation,true);
     return (request:object)=>call(route,{...auth,...request});
    };
@@ -687,6 +687,51 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     beforeReply=async()=>{};controlReply=undefined;
     await voice({action:'stop'});await setting(true);
    }
+
+   await controlTest.test('前台口述切换应用只消耗一次最终转写，起草短句不传图，复核前不得发第二步',async()=>{
+    const prior=recognizedSpeech,initial=calls.length;
+    try{
+     recognizedSpeech='请打开日历。';
+     const app={action:'voiceApplication',sequence:1};
+     const pinned=await start();
+     try{await assert.rejects(pinned({...app,controlId:(await pinned(clip(1))).controlId}),/assist_invalid/);}
+     finally{await pinned({action:'stop'});}
+     const run=await start(true);
+     try{
+      const open={...app,controlId:(await run(clip(1))).controlId};
+      await assert.rejects(run({...open,name:'其他应用'}),/assist_invalid/);
+      await assert.rejects(run({...open,controlId:randomUUID()}),/assist_stale/);
+      assert.deepEqual(await run(open),{ok:true,name:'日历'});
+      await assert.rejects(run(open),/assist_stale/);
+      await run({...changeWindow,sequence:1});
+      assert.equal(calls.length,initial);
+      recognizedSpeech='请在输入栏里写行字。';
+      const request={...frame,sequence:2,navigationOnly:true,png:undefined,controlId:(await run(clip(2))).controlId,
+       controls:[{id:6,label:'备注',role:'AXTextArea',actions:['setText']}]};
+      await assert.rejects(run({...app,sequence:2,controlId:request.controlId}),/assist_stale/);
+      controlReply='愿你今天过得愉快。';
+      const response=await run(request);
+      assert.deepEqual(response.plan,{action:'setText',id:6,text:controlReply});
+      assert.equal(response.finalAction,true);
+      assert.equal(response.localNavigation,true);
+      assert.equal(calls.length,initial+1);
+      assert.doesNotMatch(JSON.stringify(calls.at(-1)),/data:image|备注|AXTextArea/);
+      await assert.rejects(run(request),/assist_stale/);
+      const second={...request,controls:[],step:2};
+      await assert.rejects(run({...second,results:['已写入']}),/assist_stale/);
+      const done=await run({...second,results:['将「备注」填写为「愿你今天过得愉快。」，已核对窗口变化']});
+      assert.match(JSON.stringify(done.plan),/未提交/);
+      assert.equal(calls.length,initial+1);
+      recognizedSpeech='在输入框里写一句话';
+      controlReply=click;
+      const forged=await run({...request,sequence:3,controlId:(await run(clip(3))).controlId});
+      assert.equal(forged.controlError,'assist_control_protocol');
+      assert.equal(forged.plan,undefined);
+      recognizedSpeech='请帮我启动计算器';
+      assert.equal((await run({...app,sequence:4,controlId:(await run(clip(4))).controlId})).name,'计算器');
+     }finally{await run({action:'stop'});}
+    }finally{recognizedSpeech=prior;controlReply=undefined;}
+   });
 
    const named=await start();
    try{

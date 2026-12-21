@@ -7,7 +7,7 @@ import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame,type VideoEncodingCache} from './assist-stream.js';
 import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
-import {actionStep,directEntrySite,focusSite,webPanelTarget,samePanelLauncher,disclosureControl,localGuideTarget,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,sectionReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,voiceWindowIdentity,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,bindFocusedEditor,needsEditorFocus,sameDirectEntry,directEntrySite,focusSite,webPanelTarget,samePanelLauncher,disclosureControl,localGuideTarget,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,sectionReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,voiceWindowIdentity,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
@@ -143,7 +143,7 @@ async function windows(args:string[],signal?:AbortSignal){
  if(value.permission===false)return fail('assist_permission');
  if(value.sensitive===true)return fail('assist_capture_sensitive');
  if(!Array.isArray(value.windows))return fail();
- return value.windows.filter((row):row is WindowRef&{title?:unknown;focused?:unknown;entryDigest?:unknown}=>record(row)&&typeof row.bundle==='string'&&!!row.bundle&&
+ return value.windows.filter((row):row is WindowRef&{title?:unknown;focused?:unknown;focusedEditor?:unknown;entryDigest?:unknown}=>record(row)&&typeof row.bundle==='string'&&!!row.bundle&&
   typeof row.stamp==='string'&&!!row.stamp&&typeof row.app==='string'&&row.app.length<=128&&!/[\p{C}]/u.test(row.app)&&
   Number.isSafeInteger(row.pid)&&Number(row.pid)>0&&Number.isSafeInteger(row.window)&&Number(row.window)>0&&
   [row.width,row.height,row.x,row.y].every(Number.isFinite)&&Number(row.width)>0&&Number(row.height)>0&&
@@ -179,17 +179,22 @@ async function verify(ref:WindowRef,bind:boolean|'control',signal:AbortSignal){
 
 // Native evidence is always bound to the same signed process, front
 // window, document and editor. A focus probe never asks for its value.
-async function readField(ref:WindowRef,surface:VoiceSurface,action:VoiceAction,signal:AbortSignal){
- const entry=action.action==='setText';
- const site=(entry?directEntrySite(surface,action):focusSite(surface,action))??fail('assist_control_blocked');
- const {x,y,w,h}=site.frame;
- const rows=await windows([entry?'fieldEntry':'fieldFocus',String(ref.pid),String(ref.window),site.role,...[x,y,w,h].map(String)],signal);
+async function editorProof(ref:WindowRef,surface:VoiceSurface,signal:AbortSignal,command:string,args:string[]=[]){
+ const rows=await windows([command,String(ref.pid),String(ref.window),...args],signal);
  check(signal);
  const row=rows[0];
  if(rows.length!==1||!row||row.pid!==ref.pid||row.window!==ref.window||row.stamp!==ref.stamp||row.bundle!==ref.bundle||
     row.frontmost!==true||typeof row.title!=='string'||voiceWindowIdentity(row.app,row.title)!==surface.identity||
+    ref.frontTitle!==undefined&&ref.frontTitle!==row.title||
     !sameFrame(row,ref)||ref.document!==row.document)return fail('assist_changed');
  return row;
+}
+
+async function readField(ref:WindowRef,surface:VoiceSurface,action:VoiceAction,signal:AbortSignal){
+ const entry=action.action==='setText';
+ const site=(entry?directEntrySite(surface,action):focusSite(surface,action))??fail('assist_control_blocked');
+ const {x,y,w,h}=site.frame;
+ return editorProof(ref,surface,signal,entry?'fieldEntry':'fieldFocus',[site.role,...[x,y,w,h].map(String)]);
 }
 
 async function fieldFocused(ref:WindowRef,surface:VoiceSurface,action:VoiceAction,signal:AbortSignal){
@@ -1392,6 +1397,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
          action.action!=='setText'||action!==review.intent||step.tool!=='set_value'||!last.entrySnapshot||
          !step.args.element_token.startsWith(last.entrySnapshot+':'))return fail('assist_changed');
       const proof=await readField(ref,surface,action,signal);
+      if(needsEditorFocus(surface)&&proof.focused!==true)return fail('assist_changed');
       if(proof.entryDigest!==entryDigest(''))return fail('assist_entry_not_empty');
      }
      await review.watch?.check();
@@ -1701,9 +1707,7 @@ export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,
     // A blinking caret can change the image. Require the same complete
     // control tree and field binding. The fresh native hit test and empty
     // value check run inside send(), immediately before the single dispatch.
-    const site=directEntrySite(before,action);
-    if(!site||preceding||before.identity!==current.identity||before.axRevision!==current.axRevision||
-       directEntrySite(current,action)?.key!==site.key)return fail('assist_changed');
+    if(preceding||!sameDirectEntry(before,action,current))return fail('assist_changed');
     return send(action);
    }
    if(action.action==='focus'){
@@ -1815,6 +1819,11 @@ export function createAssistCapture(){
   return withControl(id,ref,signal,(connection,active,stream)=>sample(ref,connection,active,review,stream),prefetch&&'observe' in review);
  }
  return {
+  applicationSource(id:string){
+   const ref=controlled(id);
+   if(ref.frontTitle===undefined)return fail('assist_changed');
+   return {pid:ref.pid,window:ref.window,stamp:ref.stamp};
+  },
   async frontControl(signal:AbortSignal){
    const active=signalFor(signal),version=++generation;
    stopFeed();refs.clear();controlRefs.clear();void controlDriver.reset();
@@ -1903,6 +1912,13 @@ export function createAssistCapture(){
    });
    return result.current;
 
+  },
+  async focusedEditor(id:string,surface:VoiceSurface,signal:AbortSignal){
+   const ref=controlled(id);
+   if(ref.frontTitle===undefined)return fail('assist_changed');
+   const row=await editorProof(ref,surface,signalFor(signal),'focusedEditor');
+   if(ref!==controlled(id))return fail('assist_changed');
+   return bindFocusedEditor(surface,row.focusedEditor);
   },
   async fieldFocused(id:string,surface:VoiceSurface,action:VoiceAction,signal:AbortSignal){
    const ref=controlled(id);
