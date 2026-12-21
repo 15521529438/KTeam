@@ -95,6 +95,19 @@ test('输入栏里的自然口述区分待输入的原文和请求生成一句�
  }
 });
 
+test('只有位置明确的输入指令能纠正开头的同音介词，正文和改口不变',()=>{
+ for(const speech of ['请再输入栏里写行字。','再输入框中写一句话','帮我再底部的编辑框里面，写一句问候语。']){
+  assert.deepEqual(spokenComposition(speech,[editor]),{id:editor.id},speech);
+  assert.equal(spokenEntry(speech,[editor]),undefined);
+ }
+ assert.deepEqual(spokenEntry('麻烦你再输入区内写一行字，明天再见。',[editor]),
+  {field:'正文',plan:{action:'setText',id:editor.id,text:'明天再见'}});
+ for(const speech of ['再输入栏写一句话','不要再输入栏里写行字','他说请再输入框里写行字','再输入栏里写行字然后发送','请再输入栏里写行字，算了']){
+  assert.equal(spokenComposition(speech,[editor]),undefined,speech);
+  assert.equal(spokenEntry(speech,[editor]),undefined,speech);
+ }
+});
+
 test('转述、否定、纠正、复合和敏感指令不能直写或触发生成，具名目标不能被焦点替代',()=>{
  for(const speech of ['不要在输入栏写你好','在输入栏里写一句话吗','在输入栏里写一句话并发送','在输入栏里写行字然后点击按钮',
   '在编辑框写一行字，发给同事','在输入栏里写一句祝福语，然后打开日历','在输入栏里写内容，改口','在输入栏里写我的密码',

@@ -705,7 +705,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
       await assert.rejects(run(open),/assist_stale/);
       await run({...changeWindow,sequence:1});
       assert.equal(calls.length,initial);
-      recognizedSpeech='请在输入栏里写行字。';
+      recognizedSpeech='请再输入栏里写行字。';
       const request={...frame,sequence:2,navigationOnly:true,png:undefined,controlId:(await run(clip(2))).controlId,
        controls:[{id:6,label:'备注',role:'AXTextArea',actions:['setText']}]};
       await assert.rejects(run({...app,sequence:2,controlId:request.controlId}),/assist_stale/);

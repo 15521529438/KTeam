@@ -54,13 +54,15 @@ function parseEntry(speech:string){
  if(speech.length>200||/[\p{C}\p{Zl}\p{Zp}]/u.test(speech)||sensitiveEntry(speech))return;
  // The preposition can be transcribed as its homophone. Only resolve it
  // before an explicit field type and location, never inside the name or value.
- speech=speech.replace(/^(请|麻烦)再(?=[\p{L}\p{N} _-]{1,61}(?:文本框|输入框|编辑框|字段)(?:里|中)(?:填写|填入|输入|写入|键入))/u,'$1在');
+ const command=speech.trim().replace(/^(?:现在)?(?:请|麻烦|劳驾)?(?:你)?(?:帮我|替我|给我)?(?:直接)?/u,'').trim();
+ const located=command.replace(/^再(?=[\p{L}\p{N} _-]{0,61}(?:输入框|输入栏|输入区|文本框|编辑框|字段)(?:里面|里|中|内)[，,\s]*(?:随便)?(?:填写|填入|输入|写|键入))/u,'在');
+ if(located!==command)speech=located;
  // The recognizer can insert a pause between the field name and verb.
  // Keep every separator inside the dictated value for compound checks.
  const compact=speech.normalize('NFKC').replace(/\s+/gu,'')
   .replace(/^(在|[^,]{1,12}在)([\p{L}\p{N}_-]{0,64}?(?:输入框|输入栏|输入区|文本框|编辑框|字段)(?:里面|里|中|内)?),(?=输入|填写|写)/u,'$1$2');
  if(compound.test(compact)||anotherAction.test(compact))return;
- const phrase=speech.trim().replace(/[。.]$/u,'').replace(/^(?:现在)?(?:请|麻烦|劳驾)?(?:你)?(?:帮我|替我|给我)?(?:直接)?/u,'').trim();
+ const phrase=located.replace(/[。.]$/u,'').trim();
  const into=/^(?:把|将)(.+?)(?:写到|写进|填到|输入到)(.{1,64}?)(?:里面|里|中)?$/u.exec(phrase);
  if(into?narrationOnly(speech):!visualOperationRequested(speech))return;
  const writing=/^在([\p{L}\p{N} _-]{0,61}?(?:输入框|输入栏|输入区|文本框|编辑框|字段))(?:里面|里|中|内)?[，,\s]*(随便)?(?:写上|写入|写|输入|填写|填入|键入)(.+)$/u.exec(phrase);
