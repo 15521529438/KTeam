@@ -393,7 +393,7 @@ export class VoiceComputer{
   // an approval prompt, an interruption must revoke the action, not kill
   // the idle connection of an already finished read. The next turn still
   // needs its own window, permission and takeover checks.
-  const review=async (previous:VoiceSurface,beforeRead?:()=>Promise<void>)=>{
+  const review=async (previous:VoiceSurface,beforeRead?:()=>Promise<void>,approval=false)=>{
    guard();
    const active=new AbortController();
    const abort=()=>active.abort();
@@ -401,7 +401,7 @@ export class VoiceComputer{
    try{
     const fresh=beforeRead&&this.capture.reviewAfter?
      await this.capture.reviewAfter(windowId,active.signal,previous,beforeRead):
-     await this.capture.observe(windowId,active.signal,false,false,previous);
+     await this.capture.observe(windowId,active.signal,false,false,previous,undefined,undefined,approval);
     if(signal.aborted){fresh.frame.png.fill(0);throw failure('assist_cancelled');}
     return fresh;
    }finally{signal.removeEventListener('abort',abort);}
@@ -648,9 +648,9 @@ export class VoiceComputer{
     // A local disclosure can be planned from a frame captured while the
     // speaker was still talking. Recheck an older frame before prompting,
     // using the same two independent reads as for a visual disclosure.
+    const section=disclosureControl(surface,action)&&!quickNavigationTarget(surface,action)&&!webPanelTarget(surface,action);
     const staleDisclosure=localStep&&observation.capturedAt!==undefined&&
-     performance.now()-observation.capturedAt>=250&&disclosureControl(surface,action)&&
-     !quickNavigationTarget(surface,action)&&!webPanelTarget(surface,action);
+     performance.now()-observation.capturedAt>=250&&section;
     const settleApproval=confirm&&!quick&&!justSettled&&
      (visualClick||staleDisclosure||quickNavigationTarget(surface,action)||webPanelTarget(surface,action));
     let compared=surface;
@@ -658,7 +658,7 @@ export class VoiceComputer{
      while(turn.held)await turn.held;
      guard();
      const start=performance.now();
-     const latest=await review(compared);
+     const latest=await review(compared,undefined,section);
      try{
       guard();
       input.metric?.('observe',performance.now()-start);

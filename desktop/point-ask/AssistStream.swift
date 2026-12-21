@@ -146,8 +146,8 @@ enum AssistStream {
             let video = command == "video\n" || reference != nil, prewarm = command == "prewarm\n"
             let expansion = command.hasPrefix("exp ") || command.hasPrefix("pnl ")
             let pin = command.hasPrefix("pin ") || expansion, prove = command == "prove\n", web = command.hasPrefix("web ")
-            let region = command.hasPrefix("roi ")
-            guard command == "check\n" || command == "frame\n" || ((video || prewarm) && owner != nil) ||
+            let region = command.hasPrefix("roi "), approval = command == "approval\n"
+            guard command == "check\n" || command == "frame\n" || ((video || prewarm || approval) && owner != nil) ||
                   ((wait != nil || pin || prove || web || region) && owner != nil && source != nil) else { throw Failure.invalid }
             try peer.check()
             // Missing permission before binding means this transport is
@@ -189,7 +189,7 @@ enum AssistStream {
                 let prior = pinned
                 pinned = nil
                 row["proven"] = prior.map { PinnedButton.match($0.target,pid:pid,row:row,prior:$0) != nil } ?? false
-            } else if command == "frame\n" || video || prewarm {
+            } else if command == "frame\n" || video || prewarm || approval {
                 pinned = nil
                 do {
                     if source == nil { source = try await WindowFeed.open(pid:pid,id:id,row:row,peer:peer) }
@@ -200,7 +200,7 @@ enum AssistStream {
                     } else {
                         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
                         let wait = feed.frames.waitBudget(since:requested,video:video,frontmost:front)
-                        let capture = try await feed.read(since:requested,wait:wait,peer:peer)
+                        let capture = try await feed.read(since:requested,wait:wait,peer:peer,approval:approval)
                         bytes = capture.bytes
                         try peer.check()
                         if let revision = capture.revision { row["revision"] = String(revision) }
@@ -1561,9 +1561,9 @@ private final class WindowFeed {
         try? await stream.stopCapture()
     }
 
-    func read(since requested:UInt64,wait:TimeInterval,peer:AssistStream.Peer) async throws -> (bytes:Data,revision:UInt64?) {
+    func read(since requested:UInt64,wait:TimeInterval,peer:AssistStream.Peer,approval:Bool) async throws -> (bytes:Data,revision:UInt64?) {
         let buffer:CVPixelBuffer
-        if let updated = try frames.next(since:requested,until:Date(timeIntervalSinceNow:wait)) {
+        if !approval, let updated = try frames.next(since:requested,until:Date(timeIntervalSinceNow:wait)) {
             buffer = updated
         } else {
             // A static window need not send callbacks. Take a fresh sample
@@ -1575,7 +1575,10 @@ private final class WindowFeed {
             // A stream frame may arrive during a still capture. Prefer that
             // fresh native sample: the two pipelines can rasterize identical
             // content differently, changing every pixel hash on a static view.
-            buffer = try frames.next(since:requested,until:Date()) ?? image
+            // For an approval and its recheck, use the same still pipeline
+            // both times. sampled() must still withhold a racing revision.
+            if approval { buffer = image }
+            else { buffer = try frames.next(since:requested,until:Date()) ?? image }
         }
         try peer.check()
         let revision = try frames.sampled(buffer,since:requested)

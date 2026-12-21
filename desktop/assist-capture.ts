@@ -328,7 +328,7 @@ async function measure<T>(report:ReceiptMetric|undefined,event:ReceiptStage,star
 }
 
 type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>,preceding?:VoiceSurface)=>Promise<void>;
-type Review={observe:(surface:VoiceSurface)=>void;previous?:VoiceSurface;video?:VideoSink;clip?:symbol;expectedIdentity?:string;unavailable?:()=>void;settleDisclosure?:boolean;beforeRead?:()=>Promise<void>}|
+type Review={observe:(surface:VoiceSurface)=>void;previous?:VoiceSurface;video?:VideoSink;clip?:symbol;expectedIdentity?:string;unavailable?:()=>void;settleDisclosure?:boolean;approval?:boolean;beforeRead?:()=>Promise<void>}|
  {inspect:Inspect;before:VoiceSurface;intent:VoiceAction;quick?:boolean;beforeDispatch?:()=>void;watch?:InputWatch;receipt?:(elapsed:number)=>void;metric?:ReceiptMetric};
 
 // Keep a failed read serialized until both local tasks are finished. In
@@ -580,14 +580,14 @@ export class ControlStream{
   return {title:undefined,document:row.document,revision:undefined};
  }
  private preparedVideo=false;
- async frame(title:string,signal:AbortSignal,video:boolean|VideoEncodingCache=false):Promise<Awaited<ReturnType<WindowStream['frame']>>|undefined>{
+ async frame(title:string,signal:AbortSignal,video:boolean|VideoEncodingCache=false,approval=false):Promise<Awaited<ReturnType<WindowStream['frame']>>|undefined>{
   if(!this.stream)return;
   try{
    if(video&&!this.preparedVideo){
     this.preparedVideo=true;
     await this.stream.prewarmVideo(signal);
    }
-   return await this.stream.frame(title,signal,video);
+   return await this.stream.frame(title,signal,video,approval);
   }
   catch(error){
    this.fallback(error,signal);
@@ -1168,7 +1168,9 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
   if(clip&&sink?.ready?.())await stream?.renewFirstVideo(clip,title,signal);
   const requestVideo=!!sink&&sink.ready?.()!==false;
   const capturedAt=performance.now();
-  const shot=await stream?.frame(title,signal,requestVideo?sink.encoding??true:false);
+  const approval=!!review&&('inspect' in review?disclosureControl(review.before,review.intent)&&
+   !quickNavigationTarget(review.before,review.intent)&&!webPanelTarget(review.before,review.intent):review.approval===true);
+  const shot=await stream?.frame(title,signal,requestVideo?sink.encoding??true:false,approval&&!requestVideo);
   let frame:AssistFrame|undefined=shot&&{png:shot.png,width:shot.width,height:shot.height};
   const native=!!frame;
   if(!frame){
@@ -1736,13 +1738,13 @@ export function createAssistCapture(){
   reviewAfter(id:string,signal:AbortSignal,previous:VoiceSurface,beforeRead:()=>Promise<void>){
    return this.observe(id,signal,false,false,previous,undefined,beforeRead);
   },
-  async observe(id:string,signal:AbortSignal,settleDisclosure=false,prefetch=false,previous?:VoiceSurface,expectedIdentity?:string,beforeRead?:()=>Promise<void>):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;frameReadyAt?:number;native?:boolean;revision?:string}>{
+  async observe(id:string,signal:AbortSignal,settleDisclosure=false,prefetch=false,previous?:VoiceSurface,expectedIdentity?:string,beforeRead?:()=>Promise<void>,approval=false):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;frameReadyAt?:number;native?:boolean;revision?:string}>{
    const ref=controlled(id),active=signalFor(signal);
    let surface:VoiceSurface|undefined;
    const sink=videoSink?.ready?.()===false?undefined:videoSink,clip=videoClip;
    const activeFeed=feed;
    const ready=()=>!active.aborted&&videoSink===sink&&videoClip===clip&&refs.get(id)===ref&&feed===activeFeed&&sink?.ready?.()!==false;
-   const {frame,capturedAt,frameReadyAt,native,revision}=await readControl(id,ref,active,{settleDisclosure,beforeRead,previous:sink?undefined:previous,
+   const {frame,capturedAt,frameReadyAt,native,revision}=await readControl(id,ref,active,{settleDisclosure,beforeRead,approval,previous:sink?undefined:previous,
     clip:prefetch?clip:undefined,expectedIdentity,observe:current=>{surface=current;},
     video:sink&&activeFeed?.ref===ref?Object.assign((video:Parameters<VideoSink>[0])=>{
      if(ready())sink(video);

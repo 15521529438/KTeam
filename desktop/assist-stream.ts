@@ -158,10 +158,11 @@ export class WindowStream{
   child.once('close',()=>clearTimeout(deadline));
   child.stdin.end();
  }
- private async request(command:'check'|'frame'|'wait'|'video'|'prewarm'|'pin'|'exp'|'pnl'|'prove'|'web'|'roi',signal:AbortSignal,argument?:string){
+ private async request(command:'check'|'frame'|'approval'|'wait'|'video'|'prewarm'|'pin'|'exp'|'pnl'|'prove'|'web'|'roi',signal:AbortSignal,argument?:string){
   if(signal.aborted)throw Error('assist_cancelled');
   if(this.reject)throw invalid();
-  if(command==='frame'||command==='video'||command==='prewarm')this.pinned=undefined;
+  const image=command==='frame'||command==='video'||command==='approval';
+  if(image||command==='prewarm')this.pinned=undefined;
   const child=this.open();
   return new Promise<Reply>((resolve,reject)=>{
    let line=Buffer.alloc(0),pixels=Buffer.alloc(0),video=Buffer.alloc(0),received=0;
@@ -180,7 +181,7 @@ export class WindowStream{
     reject(error);
    };
    const abort=()=>fail(Error('assist_cancelled'));
-   const timeout=setTimeout(()=>fail(unavailable()),command==='frame'||command==='video'?1500:command==='wait'?150:1000).unref();
+   const timeout=setTimeout(()=>fail(unavailable()),image?1500:command==='wait'?150:1000).unref();
    const data=(chunk:Buffer)=>{
     try{
      if(!header){
@@ -211,7 +212,7 @@ export class WindowStream{
       this.binding??={title:h.title,document:h.document as string|undefined,active:false};
       this.binding.active||=h.revision!==undefined;
       header=h;
-      if(command==='frame'||command==='video'){
+      if(image){
        const {pixelWidth:w,pixelHeight:hgt,bytes}=h;
        if(typeof w!=='number'||typeof hgt!=='number'||!Number.isSafeInteger(w)||!Number.isSafeInteger(hgt)||
           w<1||hgt<1||w>dimension||hgt>dimension||bytes!==w*hgt*4)throw invalid();
@@ -311,12 +312,12 @@ export class WindowStream{
   const {header}=await this.request('prewarm',signal);
   return header.videoHardware===true;
  }
- async frame(title:string,signal:AbortSignal,video:boolean|VideoEncodingCache=false):Promise<WindowFrame>{
-  if(video&&!this.binding)throw invalid();
+ async frame(title:string,signal:AbortSignal,video:boolean|VideoEncodingCache=false,approval=false):Promise<WindowFrame>{
+  if((video||approval)&&!this.binding||approval&&video)throw invalid();
   const cache=typeof video==='object'?video:undefined;
   const previous=cache?.[lookup](this.owner);
   if(cache)this.cache=cache;
-  const {header,pixels,video:packet}=await this.request(video?'video':'frame',signal,previous?.digest);
+  const {header,pixels,video:packet}=await this.request(video?'video':approval?'approval':'frame',signal,previous?.digest);
   let rgb:Buffer|undefined;
   try{
    if(this.dead||header.title!==title||packet.length&&!isWindowVideo(packet))throw invalid();

@@ -29,7 +29,7 @@ const {mode,patch,log}=require(__filename+'.json');
 let number=0;
 require('node:readline').createInterface({input:process.stdin}).on('line',command=>{
  const requested=command.startsWith('video ');
- const video=command==='video'||requested,image=command==='frame'||video;
+ const video=command==='video'||requested,image=command==='frame'||command==='approval'||video;
  const pixels=image?Buffer.from([30,20,10,255,90,80,70,mode==='alpha'?254:255]):Buffer.alloc(0);
  if(video&&++number>=(patch.changeAt??Infinity))pixels[4]++;
  const cached=requested&&(patch.forge||require('node:crypto').createHash('sha256').update(pixels).digest('base64')===command.slice(6));
@@ -695,4 +695,18 @@ test('原生常驻 OCR 对多次离屏输入保留与单次识别相同的完整
   assert.ok(one.text.includes(label));
   assert.equal(await ocr.recognize(png,signal),one.text);
  }
+});
+
+test('分节确认仅用已绑定单窗的独立静帧，拒绝视频混合、取消和换窗',posix,async t=>{
+ const {stream,log}=fixture(t)('split',{frontmost:true});
+ await assert.rejects(stream.frame(title,signal,false,true),/assist_changed/);
+ assert.equal(existsSync(log),false);
+ await stream.check(signal);
+ await assert.rejects(stream.frame(title,signal,true,true),/assist_changed/);
+ await assert.rejects(stream.frame(title,AbortSignal.abort(),false,true),/assist_cancelled/);
+ const first=await stream.frame(title,signal,false,true);
+ assert.equal(first.video,undefined);
+ assert.deepEqual(await stream.frame(title,signal,false,true),first);
+ await assert.rejects(stream.frame(title+'2',signal,false,true),/assist_changed/);
+ assert.match(readFileSync(log,'utf8'),/^(\d+) check\n\1 approval\n\1 approval\n\1 approval\n$/);
 });
