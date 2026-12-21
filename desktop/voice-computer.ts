@@ -17,7 +17,7 @@ type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'
 type Observation=Awaited<ReturnType<Capture['observe']>>;
 type Selection={windowId:string;identity:string;app:string};
 type Warm={selected:Selection;reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
- probing?:boolean;invalid?:boolean;probe?:Promise<{error:unknown}|undefined>};
+ video?:symbol;queued?:symbol;probing?:boolean;invalid?:boolean;probe?:Promise<{error:unknown}|undefined>};
 export type StepEvent='target'|'accepted'|'plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan'|'driverAck'|'repaintWait'|'axRead'|'receiptCheck'|'nativePinned'|'nativeProven'|'earlyReceipt'|'nativeDispatch'|'webInverse'|'panelLauncherGone'|'panelInverse'|'panelBody';
 export type Progress={sequence:number;step:number;message:string;pulse?:true;approval?:{id:string;label:string}};
 type Turn={generation:number;held?:Promise<void>;controller:AbortController;progress:Progress;decide?:(allow:boolean)=>void};
@@ -60,14 +60,28 @@ export class VoiceComputer{
  private warm?:Warm;
  private refresh?:Warm;
  private videoSink?:VideoSink;
+ private videoClip?:symbol;
  private lastWarm=-Infinity;
  // A pause can overlap recognition with a local read. It never authorizes a
  // plan. Use a single slot, no history, and discard on cancellation or expiry.
  prefetch(stage?:(png:Buffer)=>void,quiet=false,videoSample=false){
   if(!this.ready||!this.selected||this.turn||!this.capture.checkControl)return;
-  if(videoSample&&!this.videoSink)return;
+  const video=this.videoSink?.ready?.()===false?undefined:this.videoClip;
+  if(videoSample&&!video)return;
   if(this.refresh||this.warm?.probing)return;
   if(this.warm?.reading){
+   // A local warm read may predate the live clip. Coalesce its first
+   // ready tick and re-enter the normal age and rate gates after the read.
+   // Do not stage that earlier PNG or start a second concurrent capture.
+   const prior=this.warm;
+   if(videoSample&&video&&prior.video!==video&&prior.queued!==video){
+    prior.queued=video;
+    void prior.read.then(observation=>{
+     if(observation?.surface.identity===prior.selected.identity&&this.selected===prior.selected&&
+        this.warm===prior&&prior.queued===video&&this.videoClip===video&&!prior.controller.signal.aborted)
+      this.prefetch(undefined,false,true);
+    }).catch(()=>{});
+   }
    // A large window can still be enumerating when the first pause arrives.
    // Give that one read time to finish. Never refresh the screenshot timestamp.
    if(quiet&&!this.warm.extended){
@@ -96,8 +110,8 @@ export class VoiceComputer{
   const prior=videoSample?this.warm:undefined;
   if(!prior)this.discardWarm();
   const selected=this.selected,controller=new AbortController();
-  const read=this.capture.observe(selected.windowId,controller.signal,false,true).catch(()=>undefined);
-  const warm:Warm={selected,controller,read,reading:true};
+  const read=this.capture.observe(selected.windowId,controller.signal,false,true,undefined,selected.identity).catch(()=>undefined);
+  const warm:Warm={selected,controller,read,reading:true,video};
   if(prior)this.refresh=warm;
   else this.warm=warm;
   void read.then(observation=>{
@@ -242,8 +256,9 @@ export class VoiceComputer{
  setVideoSink(sink?:VideoSink,unavailable?:()=>void){
   if(this.lifetime.signal.aborted)return;
   this.videoSink=sink;
+  const clip=this.videoClip=sink?Symbol():undefined;
   this.capture.setVideoSink?.(sink,sink?()=>{
-   if(this.videoSink!==sink)return;
+   if(this.videoClip!==clip||this.videoSink!==sink)return;
    this.setVideoSink();
    unavailable?.();
   }:undefined);

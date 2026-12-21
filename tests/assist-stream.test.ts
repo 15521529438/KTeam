@@ -33,7 +33,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',comman
  const pixels=image?Buffer.from([30,20,10,255,90,80,70,mode==='alpha'?254:255]):Buffer.alloc(0);
  if(video&&++number>=(patch.changeAt??Infinity))pixels[4]++;
  const cached=requested&&(patch.forge||require('node:crypto').createHash('sha256').update(pixels).digest('base64')===command.slice(6));
- const pin=command.startsWith('pin ')||command.startsWith('exp '),prove=command==='prove';
+ const pin=command.startsWith('pin ')||command.startsWith('exp ')||command.startsWith('pnl '),prove=command==='prove';
  const frame=video&&!cached&&!patch.videoUnavailable?Buffer.from(patch.hex??'${packet.toString("hex")}','hex'):Buffer.alloc(0);
  const header={...${JSON.stringify(ref)},title:${JSON.stringify(title)},
   ...(image?{pixelWidth:2,pixelHeight:1,bytes:8}:{}),
@@ -363,6 +363,31 @@ test('仅绑定且已启动的窗口流可核验可逆按钮，等待和检查�
  const encoded=Buffer.from(JSON.stringify(button)).toString('base64');
  assert.deepEqual(readFileSync(log,'utf8').trimEnd().split('\n').map(line=>line.replace(/^\d+ /u,'')),
   ['check','pin '+encoded,'wait 2','check','prove']);
+});
+
+test('原生面板仅接受具名入口和初始折叠布尔值，更换失败和重复读取均不能沿用旧绑定',posix,async t=>{
+ const create=fixture(t);
+ const {stream,log}=create('button');
+ const target={x:-180.5,y:48,w:44,h:44,label:'Atlas',expanded:false};
+ await assert.rejects(stream.pinLauncher(target,signal),/assist_changed/);
+ await stream.check(signal);
+ assert.equal(await stream.pinLauncher(target,signal),true);
+ assert.equal(await stream.prove(signal),true);
+ await assert.rejects(stream.prove(signal),/assist_changed/);
+ const encoded=Buffer.from(JSON.stringify(target)).toString('base64');
+ assert.deepEqual(readFileSync(log,'utf8').trimEnd().split('\n').map(line=>line.replace(/^\d+ /u,'')),
+  ['check','pnl '+encoded,'prove']);
+ for(const change of [{expanded:true},{label:'A B'},{label:'ab-12'},{label:'保存'},{x:999},{inverse:'收起'}]){
+  assert.equal(await stream.pinLauncher(target,signal),true);
+  await assert.rejects(stream.pinLauncher({...target,...change},signal),/assist_changed/);
+  await assert.rejects(stream.prove(signal),/assist_changed/);
+ }
+ const bad=create('button',{pin:{pinned:true,window:99}}).stream;
+ await bad.check(signal);
+ await assert.rejects(bad.pinLauncher(target,signal),/assist_changed/);
+ await assert.rejects(bad.prove(signal),/assist_changed/);
+ assert.equal(await stream.pinLauncher(target,signal),true);
+ assert.equal(await stream.prove(signal),true);
 });
 
 test('分节展开只发送同窗按钮和预期布尔状态，不能混用逆操作协议、复用或跨窗消费',posix,async t=>{

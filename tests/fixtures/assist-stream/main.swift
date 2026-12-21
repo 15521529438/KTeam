@@ -158,6 +158,11 @@ if #available(macOS 14.2,*) {
     }
     // Budget applies to the entire scan, never to each element.
     precondition(AssistStream.buttonBudget(section:false) == 0.065)
+    for role in ["AXHeading","AXWebArea","AXGroup","AXDialog","AXMenu","AXButton",""] {
+        precondition(AssistStream.expansionContainer(role,launcher:false) == (role == "AXHeading"))
+        precondition(AssistStream.expansionContainer(role,launcher:true) == (role == "AXWebArea" || role == "AXGroup"))
+    }
+    precondition(!AssistStream.expansionContainer(nil,launcher:true))
     let sectionBudget = AssistStream.buttonBudget(section:true)
     precondition(sectionBudget > 0.065 && sectionBudget <= 0.125)
     for initial in [true,false] {
@@ -237,6 +242,39 @@ if #available(macOS 14.2,*) {
         precondition(CVPixelBufferLockBaseAddress(next,[]) == kCVReturnSuccess)
         copy[0] ^= 1
         CVPixelBufferUnlockBaseAddress(next,[])
+    }
+    do {
+        let local = WindowFrames()
+        let window = CGRect(x:-200,y:-100,width:200,height:200)
+        let heading = CGRect(x:-190,y:-75,width:80,height:70)
+        precondition(local.sectionWake(heading,window:window) == nil)
+        local.offer(.complete,at:1,image:first)
+        precondition(local.sectionWake(heading.offsetBy(dx:-30,dy:0),window:window) == nil)
+        precondition(local.sectionWake(heading.offsetBy(dx:0,dy:90),window:window) == nil)
+        let hint = local.sectionWake(heading,window:window)!
+        precondition(hint.changed(first) == false)
+        precondition(hint.changed(nil) == nil && hint.changed(first,now:.infinity) == nil)
+        let baseline = local.revision
+        local.notifyChange()
+        precondition(local.revision != baseline && hint.changed(first) == false)
+        func flip(_ offset:Int) {
+            precondition(CVPixelBufferLockBaseAddress(next,[]) == kCVReturnSuccess)
+            copy[offset] ^= 1
+            CVPixelBufferUnlockBaseAddress(next,[])
+        }
+        flip(0) // A press at the heading itself is not a content paint.
+        flip(nextStride+4)
+        precondition(hint.changed(next) == false)
+        flip(nextStride)
+        precondition(hint.changed(next) == true)
+        local.offer(.complete,at:2,image:next)
+        try local.waitForChange(since:baseline,section:hint)
+        flip(0)
+        flip(nextStride+4)
+        flip(nextStride)
+        local.invalidate(.target)
+        do { try local.waitForChange(since:baseline,section:hint); fatalError("stale section") }
+        catch AssistStream.Change.target {}
     }
     precondition(AssistStream.freshFrameBudget >= AssistStream.cadence.seconds * 2)
     precondition(AssistStream.freshFrameBudget < 0.15)
@@ -376,6 +414,31 @@ if #available(macOS 14.2,*) {
         catch let reason as AssistStream.Change { precondition(reason == closed.invalidation) }
         do { try closed.waitForChange(since:0); fatalError("unexpected change") }
         catch let reason as AssistStream.Change { precondition(reason == closed.invalidation) }
+    }
+}
+do {
+    // A cold hardware session may be replaced once. A successful first
+    // packet, invalidated window or failed replacement never gets a retry.
+    for mode in ["cold", "warm", "invalid", "failed"] {
+        var startup = AssistStream.VideoStartup()
+        var attempts = 0, replacements = 0
+        let packet = Data([7])
+        func send() -> Data? {
+            try? startup.encode({
+                attempts += 1
+                if mode == "warm" && attempts == 1 || mode == "cold" && attempts == 2 { return packet }
+                throw AssistStream.Failure.invalid
+            }, replace:{
+                replacements += 1
+                return mode != "invalid"
+            })
+        }
+        let first = send()
+        precondition(first == (mode == "cold" || mode == "warm" ? packet : nil))
+        precondition(attempts == (mode == "cold" || mode == "failed" ? 2 : 1))
+        let prior = attempts
+        precondition(send() == nil && attempts == prior + 1)
+        precondition(replacements == (mode == "warm" ? 0 : 1))
     }
 }
 print("passed")

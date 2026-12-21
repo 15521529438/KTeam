@@ -7,7 +7,7 @@ import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame,type VideoEncodingCache} from './assist-stream.js';
 import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
-import {actionStep,webPanelTarget,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,sectionReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,webPanelTarget,samePanelLauncher,disclosureControl,localGuideTarget,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,sectionReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
@@ -17,7 +17,7 @@ import type {AssistBox} from '../src/protocol/screen-assist.js';
 
 export type AssistFrame={png:Buffer;width:number;height:number};
 export type VideoSink=((frame:HardwareVideoFrame&{stableHash:string;identity:string;axRevision:string;moving?:true;choiceReady?:true;source:AssistFrame})=>void)&
- {encoding?:VideoEncodingCache};
+ {encoding?:VideoEncodingCache;ready?:()=>boolean};
 export function videoChoiceHint(frontmost:boolean|undefined,controls:VoiceSurface['controls']):{choiceReady?:true}{
  return frontmost===true&&hasVoiceChoices(controls)?{choiceReady:true}:{};
 }
@@ -328,7 +328,7 @@ async function measure<T>(report:ReceiptMetric|undefined,event:ReceiptStage,star
 }
 
 type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>,preceding?:VoiceSurface)=>Promise<void>;
-type Review={observe:(surface:VoiceSurface)=>void;previous?:VoiceSurface;video?:VideoSink;unavailable?:()=>void;settleDisclosure?:boolean}|
+type Review={observe:(surface:VoiceSurface)=>void;previous?:VoiceSurface;video?:VideoSink;clip?:symbol;expectedIdentity?:string;unavailable?:()=>void;settleDisclosure?:boolean}|
  {inspect:Inspect;before:VoiceSurface;intent:VoiceAction;quick?:boolean;beforeDispatch?:()=>void;watch?:InputWatch;receipt?:(elapsed:number)=>void;metric?:ReceiptMetric};
 
 // Keep a failed read serialized until both local tasks are finished. In
@@ -417,10 +417,51 @@ type Connection=Awaited<ReturnType<typeof connectDriver>>;
 
 // Native capture is bound to a confirmed window. Legacy systems and a lost
 // transport can use the original guarded capture, never an unbound screen.
-class ControlStream{
+export class ControlStream{
  private stream?:WindowStream;
  private pending?:string;
  private title?:string;
+ private document?:string;
+ private epoch=randomUUID();
+ private transportLost=false;
+ private startup=true;
+ private renewal?:{clip:symbol;until:number};
+ // A new helper's frame counter starts over. A prefetch from the old
+ // pipe must fail validation even if both counters happen to be equal.
+ evidence(revision?:string){
+  return this.stream&&revision!==undefined?this.epoch+'/'+revision:undefined;
+ }
+ endStartup(){
+  this.startup=false;
+  this.renewal=undefined;
+ }
+ deferFirstVideo(clip:symbol,title:string,preview?:{expected:string;observed:string}){
+  if(!this.startup||!this.transportLost||this.pending!==undefined||this.document!==this.ref.document)return false;
+  // The very first native check can lose its transport before learning a
+  // title. Only a fully reviewed read matching the confirmed preview may
+  // supply that title. The new helper must independently agree with it.
+  if(this.title===undefined){
+   if(!preview?.expected||preview.expected!==preview.observed)return false;
+   this.title=title;
+  }else if(title!==this.title)return false;
+  this.startup=false;
+  this.renewal={clip,until:performance.now()+1350};
+  return true;
+ }
+ // Only the next ordinary, guarded read of this speech segment can
+ // reopen a lost transport. Never restart for a revoked or changed target.
+ async renewFirstVideo(clip:symbol,title:string,signal:AbortSignal){
+  const next=this.renewal;
+  this.renewal=undefined;
+  if(!next||next.clip!==clip||performance.now()>=next.until||!this.transportLost||this.pending!==undefined)return;
+  check(signal);
+  if(title!==this.title||this.document!==this.ref.document)fail('assist_changed');
+  this.transportLost=false;
+  this.epoch=randomUUID();
+  this.preparedVideo=false;
+  this.stream=this.open();
+  await this.check(signal,title);
+ }
  frontmost?:boolean;
  webReader=false;
  get boundTitle(){return this.stream?this.title:undefined;}
@@ -437,6 +478,7 @@ class ControlStream{
   return action.action==='click'&&miss?.plan===plan.revision&&miss.id===action.id?miss.sample:undefined;
  }
  dispatched(revision:string|undefined,animated:boolean){
+  this.endStartup();
   this.panelMiss=undefined;
   this.pending=revision;
   this.animated=animated;
@@ -447,6 +489,10 @@ class ControlStream{
  }
  async pinSection(target:Parameters<WindowStream['pinSection']>[0],signal:AbortSignal){
   try{return !!await this.stream?.pinSection(target,signal);}
+  catch(error){this.fallback(error,signal);return false;}
+ }
+ async pinLauncher(target:Parameters<WindowStream['pinLauncher']>[0],signal:AbortSignal){
+  try{return !!await this.stream?.pinLauncher(target,signal);}
   catch(error){this.fallback(error,signal);return false;}
  }
  async webInverse(target:Parameters<WindowStream['webInverse']>[0],signal:AbortSignal){
@@ -484,32 +530,37 @@ class ControlStream{
   }
   catch(error){this.fallback(error,signal);}
  }
- constructor(readonly ref:WindowRef){
-  if(process.platform==='darwin')this.stream=new WindowStream(pointProgram(),ref);
+ constructor(readonly ref:WindowRef,private open=()=>process.platform==='darwin'?new WindowStream(pointProgram(),ref):undefined,
+  private validate=verify){
+  this.document=ref.document;
+  this.stream=open();
  }
- close(){this.stream?.close();this.stream=undefined;}
+ close(){this.stream?.close();this.stream=undefined;this.transportLost=false;this.renewal=undefined;}
  private fallback(error:unknown,signal:AbortSignal){
   this.close();
   check(signal);
   if(!(error instanceof Error)||error.message!=='assist_stream_unavailable')throw error;
+  this.transportLost=true;
  }
  async check(signal:AbortSignal,title?:string,target?:Parameters<WindowStream['webInverse']>[0]){
   if(this.stream){
    try{
     const state=await this.stream.check(signal,target);
-    if(title!==undefined&&state.title!==title)fail('assist_changed');
+    if(title!==undefined&&state.title!==title||this.title!==undefined&&(state.title!==this.title||state.document!==this.document))fail('assist_changed');
     this.frontmost=state.frontmost;
     this.webReader=state.webReader===true;
     this.title=state.title;
+    this.document=state.document;
     return state;
    }catch(error){this.fallback(error,signal);}
   }
   this.frontmost=undefined;
-  const row=await verify(this.ref,'control',signal);
+  const row=await this.validate(this.ref,'control',signal);
+  if(row.document!==this.document)this.transportLost=false;
   return {title:undefined,document:row.document,revision:undefined};
  }
  private preparedVideo=false;
- async frame(title:string,signal:AbortSignal,video:boolean|VideoEncodingCache=false){
+ async frame(title:string,signal:AbortSignal,video:boolean|VideoEncodingCache=false):Promise<Awaited<ReturnType<WindowStream['frame']>>|undefined>{
   if(!this.stream)return;
   try{
    if(video&&!this.preparedVideo){
@@ -520,7 +571,8 @@ class ControlStream{
   }
   catch(error){
    this.fallback(error,signal);
-   await verify(this.ref,'control',signal);
+   const row=await this.validate(this.ref,'control',signal);
+   if(row.document!==this.document)this.transportLost=false;
   }
  }
 }
@@ -662,7 +714,7 @@ function sameDisclosure(a:DisclosureStamp,b:DisclosureStamp|undefined){
 // fence the result after ACK and authorization, then validate the inverse.
 // Keep fast replies on the original path without waiting for a paint.
 export async function overlapDisclosureRead<T>(ack:Promise<T>,signal:AbortSignal,
- revision:(claim:boolean,baseline:boolean)=>Promise<DisclosureStamp|undefined>,read:()=>Promise<boolean|Item|undefined>,waitMs=165){
+ revision:(claim:boolean,baseline:boolean)=>Promise<DisclosureStamp|undefined>,read:()=>Promise<boolean>,waitMs=165){
  let pending=true;
  const timer=new AbortController();
  const reply=ack.finally(()=>{pending=false;timer.abort();});
@@ -709,7 +761,7 @@ export async function overlapDisclosureRead<T>(ack:Promise<T>,signal:AbortSignal
 }
 
 export async function verifiedNavigationObservation(response:Item,ref:ToolbarWindow,before:VoiceSurface,action:VoiceAction,
- prior:NavigationSite,refresh?:(args:Item)=>Promise<Item>,afterAck?:{sent:number;at:number;signal:AbortSignal;webInverse?:()=>Promise<boolean>;toolbar?:{state?:Item}}){
+ prior:NavigationSite,refresh?:(args:Item)=>Promise<Item>,afterAck?:{sent:number;at:number;signal:AbortSignal;webInverse?:()=>Promise<boolean>;toolbar?:true}){
  const packet=response.observation;
  if(response.ok!==true||response.executed!==1||response.failed_step!=null||response.total!==undefined&&response.total!==1||
     response.observe!=null||response.window_state!=null||response.error||response.isError||response.screenshot_file_path)return false;
@@ -722,9 +774,11 @@ export async function verifiedNavigationObservation(response:Item,ref:ToolbarWin
   check(signal);
   if(!('web' in prior)){
    if(!toolbar||webInverse)return false;
-   if(toolbar.state&&await verifySnapshot(toolbar.state))return true;
+   // A toolbar can move its button while the content underneath is
+   // animating. Only walk it once, after the successful driver reply.
+   const fresh=await read();
    check(signal);
-   return verifySnapshot(await read());
+   return verifySnapshot(fresh);
   }
   if(toolbar)return false;
   if(webInverse&&prior.site.anonymous){
@@ -822,6 +876,20 @@ export function opensNamedPanel(before:VoiceSurface,action:VoiceAction){
  return action.action==='click'&&canVerifyLocally(before,action)&&!quickNavigationTarget(before,action)&&
   (webPanelTarget(before,action)||before.controls.some(c=>c.id===action.id&&c.role==='AXButton'&&/^(展开|显示)/u.test(c.label)));
 }
+// Some projections omit AXExpanded. Only the same untyped, uniquely
+// named launcher with its independent link is eligible for a native read.
+// The helper must actually see false before, and true after, on the same
+// live element and document. A missing launcher still needs the full panel.
+export function nativePanelTarget(before:VoiceSurface,action:VoiceAction,
+ ref:Pick<WindowRef,'x'|'y'|'width'|'height'>,current=before){
+ if(action.action!=='click'||!samePanelLauncher(before,action,current)||disclosureControl(before,action)||
+    !opensNamedPanel(before,action))return;
+ const box=localGuideTarget(current,action),label=current.controls.find(c=>c.id===action.id)?.label;
+ if(!box||!label)return;
+ const x=ref.x+box.x*ref.width,y=ref.y+box.y*ref.height,w=box.w*ref.width,h=box.h*ref.height;
+ if(![x,y,w,h].every(Number.isFinite)||w<4||h<4||w>1024||h>1024)return;
+ return {x,y,w,h,label,expanded:false};
+}
 // Repainting and the AX tree can advance independently. Start the
 // first full read on paint or after a short head start, whichever comes
 // first. The acknowledgement is mandatory, and the original repaint
@@ -905,7 +973,7 @@ async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:Abor
  before:VoiceSurface,action:VoiceAction,treeText:AssistTreeText,metric:ReceiptMetric|undefined,
  ready:Promise<Awaited<ReturnType<typeof guardTools>>|undefined>,
  repaint:Promise<unknown>=Promise.resolve(),isolated?:()=>Promise<Item|undefined>|undefined,
- remember?:(revision?:string)=>void,path?:ReturnType<typeof receiptPath>,entrySnapshot?:string,panel?:{snapshot:string;plan:VoiceSurface;timing:PanelTiming}){
+ remember?:(revision?:string)=>void,path?:ReturnType<typeof receiptPath>,entrySnapshot?:string,panel?:{snapshot:string;plan:VoiceSurface;timing:PanelTiming;native:boolean}){
  let projection=false;
  const [tree]=await together(ready.then(call=>measure(metric,'axRead',async()=>{
   const pending=isolated?.();
@@ -931,6 +999,16 @@ async function independentReceipt(ref:WindowRef,stream:ControlStream,signal:Abor
      tree.bounds!=null&&!sameFrame(tree.bounds,ref))return false;
   const target=verifiedLocalTarget(before,action,surface,panelProgress(panel.timing,metric));
   if(target!==undefined)return panelToken(tree,tokens.get(target));
+  if(panel.native&&action.action==='click'&&stream.frontmost===true&&stream.webReader&&
+     nativePanelTarget(before,action,ref,surface)&&panelToken(tree,tokens.get(action.id))&&
+     await measure(metric,'axRead',()=>stream.prove(signal))){
+   const latest=await measure(metric,'receiptCheck',()=>stream.check(signal,tree.title));
+   check(signal);
+   if(latest.revision===current.revision&&stream.frontmost===true&&stream.webReader){
+    metric?.('nativeProven',1);
+    return true;
+   }
+  }
   stream.missed(panel.plan,action,{source:panel.snapshot,observed:tree.entrySnapshot,paint:current.revision,timing:panel.timing});
   return false;
  }
@@ -1043,14 +1121,18 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
   // A bound, read-only observation never issues input. Inspect its entire
   // tree alongside the local OCR pass. Actions still compare both revisions.
   const observed=review&&'observe' in review;
-  const sink=review&&'observe' in review?review.video:undefined;
+  const candidateSink=review&&'observe' in review?review.video:undefined;
+  const sink=candidateSink?.ready?.()===false?undefined:candidateSink;
+  const clip=review&&'observe' in review?review.clip:undefined;
   const first=!sink&&(prior||observed)&&boundTitle!==undefined?undefined:await guard();
   if(sink&&boundTitle!==undefined&&first?.title!==boundTitle)fail('assist_changed');
   const title=first?.title??boundTitle??fail();
   const binding=review?'control':!!ref.document;
   if(!stream)await verify(ref,binding,signal);
+  if(clip&&sink?.ready?.())await stream?.renewFirstVideo(clip,title,signal);
+  const requestVideo=!!sink&&sink.ready?.()!==false;
   const capturedAt=performance.now();
-  const shot=await stream?.frame(title,signal,sink?.encoding??!!sink);
+  const shot=await stream?.frame(title,signal,requestVideo?sink.encoding??true:false);
   let frame:AssistFrame|undefined=shot&&{png:shot.png,width:shot.width,height:shot.height};
   const native=!!frame;
   if(!frame){
@@ -1077,6 +1159,9 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
    const section=!candidate&&review&&'inspect' in review&&review.receipt&&stream?.webReader&&
     stream.frontmost===true&&shot?.revision!==undefined?sectionReceiptTarget(review.before,review.intent):undefined;
    const pinnedSection=section&&stream&&await stream.pinSection(section,signal);
+   const launcher=!candidate&&!section&&review&&'inspect' in review&&review.receipt&&stream?.webReader&&
+    stream.frontmost===true&&shot?.revision!==undefined?nativePanelTarget(review.before,review.intent,ref):undefined;
+   const pinnedLauncher=launcher&&stream&&await stream.pinLauncher(launcher,signal);
    const last=await guard((get,active)=>images.review(checkedFrame,active,!!review&&'inspect' in review,async()=>{
     const tree=await get();
     if(tree.title!==title)fail('assist_changed');
@@ -1095,18 +1180,25 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
     images.remember(surface,capturedAt);
     if(call.toolbarObservation)images.noteToolbar(ref,last,surface,tokens);
     if('observe' in review){
+     if(review.expectedIdentity!==undefined&&surface.identity!==review.expectedIdentity)fail('assist_changed');
      review.observe(surface);
      try{
-      if(!shot?.video||revision===undefined)review.unavailable?.();
-      else if(sink&&shot.revision!==undefined){
-       const moving=revision!==shot.revision;
-       if(!moving||first&&checkedMotionFrame(ref,first,last,surface,performance.now()-capturedAt))
-        sink({...shot.video,stableHash:surface.image,identity:surface.identity,
-         axRevision:surface.axRevision,source:frame,...(moving?{moving:true}:{}),
-         ...videoChoiceHint(stream?.frontmost,surface.controls)});
+      if(requestVideo&&sink.ready?.()!==false){
+       if(!shot?.video||revision===undefined){
+        const preview=review.expectedIdentity?{expected:review.expectedIdentity,observed:surface.identity}:undefined;
+        if(shot?.videoUnavailable||!clip||!stream?.deferFirstVideo(clip,title,preview))review.unavailable?.();
+       }else if(shot.revision!==undefined){
+        const moving=revision!==shot.revision;
+        if(!moving||first&&checkedMotionFrame(ref,first,last,surface,performance.now()-capturedAt)){
+         stream?.endStartup();
+         sink({...shot.video,stableHash:surface.image,identity:surface.identity,
+          axRevision:surface.axRevision,source:frame,...(moving?{moving:true}:{}),
+          ...videoChoiceHint(stream?.frontmost,surface.controls)});
+        }
+       }
       }
      }catch{/* Optional transport failure keeps the verified PNG path. */}
-     return {frame,capturedAt,frameReadyAt,native,revision:shot?.revision};
+     return {frame,capturedAt,frameReadyAt,native,revision:stream?.evidence(shot?.revision)};
     }
     // Never expose a sender for an inconsistent sample. Discard its
     // baseline so a second read obtains two fresh trees around the image.
@@ -1136,16 +1228,19 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       action.action==='click'&&review.intent.action==='click'&&review.intent.id===action.id&&
       surface.axRevision===review.before.axRevision&&surface.identity===review.before.identity&&
       sectionReceiptTarget(surface,action)!==undefined;
+     const launcherBound=!!pinnedLauncher&&revision!==undefined&&stream?.webReader===true&&stream.frontmost===true&&
+      !!last.entrySnapshot&&action.action==='click'&&review.intent.action==='click'&&review.intent.id===action.id&&
+      surface.axRevision===review.before.axRevision&&nativePanelTarget(review.before,action,ref,surface)!==undefined;
      const pinned=sectionBound||bound!==undefined&&revision!==undefined&&matchesReceiptTarget(bound,surface,action,ref);
      const reversible=!pinned&&review.receipt&&stream&&revision!==undefined&&candidate&&call.fullObservation&&
       step.tool==='click'&&matchesReceiptTarget(candidate,surface,action,ref);
      const toolbar=reversible&&call.toolbarObservation?toolbarReceipt(ref,last,step.args.element_token):undefined;
      const site=toolbar??(reversible?webButtonReceipt(ref,last,step.args.element_token):undefined);
      const direct=canReadWebInverse(site,stream)?candidate:undefined;
-     const readToolbar=toolbar&&stream?.frontmost===false?client.receiptReader:undefined;
-     const afterAck=!!direct||!!readToolbar||webExpansionAfterAck(site,candidate?.label);
+     const backgroundToolbar=!!toolbar&&stream?.frontmost===false;
+     const afterAck=!!direct||backgroundToolbar||webExpansionAfterAck(site,candidate?.label);
      const inlineEntry=!!entrySnapshot&&call.fastEntry&&call.fullObservation;
-     const observe=(site?!afterAck:inlineEntry||!pinned&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action))?
+     const observe=(site?!afterAck:inlineEntry||!pinned&&!launcherBound&&review.receipt&&stream&&snapshot&&call.fullObservation&&step.tool==='click'&&canVerifyLocally(surface,action))?
       {since:null,tree_format:'elements',include_screenshot:false,max_elements:2000,timeout_ms:treeBudget,...(toolbar?{max_depth:2}:{})}:undefined;
      const isolated=candidate&&!pinned&&!site&&!observe&&stream&&review.receipt&&revision!==undefined&&step.tool==='click'&&canVerifyLocally(surface,action)?
       client.receiptReader:undefined;
@@ -1203,10 +1298,10 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
        if(current.command!==command||current.version!==version)fail('assist_changed');
        return read;
       });
-      const readEarly=direct?()=>stream.webInverse(direct,signal):
-       readToolbar?()=>readToolbar(ref.pid,ref.window,signal,2):undefined;
       const front=stream.frontmost;
-      const received=readEarly&&revision!==undefined?
+      // Only an inverse at a fixed site has a local fence. A moving
+      // toolbar would invalidate its own speculative read every frame.
+      const received=direct&&revision!==undefined?
        overlapDisclosureRead(ack,signal,async(claim,baseline)=>{
         if(claim){
          // Do the final revision comparison *after* the post-ACK checks.
@@ -1222,11 +1317,8 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
         async()=>{
          await review.watch?.check();
          check(signal);
-         return measure<boolean|Item|undefined>(metric,'axRead',readEarly);
-        // A shallow, background toolbar walk uses an independent
-        // read-only channel. Start it while the driver is still waiting.
-        // The post-ack permission, full revision and age fences still apply.
-        },readToolbar?75:undefined):ack.then(value=>({value,candidate:undefined}));
+         return measure(metric,'axRead',()=>stream.webInverse(direct,signal));
+        }):ack.then(value=>({value,candidate:undefined}));
       const proof=received.then(async({value:{response,at},candidate:early})=>{
        let refreshed=false;
        const refresh=async(args:Item)=>{
@@ -1244,7 +1336,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
        }:undefined;
        const verified=await measure(metric,'axRead',
         ()=>verifiedNavigationObservation(response,ref,surface,action,site,refresh,
-         afterAck?{sent:started,at,signal,webInverse,toolbar:readToolbar?{state:record(early)?early:undefined}:undefined}:undefined));
+         afterAck?{sent:started,at,signal,webInverse,toolbar:backgroundToolbar?true:undefined}:undefined));
        if(!verified)return;
        // Only a successfully consumed pre-read already passed the last
        // fence. A replacement snapshot has its own window and input checks.
@@ -1330,7 +1422,8 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       // Text is read only after a successful write and fresh permissions.
       // Its native repaint may overlap the read but must finish before proof.
       const panel=!wake&&last.entrySnapshot&&opensNamedPanel(surface,action)?
-       {snapshot:last.entrySnapshot,plan:review.before,timing:{start:started,seen:new Set<PanelStage>()}}:undefined;
+       {snapshot:last.entrySnapshot,plan:review.before,native:launcherBound,timing:{start:started,seen:new Set<PanelStage>()}}:undefined;
+      if(panel?.native)metric?.('nativePinned',1);
       const gate:Promise<unknown>=wake?receiptReadStart(ack,wake,path,stream.frontmost):
        panel?panelReadStart(ack,redraw,signal):entrySnapshot?ack:together(ack,redraw);
       const bind=async()=>{
@@ -1499,6 +1592,7 @@ export function createAssistCapture(){
  let feed:ControlStream|undefined;
  let overlay:AssistGuide|undefined;
  let videoSink:VideoSink|undefined;
+ let videoClip:symbol|undefined;
  let videoUnavailable:(()=>void)|undefined;
  function stopFeed(){overlay?.close();overlay=undefined;feed?.close();feed=undefined;}
  function withControl<T extends {frame:AssistFrame|undefined}>(id:string,ref:WindowRef,signal:AbortSignal,
@@ -1532,7 +1626,7 @@ export function createAssistCapture(){
   return withControl(id,ref,signal,(connection,active,stream)=>sample(ref,connection,active,review,stream),prefetch&&'observe' in review);
  }
  return {
-  setVideoSink(sink?:VideoSink,unavailable?:()=>void){videoSink=sink;videoUnavailable=unavailable;},
+  setVideoSink(sink?:VideoSink,unavailable?:()=>void){videoSink=sink;videoClip=sink?Symbol():undefined;videoUnavailable=unavailable;},
   watchInput(panel:PanelBounds|undefined,stop:()=>void){
    if(process.platform!=='darwin'||lifetime.signal.aborted)return;
    return watchVoiceInput(pointProgram(),panel,stop);
@@ -1592,21 +1686,23 @@ export function createAssistCapture(){
     const observed=await stream?.check(live);
     check(live);
     if(ref!==controlled(id))fail('assist_changed');
-    return {frame:undefined,current:revision!==undefined&&observed?.revision===revision};
+    return {frame:undefined,current:revision!==undefined&&stream?.evidence(observed?.revision)===revision};
    });
    return result.current;
 
   },
-  async observe(id:string,signal:AbortSignal,settleDisclosure=false,prefetch=false,previous?:VoiceSurface):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;frameReadyAt?:number;native?:boolean;revision?:string}>{
+  async observe(id:string,signal:AbortSignal,settleDisclosure=false,prefetch=false,previous?:VoiceSurface,expectedIdentity?:string):Promise<{app:string;frame:AssistFrame;surface:VoiceSurface;capturedAt?:number;frameReadyAt?:number;native?:boolean;revision?:string}>{
    const ref=controlled(id),active=signalFor(signal);
    let surface:VoiceSurface|undefined;
-   const sink=videoSink;
+   const sink=videoSink?.ready?.()===false?undefined:videoSink,clip=videoClip;
    const activeFeed=feed;
-   const {frame,capturedAt,frameReadyAt,native,revision}=await readControl(id,ref,active,{settleDisclosure,previous:sink?undefined:previous,observe:current=>{surface=current;},
+   const ready=()=>!active.aborted&&videoSink===sink&&videoClip===clip&&refs.get(id)===ref&&feed===activeFeed&&sink?.ready?.()!==false;
+   const {frame,capturedAt,frameReadyAt,native,revision}=await readControl(id,ref,active,{settleDisclosure,previous:sink?undefined:previous,
+    clip:prefetch?clip:undefined,expectedIdentity,observe:current=>{surface=current;},
     video:sink&&activeFeed?.ref===ref?Object.assign((video:Parameters<VideoSink>[0])=>{
-     if(!active.aborted&&videoSink===sink&&refs.get(id)===ref&&feed===activeFeed)sink(video);
-    },{encoding:sink.encoding}):undefined,
-    unavailable:()=>{if(sink&&!active.aborted&&sink===videoSink&&feed===activeFeed)videoUnavailable?.();}
+     if(ready())sink(video);
+    },{encoding:sink.encoding,ready}):undefined,
+    unavailable:()=>{if(sink&&ready())videoUnavailable?.();}
    },prefetch);
    if(!surface||active.aborted||refs.get(id)!==ref){frame.png.fill(0);check(active);return fail('assist_changed');}
    return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt,frameReadyAt,native,revision};

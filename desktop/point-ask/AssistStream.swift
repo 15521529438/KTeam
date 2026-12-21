@@ -46,6 +46,20 @@ enum AssistStream {
         guard let reference else { return false }
         return SHA256.hash(data:bytes).elementsEqual(reference)
     }
+    // Only an initial encode may replace the hardware session. Both attempts
+    // use this request's pixels. No packet or reference survives a failure.
+    struct VideoStartup {
+        private var attempted = false
+        mutating func encode(_ attempt:() throws -> Data, replace:() -> Bool) throws -> Data {
+            let first = !attempted
+            attempted = true
+            do { return try attempt() }
+            catch {
+                guard first, replace() else { throw error }
+                return try attempt()
+            }
+        }
+    }
     static func run(_ arguments:[String]) -> Never {
         guard #available(macOS 14.2,*), arguments.count == 2,
               let pid = pid_t(arguments[0]), pid > 0,
@@ -71,12 +85,14 @@ enum AssistStream {
         var owner:NSDictionary?
         var source:WindowFeed?
         var pinned:PinnedButton?
+        var sectionWake:WindowFrames.SectionWake?
         while let command = readLine(strippingNewline:false) {
             let requested = mach_absolute_time()
             let wait = waitRevision(command)
             let reference = try videoReference(command)
             let video = command == "video\n" || reference != nil, prewarm = command == "prewarm\n"
-            let pin = command.hasPrefix("pin ") || command.hasPrefix("exp "), prove = command == "prove\n", web = command.hasPrefix("web ")
+            let expansion = command.hasPrefix("exp ") || command.hasPrefix("pnl ")
+            let pin = command.hasPrefix("pin ") || expansion, prove = command == "prove\n", web = command.hasPrefix("web ")
             let region = command.hasPrefix("roi ")
             guard command == "check\n" || command == "frame\n" || ((video || prewarm) && owner != nil) ||
                   ((wait != nil || pin || prove || web || region) && owner != nil && source != nil) else { throw Failure.invalid }
@@ -96,6 +112,9 @@ enum AssistStream {
                 bytes.resetBytes(in:bytes.indices)
                 videoBytes.resetBytes(in:videoBytes.indices)
             }
+            // Only plain binding checks may intervene between pinning a
+            // heading and the first read-only wait on this same pipe.
+            if wait == nil && command != "check\n" { sectionWake = nil }
             if web {
                 pinned = nil
                 row["webInverse"] = PinnedButton.Target.parse(command).map {
@@ -103,7 +122,12 @@ enum AssistStream {
                 } ?? false
             } else if pin {
                 pinned = nil
-                if let target = command.hasPrefix("exp ") ? PinnedButton.Target.section(command) : PinnedButton.Target.parse(command) {
+                if let target = expansion ? PinnedButton.Target.section(command) : PinnedButton.Target.parse(command) {
+                    if command.hasPrefix("exp "), let feed = source,
+                       let x = row["x"] as? CGFloat, let y = row["y"] as? CGFloat,
+                       let w = row["width"] as? CGFloat, let h = row["height"] as? CGFloat {
+                        sectionWake = feed.frames.sectionWake(target.frame,window:CGRect(x:x,y:y,width:w,height:h))
+                    }
                     pinned = PinnedButton.match(target,pid:pid,row:row)
                 }
                 row["pinned"] = pinned != nil
@@ -143,7 +167,9 @@ enum AssistStream {
                     throw error
                 }
             } else if let wait, let feed = source {
-                try feed.frames.waitForChange(since:wait)
+                let hint = sectionWake
+                sectionWake = nil
+                try feed.frames.waitForChange(since:wait,section:hint)
             }
             if let feed = source {
                 // A notification is just a wakeup. Check the original
@@ -182,6 +208,12 @@ enum AssistStream {
     // parent to bind as well. Per-call timeouts and node caps are unchanged.
     static func buttonBudget(section:Bool) -> TimeInterval {
         section ? 0.125 : 0.065
+    }
+
+    // Keep section and launcher parent roles disjoint. A launcher has
+    // to be a child of the document or its presentation group.
+    static func expansionContainer(_ role:String?,launcher:Bool) -> Bool {
+        launcher ? (role == "AXWebArea" || role == "AXGroup") : role == "AXHeading"
     }
 
     static func expansionMatches(_ value:Any?,initial:Bool,after:Bool) -> Bool {
@@ -363,9 +395,10 @@ private struct PinnedButton {
         let x,y,w,h:Double
         let label,inverse:String
         var expanded:Bool?
+        var launcher:Bool?
         var frame:CGRect { CGRect(x:x,y:y,width:w,height:h) }
 
-        // Read-only. A heading button must expose a real boolean
+        // Read-only. The same button must expose a real boolean
         // AXExpanded both before and after the authorized driver click.
         // This command never enters the host disclosure/input protocol.
         static func section(_ command:String) -> Target? {
@@ -374,7 +407,8 @@ private struct PinnedButton {
                 let label:String
                 let expanded:Bool
             }
-            guard command.hasPrefix("exp "), command.hasSuffix("\n"), command.utf8.count <= 1029 else { return nil }
+            let launcher = command.hasPrefix("pnl ")
+            guard launcher || command.hasPrefix("exp "), command.hasSuffix("\n"), command.utf8.count <= 1029 else { return nil }
             let encoded = String(command.dropFirst(4).dropLast())
             guard let data = Data(base64Encoded:encoded), data.base64EncodedString() == encoded,
                   let object = try? JSONSerialization.jsonObject(with:data) as? [String:Any], object.count == 6,
@@ -384,7 +418,10 @@ private struct PinnedButton {
                   !t.label.isEmpty, t.label.utf16.count <= 160,
                   t.label == t.label.trimmingCharacters(in:.whitespacesAndNewlines),
                   t.label.rangeOfCharacter(from:.controlCharacters) == nil else { return nil }
-            return Target(x:t.x,y:t.y,w:t.w,h:t.h,label:t.label,inverse:t.label,expanded:t.expanded)
+            if launcher {
+                guard !t.expanded, t.label.range(of:#"^\p{L}[\p{L}\p{M}]{1,23}$"#,options:.regularExpression) != nil else { return nil }
+            }
+            return Target(x:t.x,y:t.y,w:t.w,h:t.h,label:t.label,inverse:t.label,expanded:t.expanded,launcher:launcher)
         }
 
         static func parse(_ command:String) -> Target? {
@@ -412,7 +449,7 @@ private struct PinnedButton {
     let target:Target
     let page:Page?
     let button,window:AXUIElement
-    let heading:AXUIElement?
+    let container:AXUIElement?
     let frame:CGRect
     let actions:[String]
     let expires:TimeInterval
@@ -805,20 +842,23 @@ private struct PinnedButton {
               abs(frame.width-target.w) <= 0.000001, abs(frame.height-target.h) <= 0.000001,
               let raw = attrs[kAXWindowAttribute], CFGetTypeID(raw as CFTypeRef) == AXUIElementGetTypeID() else { return nil }
         let window = raw as! AXUIElement
-        var heading:AXUIElement?
+        var container:AXUIElement?
         if let initial = target.expanded {
             guard AssistStream.expansionMatches(attrs[kAXExpandedAttribute],initial:initial,after:prior != nil),
                   let parent = attrs[kAXParentAttribute], CFGetTypeID(parent as CFTypeRef) == AXUIElementGetTypeID() else { return nil }
             let node = parent as! AXUIElement
             guard AXUIElementGetPid(node,&owner) == .success, owner == pid,
-                  let row = fields(node,[kAXRoleAttribute,kAXChildrenAttribute,kAXWindowAttribute],deadline),
-                  row[kAXRoleAttribute] as? String == "AXHeading", let host = row[kAXWindowAttribute],
+                  let row = fields(node,[kAXRoleAttribute,kAXChildrenAttribute,kAXWindowAttribute,
+                                         "AXHidden","AXVisible",kAXEnabledAttribute],deadline),
+                  AssistStream.expansionContainer(row[kAXRoleAttribute] as? String,launcher:target.launcher == true),
+                  row["AXHidden"] as? Bool != true, row["AXVisible"] as? Bool != false,
+                  row[kAXEnabledAttribute] as? Bool != false, let host = row[kAXWindowAttribute],
                   CFEqual(host as CFTypeRef,window), let children = row[kAXChildrenAttribute] as? [AXUIElement],
                   children.filter({ CFEqual($0,button) }).count == 1 else { return nil }
             if let prior {
-                guard let previous = prior.heading, CFEqual(node,previous) else { return nil }
+                guard let previous = prior.container, CFEqual(node,previous) else { return nil }
             }
-            heading = node
+            container = node
         }
         var names:CFArray?
         guard AXUIElementCopyActionNames(button,&names) == .success, let actions = names as? [String], actions.contains(kAXPressAction),
@@ -842,7 +882,7 @@ private struct PinnedButton {
             }
         }
         var page:Page?
-        guard bound, unique(window,button,target,label,deadline,&page), (heading == nil || page != nil),
+        guard bound, unique(window,button,target,label,deadline,&page), (container == nil || page != nil),
               AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
               ProcessInfo.processInfo.systemUptime < deadline else { return nil }
         if let prior {
@@ -852,7 +892,7 @@ private struct PinnedButton {
             default: return nil
             }
         }
-        return PinnedButton(target:target,page:page,button:button,window:window,heading:heading,frame:frame,actions:actions,expires:now+5)
+        return PinnedButton(target:target,page:page,button:button,window:window,container:container,frame:frame,actions:actions,expires:now+5)
     }
 }
 
@@ -970,13 +1010,51 @@ final class WindowFrames:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sen
         lock.broadcast()
     }
 
-    func waitForChange(since revision:UInt64) throws {
-        let deadline = Date(timeIntervalSinceNow:0.060)
+    // An AX notification can be the button entering its pressed state.
+    // For a disclosure, watch the content just below the heading instead.
+    // This hint never crosses the pipe, supplies a token or proves a result.
+    struct SectionWake {
+        fileprivate let rect:CGRect
+        fileprivate let size:CGSize
+        fileprivate let digest:SHA256.Digest
+        fileprivate let expires:TimeInterval
+
+        func changed(_ image:CVPixelBuffer?,now:TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool? {
+            guard now < expires, let image,
+                  CVPixelBufferGetWidth(image) == Int(size.width), CVPixelBufferGetHeight(image) == Int(size.height),
+                  let current = WindowPixels.digest(image,in:rect) else { return nil }
+            return current != digest
+        }
+    }
+
+    func sectionWake(_ heading:CGRect,window:CGRect) -> SectionWake? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, let image, !heading.isEmpty, !window.isEmpty, window.contains(heading) else { return nil }
+        let band = CGRect(x:heading.minX+heading.width/8,y:heading.maxY+max(4,heading.height/8),
+                          width:heading.width*0.75,height:heading.height*0.75)
+        guard window.contains(band) else { return nil }
+        let size = CGSize(width:CVPixelBufferGetWidth(image),height:CVPixelBufferGetHeight(image))
+        let sx = size.width/window.width, sy = size.height/window.height
+        let rect = CGRect(x:(band.minX-window.minX)*sx,y:(band.minY-window.minY)*sy,
+                          width:band.width*sx,height:band.height*sy).integral
+        guard rect.minY >= (heading.maxY-window.minY)*sy,
+              let digest = WindowPixels.digest(image,in:rect) else { return nil }
+        return SectionWake(rect:rect,size:size,digest:digest,expires:ProcessInfo.processInfo.systemUptime+1.35)
+    }
+
+    func waitForChange(since revision:UInt64,section:SectionWake? = nil) throws {
+        let deadline = Date(timeIntervalSinceNow:section == nil ? 0.060 : 0.090)
         lock.lock()
         defer { lock.unlock() }
         while !closed {
-            if dirty { compare(image) }
-            if generation != revision || !lock.wait(until:deadline) { break }
+            if let changed = section?.changed(image) {
+                if changed { break }
+            } else {
+                if dirty { compare(image) }
+                if generation != revision { break }
+            }
+            if !lock.wait(until:deadline) { break }
         }
         if let stopped { throw stopped }
     }
@@ -1091,6 +1169,7 @@ private final class WindowFeed {
     private var watch:DispatchSourceTimer?
     private var encoder:WindowH264?
     private var videoFailure:String?
+    private var startup = AssistStream.VideoStartup()
 
     func prepareVideo() -> Bool {
         if encoder == nil && videoFailure == nil {
@@ -1101,13 +1180,19 @@ private final class WindowFeed {
     }
 
     func encode(_ pixels:Data,into packet:inout Data) -> String? {
-        guard prepareVideo(), let encoder else { return videoFailure ?? "hardware" }
+        guard prepareVideo() else { return videoFailure ?? "hardware" }
         do {
-            packet = try encoder.encode(pixels)
+            packet = try startup.encode({
+                guard let encoder else { throw AssistStream.Failure.invalid }
+                return try encoder.encode(pixels)
+            }, replace:{
+                encoder = nil
+                return invalidation == nil && prepareVideo()
+            })
             return nil
         } catch {
             self.encoder = nil
-            videoFailure = "encoding"
+            if videoFailure == nil { videoFailure = "encoding" }
             return videoFailure
         }
     }

@@ -40,13 +40,13 @@ type Candidate=Target&{hint?:string;sampled?:true;realtime?:string;computer?:Voi
 type Context=AssistText&{question:string};
 type Hold={release:()=>void;started:boolean};
 type Session=Target&{
- quickNavigation?:boolean;sampled?:true;video?:{busy:boolean;partial?:(text:string)=>void;stop?:()=>void};
+ quickNavigation?:boolean;sampled?:true;video?:{busy:boolean;opened?:()=>void;partial?:(text:string)=>void;stop?:()=>void};
  localNavigation?:boolean;media?:VoiceMedia;timing?:VoiceTiming;endTurn?:(failed:boolean,interrupted:boolean)=>void;
  speech?:{ended:boolean;probing?:boolean};
  assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;idle:number;hard:number;
  sequence:number;failedControl?:number;turn?:{question:string;answer?:AssistText;hold?:Hold};previous?:Context;interrupting:boolean;
  computer?:VoiceComputer;instruction?:{question:string;controlId:string;clip:string;sequence:number};
- stream?:{id?:string;next:number;pending:boolean;sequence:number;hold?:Hold};segments:Set<string>;
+ stream?:{id?:string;next:number;pending:boolean;sequence:number;hold?:Hold;speech?:Session['speech']};segments:Set<string>;
 };
 const fail=(code:string)=>new KTeamError(code,409);
 const same=(a:Target,b:Target)=>a.roomId===b.roomId&&a.botId===b.botId;
@@ -172,16 +172,25 @@ export class VoiceBar{
   const stop=()=>{
    if(video.stop!==stop)return;
    video.stop=undefined;
-   clearTimeout(timer);tiles.close();encoding.close();video.partial=undefined;computer.setVideoSink();
+   clearTimeout(timer);tiles.close();encoding.close();video.opened=video.partial=undefined;computer.setVideoSink();
   };
   video.stop=stop;
   const valid=()=>video.stop===stop&&s.video===video&&this.current===s&&s.speech===speech&&!speech.ended&&
     !this.expired(s)&&this.now()<deadline&&!s.turn&&!s.interrupting;
+  const ready=()=>!!s.stream?.id&&s.stream.speech===speech&&valid()&&!video.busy&&media.ready;
   const sample=()=>{
    if(!valid())return stop();
-   if(!video.busy&&media.ready&&s.stream?.id)computer.prefetch(undefined,false,true);
+   if(ready())computer.prefetch(undefined,false,true);
    timer=setTimeout(sample,acknowledged?policy.delay(cadence.nextDelay(changed,video.busy)):160).unref();
    changed=false;
+  };
+  // The onset prefetch can finish before the host has a clip. Request
+  // a guarded refresh now, still subject to the capture rate limit.
+  video.opened=()=>{
+   if(!valid()||acknowledged)return;
+   s.timing?.frame('videoClipMs');
+   clearTimeout(timer);
+   sample();
   };
   video.partial=text=>{
    // Wake a quiet-page timer once on a change in intent. Repeated
@@ -193,9 +202,10 @@ export class VoiceBar{
   };
   computer.setVideoSink(Object.assign((frame:Parameters<VideoSink>[0])=>{
    const clip=s.stream?.id;
-   if(!clip||!valid()||video.busy||!media.ready)return;
+   if(!clip||!ready())return;
+   s.timing?.frame('videoFirstSampleMs');
    if(frame.moving)s.timing?.video('moving');
-   const current=()=>valid()&&s.stream?.id===clip;
+   const current=()=>valid()&&s.stream?.id===clip&&s.stream.speech===speech;
    video.busy=true;
    const settle=encoding.stage(frame);
    if(frame.reused)s.timing?.video('reused');
@@ -203,6 +213,7 @@ export class VoiceBar{
     if(!current())return;
     const ref=await media.send('screen',bytes);
     if(!ref||!current())return;
+    s.timing?.frame('videoFirstTicketMs');
     const reply=await this.remote(s,'voiceVideo',{clip,frame:ref,...area,...(frame.choiceReady===true?{choiceReady:true}:{})});
     if(!current())return;
     const refusal=refusedVideo.safeParse(reply).data;
@@ -216,6 +227,7 @@ export class VoiceBar{
     settle(current()?(result?.retained?'same':result?.event):undefined);
     if(!result||!current())return;
     if(result.event==='key'||result.event==='tile'){
+     s.timing?.frame('videoFirstBaseMs');
      changed=acknowledged=true;policy.accepted();
      s.timing?.area(result.reason,result.regions);
     }else if(result.event==='skipped'&&!result.retained){
@@ -223,7 +235,7 @@ export class VoiceBar{
     }
     s.timing?.video(result.event,result.bytes);
    }).catch(stop).finally(()=>{video.busy=false;});
-  },{encoding}),stop);
+  },{encoding,ready}),stop);
   timer=setTimeout(sample,160).unref();
  }
  private async audio(s:Session,packet:VoicePacket,tentative=false){
@@ -292,14 +304,21 @@ export class VoiceBar{
    return {...ok,text};
   };
   const stream=s.stream;
+  // Speech onsets arrive immediately. The audio queue may still be
+  // opening or closing a previous clip. Only its owner can end the sink.
+  const release=(owner:NonNullable<Session['stream']>)=>{
+   if(s.stream!==owner)return;
+   if(owner.speech===s.speech)s.video?.stop?.();
+   s.stream=undefined;
+  };
   if(!s.streaming&&(packet.action==='cancel'||packet.action==='transcribe')&&
    !s.segments.has(packet.id)&&s.segments.size>=voiceSegmentLimit)throw fail('voice_stream_closed');
   if(packet.action==='cancel'){
    if(!s.streaming)s.segments.add(packet.id);
-   s.computer?.discardWarm();
+   if(!s.speech||s.speech.ended||stream?.id===packet.id&&stream.speech===s.speech)s.computer?.discardWarm();
    if(s.instruction?.clip===packet.id){s.instruction=undefined;await send();}
    else if(stream?.id===packet.id){
-    s.video?.stop?.();s.stream=undefined;
+    release(stream);
     await send();
    }
    return ok;
@@ -322,21 +341,24 @@ export class VoiceBar{
   if(!s.streaming)throw fail('assist_invalid');
   if(packet.action==='start'){
    if(s.stream)throw fail('voice_stream_busy');
-   const capture:NonNullable<Session['stream']>={next:0,pending:false,sequence:s.sequence+1,hold};
+   const capture:NonNullable<Session['stream']>={next:0,pending:false,sequence:s.sequence+1,hold,speech:s.speech};
    s.stream=capture;
    try{
     const result=await send();
     if(!id.safeParse(result.id).success)throw fail('voice_stream_closed');
     capture.id=result.id;
-    s.timing?.visionStart(result.visionStartMs);
+    if(s.stream===capture&&s.speech===capture.speech){
+     s.timing?.visionStart(result.visionStartMs);
+     if(!hold)s.video?.opened?.();
+    }
     return {...ok,id:capture.id};
-   }catch(error){s.video?.stop?.();s.stream=undefined;throw error;}
+   }catch(error){release(capture);throw error;}
   }
   if(!stream||stream.id!==packet.id||stream.pending||stream.next!==packet.sequence)throw fail('voice_stream_closed');
   stream.pending=true;
   try{
-   const speech=s.speech;
-   if(packet.action==='audio'&&packet.quietTail&&s.computer&&speech&&!speech.ended&&!speech.probing&&
+   const speech=stream.speech;
+   if(packet.action==='audio'&&packet.quietTail&&s.computer&&speech&&s.speech===speech&&!speech.ended&&!speech.probing&&
       !s.turn&&!s.interrupting&&!stream.hold){
     // Recheck the cached frame while recognition is still running. A new
     // clip or pause cannot claim the pending refresh of a cancelled clip.
@@ -353,7 +375,7 @@ export class VoiceBar{
    return reply;
   }finally{
    stream.pending=false;
-   if(s.stream===stream&&packet.action==='finish'){s.video?.stop?.();s.stream=undefined;}
+   if(packet.action==='finish')release(stream);
   }
  }
  private async visualStep(s:Session,payload:Record<string,unknown>,guard:()=>void){

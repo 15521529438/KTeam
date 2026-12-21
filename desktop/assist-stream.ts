@@ -152,7 +152,7 @@ export class WindowStream{
    if(child.exitCode===null&&child.signalCode===null)child.kill();
   }
  }
- private async request(command:'check'|'frame'|'wait'|'video'|'prewarm'|'pin'|'exp'|'prove'|'web'|'roi',signal:AbortSignal,argument?:string){
+ private async request(command:'check'|'frame'|'wait'|'video'|'prewarm'|'pin'|'exp'|'pnl'|'prove'|'web'|'roi',signal:AbortSignal,argument?:string){
   if(signal.aborted)throw Error('assist_cancelled');
   if(this.reject)throw invalid();
   if(command==='frame'||command==='video'||command==='prewarm')this.pinned=undefined;
@@ -191,13 +191,13 @@ export class WindowStream{
       if(typeof h.title!=='string'||this.ref.document&&this.ref.document!==h.document||
          h.document!==undefined&&typeof h.document!=='string')throw invalid();
       if(this.binding&&(this.binding.title!==h.title||this.binding.document!==h.document))throw invalid();
-      if((command==='wait'||command==='pin'||command==='exp'||command==='prove'||command==='web'||h.revision!==undefined)&&!isRevision(h.revision))throw invalid();
+      if((command==='wait'||command==='pin'||command==='exp'||command==='pnl'||command==='prove'||command==='web'||h.revision!==undefined)&&!isRevision(h.revision))throw invalid();
       if(command==='roi'){
        if(!isRevision(h.revision)||typeof h.frontmost!=='boolean'||typeof h.webReader!=='boolean'||
           h.regionRevision!==undefined&&!isRevision(h.regionRevision)||
           Object.keys(h).some(k=>k!=='regionRevision'&&k!=='webReader'&&!proofFields.has(k)))throw invalid();
       }else if(h.regionRevision!==undefined)throw invalid();
-      if(command==='pin'||command==='exp'||command==='prove'||command==='web'){
+      if(command==='pin'||command==='exp'||command==='pnl'||command==='prove'||command==='web'){
        const key=command==='web'?'webInverse':command==='prove'?'proven':'pinned';
        if(typeof h[key]!=='boolean'||h.frontmost!==undefined&&typeof h.frontmost!=='boolean'||
           Object.keys(h).some(k=>k!==key&&!proofFields.has(k)))throw invalid();
@@ -251,16 +251,21 @@ export class WindowStream{
  // Invalidate before validation or I/O. Even a rejected replacement must
  // prevent a late acknowledgement from restoring the previous target.
  pin(target:ButtonTarget,signal:AbortSignal){
-  return this.bindButton(target,signal,false);
+  return this.bindButton(target,signal,'pin');
  }
  pinSection(target:SectionTarget,signal:AbortSignal){
-  return this.bindButton(target,signal,true);
+  return this.bindButton(target,signal,'exp');
  }
- private async bindButton(target:ButtonTarget|SectionTarget,signal:AbortSignal,section:boolean):Promise<boolean>{
+ pinLauncher(target:SectionTarget,signal:AbortSignal){
+  return this.bindButton(target,signal,'pnl');
+ }
+ private async bindButton(target:ButtonTarget|SectionTarget,signal:AbortSignal,kind:'pin'|'exp'|'pnl'):Promise<boolean>{
   const sequence=++this.pinSequence;
   this.pinned=undefined;
   if(!this.binding?.active)throw invalid();
-  const {header}=await this.request(section?'exp':'pin',signal,encodeButton(target,this.ref,section));
+  const payload=encodeButton(target,this.ref,kind!=='pin');
+  if(kind==='pnl'&&(!('expanded' in target)||target.expanded!==false||!/^\p{L}[\p{L}\p{M}]{1,23}$/u.test(target.label)))throw invalid();
+  const {header}=await this.request(kind,signal,payload);
   if(signal.aborted)throw Error('assist_cancelled');
   if(this.dead||sequence!==this.pinSequence)throw invalid();
   if(header.pinned!==true)return false;

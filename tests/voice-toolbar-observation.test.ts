@@ -390,29 +390,33 @@ test('晚一帧的重绘可唤醒一次原窗核验，仅容许按钮区域与�
  }
 });
 
-test('后台工具栏只取独立连接的新反向控件，过早按下态必须在成功投递后回读，禁止重复投递',async()=>{
+test('后台工具栏仅在成功投递后读取一次原窗完整两层，按下态、过期快照、中断均不证明成功',async()=>{
  const site=toolbarReceipt(ref,await readAssistTree(ref,async()=>state(previous,'old')),button.element_token)!;
  const good={...state(current,'fresh'),max_depth:2};
  const press=state([root,bar,{...button,element_token:'press:2'},menu],'press');
  let reads=0;
- const verify=(early?:Record<string,unknown>,fallback=good,extra:Record<string,unknown>={})=>verifiedNavigationObservation(
-  {ok:true,executed:1,total:1,...extra},ref,before,click,site,async args=>{
+ const verify=(snapshot:Record<string,unknown>=good,extra:Record<string,unknown>={},abort=false)=>{
+  const controller=new AbortController();
+  return verifiedNavigationObservation({ok:true,executed:1,total:1,...extra},ref,before,click,site,async args=>{
    reads++;
    assert.equal(args.max_depth,2);
    assert.equal(args.include_screenshot,false);
    assert.equal(args.steps,undefined);
-   return fallback;
-  },{sent:1,at:2,signal:new AbortController().signal,toolbar:{state:early}});
- assert.equal(await verify(good),true);
- assert.equal(reads,0);
+   if(abort)controller.abort();
+   return snapshot;
+  },{sent:1,at:2,signal:controller.signal,toolbar:true});
+ };
  for(const extra of [{executed:0},{failed_step:0},{total:2},{observation:{}},{window_state:{}}])
-  assert.equal(await verify(good,good,extra),false);
+  assert.equal(await verify(good,extra),false);
  assert.equal(reads,0);
- assert.equal(await verify(press),true);
- assert.equal(await verify(undefined),true);
+ assert.equal(await verify(),true);
+ assert.equal(reads,1);
  for(const bad of [press,{...good,snapshot_id:'old'},{...good,window_title:'其他'}])
-  assert.equal(await verify(bad,{...press,max_depth:2}),false);
- assert.equal(reads,5);
+  assert.equal(await verify(bad),false);
+ assert.equal(reads,4);
  await assert.rejects(verify({...good,pid:7}),/assist_capture/);
  await assert.rejects(verify({...good,truncated:true}),/assist_capture/);
+ await assert.rejects(verify(good,{},true),/assist_cancelled/);
+ assert.equal(await verify(),true);
+ assert.equal(reads,8);
 });

@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {voiceSurface,canVerifyLocally,describeAction,quickNavigationTarget,verifiedLocalTarget,webPanelTarget} from '../desktop/voice-controls.js';
-import {opensNamedPanel} from '../desktop/assist-capture.js';
+import {opensNamedPanel,nativePanelTarget} from '../desktop/assist-capture.js';
 import {spokenNavigation,navigationStep} from '../src/service/spoken-navigation.js';
 import {voiceControl} from '../src/protocol/voice-control.js';
 
@@ -33,6 +33,22 @@ test('网页悬浮入口需要同名链接与唯一明确的按钮，必须确�
  assert.equal(canVerifyLocally(before,click),true);
  assert.equal(verifiedLocalTarget(before,click,after),1);
  assert.equal(webPanelTarget({...before},click),false);
+});
+
+test('只在同一未标状态入口和独立同名链接都仍可见时补读原生布尔值，入口本身不算展开',()=>{
+ const target=nativePanelTarget(before,click,frame,surface([page,link,button]));
+ assert.ok(target);
+ assert.equal(target.label,button.label);
+ assert.equal(target.expanded,false);
+ for(const key of ['x','y','w','h'] as const)assert.ok(Math.abs(target[key]-button.frame[key])<1e-6);
+ assert.equal(verifiedLocalTarget(before,click,before),undefined);
+ assert.equal(nativePanelTarget(before,click,frame,after),undefined);
+ assert.equal(nativePanelTarget(surface([page,link,{...button,expanded:false}]),click,frame),undefined);
+ for(const rows of [
+  [page,button],[page,link,button,button],[page,link,button,close],[page,link,{...button,hidden:true}],
+  [page,{...link,identifier:'new'},button],[page,link,{...button,identifier:'new'}],
+  [page,link,{...button,frame:{...button.frame,y:616}}],[{...page,identifier:'other'},link,button]
+ ])assert.equal(nativePanelTarget(before,click,frame,surface(rows)),undefined);
 });
 
 test('入口消失、反向按钮和主体可分别计时，跨帧拼接和仅单项出现都不能证明展开',()=>{
