@@ -14,9 +14,9 @@ function markup(node:HostNode):string{
  return `<${node.localName}${attrs}>${node.childNodes.map(markup).join('')}</${node.localName}>`;
 }
 
-function findButton(node:HostNode,label:string):HostNode|undefined{
- if(node.localName==='button'&&String(node.attributes['aria-label']??node.textContent??'').includes(label))return node;
- for(const child of node.childNodes){const found=findButton(child,label);if(found)return found;}
+function findClickable(node:HostNode,label:string):HostNode|undefined{
+ if((node.localName==='button'||node.localName==='a'&&node.attributes.href)&&String(node.attributes['aria-label']??node.textContent??'').includes(label))return node;
+ for(const child of node.childNodes){const found=findClickable(child,label);if(found)return found;}
 }
 
 /** A tiny document, enough for React to mount a card and deliver one click. */
@@ -81,8 +81,8 @@ export async function withClickDom(run:(dom:{mount:(element:ReactElement)=>Promi
   await run({
    async mount(element){await unmount();root=createRoot(document.body as never);await act(async()=>{root!.render(element);});},
    async click(label){
-    const button=findButton(document.body as HostNode,label);
-    if(!button)throw Error('missing button '+label);
+    const button=findClickable(document.body as HostNode,label);
+    if(!button)throw Error('missing clickable element '+label);
     const key=Object.keys(button).find(name=>name.startsWith('__reactProps'));
     const props=key?button[key] as {onClick?:(event:object)=>void}:undefined;
     if(!props?.onClick)throw Error('missing click '+label);

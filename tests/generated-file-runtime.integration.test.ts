@@ -53,6 +53,22 @@ for(const method of ['interrupted','write','terminal'] as const)test(method==='i
   host=await proofHost(root,configRoot,f.upstream.options);
   assert.deepEqual(await latest(),sidebar);
   assert.equal(requests,2);
+  if(method==='write'){
+   const {roomId}=member;
+   const prior=(await api.work(roomId)).jobs.find((j:any)=>j.results?.some((r:any)=>r.messageId===reply.message.messageId));
+   const input={roomId,jobId:prior.id,id:'msg_'+'a'.repeat(32),mode:'append',text:'确认验收，请提供最终文件。'};
+   const queued=await api.appendWorkInput(input);
+   const followup=await until(async()=>(await api.work(roomId)).jobs.find((j:any)=>j.id===queued.receipt.queuedJobId&&j.state==='delivered'),{phase:'followup',timeoutMs:60000});
+   const finalId=followup.results[0].messageId;
+   const tail=(await api.conversationHistory({roomId,tail:true})).messages;
+   const cards=tail.filter((m:any)=>m.artifactReplyMessageId===finalId||m.artifactReplyMessageId===reply.message.messageId);
+   assert.equal(cards.length,1);
+   assert.equal(cards[0].messageId,artifact.messageId);
+   assert.equal(attachmentMessageView(cards[0])?.attachments[0]?.fileId,file!.fileId);
+   assert.equal((await api.previewMessageAttachment({roomId,messageId:cards[0].messageId,fileId:file!.fileId})).preview,preview.preview);
+   assert.equal((await api.appendWorkInput(input)).reused,true);
+   assert.equal((await latest()).messageId,finalId);
+  }
   return;
  }
  const memberFiles=await api.generatedFiles({roomId:member.roomId,botId:member.bot.id});assert.equal(memberFiles.items.length,1);const memberLibrary=await api.memberLibrary({botId:member.bot.id,roomId:member.roomId});assert.equal(memberLibrary.files.count,1);assert.equal(memberLibrary.memory.state,'unavailable');assert.equal(memberLibrary.memory.reason,'memory_review_busy');assert.equal(requests,2);assert.match(readFileSync(path,'utf8'),/Actual fictional output/);assert.equal(await findOwnerMessage(f.upstream,member.roomId,message=>message.sender.kind==='agent'&&message.sourceRef?.kind==='aimp_reply'),undefined);const toolCallId=page.items[0].toolCallId;await host.close();host=await proofHost(root,configRoot,f.upstream.options);const restored=await api.generatedFiles({roomId:member.roomId});assert.equal(restored.items.length,1);assert.equal(restored.items[0].id,page.items[0].id);assert.ok(['unknown','stopped','blocked'].includes(restored.items[0].workState));assert.equal((await hostRequest(root,'kteam-main','/v1/teams/'+member.roomId+'/generated-file-open?toolCallId='+toolCallId)).path,path);assert.equal(requests,2);writeFileSync(path,'changed externally');await assert.rejects(hostRequest(root,'kteam-main','/v1/teams/'+member.roomId+'/generated-file-open?toolCallId='+toolCallId),/generated_file_changed/);assert.equal(requests,2);

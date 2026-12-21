@@ -32,7 +32,7 @@ import {conversationWindow,mergeConversationWindow,acceptsConversationUpdate,typ
 import {MemberProfile,type MemberSettingsTab,type MemberProfileTab} from './member-profile';
 import {GrokBotDraft} from './grok-bot-draft';
 import {ComposerAttachmentList,useComposerAttachments} from './composer-attachments';
-import {attachmentMessageView,messageDisplayText} from '../../../src/protocol/message-attachments';
+import {messageDisplayText} from '../../../src/protocol/message-attachments';
 import {TeamRecipeDialog} from './team-recipes';
 import {executionFailure} from '../../../src/protocol/execution-failure';
 import React,{useCallback,useEffect,useLayoutEffect,useRef,useState,useMemo} from 'react';
@@ -50,7 +50,8 @@ import {createSendRecheck,isUnknownSendReceipt} from './send-recheck';
 import {ConversationWorkspace,type WorkspaceTab} from './conversation-workspace';
 import {TeamCoordinatorPicker} from './team-roles';
 import type {TeamRolesState} from '../../../src/service/team-roles';
-import {Markdown,type MessageFile} from './Markdown';
+import {artifactRows,messageFilesByReply} from './message-files';
+import {Markdown} from './Markdown';
 import {BotQuestionCard,ToolApprovalCard,ToolTrace,ApprovalReceiptNotice} from './harness-status';
 import {WelcomeFlow,AgentConnect,BotEditor,GroupEditor} from './flows';
 import {DueFollowups,useFollowupDue} from './business-followup-due';
@@ -401,31 +402,16 @@ function App(){
  const attentionRoomIds=useMemo(()=>inbox.questions?.length||inbox.approvals?.length
   ?[...(inbox.questions??[]),...(inbox.approvals??[])].map((item:any)=>item.roomId)
   :noAttention,[inbox.questions,inbox.approvals]);
- const messageItems=useMemo(()=>messages.map(message=>({
-  message,
+ const messageItems=useMemo(()=>artifactRows(messages).map(({message,workMessage})=>({
+  message,workMessage,
   anchors:message.sender.kind==='user'?messageAnchors(messageDisplayText(message)):[],
   controlLabel:message.sender.kind==='user'?stagedControlLabel(stagedInputReceipts.find(r=>r.roomId===message.roomId&&r.messageId===message.messageId)?.status):undefined,
-  job:jobs.find(job=>job.results?.some((result:any)=>result.messageId===message.messageId) || (message.sender.kind==='user'&&job.groupPlanAvailable&&job.originId===message.messageId)),
-  cards:jobs.find(j=>j.results?.some((r:any)=>r.messageId===message.messageId))?.cards?.filter((card:any)=>card.botId===message.sender.logicalAgentId),
+  job:jobs.find(job=>job.results?.some((result:any)=>result.messageId===workMessage.messageId) || (message.sender.kind==='user'&&job.groupPlanAvailable&&job.originId===message.messageId)),
+  cards:jobs.find(j=>j.results?.some((r:any)=>r.messageId===workMessage.messageId))?.cards?.filter((card:any)=>card.botId===message.sender.logicalAgentId),
   staged:message.sender.kind==='user'?jobs.filter(job=>job.stagedDelivery&&job.roomId===message.roomId&&job.originId===message.messageId):[],
  })),[messages,jobs,stagedInputReceipts]);
  const messageMap=useMemo(()=>new Map(messages.map(m=>[m.messageId,m])),[messages]);
- const attachedFiles=useMemo(()=>{
-  const byReply=new Map<string,MessageFile[]>();
-  for(const message of messages){
-   const source=message.artifactReplyMessageId??(message.sender.kind==='user'?message.replyToMessageId:undefined);
-   if(!source||!message.roomId)continue;
-   const roomId=message.roomId;
-   const files=byReply.get(source)??[];
-   for(const file of attachmentMessageView(message)?.attachments??[]){
-    if(files.some(entry=>entry.id===file.fileId))continue;
-    files.push({id:file.fileId,file:{name:file.name,roomId},
-     attachment:{roomId,messageId:message.messageId,fileId:file.fileId,name:file.name,extension:file.extension}});
-   }
-   if(files.length)byReply.set(source,files);
-  }
-  return byReply;
- },[messages]);
+ const attachedFiles=useMemo(()=>messageFilesByReply(messages,jobs,inputReceipts),[messages,jobs,inputReceipts]);
  const messageStates=useMemo(()=>new Map<string,any>((conversationData?.messageState??[]).map((m:any)=>[m.messageId,m])),[conversationData]);
  const act=async(action:()=>Promise<unknown>)=>{setBusy(true);setError('');try{await action();await load();await refresh();}catch(error){setError(explain(error));}finally{setBusy(false);}};
  const refreshRef=useRef(refresh);refreshRef.current=refresh;
@@ -722,7 +708,7 @@ function App(){
  <div className="conversation-work-statuses">{status?.workPaused===true&&<span className="conversation-work-status" role="status">全部工作已暂停</span>}{waitingJob&&<WorkWaitingNotice key={waitingJob.id} job={waitingJob} resultIds={waitingResultIds} onResult={(id,botId,messageId)=>{const exchange=waitingExchanges.find(exchange=>exchange.id===id);if(exchange)openPeerExchange(exchange,botId,messageId);}} bots={bots} busy={busy} onOpenConfirmation={openConfirmation} onSource={()=>showWorkOrigin(waitingJob.originId)} onMember={botId=>setMemberProfile({botId,roomId:room.roomId})} onDetails={()=>openWorkDetails(waitingJob.id)} onPause={()=>void act(()=>api.pause(room.roomId))}/>}
  </div>
  <div className="conversation-center"><ConversationScroll key={room.roomId} scrollRef={scroll} hasOlder={hasOlder} hasNewer={hasNewer} newerCount={newerCount} loadingOlder={loadingOlder} historyKey={roomId&&roomId+'\0'+roomCache.current.get(roomId)?.olderBefore} onOlder={older} onPosition={atBottom=>{if(!peerReturn.current&&!readingRecords.current.size)follow.current=atBottom;}} onLatest={async()=>{follow.current=true;readingRecords.current.clear();if(hasNewer)await refresh({latest:true});requestAnimationFrame(()=>scroll.current?.scrollTo({top:scroll.current.scrollHeight}));}}> {!messages.length&&!hasOlder&&room.kind!=='assistant'&&<div className="conversation-intro"><p>{room.kind==='group'?'发一条消息，说说这个群想推进什么。':'发一条消息，开始和成员交流。'}</p></div>}
- {messageItems.map(({message,controlLabel,job,anchors,cards,staged})=><React.Fragment key={message.messageId}>{message.sender.kind==='user'&&anchors.map((anchor,index)=><button key={index} className="text-button reference-source" onClick={()=>openReference(anchor)}>打开引用原消息</button>)}<ConversationMessage externalRoom={settings?.delivery==='external-agent'} onDailyUpdate={rememberDailyUpdate} roomKind={room.kind} controlLabel={controlLabel} onReading={readRecord} attachedFiles={attachedFiles.get(message.messageId)} job={job} readable={!modal&&!raw&&!peerView} sourceTitle={(message.sourceRef?.kind==='bot_private_message'||message.sourceRef?.kind==='assistant_relay')?rooms.find(r=>r.roomId===message.sourceRef.originRoomId)?.title:undefined} message={message} bots={bots} onAction={messageAction} state={messageStates.get(message.messageId)} cards={cards} speakingId={speakingId===message.messageId?speakingId:undefined} replyMessage={message.replyToMessageId?messageMap.get(message.replyToMessageId):undefined}/>
+ {messageItems.map(({message,workMessage,controlLabel,job,anchors,cards,staged})=><React.Fragment key={message.messageId}>{message.sender.kind==='user'&&anchors.map((anchor,index)=><button key={index} className="text-button reference-source" onClick={()=>openReference(anchor)}>打开引用原消息</button>)}<ConversationMessage externalRoom={settings?.delivery==='external-agent'} onDailyUpdate={rememberDailyUpdate} roomKind={room.kind} controlLabel={controlLabel} onReading={readRecord} workMessage={workMessage} attachedFiles={attachedFiles.get(workMessage.messageId)} job={job} readable={!modal&&!raw&&!peerView} sourceTitle={(message.sourceRef?.kind==='bot_private_message'||message.sourceRef?.kind==='assistant_relay')?rooms.find(r=>r.roomId===message.sourceRef.originRoomId)?.title:undefined} message={message} bots={bots} onAction={messageAction} state={messageStates.get(message.messageId)} cards={cards} speakingId={speakingId===message.messageId?speakingId:undefined} replyMessage={message.replyToMessageId?messageMap.get(message.replyToMessageId):undefined}/>
  {message.sender.kind==='user'&&answerReceipts.filter(receipt=>receipt.answerMessageId===message.messageId).map(receipt=><div key={receipt.jobId} className="external-reply-status" role="status">回答已收到 · {receipt.status}<button className="text-button" onClick={()=>{select(receipt.sourceRoomId);setNotificationJob(receipt.jobId);setPanel('inspector');}}>查看原工作</button></div>)}
  {room.kind==='group'&&message.sender.kind==='user'&&roomConnection?.roomId===room.roomId&&roomConnection.pickups&&
   <GroupReplyStatus message={message} messages={messages} bots={roomBots} pickups={roomConnection.pickups} paused={!!settings?.paused||!!status?.workPaused}
