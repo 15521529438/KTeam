@@ -8,6 +8,52 @@
   max-width: 100%;
   text-overflow: ellipsis;
 }
+.model-default-summary {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  margin: 0 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--rail);
+}
+.model-default-summary small {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.model-default-summary strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.model-default-summary span {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.model-default-summary.empty {
+  border-style: dashed;
+}
+.settings-provider-list .settings-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 6px;
+}
+.settings-model.is-default {
+  background: var(--surface-panel, #eaf2e3);
+  margin-left: -8px;
+  margin-right: -8px;
+  padding-left: 8px;
+  padding-right: 8px;
+  border-radius: 8px;
+}
 .settings-model .model-title {
   display: flex;
   align-items: center;
