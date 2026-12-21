@@ -261,7 +261,7 @@ KSwarm 和 intent-broker 以固定版本内置在应用里，版本锁定在 [so
 
 ## 构建和检查
 
-需要 Node >= 22.22.0。把 `kswarm` 和 `intent-broker` 放在 KTeam 的同级目录下。
+需要 Node >= 22.24.0。把 `kswarm` 和 `intent-broker` 放在 KTeam 的同级目录下。
 
 ```sh
 npm ci --ignore-scripts

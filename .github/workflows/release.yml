@@ -144,7 +144,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.16.0'
+          node-version: '24.24.0'
           cache: npm
           cache-dependency-path: kteam/package-lock.json
       - run: npm ci
@@ -425,10 +425,10 @@ jobs:
       - uses: ./kteam/.github/actions/windows-arm-helper
         if: matrix.arch == 'arm64'
         with:
-          node-version: '24.16.0'
+          node-version: '24.24.0'
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.16.0'
+          node-version: '24.24.0'
           architecture: ${{ matrix.arch }}
           cache: npm
           cache-dependency-path: kteam/package-lock.json

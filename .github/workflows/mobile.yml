@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.16.0'
+          node-version: '24.24.0'
           cache: npm
           cache-dependency-path: mobile/package-lock.json
       - name: Validate both mobile bundles
@@ -104,7 +104,7 @@ jobs:
           test "$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')" = false
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.16.0'
+          node-version: '24.24.0'
           cache: npm
           cache-dependency-path: mobile/package-lock.json
       - name: Prepare iOS release sources

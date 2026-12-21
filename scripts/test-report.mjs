@@ -14,10 +14,10 @@ export function shardSpec(value){if(value===undefined)return {index:1,count:1};c
 export const partition=(files,shard)=>files.filter((_,index)=>index%shard.count===shard.index-1);
 export const digest=value=>createHash('sha256').update(value).digest('hex');
 export const GROUPS=[
- ...['darwin','linux'].flatMap(platform=>['22.22.0','24.16.0'].map(node=>({platform,arch:platform==='darwin'?'arm64':'x64',node,count:1}))),
- {platform:'win32',arch:'x64',node:'22.22.0',count:2},
- {platform:'win32',arch:'x64',node:'24.16.0',count:4},
- {platform:'win32',arch:'arm64',node:'24.16.0',count:2},
+ ...['darwin','linux'].flatMap(platform=>['22.24.0','24.24.0'].map(node=>({platform,arch:platform==='darwin'?'arm64':'x64',node,count:1}))),
+ {platform:'win32',arch:'x64',node:'22.24.0',count:2},
+ {platform:'win32',arch:'x64',node:'24.24.0',count:4},
+ {platform:'win32',arch:'arm64',node:'24.24.0',count:2},
 ];
 export function verifyReports(reports,revision,groups=GROUPS){
  if(reports.length!==groups.reduce((sum,g)=>sum+g.count,0))throw Error('test_report_set_incomplete');

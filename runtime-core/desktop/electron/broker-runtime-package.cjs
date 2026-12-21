@@ -13,7 +13,7 @@ const manifestKeys = ['schema', 'target', 'node', 'sqlite', 'executable', 'archi
 function targetEntry(target) {
   if (!Object.hasOwn(lock.targets, target)) return null;
   const entry = lock.targets[target];
-  if (lock.schema !== 'kteam-broker-runtime-lock/v1' || lock.node !== '24.19.0' || lock.sqlite !== '3.53.3') throw Error('broker_runtime_lock');
+  if (lock.schema !== 'kteam-broker-runtime-lock/v1' || lock.node !== '24.24.0' || lock.sqlite !== '3.54.1') throw Error('broker_runtime_lock');
   const prefix = `node-v${lock.node}-${target === 'darwin-arm64' ? 'darwin-arm64' : 'win-x64'}`;
   const exe = target === 'darwin-arm64' ? 'node' : 'node.exe';
   if (!['darwin-arm64', 'win32-x64'].includes(target) || entry.archive !== `${prefix}.${target === 'darwin-arm64' ? 'tar.gz' : 'zip'}` || entry.executable !== exe || entry.member !== `${prefix}/${target === 'darwin-arm64' ? 'bin/' : ''}${exe}` || entry.license !== `${prefix}/LICENSE`) throw Error('broker_runtime_lock');
