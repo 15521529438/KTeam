@@ -140,7 +140,6 @@ enum AssistStream {
         var pinned:PinnedButton?
         var sectionWake:WindowFrames.SectionWake?
         while let command = readLine(strippingNewline:false) {
-            try peer.check()
             let requested = mach_absolute_time()
             let wait = waitRevision(command)
             let reference = try videoReference(command)
@@ -150,6 +149,7 @@ enum AssistStream {
             let region = command.hasPrefix("roi ")
             guard command == "check\n" || command == "frame\n" || ((video || prewarm) && owner != nil) ||
                   ((wait != nil || pin || prove || web || region) && owner != nil && source != nil) else { throw Failure.invalid }
+            try peer.check()
             // Missing permission before binding means this transport is
             // unavailable. Losing it after binding invalidates the session.
             if owner == nil && !CGPreflightScreenCaptureAccess() { throw Failure.invalid }
