@@ -343,3 +343,32 @@ test('视觉规划完成后折叠控件和选项均需两次新读取，点击�
  const ordinary=await scene(400,143);
  assert.equal(await choiceForConfirmation(ordinary,click,async()=>assert.fail(),signal,true),ordinary);
 });
+
+test('分节按钮确认后局部重绘，只能在连续两帧恢复原批准版本后派发一次',async()=>{
+ const item={...button,label:'更多详情',expanded:false};
+ const original=await scene(400,143,[item]),flash=await scene(401,143,[item]);
+ const changed=await scene(400,143,[{...item,expanded:true}]);
+ const run=async(samples:VoiceSurface[],prior?:string)=>{
+  let sends=0;
+  await performWithRecheck(original,click,signal,async inspect=>{
+   const current=samples.shift();
+   assert.ok(current);
+   await inspect(current,async()=>{
+    assert.equal(current,original);
+    assert.equal(samples.length,0);
+    sends++;
+   });
+   return {width:1,height:1,png:Buffer.from([1])};
+  },prior);
+  assert.equal(sends,1);
+ };
+ await run([flash,original,original]);
+ await assert.rejects(run([flash,original,changed]),/assist_changed/);
+ await assert.rejects(run([flash,flash],'superseded'),VoiceSelectionChanged);
+ const controller=new AbortController();
+ await assert.rejects(performWithRecheck(original,click,controller.signal,async inspect=>{
+  await inspect(flash,async()=>assert.fail('重绘中不得操作'));
+  controller.abort();
+  return {width:1,height:1,png:Buffer.from([1])};
+ }),/assist_cancelled/);
+});

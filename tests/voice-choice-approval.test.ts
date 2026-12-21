@@ -66,3 +66,42 @@ test('视觉单选的首次确认绑定稳定图，只有真正的重批才传�
   assert.deepEqual(seen,[stable.surface.image,next.surface.image]);
  }finally{c.close();}
 });
+
+test('本地分节操作在确认前复查旧画面，不派发漂移、换窗或已改变状态的目标',async()=>{
+ const {VoiceComputer}=await import('../desktop/voice-computer.js');
+ const {randomUUID}=await import('node:crypto');
+ const bounds={x:0,y:0,width:160,height:120},id=randomUUID();
+ const choice={role:'AXButton',label:'分组详情',expanded:false,enabled:true,actions:['AXPress'],element_token:'t:0',
+  frame:{x:10,y:10,w:120,h:40}};
+ async function snapshot(r:number,expanded=false,title='项目'){
+  const png=await sharp({create:{width:160,height:120,channels:3,background:{r,g:32,b:80}}}).png().toBuffer();
+  const {surface}=voiceSurface('应用',title,bounds,[{...choice,expanded}],png);
+  await recordControlRegions(surface,{width:160,height:120,png},bounds,new AbortController().signal);
+  return {app:'应用',surface,frame:{width:160,height:120,png},capturedAt:performance.now()-600};
+ }
+ const a=await snapshot(16),b=await snapshot(32),d=await snapshot(48);
+ for(const [samples,allowed] of [
+  [[b,b],true],[[b,d,b],false],[[await snapshot(32,true)],false],[[await snapshot(32,false,'另一个项目')],false]
+ ] as const){
+  const rows=[a,a,...samples],images:string[]=[];
+  let confirmations=0;
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,label:'应用',app:'应用',frontmost:true}];},
+   async observe(){const v=rows.shift()!;return {...v,frame:{...v.frame,png:Buffer.from(v.frame.png)}};},
+   async perform(_id,before,_action,_signal,_pre,prior){
+    assert.equal(prior,undefined);
+    images.push(before.image);
+    throw Error('assist_changed');
+   },close(){}
+  });
+  try{
+   await computer.preview();
+   await assert.rejects(computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},localNavigation:true,
+    notify({approval}){if(approval){confirmations++;computer.decide(1,approval.id,true);}},
+    async request(_payload,local){local!(true,false);return {action:'click',id:1};}}),/assist_changed/);
+   assert.equal(confirmations,Number(allowed));
+   assert.deepEqual(images,allowed?[b.surface.image]:[]);
+   assert.equal(rows.length,0);
+  }finally{computer.close();}
+ }
+});

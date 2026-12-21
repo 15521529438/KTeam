@@ -7,6 +7,7 @@ const fields=[
  ...[2,3,4,5,6,7].flatMap(i=>['driverAck'+i+'Ms','repaintWait'+i+'Ms','axRead'+i+'Ms','receiptCheck'+i+'Ms','nativePinned'+i,'nativeProven'+i,'earlyReceipt'+i,'nativeDispatch'+i]),
  ...['',2,3,4,5,6,7].flatMap(i=>['axReads'+i,'axFirst'+i+'Ms','axLast'+i+'Ms']),
  'videoReason1','videoReason2','videoReason3','videoReason4',
+ 'videoClipMs','videoFirstSampleMs','videoFirstTicketMs','videoFirstBaseMs',
  'videoReused','videoDeferred','videoInitial','videoWindow','videoGeometry','videoDepth','videoSpread','videoAx','videoOversize','videoDelta','videoMulti','videoRegions',
  'visionStartMs','videoKeyFrames','videoMoving','videoTiles','videoDuplicates','videoSimilar','videoSkipped','videoKeyBytes','videoTileBytes',
  'stopToTurnMs','tailHintLeadMs','quietMs','boundaryKind','nativeObservations','localPlans','localReceiptMs','panelLauncherGoneMs','panelInverseMs','panelBodyMs','sequence','spokenMs','stopToPlanMs','stopToDispatchMs','stopToEffectMs','stopToAnswerMs','elapsedMs','approvalMs','firstApprovalMs',

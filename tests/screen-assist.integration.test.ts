@@ -586,7 +586,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     assert.equal(calls.length,initial);
    }finally{recognizedSpeech='核实范围';await named({action:'stop'});}
 
-   await controlTest.test('本地选择只用本轮控件文字，降级与撤销沿用当前授权、预算及单次派发',async()=>{
+   await controlTest.test('本地选择只用本轮控件文字，降级与撤销沿用当前授权、预算及单次派发',async localTest=>{
     const probe='/v1/model-settings/test-local';
     const settings=await api.modelSettings();
     const testInput={expectedRevision:settings.revision,modelId:'local-picker'};
@@ -744,6 +744,70 @@ test('isolated screen and voice turns refuse the other client, discard late resu
        assert.equal(calls.length,sent);
       }finally{unblock();beforePick=async()=>{};}
      }finally{await cancel({action:'stop'});}
+
+     await localTest.test('启动预热必须有本机授权、一次独立计量，首次真实请求复用，重启有冷却时间',async()=>{
+      const sent=calls.length,count=picks.length,logged=preparations().length;
+      const off=await select(false);
+      const request={action:'prepareLocal',id:randomUUID(),...target,expectedRevision:off.revision};
+      await call(route,request);
+      await assert.rejects(hostRequest(root,'kteam-companion',route,request),/user_action_required/);
+      await assert.rejects(call(route,{...request,prompt:'任意文字'}),/assist_invalid/);
+      const enabled=await select(true);
+      await call(route,request);
+      assert.equal(picks.length,count);
+      const active={...request,expectedRevision:enabled.revision};
+      await Promise.all([call(route,active),call(route,{...active,id:randomUUID()})]);
+      assert.equal(picks.length,count+1);
+      assert.deepEqual(picks.at(-1),{model:'local-text',stream:false,temperature:0,max_tokens:1,
+       messages:[{role:'user',content:'准备界面协作，只回复好。'}]});
+      assert.equal(preparations().length,logged+1);
+      assert.partialDeepStrictEqual(preparations().at(-1),{prepareStartup:1,prepareCalls:1,prepareFailed:0,
+       prepareUsageReported:1,prepareInputTokens:15,prepareOutputTokens:5});
+      const reuse=await start();
+      try{
+       const answer=await pick(reuse,1);
+       assert.deepEqual(answer.plan,JSON.parse(click));
+       assert.partialDeepStrictEqual(answer.metrics,{localModelCalls:1,localModelFallbacks:0,calls:1});
+       assert.equal(preparations().length,logged+1);
+      }finally{await reuse({action:'stop'});}
+      // Change the revision to discard all in-memory readiness.
+      const fresh=await select(true);
+      await call(route,{...request,id:randomUUID(),expectedRevision:fresh.revision});
+      assert.equal(picks.length,count+2);
+      assert.equal(calls.length,sent);
+     });
+
+     await localTest.test('在途启动准备可撤销，真实控制会话不等待预热，旧取消无效',async()=>{
+      const isolated=new TeamStore(root);
+      try{
+       for(const mode of ['cancel','begin']){
+        // Simulate expiry in this test's private store.
+        isolated.setState('voice-startup-preparation-at',Date.now()-61000);
+        const enabled=await select(true);
+        const request={action:'prepareLocal',id:randomUUID(),...target,expectedRevision:enabled.revision};
+        const sent=calls.length,count=picks.length,logged=preparations().length;
+        let release!:()=>void;
+        const held=new Promise<void>(done=>{release=done;});
+        beforePick=()=>held;
+        const pending=call(route,request);
+        try{
+         await until(()=>picks.length===count+1);
+         await call(route,{action:'cancelLocalPreparation',id:randomUUID()});
+         assert.equal(preparations().length,logged);
+         if(mode==='cancel')await call(route,{action:'cancelLocalPreparation',id:request.id});
+         else{
+          const live=await start();
+          await live({action:'stop'});
+         }
+         await until(()=>preparations().length===logged+1);
+         await pending;
+         assert.partialDeepStrictEqual(preparations().at(-1),{prepareStartup:1,prepareFailed:1,
+          prepareCancelled:1,prepareUsageReported:0});
+         assert.equal(calls.length,sent);
+        }finally{release();beforePick=async()=>{};await pending;}
+       }
+      }finally{isolated.close();}
+     });
     }finally{
      pickerContent='{"id":7}';recognizedSpeech='核实范围';controlReply=undefined;
      await select(false);

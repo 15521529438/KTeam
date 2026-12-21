@@ -113,8 +113,8 @@ function MessageRecordEvents({roomId,record,revision}:{roomId:string;record:any;
  </>;
 }
 
-export const ConversationMessage=memo(function ConversationMessage({job,onReading,attachedFiles,...row}:ComponentProps<typeof MessageRow>&{job?:any;attachedFiles?:MessageFile[];onReading?:(id:string,open:boolean)=>void}){
- const roomId=row.message.roomId!,messageId=row.message.messageId;
+export const ConversationMessage=memo(function ConversationMessage({job,onReading,attachedFiles,workMessage,...row}:ComponentProps<typeof MessageRow>&{workMessage?:ComponentProps<typeof MessageRow>['message'];job?:any;attachedFiles?:MessageFile[];onReading?:(id:string,open:boolean)=>void}){
+ const roomId=row.message.roomId!,messageId=(workMessage??row.message).messageId;
  const groupPlan=row.message.sender.kind==='user'&&job?.groupPlanAvailable;
  const [open,setOpen]=useState(false),panelId=useId();
  const summary=useRecord({roomId,...(groupPlan?{jobId:job.id}:{messageId}),part:'summary'},open,job?.viewRevision);
@@ -132,13 +132,14 @@ export const ConversationMessage=memo(function ConversationMessage({job,onReadin
  const events=record?.toolTrace??job?.toolTrace??[],files=(record?.generatedFiles??job?.generatedFiles??events).filter((event:any)=>event.state==='completed'&&event.file&&event.botId===row.message.sender.logicalAgentId);
  const localFiles=files.filter((event:any)=>!attachedFiles?.some(file=>file.file.name===event.file.name));
  const hasRecords=row.message.sender.kind==='agent'&&!summary.missing&&
-  (row.message.workRecordAvailable===true||!!(job?.toolTrace?.length||job?.peerReviewVersion));
+  ((workMessage??row.message).workRecordAvailable===true||!!(job?.toolTrace?.length||job?.peerReviewVersion));
  const label=job?.workEvidenceAvailable?'本轮变更与工具记录':'运行与工具记录';
  const recordAction=hasRecords?{label,panelId,expanded:open,toggle:()=>{
   setOpen(!open);
   onReading?.(messageId,!open);
  }}:undefined;
  return <>
+  {messageId!==row.message.messageId&&<span id={'message-'+messageId} tabIndex={-1}/>}
   <MessageRow {...row} cards={cards} files={attachedFiles?.length?[...attachedFiles,...localFiles]:localFiles} recordAction={recordAction}/>
   {!inlineCard&&cardRead.data?.previewTruncated&&<p className="muted">交互内容超过预览范围，请查看原交付文件。</p>}
   {!inlineCard&&cardRead.error&&<ReadState read={cardRead}/>}

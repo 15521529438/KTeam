@@ -13,7 +13,7 @@ type Reserve=(witness:unknown,inTime:()=>boolean)=>Promise<void>;
 type Catalog=Pick<ModelSettings,'view'>;
 type Usage={prompt_tokens?:number;completion_tokens?:number};
 type Inference={usage?:Usage;error?:string};
-type Task={kind:'choice';question:string;controls:Choice[]}|{kind:'read';question:string}|
+type Task={kind:'startup'}|{kind:'choice';question:string;controls:Choice[]}|{kind:'read';question:string}|
  {kind:'summary';imageUrl:string;prompt:string;system:string};
 const unavailable=()=>new KTeamError('local_model_unavailable',502);
 const changed=()=>new KTeamError('model_settings_changed',409);
@@ -93,6 +93,7 @@ export async function localVoiceSummary(target:Target,image:unknown,signal:Abort
 
 function completion(task?:Task){
  if(!task)return {max_tokens:1,messages:[{role:'user',content:'.'}]};
+ if(task.kind==='startup')return {max_tokens:1,messages:[{role:'user',content:'准备界面协作，只回复好。'}]};
  if(task.kind==='summary')return {max_tokens:48,messages:[{role:'system',content:task.system},{role:'user',content:[
   {type:'text',text:task.prompt},{type:'image_url',image_url:{url:task.imageUrl}}
  ]}]};
@@ -107,8 +108,8 @@ function completion(task?:Task){
 export function prepareLocalVoiceModel(target:Target,signal:AbortSignal,reserve:Reserve,
  // Paging a cold model back into memory can take longer than a whole turn.
  // Only the background probe gets this window. Stopping the lease still cancels it.
- timeoutMs=15000):Promise<{usage?:Usage;error?:string}>{
- return requestLocalVoiceModel(target,signal,reserve,timeoutMs);
+ timeoutMs=15000,startup=false):Promise<{usage?:Usage;error?:string}>{
+ return requestLocalVoiceModel(target,signal,reserve,timeoutMs,startup?{kind:'startup'}:undefined);
 }
 
 async function requestLocalVoiceModel(target:Target,signal:AbortSignal,reserve:Reserve,
@@ -146,7 +147,7 @@ async function requestLocalVoiceModel(target:Target,signal:AbortSignal,reserve:R
      message.tool_calls!=null&&(!Array.isArray(message.tool_calls)||message.tool_calls.length!==0)||
      message.function_call!=null||message.refusal!=null||typeof message.content!=='string')throw unavailable();
   signal.throwIfAborted();timeout?.throwIfAborted();
-  if(!task){
+  if(!task||task.kind==='startup'){
    if(choice.finish_reason!=='stop'&&choice.finish_reason!=='length')throw unavailable();
    return {usage};
   }

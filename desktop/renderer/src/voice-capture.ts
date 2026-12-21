@@ -1,3 +1,4 @@
+import {openVoiceMicrophone} from './voice-microphone';
 import {api} from './api';
 import {encodeMonoWav} from './voice-audio';
 
@@ -7,42 +8,50 @@ export function base64(bytes:Uint8Array){
  return btoa(result);
 }
 
-export async function microphone(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void,mode:'conversation'|'control'='conversation'){
+export async function microphone(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void,mode:'conversation'|'control'='conversation',hearComputer?:boolean){
  const reserve=window.kteam&&Object.hasOwn(window.kteam,'mainMicrophone')?window.kteam.mainMicrophone:undefined;
- if(!reserve)return capture(signal,receive,onFailure,mode);
+ if(!reserve)return capture(signal,receive,onFailure,mode,hearComputer);
  const token=await reserve();
  if(!token)throw Error('voice_panel_busy');
  const release=()=>{void reserve(token).catch(()=>{});};
  try{
   signal.throwIfAborted();
-  await capture(signal,receive,onFailure,mode);
+  await capture(signal,receive,onFailure,mode,hearComputer);
   if(signal.aborted)release();
   else signal.addEventListener('abort',release,{once:true});
  }catch(error){release();throw error;}
 }
 
-async function capture(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void,mode:'conversation'|'control'){
- // Keep the mic gain stable while comparing a speaker against a quiet gap.
- // Automatic gain can amplify room noise while the computer is acting.
- const audio=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:mode!=='control'}});
- let context:AudioContext|undefined,node:AudioWorkletNode|undefined;
+async function capture(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void,mode:'conversation'|'control',hearComputer?:boolean){
+ const {audio,track,release:stopTracks}=await openVoiceMicrophone(navigator.mediaDevices,signal,mode,hearComputer);
+ let context:AudioContext|undefined,node:AudioWorkletNode|undefined,closed=false;
  const release=()=>{
-  if(node){node.port.onmessage=null;node.disconnect();node.port.close();}
-  audio.getTracks().forEach(track=>track.stop());
+  if(closed)return;
+  closed=true;
+  signal.removeEventListener('abort',release);
+  track.onended=null;
+  if(node){node.onprocessorerror=null;node.port.onmessage=null;node.disconnect();node.port.close();}
+  stopTracks();
   void context?.close().catch(()=>{});
  };
- if(signal.aborted){release();signal.throwIfAborted();}
- signal.addEventListener('abort',release,{once:true});
+ const failed=()=>{if(!closed){release();onFailure();}};
+ const check=()=>{
+  signal.throwIfAborted();
+  if(closed||track.readyState!=='live')throw Error('voice_recorder_unavailable');
+ };
  try{
+  check();
+  signal.addEventListener('abort',release,{once:true});
+  track.onended=failed;
   context=new AudioContext({sampleRate:16000});
   await context.audioWorklet.addModule(new URL('./voice-pcm.js',document.baseURI).href);
-  signal.throwIfAborted();
+  check();
   node=new AudioWorkletNode(context,'voice-pcm',{channelCount:1,channelCountMode:'explicit'});
-  node.port.onmessage=e=>{if(!signal.aborted)receive(e.data);};
-  node.onprocessorerror=onFailure;
-  audio.getAudioTracks()[0]!.onended=onFailure;
+  node.port.onmessage=e=>{if(!closed&&!signal.aborted)receive(e.data);};
+  node.onprocessorerror=failed;
   context.createMediaStreamSource(audio).connect(node).connect(context.destination);
   await context.resume();
+  check();
  }catch(e){release();throw e;}
 }
 

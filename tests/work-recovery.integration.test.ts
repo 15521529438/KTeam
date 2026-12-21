@@ -90,6 +90,13 @@ test('real host shutdown and restart expose recovery and complete one linked run
   const core=await sharedRuntime(),settings=await core.loadConfig();settings.providers={fixture:{protocol:'openai_legacy',baseUrl:'http://127.0.0.1:'+(model.address() as any).port+'/v1',apiKey:'FICTIONAL_RECOVERY_FIXTURE'}};settings.models={fixture:{provider:'fixture',model:'fixture-model'}};settings.defaultModelId='fixture';settings.defaultProvider='fixture';await core.saveConfig(settings);
   initConfig(root,{version:1,brokerUrl:f.upstream.options.brokerUrl,kswarmUrl:f.upstream.options.kswarmUrl});host=await startHost({root,upstream:f.upstream.options});const api=createDesktopAPI((route,value)=>hostRequest(root,'kteam-main',route,value));
   const bot=await api.createBot({name:'真实恢复验证员',modelId:'fixture',requestId:'real-recovery'});await api.send({roomId:bot.roomId,text:'完成测试答复'});await waiting;await host.close();host=undefined;
+  // Simulate the original budget expiring while the host is offline.
+  const offline=new TeamStore(root);
+  try{
+   const original=offline.jobs(bot.roomId)[0],key='root-work-budget:'+original.id;
+   const budget=offline.state(key);assert.ok(budget?.calls);
+   offline.setState(key,{...budget,deadline:Date.now()-1000});
+  }finally{offline.close();}
   host=await startHost({root,upstream:f.upstream.options});await api.reconcile(bot.roomId);const before=await api.work(bot.roomId),source=before.jobs[0];assert.equal(source.state,'stopped');assert.equal(source.failure.message,'host_shutdown');assert.equal(before.recovery.canContinue,true);assert.equal(before.recovery.hostInterrupted,true);assert.equal(source.interruption.reason,'host_shutdown');
   const visibleBefore=(await api.messages({roomId:bot.roomId,after:1})).messages;assert.deepEqual(visibleBefore.map((m:any)=>m.text),['完成测试答复']);
   assert.equal((await api.teams()).rooms.find((room:any)=>room.roomId===bot.roomId).lastMessage.text,'完成测试答复');
@@ -281,7 +288,9 @@ test('a group review interrupted by the model connection resumes once with retur
 
 test('expired model admission recovers once after terminal old execution; unknown tools and explicit revocation stay blocked',async()=>{
  const f=await realUpstreams(),store=new TeamStore(f.root),coordinator=new TeamCoordinator(f.upstream,store,1,models),recovery=new WorkRecovery(f.upstream,store,coordinator);
+ const previous=process.env.KTEAM_MODEL_CONFIG_DIR;
  try{
+  const config=join(f.root,'model-config');mkdirSync(config);process.env.KTEAM_MODEL_CONFIG_DIR=config;
   const member=await coordinator.createMember({name:'续租恢复验证员',modelId:'fixture',requestId:'lease-recovery'},user),roomId=member.roomId,botId=member.bot.id;
   const sent=await new CollaborationService(f.upstream).send({aimp:'1.0',id:'msg_'+randomBytes(16).toString('hex'),room_id:roomId,thread_id:'thread-'+roomId,from:LOCAL_HUMAN,to:[],mentions:[],ts:new Date().toISOString(),act:'chat',source_level:'principal',body:'核对已有结果后继续'});
   store.enqueue('lease-old',roomId,String(sent.messageId));const job=store.job('lease-old');
@@ -306,7 +315,10 @@ test('expired model admission recovers once after terminal old execution; unknow
   session.appendUserToolResults([{type:'tool_result',tool_use_id:'approved-call',content:'actual checkpoint result'}]);await sessions.save(session.exportSnapshot());
   const release=acquireHarnessStorage(directory);try{await recovery.wakeSafe();assert.equal(store.jobs(roomId).length,1,'live runtime storage owner prevents recovery');}finally{release();}
   await recovery.wakeSafe();await recovery.wakeSafe();const next=store.jobs(roomId)[0];assert.equal(store.jobs(roomId).length,2);assert.equal(next.recoveryOf,job.id);assert.equal(next.recoveryAutomatic,true);assert.equal(next.recoveryContext.draft,undefined);assert.equal((await readRecoveryContext(f.upstream,store,next)).draftAvailable,true);assert.equal(next.task,undefined);assert.equal(next.toolTrace,undefined);
- }finally{store.close();await f.close();}
+ }finally{
+  if(previous===undefined)delete process.env.KTEAM_MODEL_CONFIG_DIR;else process.env.KTEAM_MODEL_CONFIG_DIR=previous;
+  store.close();await f.close();
+ }
 });
 
 test('automatic recovery limit survives a manual continuation and a host restart, with no orphan operation',async()=>{

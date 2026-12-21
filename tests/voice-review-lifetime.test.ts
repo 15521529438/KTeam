@@ -190,3 +190,58 @@ test('快速反向操作给延迟的辅助功能树保留检查后的等待，�
   assert.equal(new Set(samples).size,3);
  }finally{computer.close();}
 });
+
+test('反向读屏只提前准备驱动，等待结束后重新核查，取消或撤权不能继续',async t=>{
+ let now=100;
+ t.mock.method(performance,'now',()=>now);
+ for(const mode of ['ok','cancel','denied','changed']){
+  const id=randomUUID(),frames:Buffer[]=[],events:string[]=[];
+  let actions=0,last:VoiceSurface|undefined;
+  const computer=new VoiceComputer({
+   async controlList(){return [{id,app,label:app,frontmost:false}];},
+   async observe(_id,_signal,_settle,_prefetch,previous){
+    if(actions){
+     assert.equal(previous,last);
+     events.push('read');
+    }
+    const node={...choice,role:'AXButton',label:actions?'展开工具栏':'收起工具栏'};
+    const png=Buffer.from(node.label);
+    frames.push(png);
+    const {surface}=voiceSurface(app,mode==='changed'&&previous?'另一窗口':'窗口',bounds,[node],png);
+    if(actions)last=surface;
+    return {app,frame:{png,...bounds},surface,native:true,revision:node.label,frameReadyAt:now};
+   },
+   async reviewAfter(windowId,signal,previous,ready){
+    events.push('setup');
+    now+=65;
+    if(mode==='cancel')computer.interrupt();
+    await ready();
+    events.push('permissions');
+    if(mode==='denied')throw Error('assist_permission');
+    return this.observe(windowId,signal,false,false,previous);
+   },
+   async perform(_id,_before,_action,_signal,dispatch,_old,_watch,receipt){
+    dispatch!();
+    actions++;
+    events.push('click');
+    receipt!(18);
+   },
+   async localReceipt(){assert.fail();},close(){}
+  });
+  try{
+   await computer.preview(id);
+   const run=computer.run({sequence:1,controlId:randomUUID(),guard(){},async revalidate(){},
+    localNavigation:true,quickNavigation:true,
+    async request(payload,local){
+     if(payload.step===3)return answer;
+     local!(payload.step===2);
+     return click;
+    }});
+   if(mode==='ok')await run;
+   else await assert.rejects(run,mode==='cancel'?/assist_cancelled/:mode==='changed'?/assist_changed/:/assist_permission/);
+   const order=['click','read','setup','permissions','read','setup','permissions','read','click'];
+   assert.deepEqual(events,order.slice(0,mode==='cancel'?3:mode==='denied'?4:mode==='changed'?5:9));
+   assert.ok(frames.every(buf=>buf.every(v=>!v)));
+  }finally{computer.close();}
+ }
+});

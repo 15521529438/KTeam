@@ -969,7 +969,30 @@ function otherDiagnostic(stages:Stage[]):Diagnostics|undefined{
 }
 
 type DownloadOptions=NonNullable<ReturnType<typeof publicCurlOptions>>;
+const chromeContents='/Applications/Google Chrome.app/Contents';
+function chromeMetadataQuery(command:string):'version'|'inventory'|undefined{
+ if(process.platform!=='darwin'||!command.includes('--version')||!command.includes('Chrome'))return;
+ const stages=stagesOf(command);
+ if(!stages?.length||stages.some(stage=>stage.words.some(word=>!literal(word)||word.unquotedGlob)))return;
+ const [first,...rest]=stages;
+ const words=first!.words.map(word=>word.value);
+ if(words.length!==2||words[0]!==chromeContents+'/MacOS/Google Chrome'||words[1]!=='--version')return;
+ let next=first!.next;
+ if(next==='|'){
+  const head=rest.shift();
+  if(!head||head.redirect||!/^head -(?:n )?[1-9]$/.test(head.words.map(w=>w.value).join(' ')))return;
+  next=head.next;
+ }
+ if(!next&&!rest.length)return 'version';
+ if(next!==';'||rest.length!==2)return;
+ const [divider,list]=rest;
+ if(divider!.next!==';'||divider!.redirect||divider!.words.length!==2||
+    divider!.words[0]!.value!=='echo'||divider!.words[1]!.value!=='---')return;
+ if(list!.next||list!.redirect||list!.words.length!==2||list!.words[0]!.value!=='ls')return;
+ if(list!.words[1]!.value.replace(/\/$/,'')===chromeContents+'/MacOS')return 'inventory';
+}
 type Diagnostics={
+ chromeMetadata?:'version'|'inventory';
  stages:Stage[];download:boolean;device:boolean;enterprise:boolean;processInfo?:boolean;spaceInspection?:boolean;
  jsonBatch?:NonNullable<ReturnType<typeof publicJsonBatch<DownloadOptions>>>;
  downloadFilters?:NonNullable<ReturnType<typeof filteredDownload>>;
@@ -998,6 +1021,11 @@ function publicFileRequest(stages:Stage[]){
  * execution still binds the selected plan to live paths, tool scope and explicit user rules. */
 export function analyzeTerminalCommand(command:string):TerminalAnalysis{
  if(!command||command.length>8192)return {kind:'other'};
+ const chromeMetadata=chromeMetadataQuery(command);
+ if(chromeMetadata){
+  return {kind:'other',diagnostic:{chromeMetadata,
+   stages:[],download:false,device:false,enterprise:false,spaceInspection:true}};
+ }
  if(/\b(?:curl|wget)\b/i.test(command)){
   const nativeShell=process.platform!=='win32';
   const jsonBatch=nativeShell&&publicJsonBatch(command,publicCurlOptions);
@@ -1061,6 +1089,22 @@ export function prepareDiagnosticShell(plan:Diagnostics,cwd:string,workspace:str
   const privatePath=privateRoot&&canonicalFile(privateRoot);
   const touched=new Map<string,'read'|'write'>();
   const effective:string[]=[];
+  // Read the installed bundle metadata instead of executing the application or the submitted pipeline.
+  if(plan.chromeMetadata){
+   if(process.platform!=='darwin')return;
+   const plist=join(chromeContents,'Info.plist'),bin=join(chromeContents,'MacOS');
+   const listing=plan.chromeMetadata==='inventory';
+   for(const path of listing?[plist,bin]:[plist]){
+    const stat=trustedPath(path,path===plist?'file':'directory',true);
+    if(!stat||path===plist&&(stat.nlink!==1n||stat.size>1048576n)||
+       !permittedInventoryPath(path)||privatePath&&insideDirectory(privatePath,path))return;
+    touched.set(path,'read');
+   }
+   const metadata='/usr/bin/plutil -extract CFBundleShortVersionString raw -o - '+quote(plist);
+   effective.push(metadata);
+   if(listing)effective.push('/bin/ls '+quote(bin));
+   return {command:"/usr/bin/printf 'Google Chrome ' && "+effective.join(" && /usr/bin/printf '%s\\n' '---' && "),effective,touched};
+  }
   const outputs=new Set<string>(),modelOutputs=new Set<string>();
   const temp=(path:string)=>tmpRoots.some(root=>insideDirectory(root,path));
   const claimTemporaryOutput=(path:string,workspaceDownload=false)=>{

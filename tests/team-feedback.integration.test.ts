@@ -91,3 +91,9 @@ test('configuration evidence removes nested credential fields, preserves origina
  await exportEvidence({source,destination},root,async()=>{},()=>{},text=>({text}));assert.equal(readFileSync(source,'utf8'),original);assert.equal(readFileSync(destination,'utf8'),value);await assert.rejects(exportEvidence({source,destination},root,async()=>{},()=>{},text=>({text})),/EEXIST/);
  }finally{rmSync(root,{recursive:true,force:true});}
 });
+
+test('quoted cat after cd shows only the true output and subsequent screenshot',()=>{
+ const command="cd web && cat > probe.html <<'EOF'\n<div></div>\nEOF\nchrome --screenshot=/tmp/check.png";
+ const {facts}=inspectOperation('bash',{command},'/work');
+ assert.deepEqual(facts.filter(f=>f.kind==='overwrite').map(f=>f.target),['/work/web/probe.html','/tmp/check.png']);
+});

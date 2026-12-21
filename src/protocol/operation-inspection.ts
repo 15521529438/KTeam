@@ -8,7 +8,7 @@ const commandBoundary=/^[;|&\r\n]+$/;
 const redirect=/^(?:\d+)?(?:[<>]&(?:\d+|-)|&>>?|>>?|<<-?|<)$/;
 const descriptorRedirect=/^[<>]&(?:\d+|-)$/;
 const outputRedirect=/^(?:\d+)?&?(>>?)$/;
-const literalCatDocument=/^[ \t]*cat[ \t]+>>?[ \t]*(?:"[^"\\$\x60\r\n]+"|'[^'\r\n]+'|[^\s"'\\$\x60<>;|&#()]+)[ \t]*<<[ \t]*(['"])([A-Za-z_]\w*)\1[ \t]*$/;
+const literalCatDocument=/^[ \t]*(?:cd[ \t]+(?:"[^"\\$\x60\r\n]+"|'[^'\r\n]+'|[^\s"'\\$\x60<>;|&#()]+)[ \t]*&&[ \t]*)?cat[ \t]+>>?[ \t]*(?:"[^"\\$\x60\r\n]+"|'[^'\r\n]+'|[^\s"'\\$\x60<>;|&#()]+)[ \t]*<<[ \t]*(['"])([A-Za-z_]\w*)\1[ \t]*$/;
 
 /** A quoted document sent directly to cat is data. Keep its real redirect and any later commands. */
 function withoutLiteralCatBody(command:string){
@@ -64,6 +64,8 @@ export function inspectOperation(toolName:string,input:Record<string,unknown>,cw
   }
   if(word==='cp'&&tokens[i+1]){const tail=tokens.slice(i+1),end=tail.findIndex(token=>commandBoundary.test(token)||redirect.test(token));const operands=tail.slice(0,end<0?undefined:end).filter(t=>!t.startsWith('-')).map(literal);if(operands.length>=2){add('copy',path(operands[0]!),'复制来源');add('overwrite',path(operands.at(-1)!),'复制目标，可能覆盖已有文件');}}
   if(/^(?:kill|pkill|killall|nohup)$/.test(word)||['npm','pnpm','yarn'].includes(word)&&/\b(?:start|dev|serve)\b/.test(inspected))add('process',tokens.slice(i,i+4).join(' '),'启动或结束进程');
+  if(paths===posix&&word.startsWith('--screenshot=')&&word.length>13)
+   add('overwrite',path(word.slice(13)),'浏览器截图将写入这个文件');
   const output=outputRedirect.exec(tokens[i]!);
   if(output&&tokens[i+1]&&!commandBoundary.test(tokens[i+1]!)){
    const target=literal(tokens[i+1]!);

@@ -111,6 +111,27 @@ test('性能文件不跟随软链接或写入多重硬链接', {skip:process.pla
  assert.equal(read()[0]!.sequence,3);
 });
 
+test('首帧只记录本段各阶段的首次到达，缺失的回执和下一段不补记',async t=>{
+ const {metrics,read}=fixture(t);
+ const {VoiceTiming}=await import('../desktop/voice-timing.js');
+ let now=500;
+ const timing=new VoiceTiming(()=>now,metrics);
+ timing.start();
+ now+=8;timing.frame('videoClipMs');
+ now+=87;timing.frame('videoFirstSampleMs');
+ now+=50;timing.frame('videoFirstSampleMs');timing.frame('videoFirstTicketMs');
+ now+=35;timing.frame('videoFirstBaseMs');
+ now+=12;timing.frame('videoFirstBaseMs');
+ timing.end(0);timing.turn(1).finish();
+ timing.start();
+ now+=42;timing.frame('videoClipMs');
+ timing.end(0);timing.frame('videoFirstBaseMs');timing.turn(2).finish();timing.close();
+ const [a,b]=read();
+ assert.ok(a&&b);
+ assert.deepEqual([a.videoClipMs,a.videoFirstSampleMs,a.videoFirstTicketMs,a.videoFirstBaseMs],[8,95,145,180]);
+ assert.deepEqual([b.videoClipMs,b.videoFirstSampleMs,b.videoFirstTicketMs,b.videoFirstBaseMs],[42,undefined,undefined,undefined]);
+});
+
 test('首次派发与生效之间的并行耗时单独累计，下一步和下一段不能覆盖',async t=>{
  const {metrics,read}=fixture(t);
  const {VoiceTiming}=await import('../desktop/voice-timing.js');

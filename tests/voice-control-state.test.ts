@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {readAssistTree,verifyOpeningPanel} from '../desktop/assist-capture.js';
+import {readAssistTree,sectionReadAfterAck,verifyOpeningPanel} from '../desktop/assist-capture.js';
 import {canVerifyLocally,describeAction,sectionReceiptTarget,verifiedLocalTarget,verifyAction,voiceSurface} from '../desktop/voice-controls.js';
 
 const click={action:'click',id:1} as const;
@@ -126,6 +126,19 @@ test('未知网页无展开标记时，固定标题下多个可操作目标整�
  assert.equal(verifyAction(expanded,click,section(true,4,rows=>{rows[2]!.selected=true;})),false);
 });
 
+test('分节收起和展开都先等应答后的画面，按压高亮、未移动标题与未清空内容均不能算生效',()=>{
+ const open=section(true),closed=section(false);
+ for(const before of [open,closed]){
+  assert.equal(sectionReadAfterAck(before,click),true);
+  assert.equal(verifiedLocalTarget(before,click,before),undefined);
+ }
+ for(const unchanged of [section(true,1),section(true,0),section(true,2)]){
+  assert.equal(verifiedLocalTarget(open,click,unchanged),undefined);
+ }
+ assert.equal(sectionReadAfterAck(section(true,1),click),false);
+ assert.equal(sectionReadAfterAck(read([button]),click),false);
+});
+
 test('原生分节复核只绑定边界清楚的同名按钮，缺失内容、标题或令牌时保持完整回读',()=>{
  const target={x:75,y:82,w:235,h:52,label:'运输条件'};
  assert.deepEqual(sectionReceiptTarget(section(true),click),{...target,expanded:true});
@@ -185,6 +198,27 @@ test('复选框的开关均须本次确认，原位同名同角色且选中值�
   const surface=read([v]);
   assert.equal(canVerifyLocally(surface,click),false);
   assert.equal(surface.controls[0]?.value,undefined);
+ }
+});
+
+test('网页切换按钮用按下值复核，行选择不变时仍须原位、唯一、单次确认',()=>{
+ const off={...button,role:'AXCheckBox',subrole:'AXToggleButton',in_web_content:true,selected:false,value:'0'};
+ const on={...off,value:'1',element_token:'next:1'};
+ for(const [start,end] of [[off,on],[on,off]] as const){
+  const before=read([start],'before');
+  assert.equal(describeAction(before,click).confirm,true);
+  assert.equal(canVerifyLocally(before,click),true);
+  assert.equal(verifyAction(before,click,read([end])),true);
+  assert.equal(verifiedLocalTarget(before,click,read([end])),1);
+  for(const invalid of [[],[start],[end,end],[{...end,subrole:'AXToggle'}],[{...end,in_web_content:false}],
+   [{...end,selected:undefined}],[{...end,selected:true}],[{...end,value:'mixed'}],[{...end,value:undefined}],
+   [{...end,enabled:false}],[{...end,identifier:'another'}],[{...end,element_token:'next:4'}],
+   [{...end,frame:{...end.frame,x:end.frame.x+3}}]]){
+   assert.equal(verifyAction(before,click,read(invalid)),false);
+  }
+ }
+ for(const ordinary of [{...on,subrole:undefined},{...on,in_web_content:false},{...on,selected:'false'}]){
+  assert.equal(canVerifyLocally(read([ordinary]),click),false);
  }
 });
 
