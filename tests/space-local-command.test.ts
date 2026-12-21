@@ -86,3 +86,19 @@ test('ambiguous control flow, dynamic arguments, redirects, programs and filesys
   assert.equal(readFileSync(join(other,'shared'),'utf8'),'unchanged');
  }finally{removeTempRoot(root);}
 });
+
+test('Space literal cat document preserves markup and cannot consume a later command',posix,()=>{
+ const root=temporary();
+ try{
+  mkdirSync(join(root,'web'));
+  const cmd="cd web && cat > index.html <<'EOF'\n<div>it's $(touch bad)</div>\nEOF";
+  const plan=spaceLocalCommand(cmd,root);
+  assert.ok(plan);
+  assert.deepEqual(plan.writes,[join(root,'web','index.html')]);
+  execute(plan.command,root);
+  assert.equal(readFileSync(plan.writes[0]!,'utf8'),"<div>it's $(touch bad)</div>\n");
+  assert.equal(existsSync(join(root,'bad')),false);
+  for(const unsafe of [cmd+'\nother',cmd+'\nother\nEOF',cmd.replace("'EOF'",'EOF'),cmd.replace('index.html','../out'),cmd.slice(0,-3)])
+   assert.equal(spaceLocalCommand(unsafe,root),undefined);
+ }finally{removeTempRoot(root);}
+});

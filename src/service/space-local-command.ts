@@ -14,6 +14,18 @@ const directoryOperand=(value:string)=>value.endsWith('/')||value.endsWith('/.')
 
 /** Rebuild literal POSIX operations. The caller must authorize every path against the current Space. */
 export function spaceLocalCommand(command:string,cwd:string):{command:string;reads:string[];writes:string[]}|undefined{
+ // Keep literal document data separate from the shell syntax and validate
+ // its directory and redirect through the normal Space operand checks.
+ let documentBody:string|undefined;
+ if(command.length<=32768&&command.includes('\n')&&!/[\0\r]/.test(command)){
+  const lines=command.split('\n');
+  const match=/^(?:cd[ \t]+([\p{L}\p{N}_.\/-]+)[ \t]*&&[ \t]*)?cat[ \t]+>[ \t]*([\p{L}\p{N}_.\/-]+)[ \t]*<<[ \t]*(['"])([A-Za-z_]\w*)\3[ \t]*$/u.exec(lines.shift()!);
+  if(!match)return;
+  if(lines.at(-1)==='')lines.pop();
+  if(lines.pop()!==match[4]||lines.includes(match[4]!))return;
+  documentBody=lines.length?lines.join('\n')+'\n':'';
+  command=(match[1]?'cd '+match[1]+' && ':'')+'cat > '+match[2];
+ }
  if(!['darwin','linux'].includes(process.platform)||!isAbsolute(cwd)||/[\x00-\x08\x0a-\x1f\x7f$`]/.test(command))return;
  try{
   const reads=new Set([cwd]),writes=new Set<string>(),steps:string[]=[];
@@ -47,7 +59,9 @@ export function spaceLocalCommand(command:string,cwd:string):{command:string;rea
    const args=words.map(word=>word.value);
    if(output&&!['echo','printf','cat'].includes(name))unsupported();
    const emit=(values:string[])=>{
-    let line=program+values.map(value=>' '+quote(value)).join('');
+    let line=name==='cat'&&documentBody!==undefined
+     ?'/usr/bin/printf %s '+quote(documentBody)
+     :program+values.map(value=>' '+quote(value)).join('');
     if(output){
      const path=operand(output.value);
      if(directoryOperand(output.value)||name==='cat'&&values.includes(path))unsupported();
@@ -56,6 +70,10 @@ export function spaceLocalCommand(command:string,cwd:string):{command:string;rea
     }
     steps.push(line);
    };
+   if(name==='cat'&&documentBody!==undefined){
+    if(args.length||!output)unsupported();
+    return emit([]);
+   }
    if(name==='echo'||name==='printf'){
     if(name==='echo'){
      if(args[0]?.startsWith('-')||args.some(value=>value.includes('\\')))unsupported();

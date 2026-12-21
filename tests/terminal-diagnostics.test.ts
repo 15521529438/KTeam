@@ -767,3 +767,32 @@ test('one public-read disposition drives execution, retry, confirmation copy and
   }
  }finally{rmSync(workspace,{recursive:true,force:true});}
 });
+
+test('Chrome version reads fixed metadata and never starts the submitted executable',{skip:process.platform!=='darwin'},()=>{
+ const base='"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version';
+ const command=base+' 2>&1 | head -2; echo ---; ls /Applications/Google\\ Chrome.app/Contents/MacOS/';
+ const plan=diagnosticShell(command)!;
+ assert.equal(plan.chromeMetadata,'inventory');
+ assert.equal(diagnosticShell(base)?.chromeMetadata,'version');
+ assert.equal(diagnosticShell(base.replaceAll('"',"'")+' | head -n 1')?.chromeMetadata,'version');
+ for(const unsafe of [command+'; touch extra',command.replace('--version','--no-sandbox'),command.replace('head -2','head -2; echo extra'),base.replace('/Applications','/tmp')])
+  assert.equal(diagnosticShell(unsafe)?.chromeMetadata,undefined);
+ const dir='/Applications/Google Chrome.app/Contents/MacOS';
+ assert.equal(prepareDiagnosticShell(plan,'/','/',p=>p!==dir),undefined);
+ if(!existsSync(dir))return;
+ const held=prepareDiagnosticShell(plan,'/','/',()=>true)!;
+ assert.ok(held);
+ assert.doesNotMatch(held.command,/MacOS\/Google Chrome/);
+ const result=spawnSync('/bin/sh',['-c',held.command],{encoding:'utf8'});
+ assert.equal(result.status,0);
+ assert.match(result.stdout,/^Google Chrome \d+\.\d+/);
+});
+
+test('a combined browser launch explains its unsafe flags instead of requesting blanket shell permission',async()=>{
+ const core=await sharedRuntime();
+ const command="cd web && cat > test.html <<'EOF'\n<html></html>\nEOF\nchrome --headless=new ";
+ for(const [flag,why] of [['--no-sandbox','沙箱'],['--enable-unsafe-swiftshader','软件渲染']] as const){
+  const review=terminalConfirmation(core,command+flag+' --screenshot=/tmp/check.png');
+  assert.ok(review?.reason.includes(why));
+ }
+});
