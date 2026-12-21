@@ -28,6 +28,7 @@
 }
 .voice-strip .strip-mic:hover {background:color-mix(in srgb,var(--green) 92%,var(--text-primary));color:var(--on-accent)}
 .voice-strip .strip-mic.is-on {color:white;background:#c04440}
+.voice-strip .strip-draft[aria-pressed="true"] {background:var(--green);color:var(--on-accent)}
 .voice-strip .strip-interrupt {background:var(--selected-surface);color:var(--green)}
 .strip-name,.strip-member {margin-left:6px;min-width:0;max-width:44%;font-weight:550}
 .strip-member {

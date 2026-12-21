@@ -7,7 +7,7 @@ import {AssistGuide} from './assist-guide.js';
 import type {Guide} from './voice-guidance.js';
 import {WindowOCR,WindowStream,type HardwareVideoFrame,type VideoEncodingCache} from './assist-stream.js';
 import {watchVoiceInput,type InputWatch,type PanelBounds} from './voice-takeover.js';
-import {actionStep,focusSite,webPanelTarget,samePanelLauncher,disclosureControl,localGuideTarget,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,sectionReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,voiceWindowIdentity,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {actionStep,directEntrySite,focusSite,webPanelTarget,samePanelLauncher,disclosureControl,localGuideTarget,canVerifyEntry,canVerifyLocally,quickNavigationTarget,verifiedEntryTarget,matchesReceiptTarget,navigationInverse,navigationReceiptTarget,sectionReceiptTarget,verifiedLocalTarget,describeAction,voiceSurface,voiceWindowIdentity,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
@@ -143,7 +143,7 @@ async function windows(args:string[],signal?:AbortSignal){
  if(value.permission===false)return fail('assist_permission');
  if(value.sensitive===true)return fail('assist_capture_sensitive');
  if(!Array.isArray(value.windows))return fail();
- return value.windows.filter((row):row is WindowRef&{title?:unknown;focused?:unknown}=>record(row)&&typeof row.bundle==='string'&&!!row.bundle&&
+ return value.windows.filter((row):row is WindowRef&{title?:unknown;focused?:unknown;entryDigest?:unknown}=>record(row)&&typeof row.bundle==='string'&&!!row.bundle&&
   typeof row.stamp==='string'&&!!row.stamp&&typeof row.app==='string'&&row.app.length<=128&&!/[\p{C}]/u.test(row.app)&&
   Number.isSafeInteger(row.pid)&&Number(row.pid)>0&&Number.isSafeInteger(row.window)&&Number(row.window)>0&&
   [row.width,row.height,row.x,row.y].every(Number.isFinite)&&Number(row.width)>0&&Number(row.height)>0&&
@@ -177,19 +177,27 @@ async function verify(ref:WindowRef,bind:boolean|'control',signal:AbortSignal){
  return row;
 }
 
-// AXPress can succeed without moving focus. The native helper only reads
-// the front window's focused field, never the field contents.
-async function fieldFocused(ref:WindowRef,surface:VoiceSurface,action:VoiceAction,signal:AbortSignal){
- const site=focusSite(surface,action)??fail('assist_control_blocked');
+// Native evidence is always bound to the same signed process, front
+// window, document and editor. A focus probe never asks for its value.
+async function readField(ref:WindowRef,surface:VoiceSurface,action:VoiceAction,signal:AbortSignal){
+ const entry=action.action==='setText';
+ const site=(entry?directEntrySite(surface,action):focusSite(surface,action))??fail('assist_control_blocked');
  const {x,y,w,h}=site.frame;
- const rows=await windows(['fieldFocus',String(ref.pid),String(ref.window),site.role,...[x,y,w,h].map(String)],signal);
+ const rows=await windows([entry?'fieldEntry':'fieldFocus',String(ref.pid),String(ref.window),site.role,...[x,y,w,h].map(String)],signal);
  check(signal);
  const row=rows[0];
  if(rows.length!==1||!row||row.pid!==ref.pid||row.window!==ref.window||row.stamp!==ref.stamp||row.bundle!==ref.bundle||
     row.frontmost!==true||typeof row.title!=='string'||voiceWindowIdentity(row.app,row.title)!==surface.identity||
-    !sameFrame(row,ref)||ref.document!==row.document||typeof row.focused!=='boolean')return fail('assist_changed');
- return row.focused;
+    !sameFrame(row,ref)||ref.document!==row.document)return fail('assist_changed');
+ return row;
 }
+
+async function fieldFocused(ref:WindowRef,surface:VoiceSurface,action:VoiceAction,signal:AbortSignal){
+ const row=await readField(ref,surface,action,signal);
+ return typeof row.focused==='boolean'?row.focused:fail('assist_changed');
+}
+
+const entryDigest=(text:string)=>createHash('sha256').update(text).digest('base64');
 
 // Tree notifications can precede a redraw. Always check every role and
 // token in the fresh response. Only unchanged blocks of AX text can skip
@@ -360,7 +368,7 @@ async function measure<T>(report:ReceiptMetric|undefined,event:ReceiptStage,star
 
 type Inspect=(surface:VoiceSurface,send:(action:VoiceAction)=>Promise<void>,preceding?:VoiceSurface)=>Promise<void>;
 type Review={observe:(surface:VoiceSurface)=>void;previous?:VoiceSurface;video?:VideoSink;clip?:symbol;expectedIdentity?:string;unavailable?:()=>void;settleDisclosure?:boolean;approval?:boolean;beforeRead?:()=>Promise<void>}|
- {inspect:Inspect;before:VoiceSurface;intent:VoiceAction;quick?:boolean;beforeDispatch?:()=>void;watch?:InputWatch;receipt?:(elapsed:number)=>void;metric?:ReceiptMetric};
+ {inspect:Inspect;before:VoiceSurface;intent:VoiceAction;quick?:boolean;directEntry?:boolean;beforeDispatch?:()=>void;watch?:InputWatch;receipt?:(elapsed:number)=>void;metric?:ReceiptMetric};
 
 // Keep a failed read serialized until both local tasks are finished. In
 // particular, the image cannot be discarded while OCR is using its bytes.
@@ -1335,10 +1343,10 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
     }
     await review.inspect(surface,async action=>{
      if((await call('get_recording_state',{})).data.enabled!==false)fail();
-     const step=actionStep(surface,tokens,action);
+     const step=actionStep(surface,tokens,action,review.directEntry);
      // Only verified navigation and a terminal, explicitly approved entry
      // have their own window-specific result check instead of a generic delay.
-     const entrySnapshot=review.receipt&&step.tool==='set_value'&&stream&&revision!==undefined&&
+     const entrySnapshot=!review.directEntry&&review.receipt&&step.tool==='set_value'&&stream&&revision!==undefined&&
       (last.bounds==null||sameFrame(last.bounds,ref))&&canVerifyEntry(surface,action)?last.entrySnapshot:undefined;
      if(call.fastClick&&(stream||review.receipt)&&step.tool==='click'&&canVerifyLocally(surface,action)||call.fastEntry&&entrySnapshot){
       Object.assign(step.args,{post_action_wait:'none'});
@@ -1379,6 +1387,13 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       prepareDisclosure(ref,title,direct,{quick:review.quick===true,front:stream.frontmost,reader:stream.webReader,
        authorized:review.beforeDispatch,signal}):undefined;
      const baseline=(isolated||ref.frontTitle!==undefined)&&stream?(await stream.check(signal,title)).revision:undefined;
+     if(review.directEntry){
+      if(ref.frontTitle!==title||!stream||!review.watch||!review.beforeDispatch||!review.receipt||
+         action.action!=='setText'||action!==review.intent||step.tool!=='set_value'||!last.entrySnapshot||
+         !step.args.element_token.startsWith(last.entrySnapshot+':'))return fail('assist_changed');
+      const proof=await readField(ref,surface,action,signal);
+      if(proof.entryDigest!==entryDigest(''))return fail('assist_entry_not_empty');
+     }
      await review.watch?.check();
      const started=performance.now();
      let submitted=false;
@@ -1417,6 +1432,21 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
       return result;
      }));
      if(submitted)stream?.dispatched(revision,surface.controls.some(c=>c.id===action.id&&c.role==='AXButton'));
+     if(review.directEntry&&action.action==='setText'){
+      // The ACK is never evidence of a write. Verify the same foreground
+      // editor after dispatch, even when the driver omits AXValue.
+      await dispatch;
+      const at=performance.now();
+      images.takeBaseline();
+      const [,current]=await together(guardTools(client,signal),driver(signal));
+      if(current.command!==command||current.version!==version)fail('assist_changed');
+      const proof=await measure(metric,'axRead',()=>readField(ref,surface,action,signal));
+      if(proof.entryDigest!==entryDigest(action.text))fail('assist_effect_unknown');
+      await review.watch?.check();
+      check(signal);
+      review.receipt?.(performance.now()-at);
+      return;
+     }
      // A successful driver reply is mandatory even when the native reader
      // has a reference to the control. Missing proof falls back to a guarded
      // read in VoiceComputer. Never resubmit a click to obtain its receipt.
@@ -1615,7 +1645,7 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
   finally{shot?.video?.data.fill(0);shot?.video?.rgb?.fill(0);}
  }catch(error){
   check(signal);
-  if(error instanceof Error&&['assist_changed','assist_effect_unknown','assist_control_blocked','assist_held','assist_permission','assist_taken_over','assist_capture_sensitive'].includes(error.message))throw error;
+  if(error instanceof Error&&['assist_changed','assist_effect_unknown','assist_entry_not_empty','assist_control_blocked','assist_held','assist_permission','assist_taken_over','assist_capture_sensitive'].includes(error.message))throw error;
   return fail();
  }finally{png?.fill(0);}
 }
@@ -1660,13 +1690,22 @@ async function waitForRepaint(before:VoiceSurface,first:VoiceSurface,action:Voic
 // Only the newly approved image can authorize a click, even if a caret cycles
 // back to the old picture. Never retain a sender or token between samples.
 export async function performWithRecheck(before:VoiceSurface,action:VoiceAction,signal:AbortSignal,
- read:(inspect:Inspect)=>Promise<AssistFrame>,supersededImage?:string,focused?:(current:VoiceSurface)=>Promise<boolean>){
+ read:(inspect:Inspect)=>Promise<AssistFrame>,supersededImage?:string,focused?:(current:VoiceSurface)=>Promise<boolean>,directEntry=false){
  let alternate:VoiceSurface|undefined,settling=false,resampled=false;
  for(let pass=0;pass<3;){
   check(signal);
   let changed:VoiceSurface|undefined,unstable=false;
   const frame=await read(async (current,send,preceding)=>{
    check(signal);
+   if(directEntry){
+    // A blinking caret can change the image. Require the same complete
+    // control tree and field binding. The fresh native hit test and empty
+    // value check run inside send(), immediately before the single dispatch.
+    const site=directEntrySite(before,action);
+    if(!site||preceding||before.identity!==current.identity||before.axRevision!==current.axRevision||
+       directEntrySite(current,action)?.key!==site.key)return fail('assist_changed');
+    return send(action);
+   }
    if(action.action==='focus'){
     // A blinking caret may change the image of an already focused
     // field. Never click it again and collapse the user's selection.
@@ -1891,15 +1930,15 @@ export function createAssistCapture(){
    return {app:ref.app,frame,surface:surface as VoiceSurface,capturedAt,frameReadyAt,native,revision};
   },
   async perform(id:string,before:VoiceSurface,action:VoiceAction,signal:AbortSignal,beforeDispatch?:()=>void,supersededImage?:string,watch?:InputWatch,
-   receipt?: (elapsed:number)=>void,metric?:ReceiptMetric,quick=false){
+   receipt?: (elapsed:number)=>void,metric?:ReceiptMetric,quick=false,directEntry=false){
    const ref=controlled(id),active=signalFor(signal);
    await performWithRecheck(before,action,active,async inspect=>{
-    const {frame}=await readControl(id,ref,active,{before,intent:action,beforeDispatch,watch,receipt,metric,quick,inspect:async(current,send,preceding)=>{
+    const {frame}=await readControl(id,ref,active,{before,intent:action,beforeDispatch,watch,receipt,metric,quick,directEntry,inspect:async(current,send,preceding)=>{
      if(ref!==controlled(id))fail('assist_changed');
      await inspect(current,send,preceding);
     }});
     return frame;
-   },supersededImage,current=>fieldFocused(ref,current,action,active));
+   },supersededImage,current=>fieldFocused(ref,current,action,active),directEntry);
   },
   async list(signal?:AbortSignal):Promise<{id:string;app:string;ordinal:number}[]>{
    const active=signalFor(signal);

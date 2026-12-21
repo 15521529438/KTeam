@@ -459,6 +459,7 @@ export class VoiceBar{
    if(front.identity!==s.front?.identity)throw fail('assist_changed');
   }
   const result=s.computer?await s.computer.run({
+   directEntry:s.followFront===true&&s.localNavigation===true,
    localNavigation:s.localNavigation,quickNavigation:s.quickNavigation,panelBounds:this.events?.panelBounds,
    onTakeover:()=>{
     if(this.current===s&&s.turn===turn)

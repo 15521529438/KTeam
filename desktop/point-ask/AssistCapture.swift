@@ -336,10 +336,48 @@ enum AssistCapture {
         return second
     }
 
+    // Resolve the centre in the front window without pressing anything.
+    // Text descendants may cover the editor after the write.
+    private static func entryElement(_ app:AXUIElement,_ role:String,_ frame:CGRect,_ deadline:TimeInterval) -> AXUIElement? {
+        var hit:AXUIElement?
+        guard AXUIElementCopyElementAtPosition(app,Float(frame.midX),Float(frame.midY),&hit) == .success,
+              var node = hit else { return nil }
+        for _ in 0...6 {
+            guard let data = fields(node,[kAXRoleAttribute,kAXParentAttribute],deadline),
+                  let kind = data[kAXRoleAttribute] as? String else { return nil }
+            if kind == role { return node }
+            guard [kAXGroupRole,kAXStaticTextRole].contains(kind), let parent = data[kAXParentAttribute],
+                  CFGetTypeID(parent as CFTypeRef) == AXUIElementGetTypeID() else { return nil }
+            node = parent as! AXUIElement
+        }
+        return nil
+    }
+
+    // Read the editable value locally only for an explicitly bound entry.
+    // Neither raw editor text nor a selected range crosses the process boundary.
+    private static func entryDigest(_ element:AXUIElement,_ deadline:TimeInterval) -> String? {
+        var writable:DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(element,kAXValueAttribute as CFString,&writable) == .success, writable.boolValue,
+              let data = fields(element,[kAXValueAttribute,kAXNumberOfCharactersAttribute],deadline) else { return nil }
+        let length = data[kAXNumberOfCharactersAttribute] as? Int
+        var text = data[kAXValueAttribute] as? String
+        if text == nil, data[kAXValueAttribute] == nil, let length, (0...500).contains(length) {
+            if length == 0 { text = "" }
+            else {
+                var range = CFRange(location:0,length:length), raw:CFTypeRef?
+                guard let input = AXValueCreate(.cfRange,&range),
+                      AXUIElementCopyParameterizedAttributeValue(element,kAXStringForRangeParameterizedAttribute as CFString,
+                                                                input,&raw) == .success else { return nil }
+                text = raw as? String
+            }
+        }
+        guard let text, text.utf16.count <= 500, length == nil || length == text.utf16.count else { return nil }
+        return Data(SHA256.hash(data:Data(text.utf8))).base64EncodedString()
+    }
+
     // The driver exposes AXPress on some editors but omits AXFocused.
-    // Read the actual key window and focused control. Never ask for its
-    // text, selected range, clipboard, or a focus change.
-    private static func fieldFocus(pid:pid_t,id:CGWindowID,role:String,frame:CGRect) -> [String:Any] {
+    // Focus checks never read the value, selected range or clipboard.
+    private static func fieldProof(pid:pid_t,id:CGWindowID,role:String,frame:CGRect,entry:Bool) -> [String:Any] {
         guard AXIsProcessTrusted() else { return ["permission":false] }
         guard let row = streamTarget(pid:pid,id:id), foreground(pid:pid,id:id),
               let x = row["x"] as? CGFloat, let y = row["y"] as? CGFloat,
@@ -358,10 +396,16 @@ enum AssistCapture {
               info[kAXRoleAttribute] as? String == kAXWindowRole, info[kAXSubroleAttribute] as? String == kAXStandardWindowSubrole,
               info[kAXMinimizedAttribute] as? Bool == false, info[kAXModalAttribute] as? Bool == false, bounds(info) == area
               else { return ["windows":[]] }
-        // Missing focus data cannot prove a new press is safe for an existing selection.
-        guard let focusedElement = state[kAXFocusedUIElementAttribute],
-              CFGetTypeID(focusedElement as CFTypeRef) == AXUIElementGetTypeID() else { return ["windows":[]] }
-        let element = focusedElement as! AXUIElement
+        let element:AXUIElement
+        if entry {
+            guard let target = entryElement(app,role,frame,deadline) else { return ["windows":[]] }
+            element = target
+        } else {
+            // Missing focus data cannot prove a press is safe for an existing selection.
+            guard let focusedElement = state[kAXFocusedUIElementAttribute],
+                  CFGetTypeID(focusedElement as CFTypeRef) == AXUIElementGetTypeID() else { return ["windows":[]] }
+            element = focusedElement as! AXUIElement
+        }
         guard AXUIElementGetPid(element,&owner) == .success, owner == pid,
               let field = fields(element,[kAXRoleAttribute,kAXSubroleAttribute,kAXFocusedAttribute,kAXEnabledAttribute,
                                           kAXWindowAttribute,kAXPositionAttribute,kAXSizeAttribute],deadline),
@@ -369,12 +413,17 @@ enum AssistCapture {
               field[kAXSubroleAttribute] as? String != kAXSecureTextFieldSubrole,
               let fieldBounds = bounds(field), !fieldBounds.isEmpty,
               let parent = field[kAXWindowAttribute], CFEqual(parent as CFTypeRef,window),
-              field[kAXFocusedAttribute] as? Bool == true else { return ["windows":[]] }
-        let focused = fieldRole == role && fieldBounds == frame
-        if focused && field[kAXEnabledAttribute] as? Bool != true { return ["windows":[]] }
+              entry || field[kAXFocusedAttribute] as? Bool == true else { return ["windows":[]] }
+        let matches = fieldRole == role && fieldBounds == frame
+        if matches && (!entry || field[kAXEnabledAttribute] != nil) && field[kAXEnabledAttribute] as? Bool != true {
+            return ["windows":[]]
+        }
+        if entry && !matches { return ["windows":[]] }
+        let digest = entry ? entryDigest(element,deadline) : nil
         guard !IsSecureEventInputEnabled(), foreground(pid:pid,id:id),
               var fresh = streamTarget(pid:pid,id:id), (row as NSDictionary).isEqual(to:fresh) else { return ["windows":[]] }
-        fresh["focused"] = focused
+        if entry { fresh["entryDigest"] = digest }
+        else { fresh["focused"] = matches }
         fresh["frontmost"] = true
         return ["windows":[fresh]]
     }
@@ -435,12 +484,12 @@ enum AssistCapture {
         if arguments == ["ocr-stream"] { serveOCR() }
         if arguments == ["controlList"] { return controlList() }
         if arguments == ["controlFront"] { return controlList(frontOnly:true) }
-        if arguments.first == "fieldFocus" {
+        if arguments.first == "fieldFocus" || arguments.first == "fieldEntry" {
             guard arguments.count == 8, let pid = pid_t(arguments[1]), pid > 0, let id = CGWindowID(arguments[2]), id > 0,
                   [kAXTextAreaRole,kAXTextFieldRole,"AXSearchField"].contains(arguments[3]),
                   let x = Double(arguments[4]), let y = Double(arguments[5]), let w = Double(arguments[6]), let h = Double(arguments[7]),
                   [x,y,w,h].allSatisfy({ $0.isFinite }), w >= 4, h >= 4 else { return ["failed":true] }
-            return fieldFocus(pid:pid,id:id,role:arguments[3],frame:CGRect(x:x,y:y,width:w,height:h))
+            return fieldProof(pid:pid,id:id,role:arguments[3],frame:CGRect(x:x,y:y,width:w,height:h),entry:arguments.first == "fieldEntry")
         }
         if arguments.first == "controlCheck" {
             guard arguments.count == 3, !IsSecureEventInputEnabled(),

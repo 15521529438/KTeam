@@ -307,7 +307,8 @@ test('静默后仍跟随前台，聚焦输入框只接受本地首步的最终�
   assert.equal(requests.some(r=>r.action==='voiceAudio'||r.action==='controlStep'),false);
   const signals:boolean[]=[];
   computer.run=async input=>{
-   const {request}=input as Parameters<import('../desktop/voice-computer.js').VoiceComputer['run']>[0];
+   const {request,directEntry}=input as Parameters<import('../desktop/voice-computer.js').VoiceComputer['run']>[0];
+   assert.equal(directEntry,true);
    const ask=(step:number)=>request({step},final=>signals.push(final),async()=>'AAAA');
    if(mode==='late')await ask(1);
    assert.deepEqual(await ask(mode==='late'?2:1),focus);
@@ -328,6 +329,7 @@ for(const streaming of [true,false]){
   const {bar,requests,actions,computer,send,begin,change}=followFixture(streaming);
   t.after(()=>bar.close());
   await assert.rejects(send({action:'inspect',followFront:true}),/assist_invalid/);
+  await assert.rejects(send({action:'inspect',control:true,directEntry:true}),/assist_invalid/);
   await assert.rejects(send({action:'inspect',control:true,windowId:randomUUID(),followFront:true}),/assist_invalid/);
   const id=await begin();
   assert.equal(computer.ready,false);

@@ -24,7 +24,7 @@ async function loadStrip(t:TestContext){
  const {VoiceStrip}=await import(pathToFileURL(file).href);
  return VoiceStrip;
 }
-test('顶部语音条在确认前不打开麦克风或选窗，开启途中取消，拒绝后可恢复，改口与关闭可撤销',async t=>{
+test('顶部语音条只在点选起草后直接听写，开启中可取消，拒绝后可恢复，改口与关闭可撤销',async t=>{
  const VoiceStrip=await loadStrip(t);
  const actions:string[]=[];
  let toggle!:(()=>void),opening:((result:{id:string})=>void)|undefined;
@@ -57,24 +57,22 @@ test('顶部语音条在确认前不打开麦克风或选窗，开启途中取�
   await dom.mount(createElement(VoiceStrip,{target:{roomId:'r',name:'助理',botId:'bot'},screen:()=>actions.push('screen')}));
   assert.equal(actions.length,0);
   assert.doesNotMatch(dom.markup(),/转写|录音|草稿|<select/);
-  for(const action of ['开启语音协作','仅语音起草','固定窗口看屏并操作','选择窗口协作','关闭语音条']){
+  for(const action of ['开启语音协作','只起草，不操作窗口','固定窗口看屏并操作','选择窗口协作','关闭语音条']){
    assert.ok(dom.markup().includes('role="tooltip">'+action+'<'));
   }
-  await dom.click('仅语音起草');
-  assert.deepEqual(actions,['inspect']);
-  assert.match(dom.markup(),/speech.test/);assert.match(dom.markup(),/model.test/);
-  await dom.click('取消开启');
-  assert.deepEqual(actions.splice(0),['inspect','cancelBegin']);
-  await dom.click('仅语音起草');
-  await dom.click('确认并开始');
+  await dom.click('只起草');
+  assert.deepEqual(actions,['inspect','begin']);
+  assert.doesNotMatch(dom.markup(),/确认并开始/);
   await act(async()=>toggle());
   assert.deepEqual(actions,['inspect','begin','cancelBegin']);
   await act(async()=>opening?.({id:'late'}));
   assert.equal(signal,undefined);
   assert.equal(actions.at(-1),'stop');
-  await dom.click('仅语音起草');await dom.click('确认并开始');
+  await dom.click('只起草');
   assert.match(dom.markup(),/无法使用麦克风/);
-  await dom.click('仅语音起草');await dom.click('确认并开始');
+  await dom.click('只起草');
+  assert.match(dom.markup(),/仅起草，不操作窗口/);
+  assert.match(dom.markup(),/aria-pressed="true"/);
   assert.match(dom.markup(),/正在听/);
   assert.match(dom.markup(),/role="tooltip">停止语音/);
   await act(async()=>{for(let i=0;i<9;i++)receive!(new Int16Array(320).fill(1500));});
@@ -155,16 +153,18 @@ test('听取电脑声音仅影响本次麦克风，换窗、启动失败、停�
   await dom.click('看屏并操作');off();
   await previewEvent('onLoad');await dom.click('确认并开始看屏操作');
   await dom.click('停止语音');
-  await dom.click('仅语音起草');await enable();
+  await dom.click('只起草');await dom.click('语音选项');await enable();
   assert.match(dom.markup(),/外放可能写入草稿/);
-  await dom.click('取消开启');await dom.click('仅语音起草');await enable();
-  await dom.click('确认并开始聆听');await dom.click('停止语音');
-  await dom.click('仅语音起草');off();
+  assert.match(dom.markup(),/speech.test/);assert.match(dom.markup(),/image.test/);
+  await dom.click('取消开启');await dom.click('只起草');await dom.click('语音选项');await enable();
+  await dom.click('应用并继续聆听');await dom.click('停止语音');
+  await dom.click('只起草');await dom.click('语音选项');off();
   assert.deepEqual(sessions.map(s=>[s.mode,s.hearComputer,s.signal.aborted]),[
-   ['control',true,true],['control',false,true],['conversation',true,true],
+   ['control',true,true],['control',false,true],['conversation',false,true],['conversation',false,true],
+   ['conversation',true,true],['conversation',false,true],
   ]);
   const begin={action:'begin',confirmed:true,stamp:'stamp'};
-  assert.deepEqual(begins,[{...begin,control:true,quickNavigation:true},{...begin,control:true,quickNavigation:true},begin]);
+  assert.deepEqual(begins,[{...begin,control:true,quickNavigation:true},{...begin,control:true,quickNavigation:true},begin,begin,begin,begin]);
  });
 });
 
@@ -476,7 +476,7 @@ test('唤起即听并跟随前台，未说话不选窗，默认简单导航，�
    {action:'begin',confirmed:true,control:true,stamp:'stamp',quickNavigation:true}]);
   assert.equal(recordings.length,1);
   assert.match(dom.markup(),/当前窗口.*正在听/);
-  assert.doesNotMatch(dom.markup(),/选择窗口|操作窗口|确认并开始|<select|<img|可逆导航|实时看屏/);
+  assert.doesNotMatch(dom.markup(),/选择窗口|aria-label="操作窗口"|确认并开始|<select|<img|可逆导航|实时看屏/);
   await dom.click('语音选项');
   assert.ok(recordings[0]!.aborted);
   assert.match(dom.markup(),/说话时就把窗口画面发给模型.*等你说完再按需发图/);
@@ -493,7 +493,62 @@ test('唤起即听并跟随前台，未说话不选窗，默认简单导航，�
  });
 });
 
-test('唤起后的授权检查可取消，未开通窗口权限时只起草，启动错误不声称已执行',async t=>{
+test('起草默认关闭，点一次切换并等待旧会话停止；失败、隐藏和重新唤起均不沿用起草',async t=>{
+ const VoiceStrip=await loadStrip(t);
+ await withClickDom(async dom=>{
+  let release!:()=>void,fail=false;
+  const events=new EventTarget();
+  const sessions:{mode:string;signal:AbortSignal}[]=[],calls:any[]=[];
+  Object.assign(window,{
+   addEventListener:events.addEventListener.bind(events),removeEventListener:events.removeEventListener.bind(events),
+   pointAssist:{onToggle:()=>()=>{},voiceBar:async(input:any)=>{
+    calls.push(input);
+    if(input.action==='inspect')return {...destination,control:undefined,followFront:input.followFront};
+    if(input.action==='begin')return {id:'live'};
+    if(input.action==='stop'){
+     if(fail)throw Error('assist_busy');
+     await new Promise<void>(r=>{release=r;});
+    }
+    return {ok:true};
+   }},
+   capture:async(signal:AbortSignal,_feed:unknown,_fail:unknown,mode:string,hear:boolean)=>{
+    assert.equal(hear,false);
+    assert.ok(sessions.every(s=>s.signal.aborted));
+    sessions.push({signal,mode});
+   }
+  });
+  await dom.mount(createElement(VoiceStrip,{target,autoStart:true}));
+  assert.match(dom.markup(),/aria-pressed="false"/);
+  await dom.click('只起草');
+  assert.ok(sessions[0]!.signal.aborted);
+  assert.equal(calls.at(-1).action,'stop');
+  await act(async()=>release());
+  assert.match(dom.markup(),/aria-pressed="true"/);
+  assert.deepEqual(calls.slice(-2),[{action:'inspect'},{action:'begin',confirmed:true,stamp:'stamp'}]);
+  assert.doesNotMatch(dom.markup(),/确认并开始|转写片段|再次调用模型/);
+  await dom.click('切回操作当前窗口');
+  await act(async()=>release());
+  assert.match(dom.markup(),/当前窗口.*正在听.*aria-pressed="false"/);
+  assert.deepEqual(calls.slice(-2),[{action:'inspect',control:true,followFront:true},
+   {action:'begin',confirmed:true,control:true,stamp:'stamp',quickNavigation:true}]);
+  fail=true;
+  await dom.click('只起草');
+  assert.match(dom.markup(),/未能确认服务已停止/);
+  assert.equal(calls.at(-1).action,'stop');
+  fail=false;
+  await dom.click('只起草');
+  await dom.click('切回操作当前窗口');
+  await act(async()=>{events.dispatchEvent(new Event('pagehide'));release();});
+  assert.equal(calls.at(-1).action,'stop');
+  assert.equal(sessions.length,4);
+  await dom.click('开启语音协作');
+  assert.deepEqual(sessions.map(s=>s.mode),['control','conversation','control','conversation','control']);
+  await dom.click('停止语音');
+  await act(async()=>release());
+ });
+});
+
+test('唤起后的授权检查可取消，窗口权限不足时提示设置而不偷换为起草，启动错误不声称已执行',async t=>{
  const VoiceStrip=await loadStrip(t);
  await withClickDom(async dom=>{
   const calls:string[]=[];
@@ -525,7 +580,10 @@ test('唤起后的授权检查可取消，未开通窗口权限时只起草，�
   await act(async()=>resolve({...destination,control:undefined,followFront:true}));
   assert.deepEqual(calls,['inspect','cancelBegin']);
   await dom.click('开启语音');
-  assert.match(dom.markup(),/正在语音起草，未读取或操作窗口/);
+  assert.match(dom.markup(),/语音操作当前窗口.*打开设置/);
+  assert.deepEqual(calls,['inspect','cancelBegin','inspect']);
+  assert.match(dom.markup(),/aria-pressed="false"/);
+  await dom.click('只起草');
   assert.equal(calls.at(-1),'conversation');
   await dom.click('停止语音');
   await dom.click('开启语音');

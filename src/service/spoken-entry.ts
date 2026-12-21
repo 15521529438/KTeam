@@ -1,8 +1,10 @@
-import {dangerousVoiceControl,type VoiceControl} from '../protocol/voice-control.js';
-import {spokenControlNoun,visualOperationRequested} from './spoken-navigation.js';
+import {dangerousVoiceControl,entryLabel,type VoiceControl} from '../protocol/voice-control.js';
+import {narrationOnly,spokenControlNoun,visualOperationRequested} from './spoken-navigation.js';
 
 export type SpokenEntry={field:string;plan:{action:'setText';id:number;text:string}|{action:'focus';id:number}};
 export type EntryRequest=SpokenEntry|'ambiguous'|'unavailable';
+const textField=(c:VoiceControl)=>['AXTextArea','AXTextField','AXSearchField'].includes(c.role);
+const searchField=(c:VoiceControl)=>c.role==='AXSearchField'||/搜\s*索|查\s*找|\b(?:search|find)\b/iu.test(c.label.normalize('NFKC'));
 
 // Clicking an input means placing the caret, not filling the field or
 // pressing a nearby button. Never infer a target from existing field text.
@@ -21,11 +23,10 @@ export function spokenFieldFocus(speech:string,controls:VoiceControl[]):EntryReq
  // the full accessibility tree. Never infer focus from setText.
  if(dangerousVoiceControl.test(target)||new Set(controls.map(c=>c.id)).size!==controls.length)return 'unavailable';
  const fields=controls.filter(c=>{
-  if(!['AXTextArea','AXTextField','AXSearchField'].includes(c.role))return false;
+  if(!textField(c))return false;
   const label=c.label.normalize('NFKC').replace(/\s+/gu,'').toLowerCase();
-  const searchField=c.role==='AXSearchField'||/搜索|查找|\bsearch\b/iu.test(label);
-  if(search&&!searchField)return false;
-  if(generic)return search===searchField;
+  if(generic)return search===searchField(c);
+  if(search&&!searchField(c))return false;
   return label===name||label===target;
  });
  if(fields.length>1)return 'ambiguous';
@@ -34,26 +35,57 @@ export function spokenFieldFocus(speech:string,controls:VoiceControl[]):EntryReq
  return {field:field.label,plan:{action:'focus',id:field.id}};
 }
 
-// A literal field name and a single, short value can be checked without a
-// model inventing a field ID or rewriting the value. No fuzzy matches for
-// writes. The selected window still needs a fresh check and a user decision.
-export function spokenEntry(speech:string,controls:VoiceControl[]):SpokenEntry|'ambiguous'|undefined{
- if(speech.length>200)return;
+function sensitive(value:string){
+ const normalized=value.normalize('NFKC');
+ return [normalized,normalized.replace(/\s+/gu,'')].some(text=>dangerousVoiceControl.test(text)||
+  /口令|令牌|证件号|身份证|校验码|动态码|私钥|秘钥|\b(?:otp|pin|token|secret|passcode|passphrase|api[ _-]?key)\b/iu.test(text));
+}
+
+const compound=/然后|接着|再把|顺便|同时|并且|或者|可能|据说|说要|先把|取消|说错|改口|暂缓|再(?:写|输|填|点|按|去)|(?:并|,|别|勿)(?:按|点|输入|填写|写入|改成|改为|发|选)/u;
+const anotherAction=/发给|发出|转发|回车|按下|点击|点一下|切换|打开|打印|粘贴|复制|滚动|勾选|展开|收起/u;
+const notLiteral=/^(?:法|框|区|栏|了|过|的|完|后|时|按钮|错误|失败|成功|一段(?:话|文字)|这段|刚才|上面|下面|这个|那个|别|勿)|^(?:吧|一下|文字|内容)$|(?:再|以及|但是|并|还是|改为|改成|[，,、：:])$/u;
+const otherField=/输入框|搜索框|输入栏|输入区|文本框|编辑框|字段|(?:到|进|在|至).{1,20}(?:里面|里|中|内)$/u;
+const genericEditor=/^(?:(?:当前|这个|该)(?:窗口|页面|界面)?的?)?(?:最?(?:底部|下方|下边|下面|底下)的?)?(?:文字|文本)?(?:输入框|输入栏|输入区|文本框|编辑框)$/u;
+
+// Only the user's final utterance can supply the literal. Match the whole
+// command, keeping the original spelling and punctuation inside the value.
+function literalEntry(speech:string){
+ if(speech.length>200||/[\p{C}\p{Zl}\p{Zp}]/u.test(speech)||sensitive(speech))return;
  // The preposition can be transcribed as its homophone. Only resolve it
  // before an explicit field type and location, never inside the name or value.
  speech=speech.replace(/^(请|麻烦)再(?=[\p{L}\p{N} _-]{1,61}(?:文本框|输入框|编辑框|字段)(?:里|中)(?:填写|填入|输入|写入|键入))/u,'$1在');
- if(!visualOperationRequested(speech)||dangerousVoiceControl.test(speech)||
-    /[\p{C}？?，,、；;！!]|然后|接着|再把|再点|顺便|同时|并且|或者|可能|据说|说要|先把/u.test(speech))return;
- const phrase=speech.trim().replace(/[。.]$/u,'').replace(/^(?:请|麻烦)?(?:你)?(?:帮我)?/u,'');
- const match=/^在(.{1,64}?)(?:里|中)(?:填写|填入|输入|写入|键入)(.{1,96})$/u.exec(phrase)??
-  /^(?:把|将)(.{1,64}?)(?:(?:里|中)?的(?:内容|文字|值))?(?:改为|改成)(.{1,96})$/u.exec(phrase);
- if(!match)return;
- const name=match[1]!.trim(),text=match[2]!.trim();
- if(!/^[\p{L}\p{N} _-]{1,64}$/u.test(name)||!/^[\p{L}\p{N} _-]{1,96}$/u.test(text))return;
- const candidates=controls.filter(c=>c.label&&(c.label===name||['文本框','输入框','编辑框','字段'].some(s=>c.label+s===name)));
+ const compact=speech.normalize('NFKC').replace(/\s+/gu,'');
+ if(compound.test(compact)||anotherAction.test(compact))return;
+ const phrase=speech.trim().replace(/[。.]$/u,'').replace(/^(?:现在)?(?:请|麻烦|劳驾)?(?:你)?(?:帮我|替我|给我)?(?:直接)?/u,'').trim();
+ const into=/^(?:把|将)(.+?)(?:写到|写进|填到|输入到)(.{1,64}?)(?:里面|里|中)?$/u.exec(phrase);
+ if(into?narrationOnly(speech):!visualOperationRequested(speech))return;
+ const named=/^在(.{1,64}?)(?:里面|里|中|内|(?<=输入框|输入栏|输入区|文本框|编辑框|字段))(?:填写|填入|输入|写入|键入)(.+)$/u.exec(phrase)??
+  /^(?:把|将)(.{1,64}?)(?:(?:里|中)?的(?:内容|文字|值))?(?:改为|改成)(.+)$/u.exec(phrase);
+ if(named&&into)return;
+ const name=(named?.[1]??into?.[2]??'').trim();
+ const raw=named?.[2]??into?.[1]??/^(?:输入|写入|键入)(.+)$/u.exec(phrase)?.[1];
+ if(!raw||((named||into)&&!name)||!/^[\p{L}\p{N} _-]{0,64}$/u.test(name))return;
+ const text=raw.trim().replace(/^[，,：:]\s*/u,'').replace(/^(?:“(.+)”|「(.+)」|"(.+)")$/u,'$1$2$3').trim();
+ if(text.length>96||!/^[\p{L}\p{N}][\p{L}\p{N} _.,，、：:/+-]*[。！!]?$/u.test(text))return;
+ const content=text.normalize('NFKC').replace(/\s+/gu,'');
+ if(notLiteral.test(content)||otherField.test(content)||/改(?:成|为|一下)|不对|说错了|等一下|算了|重新(?:写|输|填)/u.test(content))return;
+ return {name,text};
+}
+
+// A bare dictation can only address a unique non-search editor. Count all
+// matching fields before checking actions. Never infer a name from its value.
+export function spokenEntry(speech:string,controls:VoiceControl[]):EntryRequest|undefined{
+ const entry=literalEntry(speech);
+ if(!entry)return;
+ const {name,text}=entry;
+ const generic=!name||genericEditor.test(name);
+ if(new Set(controls.map(c=>c.id)).size!==controls.length)return 'unavailable';
+ const candidates=controls.filter(c=>textField(c)&&(generic?!searchField(c):
+  c.label&&(c.label===name||['文本框','输入框','编辑框','字段'].some(s=>c.label+s===name))));
  if(candidates.length>1)return 'ambiguous';
  const field=candidates[0];
- if(!field||!['AXTextField','AXTextArea','AXSearchField'].includes(field.role)||
-    !field.actions.includes('setText')||dangerousVoiceControl.test(field.label)||/^(?:文本框|输入框|编辑框|字段)$/u.test(field.label))return;
+ if(!field||!field.actions.includes('setText'))return generic?'unavailable':undefined;
+ // The complete name and value must fit the verifiedControlResult receipt.
+ if(sensitive(field.label)||entryLabel(field.label,text).length>195)return 'unavailable';
  return {field:field.label,plan:{action:'setText',id:field.id,text}};
 }

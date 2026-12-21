@@ -35,8 +35,8 @@ type Box={x:number;y:number;w:number;h:number};
 // exact local matches; the index retains no text, tokens or node references.
 type Choice={key:string;index:number;rows:(Box&{selected:boolean})[]};
 type State={key:string;kind:'selected'|'expanded';value:boolean;choice?:Choice};
-type FocusSite={role:string;frame:Box;key:string};
-type Guides={panel?:ReturnType<typeof webPanel>;states:Map<number,State>;inputs:Map<number,FocusSite>;actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
+type FocusSite={role:string;frame:Box;key:string;entryCandidate:boolean;pressable:boolean};
+type Guides={panel?:ReturnType<typeof webPanel>;states:Map<number,State>;inputs:Map<number,FocusSite>;nativeEntries:Set<number>;actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
 // Web toggle buttons expose their pressed state in AXValue. Their row
 // selection may stay false across both states. Bind that representation
 // across reads so a change of state channel cannot count as a click.
@@ -197,9 +197,9 @@ function wheelTarget(area:Data,nodes:Data[]){
 
 // Driver tokens are single-snapshot capabilities. Only the opaque indices and
 // visible descriptions go to the planner. Field contents stay in the image.
-export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknown[],png:Buffer,observations:unknown[]=[]){
+export function voiceSurface(app:string,title:string,bounds:Rect&{frontTitle?:string},elements:unknown[],png:Buffer,observations:unknown[]=[]){
  const controls:VoiceControl[]=[],fields:VoiceSurface['fields']=[],tokens=new Map<number,string>();
- const guide:Guides={states:new Map(),inputs:new Map(),actions:new Map(),anchors:new Map(),groups:new Map()};
+ const guide:Guides={states:new Map(),inputs:new Map(),nativeEntries:new Set(),actions:new Map(),anchors:new Map(),groups:new Map()};
  const stable:unknown[]=[];
  const links=new Map<number,{row:number;node:Data}>();
  const variants:{parent:number;child:number;name:string;link:Box;width:number}[]=[];
@@ -289,7 +289,10 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   if(action==='setText'&&node.enabled!==false&&node.hidden!==true&&node.visible!==false)visibleInputs++;
   const wheel=action==='scroll'?wheelTarget(node,nodes):undefined;
   const token=wheel?.token??node.element_token;
-  if(!action||(action==='scroll'?(!wheel||node.enabled===false):node.enabled!==true)||node.hidden===true||node.visible===false||node.is_password===true||
+  // Some editable native documents have no AXEnabled attribute. Offer
+  // them only in a front-bound window and only for native-verified entry.
+  const nativeEditor=action==='setText'&&bounds.frontTitle===title&&node.enabled===undefined;
+  if(!action||(action==='scroll'?(!wheel||node.enabled===false):!nativeEditor&&node.enabled!==true)||node.hidden===true||node.visible===false||node.is_password===true||
      typeof token!=='string'||!token||label.length>160||
      (action==='click'&&(!label||!Array.isArray(node.actions)||!node.actions.includes('AXPress')))||
      /(?:Close|Zoom|Minimize|FullScreen|Secure|Toolbar|Window|Menu)/i.test(String(subrole))||
@@ -317,6 +320,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   }
   if(!include)continue;
   const id=controls.length+1;
+  if(action==='setText'&&node.enabled!==true)guide.nativeEntries.add(id);
   const checked=role==='AXCheckBox'||role==='AXRadioButton'?selected(node):undefined;
   const blank=node.value===''&&role!=='AXTextArea';
   const display=action==='setText'?(blank?'空白':'需确认填写'):checked===undefined?undefined:checked?'已选中':'未选中';
@@ -331,16 +335,22 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const location=tokens.has(id)&&guidanceBox(box,bounds,tip);
   if(location){
    guide.actions.set(id,location);
-   // A pressable field can receive focus without a write. Keep absolute
-   // bounds local to the read-only macOS focus check.
+   // Only pressable fields are focus targets. Editing requires a
+   // separate writable-value check, independent of the press action.
    if(completeInputs&&action==='setText'&&
       node.editable!==false&&node.read_only!==true&&node.focusable!==false&&
-      Array.isArray(node.actions)&&node.actions.includes('AXPress')&&!duplicates.has(token)&&
+      !duplicates.has(token)&&
       Number.isSafeInteger(node.element_index)&&token.endsWith(':'+node.element_index)){
     const {x,y,w,h}=box;
     const key=hash(JSON.stringify([role,subrole,node.identifier,index(node.parent_index),x,y,w,h,label,value,
      node.help,node.description,node.title,node.placeholder,node.actions,node.in_web_content,node.value_description]));
-    guide.inputs.set(id,{role,frame:{x,y,w,h},key});
+    // Missing AXValue is only a candidate for a native read. A known
+    // nonempty value (including whitespace) can never be overwritten.
+    const entryCandidate=(node.value==null||node.value==='')&&
+     (node.value_description==null||node.value_description==='')&&
+     !danger.test(normal(node.identifier))&&!/(?:secure|password|passcode|secret|token|credential|otp)/iu.test(normal(node.identifier));
+    const pressable=node.enabled===true&&Array.isArray(node.actions)&&node.actions.includes('AXPress');
+    guide.inputs.set(id,{role,frame:{x,y,w,h},key,entryCandidate,pressable});
    }
    if(action==='click')anchor(guide,label,location);
    if(role==='AXButton'||role==='AXRadioButton'||role==='AXCheckBox'||role==='AXTab'||role==='AXDisclosureTriangle'){
@@ -361,8 +371,8 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  }
  // Duplicates found past the inventory limit also invalidate the receipt.
  for(const field of fields)if(field.anchor&&!tokens.has(field.id))delete field.anchor;
- for(const [id] of guide.inputs){
-  if(tokens.has(id))controls[id-1]!.actions.push('focus');
+ for(const [id,site] of guide.inputs){
+  if(site.pressable&&tokens.has(id))controls[id-1]!.actions.push('focus');
  }
  if(controls.length<100){
   if(controls.some(c=>c.role==='AXRadioButton'||c.role==='AXTab'))recordChoices(tree,guide,tokens,bounds);
@@ -412,7 +422,7 @@ function find(surface:VoiceSurface,plan:VoiceAction){
  if(!control.actions.includes(plan.action)||surface.fields.filter(f=>f.role===field.role&&f.label===field.label).length!==1)fail();
  return {field,control};
 }
-export function describeAction(surface:VoiceSurface,plan:VoiceAction){
+export function describeAction(surface:VoiceSurface,plan:VoiceAction,direct=false){
  const {field,control}=find(surface,plan);
  const label='「'+control.label+'」';
  if(plan.action==='focus'){
@@ -421,17 +431,29 @@ export function describeAction(surface:VoiceSurface,plan:VoiceAction){
  }
  if(plan.action==='scroll')return {label:'向'+(plan.direction==='down'?'下':'上')+'滚动'+label,confirm:false};
  if(plan.action==='setText'){
+  if(!direct&&guides.get(surface)?.nativeEntries.has(plan.id))return fail();
   if(!plan.text.trim()||/[\p{C}]/u.test(plan.text)||field.digest===hash(plan.text))return fail();
   return {label:entryLabel(control.label,plan.text),confirm:true};
  }
  const toggle=['AXDisclosureTriangle','AXTab'].includes(control.role);
  return {label:clickLabel(control.label),confirm:!toggle&&(control.role!=='AXButton'||!safeNavigation.test(control.label))};
 }
+function fieldSite(surface:VoiceSurface,id:number){
+ const field=surface.fields.find(f=>f.id===id);
+ if(!field?.anchor||surface.fields.filter(f=>f.anchor===field.anchor||f.role===field.role&&f.label===field.label).length!==1)return;
+ return guides.get(surface)?.inputs.get(id);
+}
 export function focusSite(surface:VoiceSurface,plan:VoiceAction){
  if(plan.action!=='focus'||!surface.controls.some(c=>c.id===plan.id&&c.actions.includes('focus')))return;
- const field=surface.fields.find(f=>f.id===plan.id);
- if(!field?.anchor||surface.fields.filter(f=>f.anchor===field.anchor||f.role===field.role&&f.label===field.label).length!==1)return;
- return guides.get(surface)?.inputs.get(plan.id);
+ return fieldSite(surface,plan.id);
+}
+// The complete editor inventory, token uniqueness, visibility and
+// sensitivity checks that gate focus also gate direct entry. The native
+// reader must still prove that this exact editor is empty before dispatch.
+export function directEntrySite(surface:VoiceSurface,plan:VoiceAction){
+ if(plan.action!=='setText')return;
+ const site=fieldSite(surface,plan.id);
+ if(site?.entryCandidate&&canVerifyEntry(surface,plan))return site;
 }
 // A caret can blink without changing the tree, and a repaint cannot
 // establish focus. The caller must also obtain the foreground AX proof.
@@ -439,8 +461,9 @@ export function sameFocusSite(before:VoiceSurface,plan:VoiceAction,after:VoiceSu
  const site=focusSite(before,plan);
  return !!site&&before.identity===after.identity&&site.key===focusSite(after,plan)?.key;
 }
-export function actionStep(surface:VoiceSurface,tokens:Map<number,string>,plan:VoiceAction){
- describeAction(surface,plan);
+export function actionStep(surface:VoiceSurface,tokens:Map<number,string>,plan:VoiceAction,direct=false){
+ if(direct&&!directEntrySite(surface,plan))return fail();
+ describeAction(surface,plan,direct);
  const element_token=tokens.get(plan.id)??fail();
  if(plan.action==='setText')return {tool:'set_value',args:{element_token,value:plan.text}};
  if(plan.action==='scroll')return {tool:'scroll',args:{element_token,direction:plan.direction,amount:4,delivery_mode:'background'}};

@@ -6,12 +6,13 @@ import {actionGuide,answerGuide,type Guide} from './voice-guidance.js';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as pause} from 'node:timers/promises';
 import {KTeamError} from '../src/errors.js';
+import {spokenEntry} from '../src/service/spoken-entry.js';
 import {pureNavigationStop} from '../src/service/spoken-navigation.js';
 import {controlPlan,controlStepLimit,verifiedControlResult,type PartialControlResult} from '../src/protocol/voice-control.js';
 import type {AssistText} from '../src/protocol/screen-assist.js';
 import {createAssistCapture,VoiceSelectionChanged,type VideoSink} from './assist-capture.js';
 import type {PanelBounds,InputWatch} from './voice-takeover.js';
-import {canVerifyEntry,canVerifyLocally,describeAction,disclosureControl,quickNavigationTarget,sameFocusSite,webPanelTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
+import {canVerifyEntry,canVerifyLocally,describeAction,directEntrySite,disclosureControl,quickNavigationTarget,sameFocusSite,webPanelTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
  Partial<Pick<ReturnType<typeof createAssistCapture>,'frontControl'|'releaseControl'|'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'|'reviewAfter'|'fieldFocused'>>;
@@ -28,6 +29,7 @@ type Input={
  sequence:number;controlId:string;question?:string;previous?:AssistText&{question:string};
  localNavigation?:boolean;
  quickNavigation?:boolean;
+ directEntry?:boolean;
  panelBounds?:PanelBounds;
  onTakeover?:()=>void;
  guard:()=>void;revalidate:()=>Promise<void>;
@@ -426,7 +428,7 @@ export class VoiceComputer{
   };
   const results:string[]=[],used=new Set<string>();
   let pending:{before:VoiceSurface;action:VoiceAction;label:string;app:string;last:boolean;checkReceipt:boolean;
-   dispatchGeneration?:number;verifiedByReceipt?:boolean;receipt?:{generation:number;elapsed:number}}|undefined;
+   directEntry?:boolean;dispatchGeneration?:number;verifiedByReceipt?:boolean;receipt?:{generation:number;elapsed:number}}|undefined;
   let navigating=false,completed=false;
   let ahead:Promise<Observation|{error:unknown}|undefined>|undefined;
   let reusable:Observation|undefined;
@@ -498,11 +500,13 @@ export class VoiceComputer{
      const local=pending.receipt?.generation===generation?pending.receipt:undefined;
      // A write receipt must belong to this exact dispatch. Never reuse a
      // detached read (or a pre-interruption result) as proof of a write.
+     if(pending.directEntry&&!local)throw failure('assist_effect_unknown');
      const verified=!!local||pending.action.action!=='setText'&&
       await this.capture.localReceipt(windowId,pending.before,pending.action,signal,input.metric);
      if(verified&&!local)await watch?.check();
      while(turn.held)await turn.held;
      guard();
+     if(pending.directEntry&&generation!==turn.generation)throw failure('assist_effect_unknown');
      if(verified&&generation===turn.generation){
       pending.verifiedByReceipt=true;
       input.metric?.('localReceipt',local?.elapsed??performance.now()-observed);
@@ -692,7 +696,16 @@ export class VoiceComputer{
     // Only a single, terminal instruction resolved from the user's words
     // on the host can focus a field. No model-authored focus or follow-up.
     if(action.action==='focus'&&(!localStep||!last||step!==1||!this.capture.fieldFocused))throw failure('assist_invalid');
-    const {label,confirm}=describeAction(surface,action);
+    // A direct write requires both a foreground session and a verbatim
+    // match against this turn's final transcript. The model cannot opt in.
+    const direct=input.directEntry===true&&!!this.front&&localStep&&action.action==='setText';
+    if(direct){
+     const literal=step===1&&last&&input.question?spokenEntry(input.question,surface.controls):undefined;
+     if(typeof literal!=='object'||literal.plan.action!=='setText'||literal.plan.id!==action.id||
+        literal.plan.text!==action.text||!watch||!this.capture.localReceipt)throw failure('assist_invalid');
+     if(!directEntrySite(surface,action))return answer('输入框已有内容或无法确认可以安全填写，未写入。');
+    }
+    const {label,confirm}=describeAction(surface,action,direct);
     const target=surface.controls.find(c=>c.id===action.id)!;
     if(step===controlStepLimit||used.has(controlKey(target)))return answer('已停止重复操作，请核对当前窗口。');
     used.add(controlKey(target));
@@ -726,7 +739,7 @@ export class VoiceComputer{
     while(turn.held)await turn.held;
     guard();
     this.capture.guide?.(windowId,actionGuide(basis,action));
-    if((confirm||visualClick)&&!quick){
+    if((confirm||visualClick)&&!quick&&!direct){
      turn.progress.message='等待确认';
      const allowed=await this.confirm(turn,label,input);
      while(turn.held)await turn.held;
@@ -752,7 +765,7 @@ export class VoiceComputer{
       canWaitForRepaint(surface,action,approved);
      const checkReceipt=!!this.capture.localReceipt&&(visualChoice||localStep&&(canVerifyLocally(approved,action)||
       last&&confirm&&!quick&&canVerifyEntry(approved,action)));
-     pending={before:approved,action,label,app,last,checkReceipt};
+     pending={before:approved,action,label,app,last,checkReceipt,directEntry:direct};
      const current=pending;
      try{
       await this.capture.perform(windowId,approved,action,signal,()=>{
@@ -775,7 +788,7 @@ export class VoiceComputer{
       checkReceipt?elapsed=>{
        if(passedDispatchCheck&&pending===current&&generation===turn.generation&&!signal.aborted)
         current.receipt={generation,elapsed};
-      }:undefined,input.metric,quick&&approved===basis);
+      }:undefined,input.metric,quick&&approved===basis,direct);
       guard();
       this.capture.guide?.(windowId);
       break;
@@ -798,6 +811,11 @@ export class VoiceComputer{
        if(!renewed)return answer('未执行这一步，后续操作已取消。');
        approved=fresh;
        continue;
+      }
+      if(direct&&passedDispatchCheck)throw failure('assist_effect_unknown');
+      if(direct&&error instanceof Error&&error.message==='assist_entry_not_empty'){
+       pending=undefined;
+       return answer('无法确认当前输入框为空，未写入。请换到空白输入框后再说。');
       }
       // The same read error after dispatch cannot prove the step was skipped.
       if(!passedDispatchCheck&&error instanceof Error&&error.message==='assist_capture'){

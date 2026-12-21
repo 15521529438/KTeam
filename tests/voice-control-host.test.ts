@@ -444,6 +444,62 @@ test('明确指定唯一文本字段与原文时只产生一笔待核对填写�
  }
 });
 
+test('口述原文只绑定唯一的非搜索编辑框，保留标点，不采纳模型改写且只接受匹配的复核',()=>{
+ const visible=Array.from({length:100},(_,i):VoiceControl=>({id:i+1,role:'AXButton',label:'条目'+i,actions:['click']}));
+ visible[0]={id:1,role:'AXSearchField',label:'历史',actions:['setText']};
+ visible[1]={id:2,role:'AXTextField',label:'Search messages',actions:['setText']};
+ visible[99]={id:100,role:'AXTextArea',label:'文本框',actions:['setText','focus']};
+ for(const [speech,text] of [
+  ['请在当前输入框里输入明天上午开会','明天上午开会'],['输入明天上午开会。','明天上午开会'],
+  ['帮我输入：你好，明天 10:30 开会！','你好，明天 10:30 开会！'],['请在当前输入框输入下周三','下周三'],
+  ['请在底部的文字输入框里写入“周一、周二都行。”','周一、周二都行。'],
+  ['把明早 9 点写到输入框里','明早 9 点'],['请把「A-1, B-2」写进当前窗口的输入框','A-1, B-2']
+ ] as const){
+  const host=new VoiceControlSession();
+  const input={...step(speak(host,speech)),controls:visible};
+  const first=host.claimNavigation(input,0)!;
+  assert.equal(first?.local,true,speech);
+  assert.equal(first.finalAction,true);
+  assert.deepEqual(first.finish(JSON.stringify({action:'setText',id:1,text:'模型改写'})),{action:'setText',id:100,text});
+  assert.throws(()=>host.claimNavigation(input,0),/assist_stale/);
+  const receipt={...input,step:2,controls:[],results:['将「文本框」填写为「'+text+'」，已核对窗口变化']};
+  assert.throws(()=>host.claimNavigation({...receipt,results:['将「文本框」填写为「模型改写」，已核对窗口变化']},1),/assist_stale/);
+  assert.equal(host.claimNavigation(receipt,1)?.finish().action,'answer');
+ }
+});
+
+test('泛指输入要求字段唯一，不能改填搜索框、敏感字段或只可聚焦的编辑器，有多个字段须按原名指定',()=>{
+ const target:VoiceControl={id:8,role:'AXTextArea',label:'文本框',actions:['setText']};
+ const note=controls[1]!;
+ for(const visible of [
+  [],[note,target],[target,{...note,actions:[]}],[{...target,actions:['focus']}],
+  [target,{...note,id:target.id}],[{...target,role:'AXSearchField'}],[{...target,label:'搜索会话'}],
+  [{...target,label:'验证码'}],[{...target,label:'API Key'}],[{...target,label:'密 码'}]
+ ] satisfies VoiceControl[][]){
+  const host=new VoiceControlSession();
+  const first=host.claimNavigation({...step(speak(host,'输入周三')),controls:visible},0);
+  assert.equal(first?.finish().action,'answer');
+ }
+ const host=new VoiceControlSession();
+ const input={...step(speak(host,'把周三写到备注输入框里')),controls:[target,note]};
+ assert.deepEqual(host.claimNavigation(input,0)?.finish(),{action:'setText',id:note.id,text:'周三'});
+});
+
+test('听到输入相关的叙述、敏感内容、改口和复合动作均不能直接写入',()=>{
+ for(const speech of [
+  '输入框里有原来的内容','输入法切换了','输入的是一行字','输入过周三','输入这段话','我说输入周三',
+  '输入周三到搜索框','输入周三到备注里','输入 一下','输入内容','输入周三改成周四','输入周三，改一下，周四',
+  '输入周三不对周四','输入周三，等一下','输入周三算了',
+  '别输入周三','输入周三，不对，改为周四','把周三写到输入框里吗','帮我输入周三，然后点击按钮',
+  '请在当前输入框里输入周三并发送','输入周三，发给同事','输入周三，按下回车','把密码写到输入框里',
+  '输入令牌 1234','输入这行再输入下一行','输入周三，取消','输入周三，打开日历','输入周三，点右侧按钮','输入周三\n周四'
+ ]){
+  const host=new VoiceControlSession();
+  const first=host.claimNavigation(step(speak(host,speech)),0);
+  assert.notEqual(first?.finish().action,'setText',speech);
+ }
+});
+
 test('转述、否定、多步、重名、同音异字、无字段资格和取消不得从本机直接得出写入计划',()=>{
  for(const q of ['请再备注里填写周三','请再背注输入框里填写周三','他们说把备注改为周三','不要把备注改成周三','请在备注中输入周三，然后打开明细','请在备注里填写周三并且打印','请在背注里写入周四','把备注改成周六吗','请把备注改为','请把备注改为密码']){
   const host=new VoiceControlSession();

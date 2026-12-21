@@ -34,6 +34,7 @@ test('窗口协作的预览、录音与本人跟进边界',async t=>{
   const panel=render('AssistToggles',{data,busy:false});
   assert.equal(panel.match(/aria-checked="false"/g)?.length,3);
   assert.match(panel,/允许追加个人跟进/);
+  assert.match(panel,/语音操作当前窗口.*填写空白输入框.*发送和删除仍由你操作/);
   const reviewing=render('AssistToggles',{data:{...data,notes:true},busy:true});
   assert.equal(reviewing.match(/disabled/g)?.length,3);
   const saved={...data,enabled:true,continuous:true};
