@@ -10,7 +10,7 @@ const fields=[
  'videoClipMs','videoFirstSampleMs','videoFirstTicketMs','videoFirstBaseMs',
  'videoReused','videoDeferred','videoInitial','videoWindow','videoGeometry','videoDepth','videoSpread','videoAx','videoOversize','videoDelta','videoMulti','videoRegions',
  'visionStartMs','videoKeyFrames','videoMoving','videoTiles','videoDuplicates','videoSimilar','videoSkipped','videoKeyBytes','videoTileBytes',
- 'stopToTurnMs','tailHintLeadMs','quietMs','boundaryKind','nativeObservations','localPlans','localReceiptMs','panelPriorReadMs','panelBodyReadStartMs','panelBodyReadEndMs','panelLauncherGoneMs','panelInverseMs','panelBodyMs','sequence','spokenMs','stopToPlanMs','stopToDispatchMs','stopToEffectMs','stopToAnswerMs','elapsedMs','approvalMs','firstApprovalMs',
+ 'stopToTurnMs','tailHintLeadMs','quietMs','boundaryKind','nativeObservations','localPlans','localReceiptMs','panelPriorReadMs','panelBodyReadStartMs','panelBodyReadEndMs','panelLauncherGoneMs','panelInverseMs','panelToolbarMs','panelBodyMs','sequence','spokenMs','stopToPlanMs','stopToDispatchMs','stopToEffectMs','stopToAnswerMs','elapsedMs','approvalMs','firstApprovalMs',
  'stopToTargetMs','stopToAcceptedMs','stopToVerifiedMs',
  'verified','interruptions','observations','observeMs','prefetched','calls','inputTokens','outputTokens','usageReported',
  'localModelCalls','localReadCalls','localModelMs','localModelFallbacks','localModelSkipped','localInputTokens','localOutputTokens',

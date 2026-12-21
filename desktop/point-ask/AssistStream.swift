@@ -518,6 +518,61 @@ private func checkedDisclosure(_ json:UnsafePointer<CChar>?,submit:Bool) -> Int3
 struct HeadingRead {
     private var recovered = false
 
+    enum Hit<Element> {
+        case button(Element), layout(Element), refused
+    }
+
+    // A browser can answer a cold hit test with layout groups up to the
+    // web area while resolving the point. No layout element can stand in
+    // for a button. Every additional hit requires a fresh binding first.
+    static func center<Element>(hit:() -> Hit<Element>,refresh:(Element) -> Bool,
+                                remaining:() -> TimeInterval,pause:(TimeInterval) -> Void) -> Element? {
+        for attempt in 0...3 {
+            switch hit() {
+            case .button(let button): return button
+            case .refused: return nil
+            case .layout(let page):
+                // Four immediate requests can all hit the same layout in
+                // 3 ms. Give a pending renderer a frame across the last
+                // two reads. Refresh after waiting, never reuse a result.
+                let delay = attempt == 0 ? 0.0 : 0.008
+                guard attempt < 3, remaining() > 0.065 + delay else { return nil }
+                if delay > 0 { pause(delay) }
+                guard remaining() > 0.065, refresh(page) else { return nil }
+            }
+        }
+        return nil
+    }
+
+    // The whole window must be walked, including hidden descendants. Use
+    // the same three AX attributes for every node, without building a
+    // per-node Swift key array and dictionary on long documents.
+    static let structure = [kAXRoleAttribute,kAXSubroleAttribute,kAXChildrenAttribute] as CFArray
+    typealias Node = (role:String,children:[AXUIElement])
+
+    static func node(_ values:NSArray) -> Node? {
+        func absent(_ value:Any) -> Bool {
+            if value is NSNull { return true }
+            guard CFGetTypeID(value as CFTypeRef) == AXValueGetTypeID(),
+                  AXValueGetType(value as! AXValue) == .axError else { return false }
+            var error = AXError.failure
+            return AXValueGetValue(value as! AXValue,.axError,&error) &&
+                (error == .attributeUnsupported || error == .noValue)
+        }
+        guard values.count == 3, let role = values[0] as? String, !role.isEmpty else { return nil }
+        switch role {
+        case "AXSheet","AXDialog","AXPopover","AXDrawer","AXSystemDialog","AXMenu": return nil
+        default: break
+        }
+        let subrole = values[1]
+        if let name = subrole as? String {
+            if name == "AXSecureTextField" || name == "AXDialog" || name == "AXSystemDialog" { return nil }
+        } else if !absent(subrole) { return nil }
+        let children = values[2]
+        if let list = children as? [AXUIElement] { return (role,list) }
+        return absent(children) ? (role,[]) : nil
+    }
+
     mutating func retry(_ status:AXError,remaining:TimeInterval) -> Bool {
         guard !recovered, status == .cannotComplete, remaining > 0.003 else { return false }
         recovered = true
@@ -671,7 +726,8 @@ private struct PinnedButton {
     // Walk only the authorized window, never an app-wide AX tree. Count
     // duplicates conservatively, even if hidden. A partial walk cannot win.
     private static func unique(_ window:AXUIElement,_ hit:AXUIElement,_ target:Target,
-                               _ label:String,_ deadline:TimeInterval,_ page:inout Page?,_ fields:FieldReader) -> Bool {
+                               _ label:String,_ deadline:TimeInterval,_ page:inout Page?,
+                               _ fields:FieldReader,_ retry:(AXError) -> Bool) -> Bool {
         // Match the full-tree control budget for a document heading. No
         // partial scan can prove uniqueness, even when the hit was first.
         let heading = target.expanded != nil && target.launcher != true
@@ -682,17 +738,41 @@ private struct PinnedButton {
         // when scanning for a heading. Do not request any field values.
         let split = target.expanded == nil || heading
         let keys = [kAXRoleAttribute,kAXSubroleAttribute,kAXChildrenAttribute] + (split ? [] : names)
+        func headingNode(_ element:AXUIElement) -> HeadingRead.Node? {
+            let time = deadline - ProcessInfo.processInfo.systemUptime
+            guard time > 0, AXUIElementSetMessagingTimeout(element,Float(min(0.015,time))) == .success else { return nil }
+            var batch:CFArray?
+            let status = AXUIElementCopyMultipleAttributeValues(element,HeadingRead.structure,[],&batch)
+            if status != .success, retry(status) { return headingNode(element) }
+            guard status == .success, let batch else { return nil }
+            return HeadingRead.node(batch as NSArray)
+        }
         func key(_ name:String) -> String {
             heading ? AssistStream.headingKey(name) : name.filter { !$0.isWhitespace }
         }
         let show = key(target.label), hide = key(target.inverse)
         while let (node,inPage) = todo.popLast() {
             left -= 1
-            guard left >= 0, let state = fields(node,keys,deadline),
-                  let role = state[kAXRoleAttribute] as? String,
-                  !["AXSheet","AXDialog","AXPopover","AXDrawer","AXSystemDialog","AXMenu"].contains(role),
-                  !["AXSecureTextField","AXDialog","AXSystemDialog"].contains(state[kAXSubroleAttribute] as? String ?? "")
-            else { return false }
+            guard left >= 0 else { return false }
+            let role:String, children:[AXUIElement], state:[String:Any]?
+            if heading {
+                guard let layout = headingNode(node) else { return false }
+                role = layout.role
+                children = layout.children
+                state = nil
+            } else {
+                guard let attrs = fields(node,keys,deadline),
+                      let name = attrs[kAXRoleAttribute] as? String,
+                      !["AXSheet","AXDialog","AXPopover","AXDrawer","AXSystemDialog","AXMenu"].contains(name),
+                      !["AXSecureTextField","AXDialog","AXSystemDialog"].contains(attrs[kAXSubroleAttribute] as? String ?? "")
+                else { return false }
+                role = name
+                state = attrs
+                if let raw = attrs[kAXChildrenAttribute] {
+                    guard let list = raw as? [AXUIElement] else { return false }
+                    children = list
+                } else { children = [] }
+            }
             if role == "AXWebArea" {
                 pages += 1
                 if pages == 1, let digest = pageDigest(node,window,deadline,fields) {
@@ -712,11 +792,9 @@ private struct PinnedButton {
                     matched = true
                 }
             }
-            if let raw = state[kAXChildrenAttribute] {
-                guard let children = raw as? [AXUIElement], children.count + todo.count <= left else { return false }
-                let page = inPage || role == "AXWebArea"
-                for child in children { todo.append((child,page)) }
-            }
+            guard children.count + todo.count <= left else { return false }
+            let childInPage = inPage || role == "AXWebArea"
+            for child in children { todo.append((child,childInPage)) }
         }
         if let page {
             guard pages == 1, pageDigest(page.element,window,deadline,fields) == page.digest else { return false }
@@ -1101,26 +1179,57 @@ private struct PinnedButton {
             guard values == nil, retry(status) else { return values }
             return PinnedButton.fields(element,keys,until)
         }
-        // Web views can return a layout group during their first hit test.
-        // A second read may resolve it. Neither read can dispatch input.
-        func hit() -> AXUIElement? {
+        var pendingPage:Page?, pendingWindow:AXUIElement?
+        func refreshLayout(_ node:AXUIElement) -> Bool {
+            guard heading, AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  let focus = fields(app,[kAXFocusedWindowAttribute],deadline)?[kAXFocusedWindowAttribute],
+                  CFGetTypeID(focus as CFTypeRef) == AXUIElementGetTypeID() else { return false }
+            let window = focus as! AXUIElement
+            guard let state = fields(window,[kAXRoleAttribute,kAXSubroleAttribute,kAXModalAttribute,
+                                             kAXMinimizedAttribute,kAXPositionAttribute,kAXSizeAttribute],deadline),
+                  state[kAXRoleAttribute] as? String == kAXWindowRole,
+                  state[kAXSubroleAttribute] as? String == kAXStandardWindowSubrole,
+                  state[kAXModalAttribute] as? Bool == false, state[kAXMinimizedAttribute] as? Bool == false,
+                  bounds(state) == area, AXUIElementGetPid(window,&owner) == .success, owner == pid,
+                  let digest = pageDigest(node,window,deadline,fields) else { return false }
+            if let prior {
+                guard CFEqual(prior.window,window), let page = prior.page,
+                      CFEqual(page.element,node), page.digest == digest else { return false }
+            }
+            if let pendingPage, let pendingWindow {
+                return CFEqual(pendingWindow,window) && CFEqual(pendingPage.element,node) && pendingPage.digest == digest
+            }
+            pendingWindow = window
+            pendingPage = Page(element:node,digest:digest)
+            return true
+        }
+        func centerHit() -> HeadingRead.Hit<AXUIElement> {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             var leaf:AXUIElement?
-            guard remaining > 0, AXUIElementSetMessagingTimeout(app,Float(min(0.015,remaining))) == .success else { return nil }
+            guard remaining > 0, AXUIElementSetMessagingTimeout(app,Float(min(0.015,remaining))) == .success else { return .refused }
             let status = AXUIElementCopyElementAtPosition(app,Float(target.frame.midX),Float(target.frame.midY),&leaf)
-            if prior != nil, retry(status) { return hit() }
-            guard status == .success, var node = leaf else { return nil }
+            if status != .success, retry(status) { return centerHit() }
+            guard status == .success, var node = leaf else { return .refused }
+            var layoutOnly = heading
             for _ in 0...4 {
                 guard let attrs = fields(node,[kAXRoleAttribute,kAXParentAttribute],deadline),
-                      let role = attrs[kAXRoleAttribute] as? String else { return nil }
-                if role == kAXButtonRole { return node }
+                      let role = attrs[kAXRoleAttribute] as? String else { return .refused }
+                if role == kAXButtonRole { return .button(node) }
+                if layoutOnly, role == "AXWebArea" { return .layout(node) }
                 guard [kAXImageRole,kAXStaticTextRole,kAXGroupRole].contains(role),
-                      let parent = attrs[kAXParentAttribute], CFGetTypeID(parent as CFTypeRef) == AXUIElementGetTypeID() else { return nil }
+                      let parent = attrs[kAXParentAttribute], CFGetTypeID(parent as CFTypeRef) == AXUIElementGetTypeID() else { return .refused }
+                layoutOnly = layoutOnly && role == kAXGroupRole
                 node = parent as! AXUIElement
             }
-            return nil
+            return .refused
         }
-        guard let button = hit() ?? (heading && prior == nil ? hit() : nil) else { return nil }
+        func hit() -> AXUIElement? {
+            HeadingRead.center(hit:centerHit,refresh:refreshLayout,
+                               remaining:{ deadline - ProcessInfo.processInfo.systemUptime },
+                               pause:{ Thread.sleep(forTimeInterval:$0) })
+        }
+        guard let button = hit() else { return nil }
         let label = prior == nil ? target.label : target.inverse
         let position = [kAXPositionAttribute,kAXSizeAttribute]
         let sectionKeys:[String] = target.expanded == nil ? [] : [kAXParentAttribute,kAXExpandedAttribute]
@@ -1221,9 +1330,13 @@ private struct PinnedButton {
             }
         }
         var page:Page?
-        guard bound, unique(window,button,target,label,deadline,&page,fields), (container == nil || page != nil),
+        guard bound, unique(window,button,target,label,deadline,&page,fields,retry), (container == nil || page != nil),
               AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
               ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        if let pendingPage {
+            guard let pendingWindow, CFEqual(pendingWindow,window), let page,
+                  CFEqual(pendingPage.element,page.element), pendingPage.digest == page.digest else { return nil }
+        }
         if let prior {
             switch (prior.page,page) {
             case (nil,nil): break

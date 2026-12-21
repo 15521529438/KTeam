@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import sharp from 'sharp';
-import {AssistImageGuard,performWithRecheck,readAssistTree,toolbarReceipt,verifiedNavigationObservation} from '../desktop/assist-capture.js';
+import {AssistImageGuard,performWithRecheck,readAssistTree,resampleToolbar,toolbarReceipt,verifiedNavigationObservation} from '../desktop/assist-capture.js';
 import {actionStep,voiceSurface,type VoiceSurface} from '../desktop/voice-controls.js';
 import {choiceForConfirmation,recordControlRegions} from '../desktop/voice-region.js';
 
@@ -63,6 +63,29 @@ test('后台工具栏连续两帧停在过渡图时，首次确认等待稳定�
   return pause;
  },abort.signal),/abort/i);
  assert.equal(reads,3);
+});
+
+test('后台工具栏遇到无版本静帧只补取一次，须等尺寸、等像素、有独立版本，取消或失败不保留画面',async()=>{
+ const original={width:120,height:40,png:Buffer.from('approved')};
+ for(const mode of ['same','pixels','size','unstamped','missing','cancel','aborted','denied']){
+  const controller=new AbortController();
+  if(mode==='aborted')controller.abort();
+  const png=Buffer.from(mode==='pixels'?'repainted':'approved');
+  let calls=0;
+  const result=resampleToolbar(original,controller.signal,async()=>{
+   calls++;
+   if(mode==='denied')throw Error('assist_permission');
+   if(mode==='missing')return;
+   if(mode==='cancel')controller.abort();
+   return {png,width:mode==='size'?121:120,height:40,revision:mode==='unstamped'?undefined:'15'};
+  });
+  if(mode==='aborted'||mode==='cancel')await assert.rejects(result,/assist_cancelled/);
+  else if(mode==='denied')await assert.rejects(result,/assist_permission/);
+  else assert.equal(await result,mode==='same'?'15':undefined);
+  assert.equal(calls,mode==='aborted'?0:1);
+  if(!['aborted','missing','denied'].includes(mode))assert.ok(png.every(v=>v===0));
+  assert.equal(original.png.toString(),'approved');
+ }
 });
 
 test('原生后台工具栏证明须有单次成功应答，无结论只读两层，拒绝取消、旧状态和混用网页证明',async()=>{

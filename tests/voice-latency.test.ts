@@ -34,7 +34,7 @@ test('停顿、计划、首次定位、派发、动作受理、首步生效与�
  now=540;turn.metric('dispatch');
  now=560;turn.metric('driverAck',20);turn.metric('accepted');
  now=565;turn.metric('accepted');
- turn.metric('panelLauncherGone',12);turn.metric('panelInverse',22);turn.metric('panelBody',24);
+ turn.metric('panelLauncherGone',12);turn.metric('panelToolbar',19);turn.metric('panelInverse',22);turn.metric('panelBody',24);
  turn.metric('panelPriorRead',4);turn.metric('panelBodyReadStart',13);turn.metric('panelBodyReadEnd',21);
  turn.metric('panelPriorRead',18);
  turn.metric('panelBody',30);
@@ -49,6 +49,7 @@ test('停顿、计划、首次定位、派发、动作受理、首步生效与�
  assert.partialDeepStrictEqual(row,{calls:2,inputTokens:40,outputTokens:10,localModelCalls:1,localReadCalls:1,localModelFallbacks:1,
   localModelMs:15,localInputTokens:12,localOutputTokens:4});
  assert.deepEqual([row.panelLauncherGoneMs,row.panelInverseMs,row.panelBodyMs],[12,22,24]);
+ assert.equal(row.panelToolbarMs,19);
  assert.deepEqual([row.panelPriorReadMs,row.panelBodyReadStartMs,row.panelBodyReadEndMs],[4,13,21]);
  assert.deepEqual([row.stopToTurnMs,row.stopToPlanMs,row.stopToTargetMs,row.stopToDispatchMs,row.stopToAcceptedMs],
   [115,120,122,140,160]);

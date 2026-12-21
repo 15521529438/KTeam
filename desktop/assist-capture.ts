@@ -698,6 +698,20 @@ export function toolbarReceipt(ref:ToolbarWindow,tree:ToolbarTree,token:string|u
  if(site)return {snapshot:tree.entrySnapshot,site,title:tree.title};
 }
 
+// When a newer display tick races a still capture, the helper deliberately
+// omits its stamp. Only another complete, identical frame can establish a
+// toolbar comparison point. It never supplies a token or an input grant.
+export async function resampleToolbar(frame:AssistFrame,signal:AbortSignal,
+ read:()=>Promise<(AssistFrame&{revision?:string})|undefined>){
+ check(signal);
+ const next=await read();
+ try{
+  check(signal);
+  if(next?.revision&&next.width===frame.width&&next.height===frame.height&&next.png.equals(frame.png))
+   return next.revision;
+ }finally{next?.png.fill(0);}
+}
+
 type NavigationSite=NonNullable<ReturnType<typeof toolbarReceipt>|ReturnType<typeof webButtonReceipt>>;
 
 // The stream may have opened while the selected window was still in
@@ -927,7 +941,7 @@ export function nativePanelTarget(before:VoiceSurface,action:VoiceAction,
 // first. The acknowledgement is mandatory, and the original repaint
 // must drain before the next query on the same native stream.
 export async function panelReadStart(ack:Promise<unknown>,paint:Promise<unknown>,signal:AbortSignal){
- await Promise.all([ack,Promise.race([paint,delay(32,undefined,{signal})])]);
+ await Promise.all([ack,Promise.race([paint,delay(16,undefined,{signal})])]);
  check(signal);
  return 'primary';
 }
@@ -983,14 +997,20 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
   if(!id||seen.has(id))return false;
   seen.add(id);
   const timing=miss?.timing,seenBefore=timing?.seen.size;
-  const target=verifiedLocalTarget(before,action,surface,panelProgress(timing,metric,walk));
+  const note=panelProgress(timing,metric,walk),current=new Set<PanelStage>();
+  const target=verifiedLocalTarget(before,action,surface,note?stage=>{
+   current.add(stage);
+   note(stage);
+  }:undefined);
   if(target!==undefined)return panelToken(tree,tokens.get(target));
   if(!revision||attempt>maxReads)return false;
+  const repeated=surface.axRevision===lastTree;
+  const advancingHeader=!repeated&&current.has('panelToolbar')&&current.has('panelInverse')&&!current.has('panelBody');
   if(attempt===maxReads){
    // The inverse and the editor can appear on the final scheduled read
    // before their geometry settles. Spend at most one more read, only on
    // fresh progress, under the same time cap. Never join the two trees.
-   if(start>=end||!timing||!mounting()||timing.seen.size===seenBefore||
+   if(start>=end||!timing||!mounting()||(!advancingHeader&&timing.seen.size===seenBefore)||
       !(timing.seen.has('panelInverse')||timing.seen.has('panelBody'))||performance.now()>=end+160)return false;
    continue;
   }
@@ -1001,15 +1021,17 @@ export async function verifyOpeningPanel(ref:ToolbarWindow,before:VoiceSurface,a
   // A lazy page may remove the launcher long before the panel arrives.
   // Back off on a repeated intermediate tree too. If a new frame already
   // arrived during a slow walk, sample it now without waiting for another.
-  const repeated=surface.axRevision===lastTree;
   const previous=lastPaint,changedPaint=previous!==undefined&&previous!==revision;
   lastTree=surface.axRevision;
   lastPaint=revision;
   const slow=performance.now()-start>=60;
+  if(slow&&(advancingHeader||changedPaint)){
+   // An incomplete toolbar can still be sliding into the viewport. The
+   // previous walk already spanned a frame. Don't block on another paint.
+   continue;
+  }
   if(mounting()&&timing?.seen.size===1){
-   // Do not lose a nearby paint that arrived during the walk. The helper
-   // ignores button-only changes and still bounds a completely quiet page.
-   await wait(changedPaint&&slow?previous:revision);
+   await wait(revision);
   }else if(repeated){
    if(!changedPaint||!slow){
     const painted=await wait(revision);
@@ -1220,6 +1242,9 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
    const candidate=review&&'inspect' in review&&review.receipt&&stream&&shot?.revision!==undefined?
     navigationReceiptTarget(review.before,review.intent,ref):undefined;
    const toolbarHint=review&&'inspect' in review&&images.preferToolbar(call.toolbarObservation,review.before,review.intent);
+   const racedBar=toolbarHint&&review&&'inspect' in review&&review.receipt&&shot&&shot.revision===undefined&&stream?.frontmost===false?
+    navigationReceiptTarget(review.before,review.intent,ref):undefined;
+   const barRevision=racedBar&&stream&&await resampleToolbar(checkedFrame,signal,()=>stream.frame(title,signal));
    const bound=candidate&&stream&&stream.frontmost===true&&!toolbarHint&&await stream.pin(candidate,signal)?candidate:undefined;
    const pinnedBar=candidate&&toolbarHint&&stream?.webReader&&stream.frontmost===false&&await stream.pin(candidate,signal);
    const section=!candidate&&review&&'inspect' in review&&review.receipt&&stream?.webReader&&
@@ -1300,7 +1325,12 @@ async function sample(ref:WindowRef,{client,images,treeText,command,version}:Con
      const pinned=sectionBound||bound!==undefined&&revision!==undefined&&matchesReceiptTarget(bound,surface,action,ref);
      const reversible=!pinned&&review.receipt&&stream&&revision!==undefined&&candidate&&call.fullObservation&&
       step.tool==='click'&&matchesReceiptTarget(candidate,surface,action,ref);
-     const toolbar=reversible&&call.toolbarObservation?toolbarReceipt(ref,last,step.args.element_token):undefined;
+     // A replacement stamp is confined to the post-ACK toolbar proof.
+     // Both the post-image tree and the original command must still agree.
+     const resampled=!pinned&&barRevision!==undefined&&revision===barRevision&&racedBar&&stream?.frontmost===false&&
+      step.tool==='click'&&review.intent.action==='click'&&review.intent.id===action.id&&surface.identity===review.before.identity&&
+      surface.axRevision===review.before.axRevision&&matchesReceiptTarget(racedBar,surface,action,ref);
+     const toolbar=(reversible||resampled)&&call.toolbarObservation?toolbarReceipt(ref,last,step.args.element_token):undefined;
      const site=toolbar??(reversible?webButtonReceipt(ref,last,step.args.element_token):undefined);
      const direct=canReadWebInverse(site,stream)?candidate:undefined;
      const backgroundToolbar=!!toolbar&&stream?.frontmost===false;

@@ -21,6 +21,26 @@ const surface=(nodes:unknown[])=>voiceSurface('测试浏览器','页面',frame,n
 const before=surface([page,link,button]);
 const after=surface([page,link,close,start,field]);
 
+test('新工具栏的同行或同列开关不算正文，即使已出现收起控件与同名分组',()=>{
+ const toggle={...node('AXCheckBox','选项',8,853,160,38,38),value:'0',subrole:'AXToggleButton'};
+ const group=node('AXGroup','Atlas',9,600,130,390,558);
+ for(const vertical of [false,true]){
+  const read=(...items:(typeof link)[])=>voiceSurface('浏览器','页面',
+   vertical?{...frame,width:720,height:1000}:frame,items.map(n=>{
+    const {x,y,w,h}=n.frame;
+    return vertical?{...n,frame:{x:y,y:x,w:h,h:w}}:n;
+   }),Buffer.alloc(0)).surface;
+  const source=read(page,link,button);
+  for(const extra of [[],[group]]){
+   const marks:string[]=[];
+   const controls=[page,link,close,start,toggle,...extra];
+   assert.equal(verifiedLocalTarget(source,click,read(...controls),key=>marks.push(key)),undefined);
+   assert.deepEqual(marks,['panelLauncherGone','panelToolbar','panelInverse']);
+   assert.ok(verifiedLocalTarget(source,click,read(...controls,field)));
+  }
+ }
+});
+
 test('网页悬浮入口需要同名链接与唯一明确的按钮，必须确认并且还要验证新的面板',()=>{
  const controls=before.controls.map(c=>voiceControl.parse(c));
  assert.equal(controls[0]!.panelLauncher,true);

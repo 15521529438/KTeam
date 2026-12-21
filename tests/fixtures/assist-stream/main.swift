@@ -291,6 +291,55 @@ if #available(macOS 14.2,*) {
     precondition(AssistStream.headingWindow("document","",focused:true) == nil)
     let sectionBudget = AssistStream.buttonBudget(section:true)
     precondition(sectionBudget > 0.065 && sectionBudget <= 0.125)
+    func center(_ responses:[HeadingRead.Hit<Int>],_ expectedHits:Int,_ expectedBindings:Int,
+                remaining:TimeInterval = 0.125) -> Int? {
+        var hits = 0, bindings = 0, waits = 0
+        let value = HeadingRead.center(hit:{
+            defer { hits += 1 }
+            precondition(hits < responses.count)
+            return responses[hits]
+        },refresh:{ page in
+            bindings += 1
+            return page == 1
+        },remaining:{ remaining },pause:{ delay in
+            precondition(delay == 0.008)
+            waits += 1
+        })
+        precondition(hits == expectedHits && bindings == expectedBindings)
+        precondition(waits == max(0,bindings-1))
+        return value
+    }
+    precondition(center([.button(9)],1,0) == 9)
+    precondition(center([.layout(1),.layout(1),.button(9)],3,2) == 9)
+    precondition(center([.layout(1),.layout(2),.button(9)],2,2) == nil)
+    precondition(center([.layout(1),.refused,.button(9)],2,1) == nil)
+    precondition(center([.refused,.button(9)],1,0) == nil)
+    precondition(center([.layout(1),.button(9)],1,0,remaining:0.010) == nil)
+    precondition(center([.layout(1),.layout(1),.layout(1),.layout(1),.button(9)],4,3) == nil)
+    let structure = HeadingRead.structure as NSArray
+    precondition(structure.isEqual(to:[kAXRoleAttribute,kAXSubroleAttribute,kAXChildrenAttribute]))
+    func absentAttribute(_ error:AXError) -> AXValue {
+        var code = error
+        return AXValueCreate(.axError,&code)!
+    }
+    for missing in [NSNull(),absentAttribute(.noValue),absentAttribute(.attributeUnsupported)] as [Any] {
+        let node = HeadingRead.node([kAXStaticTextRole,missing,missing])
+        precondition(node?.role == kAXStaticTextRole && node?.children.isEmpty == true)
+    }
+    let child = AXUIElementCreateApplication(getpid())
+    let siblings = HeadingRead.node(["AXWebArea","",[child,child]])
+    precondition(siblings?.children.count == 2)
+    let noNodes = [AXUIElement]()
+    precondition(HeadingRead.node([kAXButtonRole,"",noNodes])?.role == kAXButtonRole)
+    for role in ["AXSheet","AXDialog","AXPopover","AXDrawer","AXSystemDialog","AXMenu",""] {
+        precondition(HeadingRead.node([role,"",noNodes]) == nil)
+    }
+    for subrole in ["AXSecureTextField","AXDialog","AXSystemDialog",absentAttribute(.cannotComplete),42] as [Any] {
+        precondition(HeadingRead.node([kAXGroupRole,subrole,noNodes]) == nil)
+    }
+    precondition(HeadingRead.node([kAXGroupRole,"",absentAttribute(.cannotComplete)]) == nil)
+    precondition(HeadingRead.node([kAXGroupRole,""]) == nil)
+    precondition(HeadingRead.node([NSNull(),"",noNodes]) == nil)
     var walk = HeadingRead()
     precondition(!walk.retry(.invalidUIElement,remaining:sectionBudget))
     precondition(!walk.retry(.apiDisabled,remaining:sectionBudget))

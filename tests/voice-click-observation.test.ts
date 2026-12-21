@@ -480,7 +480,7 @@ test('仅已开始加载的新面板可在耗时首读后再核一次，首现�
    if(reads===2&&mode==='abort'||reads===7&&mode==='tailAbort')cancel.abort();
    return {tree,revision:'p'+reads,walk:tail?{start,end:now-10}:undefined};
   },async revision=>{
-   if(mode==='tailReady')assert.equal(revision,'p'+(reads-1));
+   if(mode==='tailReady')assert.fail('an advancing paint during a slow walk must not block on another frame');
    return true;
   },miss,(event,elapsed)=>marks.push(event+'-'+elapsed));
   return {verified,reads,marks};
