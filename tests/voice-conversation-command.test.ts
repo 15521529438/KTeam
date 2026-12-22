@@ -21,7 +21,8 @@ test('只从完整的打开来信指令提取姓名，不纠正同音字，也�
  assert.equal(spokenConversation('打开月文发给我的消息'),'月文');
  assert.equal(spokenConversation('打开乐刚发给我的消息'),'乐刚');
  assert.equal(spokenConversation('打开和欣的消息'),'和欣');
- assert.equal(spokenConversation('打开乐刚刚发来的消息'),'乐刚刚');
+ // Repeated 刚 may be a time reference or part of the name. Do not guess.
+ assert.equal(spokenConversation('打开乐刚刚发来的消息'),undefined);
  assert.equal(spokenConversation('请打开 Taylor Green 发给我的消息'),'Taylor Green');
  for(const phrase of ['不要打开乐闻发给我的消息','打开应用','打开最近的消息','帮我发给乐闻的消息','打开他们的消息',
   '打开乐闻的消息并回复收到','打开乐闻的消息然后打开测试的消息','查看 https://example.org 的私信','打开乐闻的消息吗？',
