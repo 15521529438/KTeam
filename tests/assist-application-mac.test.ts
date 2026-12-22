@@ -8,6 +8,7 @@ import {voiceApplication} from '../desktop/voice-application.js';
 
 const source={pid:21,window:32,stamp:'100.23-'+Buffer.alloc(20).toString('base64')};
 const binding='f'.repeat(64);
+const switchSource={...source,stamp:'switch1-'+binding};
 const signal=new AbortController().signal;
 
 test('切换应用拒绝 URL、路径、无效窗口身份和过期指令，无原生宿主时不启动进程',async()=>{
@@ -17,6 +18,7 @@ test('切换应用拒绝 URL、路径、无效窗口身份和过期指令，无�
  }
  assert.equal(await voiceApplication.perform('Example',{...source,pid:0},binding,signal),'blocked');
  assert.deepEqual(await voiceApplication.check('Example',AbortSignal.abort()),{status:'blocked'});
+ assert.equal(await voiceApplication.source(AbortSignal.abort()),undefined);
 });
 
 test('原生应用识别与切换分流覆盖运行、冷启动、重名、接管、退出重启和回执丢失，独立探针没有执行权限',
@@ -33,6 +35,7 @@ test('原生应用识别与切换分流覆盖运行、冷启动、重名、接�
    'tests/fixtures/assist-application/main.swift','-o',helper],{timeout:90_000});
   assert.equal(execFileSync(helper,[],{encoding:'utf8',timeout:5_000}).trim(),'passed');
   assert.deepEqual(await voiceApplication.check('MissingApp'+process.pid,signal),{status:'notFound'});
+  assert.equal(await voiceApplication.source(signal),undefined);
   if(existsSync('/System/Applications/Calculator.app')){
    const found=await voiceApplication.check('Calculator',signal);
    assert.ok('binding' in found);
@@ -64,6 +67,18 @@ test('原生应用识别与切换分流覆盖运行、冷启动、重名、接�
   assert.equal(await voiceApplication.perform('Malformed',source,binding,signal),'unknown');
   assert.equal(await voiceApplication.perform('Slow',source,binding,AbortSignal.timeout(150)),'unknown');
   assert.ok(readFileSync(log,'utf8').trim().split('\n').length<=4);
+  const desktop={...switchSource,window:0};
+  for(const record of [source,{...switchSource,title:'private'},{...switchSource,window:-1},desktop,switchSource]){
+   writeFileSync(helper,'#!/usr/bin/env node\n'+
+    'const args=process.argv.slice(2);\n'+
+    'if(args.length===1&&args[0]==="--assist-application-source")console.log('+JSON.stringify(JSON.stringify(record))+');\n'+
+    'else if(args.length===6&&args[0]==="--assist-application"&&args[3]==="'+record.window+'"&&args[4]==="'+switchSource.stamp+'")console.log(JSON.stringify({status:"activated"}));\n');
+   const result=await voiceApplication.source(signal);
+   if(record===switchSource||record===desktop){
+    assert.deepEqual(result,record);
+    assert.equal(await voiceApplication.perform('Example',result,binding,signal),'activated');
+   }else assert.equal(result,undefined);
+  }
  }finally{
   if(prior)Object.defineProperty(process,'resourcesPath',prior);else Reflect.deleteProperty(process,'resourcesPath');
   rmSync(folder,{recursive:true,force:true});

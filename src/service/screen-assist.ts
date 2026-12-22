@@ -47,6 +47,7 @@ const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.literal('beginVoice'),...target,...authorize,stamp:id,confirmed:z.literal(true),control:z.literal(true).optional(),
   followFront:z.literal(true).optional(),realtime:z.literal(true).optional(),brief:z.literal(true).optional(),remember:appDigest.nullable().optional()}),
  z.strictObject({action:z.literal('voiceApplication'),...authorize,sequence:seq,controlId:z.string().uuid()}),
+ z.strictObject({action:z.literal('voiceConversation'),...authorize,sequence:seq,controlId:z.string().uuid()}),
  z.strictObject({action:z.literal('voiceVideo'),...authorize,...voiceFrameFields,choiceReady:z.literal(true).optional(),frame:z.string().max(112)}),
  z.strictObject({action:z.literal('controlStep'),...authorize,sequence:seq,step:seq.max(controlStepLimit),controlId:z.string().uuid(),
   app:z.string().trim().min(1).max(128),png:z.string().min(1).max(5592408).optional(),navigationOnly:z.literal(true).optional(),
@@ -348,13 +349,14 @@ export class ScreenAssistHost{
    this.verify(l);
    return {ok:true,...(l.realtime?{liveState:l.realtime.ready?'ready':l.realtime.failed?'fallback':'opening'}:l.sampled?{liveState:l.observer?.unavailable?'fallback':'ready'}:{})};
   }
-  if(input.action==='voiceApplication'){
+  if(input.action==='voiceApplication'||input.action==='voiceConversation'){
    const {voice,control}=l;
    if(!voice||!control||!l.followFront)throw invalid();
    await this.revalidate(l);
    this.verify(l);
    if(l.control!==control||l.busy||l.audioPending||voice.occupied||l.liveClip)throw new KTeamError('assist_busy',409);
-   const name=control.claimApplication(input.controlId,input.sequence,l.sequence);
+   const name=input.action==='voiceApplication'?control.claimApplication(input.controlId,input.sequence,l.sequence):
+    control.claimConversation(input.controlId,input.sequence,l.sequence);
    l.sequence=input.sequence;
    return {ok:true,name};
   }
@@ -716,7 +718,7 @@ export class ScreenAssistHost{
      const result=await nativeTurn({modelId:s.binding.modelId,fingerprint:s.binding.fingerprint,signal,
       system:hint?system+'\n'+hint:system,
       prompt:selection?.prompt??(reading?compactVoiceReadPrompt(prompt):prompt),images,
-      voiceVision:selection?.voiceVision??(reading?'answer':undefined),
+      voiceVision:selection?.voiceVision??(reading?'answer':step&&images?.length===1?'plan':undefined),
       tools:[],disallowToolCalls:true,maxIterations:1,requestKind:'routing',onRequest:async witness=>{
        await this.revalidate(l);signal.throwIfAborted();
        if(budget.calls!==priorCalls)throw step?new KTeamError('assist_control_provider',502):new KTeamError('assist_sent',409);

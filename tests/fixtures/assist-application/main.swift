@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 typealias Action = AssistApplication
@@ -7,7 +8,9 @@ typealias Status = Action.Status
 // from the fixture process.
 if CommandLine.arguments.count > 1 {
     let inspect = CommandLine.arguments[1] == "--assist-application-check"
-    let result = Action.run(Array(CommandLine.arguments.dropFirst(2)),inspect:inspect,trustedParent:inspect)
+    let args = Array(CommandLine.arguments.dropFirst(2))
+    let result = CommandLine.arguments[1] == "--assist-application-source" ?
+        Action.sourceCredential(args,trustedParent:false) : Action.run(args,inspect:inspect,trustedParent:inspect)
     print(String(decoding:try JSONSerialization.data(withJSONObject:result),as:UTF8.self))
     exit(0)
 }
@@ -23,13 +26,69 @@ for blocked in ["com.apple.Terminal","org.example.Passwords","com.apple.systempr
 precondition(!Action.allowed("org.example.safe",["Example","脚本编辑器"]))
 precondition(Action.allowed("org.example.safe",["Example"]))
 
+let aliases = ["Example Studio","Studio"]
+precondition(Action.named("example studio",aliases:aliases))
+precondition(Action.named("studio",aliases:aliases))
+precondition(!Action.named("example",aliases:aliases))
+precondition(!Action.named("studio",aliases:["Example Studio"]))
+precondition(!Action.named("studio",aliases:["Studio Beta"]))
+precondition(!Action.named("studio",aliases:["Studios"]))
+
+// A switch binding exposes no application, process start, window title,
+// document or capture stamp. It cannot survive input or a window change.
+func proof(_ parent:pid_t=11,_ pid:pid_t=42,_ window:CGWindowID=37,
+           _ identity:String="1.2-actual",_ input:[UInt32]=[10,20]) -> Action.SwitchSource {
+    Action.SwitchSource(parent:parent,pid:pid,window:window,identity:identity,input:input)
+}
+let original = proof()
+precondition(original == proof())
+precondition(original.matches(42,37,original.stamp))
+precondition(!original.matches(42,37,"1.2-actual"))
+precondition(!original.matches(42,38,original.stamp))
+precondition(!original.matches(43,37,original.stamp))
+precondition(Set(original.payload.keys) == Set(["pid","window","stamp"]))
+precondition(original.stamp.hasPrefix("switch1-") && original.stamp.count == 72)
+precondition(original != proof(12))
+precondition(original != proof(11,43))
+precondition(original != proof(11,42,38))
+precondition(original != proof(11,42,37,"2.3-restarted"))
+precondition(original != proof(11,42,37,"1.2-actual",[10,21]))
+precondition(Action.sourceCredential([],trustedParent:false)["status"] as? String == "blocked")
+precondition(Action.sourceCredential(["other"],trustedParent:true)["status"] as? String == "blocked")
+
+let desktop = proof(11,42,0)
+precondition(!original.matches(42,0,desktop.stamp))
+precondition(!desktop.matches(42,0,original.stamp))
+func row(_ pid:pid_t,_ id:CGWindowID,_ layer:Int=0,_ name:String="") -> [String:Any] {
+    [kCGWindowOwnerPID as String:pid,kCGWindowNumber as String:id,
+     kCGWindowLayer as String:layer,kCGWindowOwnerName as String:name]
+}
+let menu = row(9,101,25), background = row(5,109), document = row(42,37)
+let visible = [menu,background]
+func window(_ front:[[String:Any]],_ all:[[String:Any]]?,_ owners:Set<pid_t>=[]) -> CGWindowID? {
+    Action.switchWindow(front,pid:42,permissionOwners:owners,all:{all})
+}
+precondition(window(visible,visible) == 0)
+precondition(window([menu,document,background],nil) == 37)
+precondition(window(visible + [document],visible + [document]) == nil)
+precondition(window(visible,visible + [document]) == nil)
+precondition(window(visible,nil) == nil && window(visible,[]) == nil)
+precondition(window(visible,[background]) == nil)
+precondition(window(visible,visible + [[:]]) == nil)
+precondition(window(visible + [[:]],visible) == nil)
+precondition(window(visible,visible,[9]) == nil)
+precondition(window([row(7,100,8,"SecurityAgent"),document],nil) == nil)
+precondition(Action.permissionAgent("com.apple.coreauthui"))
+precondition(Action.permissionAgent("com.apple.security.agent"))
+precondition(!Action.permissionAgent("org.example.app"))
+
 let first = Action.App(url:URL(fileURLWithPath:"/Applications/Example.app"),bundle:"org.example.app",signer:"A",hashes:["one"])
 let other = Action.App(url:URL(fileURLWithPath:"/Users/demo/Applications/Example.app"),bundle:first.bundle,signer:"A",hashes:["native","two"])
 let conflict = Action.App(url:other.url,bundle:first.bundle,signer:"B",hashes:["three"])
 let instances = [first,other]
-let current = Action.Instance(pid:42,url:other.url,stamp:"1.2-two",visible:true)
-let hidden = Action.Instance(pid:42,url:other.url,stamp:"1.2-two",visible:false)
-let restarted = Action.Instance(pid:42,url:other.url,stamp:"2.2-two",visible:true)
+let current = Action.Instance(pid:42,app:other,stamp:"1.2-two",visible:true)
+let hidden = Action.Instance(pid:42,app:other,stamp:"1.2-two",visible:false)
+let restarted = Action.Instance(pid:42,app:other,stamp:"2.2-two",visible:true)
 func rejection(_ matches:[Action.App],_ processes:[Action.Instance],_ status:Status) {
     do {
         _ = try Action.choose("example",matches,processes,front:8)
@@ -40,13 +99,28 @@ rejection([],[],.notFound)
 rejection([first,conflict],[],.ambiguous)
 rejection(instances,[current,current],.ambiguous)
 rejection([first],[current],.changed)
-rejection(instances,[.init(pid:42,url:other.url,stamp:"1.2-different",visible:true)],.changed)
+rejection(instances,[.init(pid:42,app:other,stamp:"1.2-different",visible:true)],.changed)
+
+// An independently verified older image may only be activated in place.
+// It cannot cause a new application launch, even when all windows are hidden.
+let installed = Action.App(url:other.url,bundle:first.bundle,signer:first.signer,hashes:["new-version"])
+let updated = try Action.choose("example",[first,installed],[hidden],front:8)
+precondition(updated.activateOnly && updated.status == .running)
+precondition(updated.verifies(42,hidden.stamp))
+precondition(!updated.verifies(42,"1.2-new-version"))
+precondition(!updated.verifies(43,hidden.stamp))
+rejection([installed],[.init(pid:42,app:conflict,stamp:"1.2-three",visible:true)],.changed)
+let otherProduct = Action.App(url:other.url,bundle:"org.example.different",signer:first.signer,hashes:["two"])
+rejection([installed],[.init(pid:42,app:otherProduct,stamp:hidden.stamp,visible:true)],.changed)
+rejection([first,otherProduct],[],.ambiguous)
 
 let cold = try Action.choose("example",instances,[],front:8)
 let running = try Action.choose("example",instances,[current],front:8)
 let already = try Action.choose("example",instances,[current],front:42)
 let restore = try Action.choose("example",instances,[hidden],front:42)
 let replaced = try Action.choose("example",instances,[restarted],front:8)
+precondition(!cold.activateOnly && !restore.activateOnly && running.activateOnly)
+precondition(cold.verifies(8,"1.2-one") && !cold.verifies(8,"1.2-changed"))
 precondition(cold.app == first && cold.status == .installed)
 precondition(running.app == other && running.status == .running)
 precondition(restore.app == other && restore.status == .running)
@@ -64,6 +138,8 @@ exercise(already,.already)
 exercise(already,.changed,seen:false)
 exercise(cold,.launched,count:1)
 exercise(running,.activated,count:1)
+exercise(updated,.activated,count:1)
+exercise(updated,.changed,binding:restore.binding)
 exercise(restore,.activated,count:1)
 exercise(running,.changed,binding:replaced.binding)
 exercise(cold,.changed,source:false)

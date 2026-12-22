@@ -8,6 +8,7 @@ import type {VoicePacket} from '../protocol/assist-voice.js';
 import {navigationStep,operationRequested,spokenNavigation,visualOperationRequested,type Navigation} from './spoken-navigation.js';
 import {spokenEntry,spokenFieldFocus,spokenComposition,sensitiveEntry,type EntryRequest} from './spoken-entry.js';
 import {spokenApplication} from './spoken-application.js';
+import {spokenConversation} from './spoken-conversation.js';
 import {verifiedControlResult,clickLabel,entryLabel,focusLabel,controlPlan,controlStepLimit,type ControlPlan,type VoiceControl} from '../protocol/voice-control.js';
 
 export const voiceControlSystem=[
@@ -64,15 +65,16 @@ export function compactVoiceReadPrompt(prompt:string){
 }
 
 const correction={
- format:'上一份答复格式不完整，本步尚未执行。只按原始输入重新生成一个符合要求的 JSON 对象，不要调用工具或输出解释。',
+ format:'上一份答复格式不完整，本步尚未执行。只按原始输入重新生成一个符合要求的 JSON 对象。id 必须是候选中的整数，不加引号。不要附加说明字段或调用工具。不确定目标时用 answer 说明阻碍。',
  readOnly:'本步尚未执行。readOnly 为 false。仅当画面和口述都能确认当前候选时提议一次点击，由客户端核对并处理确认。否则说明具体阻碍。',
  action:'本步尚未执行。口述要求实际操作。若有唯一可用的安全目标，请给出对应的单步动作，由客户端处理确认。否则回答具体阻碍，不要声称已操作。'
 };
 // A scope mismatch is correctable only for a single host-bound click.
 // Never reinterpret a permission denial, a missing control or a tool error.
 const readOnlyMismatch=/^(?:当前|现在|本次)(?:是|为|处于)?只读(?:状态|模式)?[，,。]\s*(?:我)?(?:无法|不能|没法)(?:替你|帮你|代为|直接)?(?:点击|点按|操作)[。.!！]?$/u;
+type RepairLimit={action:'answer'}|{action:'click'|'scroll';id:number;direction?:string};
 class IncompletePlan extends KTeamError{
- constructor(readonly reason:keyof typeof correction){super('assist_control_protocol',502);}
+ constructor(readonly reason:keyof typeof correction,readonly limit?:RepairLimit){super('assist_control_protocol',502);}
 }
 
 // A 429 alone cannot distinguish a provider rate limit from an empty balance.
@@ -97,17 +99,63 @@ export function controlFailureCode(error:unknown):'assist_control_protocol'|'ass
 
 const impediment=/[?？]|抱歉|拒绝|禁止|不允许|不能|不可|无法|没法|不了|未能|没有|不存在|未找到|未显示|不明确|不确定|看不|找不到|缺少|未提供|不支持|无权|权限|受限|风险|安全|歧义|多个|请提供|请说明|请明确|无需|不需要|已(?:经)?(?:处于|选中|是)|\b(?:sorry|refuse|can['’]t|cannot|unable|unsafe|denied|already|missing|ambiguous|unavailable)\b/iu;
 
-export function parseControlPlan(raw:string,controls:VoiceControl[],readOnly:boolean):ControlPlan{
- try{
-  const plan=controlPlan.parse(parseJson(raw.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1')));
-  if(plan.action==='answer')return plan;
-  const item=controls.find(c=>c.id===plan.id);
-  if(!readOnly&&plan.action!=='focus'&&item?.actions.includes(plan.action))return plan;
- }catch(error){
-  // Never salvage an action from prose, duplicate keys or invalid authority fields.
-  if(error instanceof KTeamError&&error.code==='invalid_json'&&(readOnly||!impediment.test(raw)))throw new IncompletePlan('format');
+const badPlan=():never=>{throw new KTeamError('assist_control_protocol',502);};
+const refusal=/拒绝|禁止|不允许|无权|权限|受限|风险|安全|只读|不能执行|无法执行|工具调用|调用工具|(?:请|须|需要)授权|\b(?:refuse|denied|read[- ]?only|unsafe|permissions?|tool(?:_calls?)?|function_call|setText|approved|confirmed)\b/iu;
+const unresolved=/没找到|没看到|未看到|未发现|未匹配|不清楚|看不到|找不出|无法判断|不在(?:当前|屏幕|窗口|列表|画面)|请(?:问|确认|补充|指定|说出)|哪(?:个|一|位)|不唯一|\b(?:unclear|not found|no match|which one)\b/iu;
+function malformedText(text:string,readOnly:boolean,limit?:RepairLimit):ControlPlan{
+ if(text.length>2000||/[{}[\]<>`]/u.test(text)||refusal.test(text))return badPlan();
+ // Never forward an unstructured answer or ask the model to turn a
+ // reported obstacle into an action. Read-only questions still need an answer.
+ if(!readOnly&&(impediment.test(text)||unresolved.test(text))){
+  return {action:'answer',text:'未能确定要操作的目标，这一步未执行。请说出窗口中显示的完整名称，或说明它的位置。'};
  }
- throw new KTeamError('assist_control_protocol',502);
+ throw new IncompletePlan('format',limit);
+}
+
+// A shape mismatch may only narrow the next attempt. No value from this
+// response is returned as a plan or included in a correction prompt.
+function malformedShape(value:unknown,controls:VoiceControl[],readOnly:boolean):ControlPlan{
+ if(typeof value==='string')return malformedText(value,readOnly,{action:'answer'});
+ if(!value||typeof value!=='object'||Array.isArray(value))return badPlan();
+ const row=value as Record<string,unknown>;
+ const only=(...keys:string[])=>Object.keys(row).every(k=>keys.includes(k));
+ if((row.action==='answer'||row.action===undefined)&&only('action','text','message','reason')){
+  const fields=Object.keys(row).filter(k=>k!=='action');
+  if(!fields.length&&row.action==='answer')throw new IncompletePlan('format',{action:'answer'});
+  const text=fields.length===1?row[fields[0]!]:undefined;
+  if(typeof text==='string')return malformedText(text,readOnly,{action:'answer'});
+ }
+ const {action,id,direction,reason}=row;
+ if(readOnly||(action!=='click'&&action!=='scroll')||!only('action','id','direction','reason')||
+    (action==='click'?direction!==undefined:direction!=='up'&&direction!=='down')||
+    reason!==undefined&&typeof reason!=='string')return badPlan();
+ const key=typeof id==='string'&&/^[1-9]\d*$/u.test(id)?Number(id):id;
+ const targets=controls.filter(c=>c.id===key);
+ const target=targets[0];
+ if(!target||targets.length!==1||!target.actions.includes(action)||
+    controls.some(c=>c!==target&&c.label===target.label&&c.role===target.role))return badPlan();
+ return malformedText(reason??'',false,{action,id:target.id,direction:typeof direction==='string'?direction:undefined});
+}
+
+export function parseControlPlan(raw:string,controls:VoiceControl[],readOnly:boolean):ControlPlan{
+ const text=raw.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1');
+ let value:unknown;
+ try{value=parseJson(text);}
+ catch(error){
+  if(!(error instanceof KTeamError)||error.code!=='invalid_json')return badPlan();
+  // Permit a truncated prefix only before any target or value appeared.
+  // Reject joined objects, embedded commands and partial authority fields.
+  if(/^\{\s*(?:"action"\s*:\s*(?:"(?:click|scroll|answer)"\s*(?:,\s*(?:"(?:text|id)"\s*:?\s*)?)?)?)?$/u.test(text))
+   throw new IncompletePlan('format');
+  return malformedText(text,readOnly);
+ }
+ const parsed=controlPlan.safeParse(value);
+ if(!parsed.success)return malformedShape(value,controls,readOnly);
+ const plan=parsed.data;
+ if(plan.action==='answer')return plan;
+ const item=controls.find(c=>c.id===plan.id);
+ if(!readOnly&&plan.action!=='focus'&&item?.actions.includes(plan.action))return plan;
+ return badPlan();
 }
 
 type Step={controlId:string;sequence:number;step:number;app:string;controls:VoiceControl[];cornerIds?:number[];results:string[];previous?:unknown};
@@ -201,12 +249,21 @@ export class VoiceControlSession{
   const focus=this.latest?.awaitingFrame?this.latest.focus:undefined;
   return focus&&('ids' in focus?{ids:[...focus.ids]}:{...focus});
  }
+ claimConversation(controlId:string,sequence:number,committed:number){
+  const item=this.latest;
+  if(this.capture||!item||item.id!==controlId||item.next!==1||item.awaitingFrame||
+     item.sequence!==sequence||sequence!==committed+1)throw stale();
+  const name=spokenConversation(item.question);
+  if(!name)throw stale();
+  this.latest=undefined;this.answered=sequence;
+  return name;
+ }
  claimApplication(controlId:string,sequence:number,committed:number){
   const item=this.latest;
   if(this.capture||!item||item.id!==controlId||item.next!==1||item.awaitingFrame||
      item.sequence!==sequence||sequence!==committed+1)throw stale();
   const app=spokenApplication(item.question);
-  if(!app)throw stale();
+  if(!app||spokenConversation(item.question))throw stale();
   this.latest=undefined;this.answered=sequence;
   return app.name;
  }
@@ -311,7 +368,7 @@ export class VoiceControlSession{
    if(started)throw stale();
    started=true;
   };
-  const complete=(raw?:string)=>{
+  const complete=(raw?:string,limit?:RepairLimit)=>{
    current();
    let plan:ControlPlan;
    if(compose){
@@ -323,6 +380,8 @@ export class VoiceControlSession{
     item.entry={field:field.label,plan};
     item.compose=undefined;
    }else plan=local??parseControlPlan(raw??'',offered,readOnly);
+   if(limit&&plan.action!=='answer'&&(limit.action==='answer'||plan.action!==limit.action||
+      plan.id!==limit.id||plan.action==='scroll'&&plan.direction!==limit.direction))return badPlan();
    if(plan.action==='answer'){
     if(operation&&input.step===1&&focus&&'ids' in focus&&focus.ids.length===1&&
        offered.length===1&&offered[0]?.role==='AXButton'&&readOnlyMismatch.test(plan.text)){
@@ -373,7 +432,7 @@ export class VoiceControlSession{
       error instanceof KTeamError&&['model_response_protocol_invalid','model_response_incomplete'].includes(error.code)?'format':undefined;
      if(!reason||item.corrected)throw error;
      item.corrected=true;
-     return complete(await request(correction[reason]));
+     return complete(await request(correction[reason]),error instanceof IncompletePlan?error.limit:undefined);
     }
    }
   };

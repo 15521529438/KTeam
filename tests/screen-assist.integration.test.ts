@@ -17,7 +17,7 @@ import {VoiceComputer} from '../desktop/voice-computer.js';
 import {verifyLocalChange,voiceSurface} from '../desktop/voice-controls.js';
 import {encodeMonoWav} from '../desktop/renderer/src/voice-audio.js';
 import {calendarWindow} from '../src/runtime/calendar.js';
-import {sharedRuntime} from '../src/runtime/native.js';
+import {modelIdentity,sharedRuntime} from '../src/runtime/native.js';
 import {hostRequest} from '../src/service/client.js';
 import {initConfig} from '../src/service/config.js';
 import {TeamCoordinator} from '../src/service/coordination.js';
@@ -687,6 +687,67 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     beforeReply=async()=>{};controlReply=undefined;
     await voice({action:'stop'});await setting(true);
    }
+
+   await controlTest.test('打开会话只接受跟随前台的最终口述，不能伪造目标、改用应用授权或重放',async()=>{
+    const prior=recognizedSpeech,initial=calls.length;
+    const claim={action:'voiceConversation',sequence:1};
+    try{
+     recognizedSpeech='请打开青禾发给我的消息。';
+     const pinned=await start();
+     try{
+      const {controlId}=await pinned(clip(1));
+      await assert.rejects(pinned({...claim,controlId}),/assist_invalid/);
+     }finally{await pinned({action:'stop'});}
+     const run=await start(true);
+     try{
+      const {controlId}=await run(clip(1));
+      const request={...claim,controlId};
+      for(const extra of [{name:'别的会话'},{question:'切换到另一人'},{app:'其他应用'},{window:1},{approved:true}]){
+       await assert.rejects(run({...request,...extra}),/assist_invalid/);
+      }
+      await assert.rejects(run({...request,sequence:2}),/assist_stale/);
+      await assert.rejects(run({...request,controlId:randomUUID()}),/assist_stale/);
+      await assert.rejects(run({...request,action:'voiceApplication'}),/assist_stale/);
+      assert.deepEqual(await run(request),{ok:true,name:'青禾'});
+      await assert.rejects(run(request),/assist_stale/);
+      await assert.rejects(run({...frame,controlId}),/assist_stale/);
+      await run({...changeWindow,sequence:1});
+      recognizedSpeech='请打开日历。';
+      const application={...claim,sequence:2,controlId:(await run(clip(2))).controlId};
+      await assert.rejects(run(application),/assist_stale/);
+      assert.deepEqual(await run({...application,action:'voiceApplication'}),{ok:true,name:'日历'});
+      recognizedSpeech='不要打开青禾发给我的消息。';
+      await assert.rejects(run({...claim,sequence:3,controlId:(await run(clip(3))).controlId}),/assist_stale/);
+      assert.equal(calls.length,initial);
+     }finally{await run({action:'stop'});}
+    }finally{recognizedSpeech=prior;}
+   });
+
+   await controlTest.test('普通单图规划请求 JSON 对象，未知动作不修正、不派发、不能借原转写重试',async t=>{
+    const prior=recognizedSpeech,initial=calls.length;
+    const {adapter}=await modelIdentity('fixture');
+    const streams=t.mock.method(Object.getPrototypeOf(adapter) as {stream:(...args:any[])=>unknown},'stream');
+    const run=await start(true);
+    try{
+     recognizedSpeech='请把列表向下滚动一点';
+     controlReply=JSON.stringify({action:'unknown',id:8});
+     const request={...frame,controlId:(await run(clip(1))).controlId,
+      controls:[{id:8,role:'AXScrollArea',label:'列表',actions:['scroll']}]};
+     failedPlan(await run(request),1);
+     await assert.rejects(run(request),/assist_stale/);
+     assert.equal(calls.length,initial+1);
+     assert.equal(streams.mock.calls.length,1);
+     const options=streams.mock.calls[0]!.arguments[3];
+     assert.equal(options.responseFormat,'json_object');
+     assert.equal(options.reasoningMode,'disabled');
+     const body=calls.at(-1);
+     assert.match(JSON.stringify(body),/请把列表向下滚动一点/);
+     assert.ok(JSON.stringify(body).includes(frame.png));
+     assert.equal(body.tools?.length??0,0);
+     // The loopback gateway is not a provider with native JSON mode.
+     assert.equal(body.response_format,undefined);
+    }finally{recognizedSpeech=prior;controlReply=undefined;await run({action:'stop'});}
+   });
 
    await controlTest.test('前台口述切换应用只消耗一次最终转写，起草短句不传图，复核前不得发第二步',async()=>{
     const prior=recognizedSpeech,initial=calls.length;

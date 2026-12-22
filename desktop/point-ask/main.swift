@@ -391,6 +391,12 @@ if CommandLine.arguments.dropFirst() == ["--voice-option"] {
     VoiceOption.run()
 }
 
+if CommandLine.arguments.dropFirst().first == "--assist-application-source" {
+    emit(AssistApplication.sourceCredential(Array(CommandLine.arguments.dropFirst(2)),
+                                            trustedParent:PointPermission.runningApp != nil))
+    exit(0)
+}
+
 if let mode = CommandLine.arguments.dropFirst().first, mode == "--assist-application-check" || mode == "--assist-application" {
     let inspect = mode == "--assist-application-check"
     emit(AssistApplication.run(Array(CommandLine.arguments.dropFirst(2)),inspect:inspect,

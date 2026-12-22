@@ -320,10 +320,9 @@ test('看屏模型异常时清空旧答案与审批，继续收音到下一句�
   await dom.click('看屏并操作');await previewEvent('onLoad');await dom.click('确认并开始看屏操作');
   await say();assert.match(dom.markup(),/原来的回答/);
   await dom.click('复制结果');assert.match(dom.markup(),/复制失败/);
-  for(const message of [/模型回复格式异常/,/模型请求失败/]){
+  for(const message of [/没能解析模型的回复，这一步未执行。请说出窗口里显示的完整名称/,/模型请求失败，本轮未能取得结果。请先核对窗口，再继续说/]){
    await say();
    assert.match(dom.markup(),message);
-   assert.match(dom.markup(),/本轮未能取得结果。请先核对窗口，再继续说/);
    assert.doesNotMatch(dom.markup(),/原来的回答|复制结果|本轮结果|已完成|允许本次/);
    assert.equal(signal.aborted,false);
   }

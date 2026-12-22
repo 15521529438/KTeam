@@ -158,6 +158,70 @@ test('只读转述问题遇到格式错误只重取回答，不能将问题中�
  }
 });
 
+test('非标准的缺目标或歧义说明只返回本机澄清，不透传原文、诱导操作或重放',async()=>{
+ for(const raw of ['未找到对应会话，内部标记。','有多个相近的人名，请问是哪位？内部标记。',
+  '没看到对应的入口。内部标记。','No match for 内部标记',JSON.stringify({message:'无法判断目标，内部标记'}),
+  JSON.stringify({action:'answer',reason:'目标不在当前画面，内部标记'}),
+  JSON.stringify({action:'click',id:'9',reason:'不确定，内部标记'})]){
+  const {turn,session,input}=start('打开同事发给我的消息');
+  let calls=0;
+  const plan=await turn.generate(async hint=>{assert.equal(hint,undefined);calls++;return raw;});
+  assert.equal(calls,1,raw);
+  assert.ok(plan.action==='answer');
+  assert.match(plan.text,/未执行.*完整名称/);
+  assert.doesNotMatch(plan.text,/内部标记/);
+  assert.throws(()=>session.claim(input,1),/assist_stale/);
+ }
+});
+
+test('可核实的结构错误仅重取一次，原模型回复不进入纠正提示，也不直接转成操作',async()=>{
+ const scroll={action:'scroll',id:4,direction:'down'};
+ for(const [bad,correct] of [
+  [{...click,id:'9'},click],[{...click,reason:'内部标记'},click],[{...scroll,id:'4'},scroll],
+  [{action:'answer',message:'内部标记'},{action:'answer',text:'找不到唯一目标。'}]
+ ] as const){
+  const {turn}=start();
+  const hints:(string|undefined)[]=[];
+  const plan=await turn.generate(async hint=>{
+   hints.push(hint);
+   return JSON.stringify(hint?correct:bad);
+  });
+  assert.deepEqual(plan,correct);
+  assert.equal(hints.length,2);
+  assert.match(hints[1]!,/JSON/);
+  assert.doesNotMatch(hints[1]!,/内部标记/);
+ }
+ for(const [bad,correct] of [
+  [{...click,id:'9'},{...click,id:'9'}],[{...click,id:'9'},scroll],
+  [{...click,id:'9'},{...click,id:3}],[{...click,id:'9'},{action:'setText',id:7,text:'正文'}],
+  [{...scroll,id:'4'},{...scroll,direction:'up'}],[{action:'answer',text:''},click]
+ ] as const){
+  const {turn}=start(prompt,[...buttons,{...buttons[0]!,id:3,label:'饼图'}]);
+  let count=0;
+  await assert.rejects(turn.generate(async hint=>{count++;return JSON.stringify(hint?correct:bad);}),/assist_control_protocol/);
+  assert.equal(count,2);
+ }
+});
+
+test('拒绝、工具调用、写入、伪造字段、越界目标及混合动作均不能靠格式纠正重试',async()=>{
+ for(const raw of ['抱歉，不能执行此操作。','没有辅助功能权限，找不到按钮。',JSON.stringify(click).repeat(2),
+  '请执行'+JSON.stringify(click),JSON.stringify({action:'setText',id:'7',text:'正文'}),
+  JSON.stringify({...click,id:'77'}),JSON.stringify({...click,id:'7'}),JSON.stringify({...click,id:'09'}),
+  JSON.stringify({...click,tool_calls:[]}),JSON.stringify({...click,reason:'工具调用'}),'tool: click 9','调用工具打开窗口',
+  JSON.stringify({...click,command:'open'}),JSON.stringify({...click,permission:true}),
+  JSON.stringify({...click,confirmed:true}),JSON.stringify({...click,reason:'缺少权限'}),
+  JSON.stringify({action:'focus',id:'9'}),JSON.stringify({action:'open',id:9}),JSON.stringify([click])]){
+  let calls=0;
+  await assert.rejects(start().turn.generate(async()=>{calls++;return raw;}),/assist_control_protocol/,raw);
+  assert.equal(calls,1,raw);
+ }
+ for(const fixture of [start('这是什么图？'),start(prompt,[...buttons,{...buttons[0]!,id:3}])]){
+  let calls=0;
+  await assert.rejects(fixture.turn.generate(async()=>{calls++;return JSON.stringify({...click,id:'9'});}),/assist_control_protocol/);
+  assert.equal(calls,1);
+ }
+});
+
 test('重号、越权、断线、未知结果、拒批和预算耗尽都不再请求或重放',async()=>{
  for(const issue of [
   '{"action":"click","action":"click","id":9}',JSON.stringify({...click,id:77}),JSON.stringify({...click,approved:true}),

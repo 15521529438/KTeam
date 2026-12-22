@@ -9,6 +9,7 @@ import {KTeamError} from '../src/errors.js';
 import {genericEntryTarget,spokenComposition,spokenEntry} from '../src/service/spoken-entry.js';
 import {safeComposedLine} from '../src/service/voice-control.js';
 import {spokenApplication} from '../src/service/spoken-application.js';
+import {spokenConversation} from '../src/service/spoken-conversation.js';
 import {voiceApplication} from './voice-application.js';
 import {bottomEditor} from './voice-controls.js';
 import {pureNavigationStop} from '../src/service/spoken-navigation.js';
@@ -19,9 +20,9 @@ import type {PanelBounds,InputWatch} from './voice-takeover.js';
 import {canVerifyEntry,canVerifyLocally,describeAction,directEntrySite,disclosureControl,quickNavigationTarget,sameFocusSite,webPanelTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
- Partial<Pick<ReturnType<typeof createAssistCapture>,'frontControl'|'releaseControl'|'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'|'reviewAfter'|'fieldFocused'|'focusedEditor'|'applicationSource'>>;
+ Partial<Pick<ReturnType<typeof createAssistCapture>,'frontControl'|'releaseControl'|'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'|'reviewAfter'|'fieldFocused'|'focusedEditor'|'applicationSource'|'openConversation'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
-type Selection={windowId:string;identity:string;app:string};
+type Selection={windowId:string;identity:string;app:string;switchOnly?:Awaited<ReturnType<typeof voiceApplication.source>>};
 type Warm={selected:Selection;reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
  video?:symbol;queued?:symbol;probing?:boolean;invalid?:boolean;probe?:Promise<{error:unknown}|undefined>};
 export type StepEvent='target'|'accepted'|'plan'|'dispatch'|'verified'|'approval'|'observe'|'prefetched'|'native'|'localReceipt'|'localPlan'|'driverAck'|'repaintWait'|'axRead'|'receiptCheck'|'nativePinned'|'nativeProven'|'earlyReceipt'|'nativeDispatch'|'webInverse'|PanelStage|PanelReadStage;
@@ -35,6 +36,8 @@ type Input={
  quickNavigation?:boolean;
  directEntry?:boolean;
  claimApplication?:()=>Promise<string>;
+ claimConversation?:()=>Promise<string>;
+ noWindow?:()=>Promise<void>;
  panelBounds?:PanelBounds;
  onTakeover?:()=>void;
  guard:()=>void;revalidate:()=>Promise<void>;
@@ -60,7 +63,7 @@ export class VoiceComputer{
  clearGuide(){
   this.answerHint=undefined;
   const id=this.selected?.windowId??this.guideWindow;
-  if(id)this.capture.guide?.(id);
+  if(id&&!this.applicationOnly)this.capture.guide?.(id);
   this.guideWindow=undefined;
  }
  acceptGuide(sequence:number){
@@ -78,7 +81,7 @@ export class VoiceComputer{
  // A pause can overlap recognition with a local read. It never authorizes a
  // plan. Use a single slot, no history, and discard on cancellation or expiry.
  prefetch(stage?:(png:Buffer)=>void,quiet=false,videoSample=false){
-  if(!this.ready||!this.selected||this.turn||!this.capture.checkControl)return;
+  if(!this.ready||!this.selected||this.applicationOnly||this.turn||!this.capture.checkControl)return;
   const video=this.videoSink?.ready?.()===false?undefined:this.videoClip;
   if(videoSample&&!video)return;
   if(this.refresh||this.warm?.probing)return;
@@ -269,7 +272,8 @@ export class VoiceComputer{
   return this.capture.observe(windowId,signal);
  }
  private lifetime=new AbortController();
- constructor(private capture:Capture=createAssistCapture(),private applications=voiceApplication){}
+ constructor(private capture:Capture=createAssistCapture(),private applications:Pick<typeof voiceApplication,'check'|'perform'>&Partial<Pick<typeof voiceApplication,'source'>>=voiceApplication){}
+ get applicationOnly(){return !!this.selected?.switchOnly;}
  setVideoSink(sink?:VideoSink,unavailable?:()=>void){
   if(this.lifetime.signal.aborted)return;
   this.videoSink=sink;
@@ -291,8 +295,18 @@ export class VoiceComputer{
   this.releaseFront();
   const owner=this.front=new AbortController();
   try{
-   const row=await this.capture.frontControl(owner.signal);
+   const row=await this.capture.frontControl(owner.signal).catch(async error=>{
+    if(!(error instanceof Error)||error.message!=='assist_no_window'||!this.capture.watchInput||owner.signal.aborted)throw error;
+    const source=await this.applications.source?.(owner.signal);
+    if(!source)throw error;
+    return {switchOnly:source};
+   });
    if(this.front!==owner||owner.signal.aborted||this.lifetime.signal.aborted)throw failure('assist_cancelled');
+   if('switchOnly' in row){
+    const identity=randomUUID(),app='仅可切换应用';
+    this.selected={windowId:randomUUID(),identity,app,switchOnly:row.switchOnly};
+    return {label:app,identity};
+   }
    this.selected={windowId:row.id,identity:row.identity,app:row.app};
    this.capture.startControl(row.id);
    return {label:row.label,identity:row.windowKey};
@@ -310,12 +324,12 @@ export class VoiceComputer{
   this.setVideoSink();
   if(this.selected){
    if(this.answerHint)this.guideWindow=this.selected.windowId;
-   this.capture.releaseControl?.(this.selected.windowId,!!this.answerHint);
+   if(!this.applicationOnly)this.capture.releaseControl?.(this.selected.windowId,!!this.answerHint);
    this.selected=undefined;
   }
  }
  startControl(){
-  if(!this.selected||!this.ready||this.turn)throw failure('assist_stale');
+  if(!this.selected||!this.ready||this.turn||this.applicationOnly)throw failure('assist_stale');
   this.capture.startControl?.(this.selected.windowId);
   this.warmSelected();
  }
@@ -470,13 +484,43 @@ export class VoiceComputer{
     input.onTakeover?.();
    });
    signal.addEventListener('abort',()=>watch?.close(),{once:true});
-   if(this.front&&watch&&input.question&&input.localNavigation&&input.claimApplication&&this.capture.applicationSource){
+   const sender=this.front&&input.question&&input.localNavigation&&spokenConversation(input.question);
+   if(sender&&!selected.switchOnly){
+    if(!watch||!input.claimConversation||!this.capture.openConversation)throw failure('assist_control_blocked');
+    this.discardWarm();
+    while(turn.held)await turn.held;
+    guard();
+    if(await input.claimConversation()!==sender)throw failure('assist_invalid');
+    guard();
+    input.metric?.('localPlan');input.metric?.('plan');
+    turn.progress.message='正在核对会话';
+    input.notify?.({...turn.progress});
+    const outcome=await this.capture.openConversation(windowId,sender,signal,watch,async()=>{
+     guard();await input.revalidate();guard();
+    },()=>{
+     guard();
+     if(turn.held||turn.generation)throw failure('assist_taken_over');
+     input.metric?.('dispatch');unverified=true;
+    });
+    guard();
+    if(turn.held||turn.generation)throw failure(unverified?'assist_effect_unknown':'assist_taken_over');
+    if(outcome==='opened'||outcome==='already'){
+     unverified=false;
+     input.metric?.('verified');
+     return answer('已打开「'+sender+'」的会话。');
+    }
+    if(unverified)throw failure('assist_effect_unknown');
+    if(outcome==='ambiguous')return answer('当前列表中有同名会话，未打开。请先选中要查看的会话。');
+    if(outcome==='missing')return answer('当前列表中没找到「'+sender+'」。请说出列表里显示的完整名字。');
+    return answer('无法确认「'+sender+'」的会话入口。请先显示会话列表。');
+   }
+   if(!sender&&this.front&&watch&&input.question&&input.localNavigation&&input.claimApplication&&(selected.switchOnly||this.capture.applicationSource)){
     const target=spokenApplication(input.question);
     if(target){
      guard();
      const match=await this.applications.check(target.name,signal);
      guard();
-     if(target.explicit||match.status!=='notFound'){
+     if(target.explicit||selected.switchOnly||match.status!=='notFound'){
       this.discardWarm();
       while(turn.held)await turn.held;
       guard();
@@ -490,7 +534,7 @@ export class VoiceComputer{
       }
       turn.progress.message=match.status==='installed'?'正在启动应用':match.status==='running'?'正在切换应用':'正在核对当前应用';
       input.notify?.({...turn.progress});
-      const source=await this.capture.applicationSource(windowId,signal);
+      const source=selected.switchOnly??await this.capture.applicationSource!(windowId,signal);
       await watch.check();
       guard();
       if(turn.held||turn.generation)throw failure('assist_taken_over');
@@ -506,6 +550,12 @@ export class VoiceComputer{
       return answer(outcome==='activated'?'已切换到'+target.name+'。':outcome==='launched'?'已启动并打开'+target.name+'。':target.name+'已在前台。');
      }
     }
+   }
+   if(selected.switchOnly){
+    guard();
+    await input.noWindow?.();
+    guard();
+    return answer('当前窗口无法查看。可以说「打开」加应用名称，切换到其他应用。');
    }
    // A pure stop has no target. Recheck the selected window and let the
    // host consume its own final transcript. Offer no image or action.
@@ -898,7 +948,7 @@ export class VoiceComputer{
    watch?.close();
    if(ahead)void ahead.then(result=>{if(result&&'frame' in result)result.frame.png.fill(0);});
    if(this.turn===turn){
-    this.capture.guide?.(windowId);
+    if(!selected.switchOnly)this.capture.guide?.(windowId);
     this.turn=undefined;
     if(this.front)this.releaseFront();
     else if(completed&&navigating&&!signal.aborted&&this.selected===selected){

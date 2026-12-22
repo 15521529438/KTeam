@@ -276,7 +276,7 @@ export class VoiceBar{
   }
   s.front=next;
   speech.bound=true;
-  if(!speech.ended){
+  if(!speech.ended&&!computer.applicationOnly){
    if(s.video)this.video(s);
    computer.prefetch(s.localNavigation?undefined:png=>s.media?.stageScreen(png));
   }
@@ -473,6 +473,17 @@ export class VoiceBar{
   }
   const result=s.computer?await s.computer.run({
    directEntry:s.followFront===true&&s.localNavigation===true,
+   noWindow:s.followFront?async()=>{
+    guard();
+    await this.remote(s,'interrupt',{kind:'controlStep',sequence});
+    guard();
+   }:undefined,
+   claimConversation:s.followFront?async()=>{
+    guard();
+    const result=await this.remote(s,'voiceConversation',{sequence,controlId:instruction!.controlId});
+    guard();
+    return result.name;
+   }:undefined,
    claimApplication:s.followFront?async()=>{
     guard();
     const result=await this.remote(s,'voiceApplication',{sequence,controlId:instruction!.controlId});

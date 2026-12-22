@@ -12,6 +12,7 @@ import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
 import {AssistDriver} from './assist-driver.js';
+import {conversationOpened,conversationTarget} from './voice-conversation.js';
 import {join} from 'node:path';
 import type {AssistBox} from '../src/protocol/screen-assist.js';
 
@@ -1819,6 +1820,51 @@ export function createAssistCapture(){
   return withControl(id,ref,signal,(connection,active,stream)=>sample(ref,connection,active,review,stream),prefetch&&'observe' in review);
  }
  return {
+  async openConversation(id:string,name:string,signal:AbortSignal,watch:InputWatch,revalidate:()=>Promise<void>,beforeDispatch:()=>void){
+   const ref=controlled(id);
+   if(ref.frontTitle===undefined)return fail('assist_changed');
+   // Look up the visible row locally. Never pass the sidebar, message
+   // previews, or the target token to the planner or to the renderer.
+   const result=await controlDriver.run(ref,signalFor(signal),async live=>{
+    await verify(ref,'control',live);
+    return driver(live);
+   },async ({client,treeText,command,version},live)=>{
+    const read=async()=>{
+     const call=await guardTools(client,live);
+     const tree=await readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
+     const [,binary]=await Promise.all([verify(ref,'control',live),driver(live)]);
+     if(command!==binary.command||version!==binary.version||ref!==controlled(id)||tree.title!==ref.frontTitle||
+        !tree.entrySnapshot||tree.bounds!=null&&!sameFrame(tree.bounds,ref))return fail('assist_changed');
+     await watch.check();
+     check(live);
+     return {nodes:tree.nodes as Item[],snapshot:tree.entrySnapshot};
+    };
+    const first=await read();
+    const target=conversationTarget(first.nodes,name);
+    if(target.status!=='unique')return {frame:undefined,status:target.status};
+    await revalidate();
+    const current=await read();
+    const fresh=conversationTarget(current.nodes,name);
+    if(fresh.status!=='unique'||fresh.key!==target.key||first.snapshot===current.snapshot||
+       !target.token.startsWith(first.snapshot+':')||!fresh.token.startsWith(current.snapshot+':'))return fail('assist_changed');
+    if(conversationOpened(current.nodes,name))return {frame:undefined,status:'already' as const};
+    const args={element_token:fresh.token,delivery_mode:'background'};
+    await dispatchVoiceStep(live,beforeDispatch,()=>client.callTool({name:'run_steps',
+     arguments:{pid:ref.pid,window_id:ref.window,steps:[{tool:'click',args}]}},{signal:live,timeout:5000}));
+    // An acknowledged click is never a receipt. Only read after this point.
+    const deadline=performance.now()+2000;
+    try{
+     do{
+      const next=await read();
+      if(next.snapshot!==current.snapshot&&next.snapshot!==first.snapshot&&conversationOpened(next.nodes,name))
+       return {frame:undefined,status:'opened' as const};
+      await delay(60,undefined,{signal:live});
+     }while(performance.now()<deadline);
+    }catch{check(live);}
+    return fail('assist_effect_unknown');
+   });
+   return result.status;
+  },
   async applicationSource(id:string,signal:AbortSignal){
    const ref=controlled(id);
    if(ref.frontTitle===undefined)return fail('assist_changed');

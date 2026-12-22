@@ -5,10 +5,13 @@ import {z} from 'zod';
 
 const nameSchema=z.string().max(128).normalize('NFKC').trim().min(1).max(64)
  .regex(/^(?!-)(?=.*[\p{L}\p{N}])[\p{L}\p{N}\p{M} +&()_-]+$/u);
-const sourceSchema=z.strictObject({
+const switchStamp=z.string().length(72).regex(/^switch1-[a-f0-9]{64}$/);
+const captureSource=z.strictObject({
  pid:z.int().positive().max(0x7fffffff),window:z.int().positive().max(0xffffffff),
  stamp:z.string().max(256).regex(/^\d+\.\d+-[A-Za-z0-9+/]{20,128}={0,2}$/),
 });
+const switchSource=captureSource.extend({window:z.int().min(0).max(0xffffffff),stamp:switchStamp});
+const sourceSchema=z.union([captureSource,switchSource]);
 const bindingSchema=z.string().length(64).regex(/^[a-f0-9]+$/);
 const lookup=z.union([
  z.strictObject({status:z.enum(['already','running','installed']),binding:bindingSchema}),
@@ -33,6 +36,13 @@ async function invoke(helper:string,args:string[],signal:AbortSignal):Promise<un
 // Only the trusted desktop host calls this module. The native helper resolves
 // the installation twice and binds the action to the original source window.
 export const voiceApplication={
+ async source(signal:AbortSignal):Promise<z.infer<typeof switchSource>|undefined>{
+  const helper=program();
+  if(!helper||signal.aborted)return;
+  try{
+   return switchSource.parse(await invoke(helper,['--assist-application-source'],signal));
+  }catch{return;}
+ },
  async check(name:string,signal:AbortSignal):Promise<z.infer<typeof lookup>>{
   const helper=program(),label=nameSchema.safeParse(name);
   if(!helper||!label.success||signal.aborted)return {status:'blocked'};
