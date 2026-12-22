@@ -17,7 +17,7 @@ test('voice strip suppresses system playback by default and accepts speaker inpu
    const echo=hear===undefined?true:hear?false:'all';
    const d=input(echo);
    const mic=await openVoiceMicrophone(d.devices,new AbortController().signal,mode,hear);
-   assert.deepEqual(d.requests,[{audio:{channelCount:1,noiseSuppression:true,autoGainControl:mode!=='control',
+   assert.deepEqual(d.requests,[{audio:{channelCount:1,noiseSuppression:mode!=='control'||hear!==true,autoGainControl:mode!=='control',
     echoCancellation:hear===undefined?true:{exact:echo}}}]);
    assert.equal(d.stopped(),0);
    const pcm=Int16Array.of(-32768,-120,0,120,32767);

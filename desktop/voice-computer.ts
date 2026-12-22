@@ -518,12 +518,13 @@ export class VoiceComputer{
     turn.progress.message='正在核对收件人和输入框';
     input.notify?.({...turn.progress});
     try{
-     const write=()=>this.capture.writeConversation!(windowId,name,text,signal,watch!,revalidate,beforeDispatch);
+     const report=(code:number)=>input.metric?.('sourceCheck',code);
+     const write=()=>this.capture.writeConversation!(windowId,name,text,signal,watch!,revalidate,beforeDispatch,report);
      let draft=await write();
      settled();
      // Only a proven absence before any write permits navigation.
      if(!draft&&name&&!unverified&&this.capture.openConversation){
-      const outcome=await this.capture.openConversation(windowId,name,signal,watch,revalidate,beforeDispatch);
+      const outcome=await this.capture.openConversation(windowId,name,signal,watch,revalidate,beforeDispatch,report);
       settled();
       if(outcome==='opened'){
        unverified=false;
@@ -564,7 +565,7 @@ export class VoiceComputer{
      guard();
      if(turn.held||turn.generation)throw failure('assist_taken_over');
      input.metric?.('dispatch');unverified=true;
-    });
+    },code=>input.metric?.('sourceCheck',code));
     guard();
     if(turn.held||turn.generation)throw failure(unverified?'assist_effect_unknown':'assist_taken_over');
     if(outcome==='opened'||outcome==='already'){

@@ -1858,13 +1858,31 @@ export function createAssistCapture(){
  function readControl(id:string,ref:WindowRef,signal:AbortSignal,review:Review,prefetch=false){
   return withControl(id,ref,signal,(connection,active,stream)=>sample(ref,connection,active,review,stream),prefetch&&'observe' in review);
  }
+ // Check the original binding directly. A missing app record can be
+ // re-read natively only when every observable identity field still matches.
+ // This check never acquires a new foreground window or dispatches an action.
+ async function verifyBoundSource(id:string,ref:WindowRef,active:AbortSignal,report?:(code:number)=>void){
+  if(ref.frontTitle===undefined||ref!==controlled(id))return fail('assist_changed');
+  const {pid,window,stamp,bundle,app,frontTitle:title,x,y,width,height,document}=ref;
+  // The title and document stay off argv and out of diagnostics.
+  const binding=Buffer.from(JSON.stringify({pid,window,stamp,bundle,app,title,x,y,width,height,document}));
+  const proof=await point(pointProgram(),['controlSource'],active,binding).finally(()=>binding.fill(0));
+  check(active);
+  const reasons=['verified','foreground','owner','title','document','geometry','appMissing','appMetadata',
+   'secureInput','screenAccess','offscreen','sharing','appearance','app','appExited','appPolicy','processIdentity','target'];
+  report?.(typeof proof.source==='string'?reasons.indexOf(proof.source)+1:0);
+  if(proof.source==='secureInput')return fail('assist_capture_sensitive');
+  if(proof.source==='screenAccess')return fail('assist_permission');
+  if(proof.source!=='verified'||ref!==controlled(id)||ref.document!==document)return fail('assist_changed');
+  return {pid,window,stamp};
+ }
  return {
-  async writeConversation(id:string,name:string|undefined,text:string,signal:AbortSignal,watch:InputWatch,revalidate:()=>Promise<void>,beforeDispatch:()=>void){
+  async writeConversation(id:string,name:string|undefined,text:string,signal:AbortSignal,watch:InputWatch,revalidate:()=>Promise<void>,beforeDispatch:()=>void,report?:(code:number)=>void){
    const ref=controlled(id);
    if(ref.frontTitle===undefined||!controlPlan.safeParse({action:'setText',id:1,text}).success||sensitiveText(text))return fail('assist_control_blocked');
    const surface={identity:voiceWindowIdentity(ref.app,ref.frontTitle)};
    const result=await controlDriver.run(ref,signalFor(signal),async live=>{
-    await verify(ref,'control',live);
+    await verifyBoundSource(id,ref,live,report);
     return driver(live);
    },async ({client,command,version},live)=>{
     // No image or planner. The receipt-only projection for opening a
@@ -1883,7 +1901,7 @@ export function createAssistCapture(){
       await revalidate();
       if((await call('get_recording_state',{})).data.enabled!==false)return fail();
      }
-     const [,binary]=await Promise.all([verify(ref,'control',live),driver(live)]);
+     const [,binary]=await Promise.all([verifyBoundSource(id,ref,live,report),driver(live)]);
      if(command!==binary.command||version!==binary.version||ref!==controlled(id))return fail('assist_changed');
      await watch.check();
      check(live);
@@ -1907,13 +1925,13 @@ export function createAssistCapture(){
    });
    return result.draft;
   },
-  async openConversation(id:string,name:string,signal:AbortSignal,watch:InputWatch,revalidate:()=>Promise<void>,beforeDispatch:()=>void){
+  async openConversation(id:string,name:string,signal:AbortSignal,watch:InputWatch,revalidate:()=>Promise<void>,beforeDispatch:()=>void,report?:(code:number)=>void){
    const ref=controlled(id);
    if(ref.frontTitle===undefined)return fail('assist_changed');
    // Look up the visible row locally. Never pass the sidebar, message
    // previews, or the target token to the planner or to the renderer.
    const result=await controlDriver.run(ref,signalFor(signal),async live=>{
-    await verify(ref,'control',live);
+    await verifyBoundSource(id,ref,live,report);
     return driver(live);
    },async ({client,command,version},live)=>{
     const read=async(beforeClick=false)=>{
@@ -1926,7 +1944,7 @@ export function createAssistCapture(){
       await revalidate();
       if((await call('get_recording_state',{})).data.enabled!==false)return fail();
      }
-     const [,binary]=await Promise.all([verify(ref,'control',live),driver(live)]);
+     const [,binary]=await Promise.all([verifyBoundSource(id,ref,live,report),driver(live)]);
      if(command!==binary.command||version!==binary.version||ref!==controlled(id)||tree.title!==ref.frontTitle||
         !tree.snapshot||tree.bounds!=null&&!sameFrame(tree.bounds,ref))return fail('assist_changed');
      await watch.check();
@@ -1962,23 +1980,7 @@ export function createAssistCapture(){
    return result.status;
   },
   async applicationSource(id:string,signal:AbortSignal,report?:(code:number)=>void){
-   const ref=controlled(id);
-   if(ref.frontTitle===undefined)return fail('assist_changed');
-   // Switching apps needs the actual signed foreground window, not the
-   // pixel stream. Dropping speculative image work may retire that stream.
-   const active=signalFor(signal);
-   const {pid,window,stamp,bundle,app,frontTitle:title,x,y,width,height,document}=ref;
-   // The title and document stay off argv and out of diagnostics.
-   const binding=Buffer.from(JSON.stringify({pid,window,stamp,bundle,app,title,x,y,width,height,document}));
-   const proof=await point(pointProgram(),['controlSource'],active,binding).finally(()=>binding.fill(0));
-   check(active);
-   const reasons=['verified','foreground','owner','title','document','geometry','appMissing','appMetadata',
-    'secureInput','screenAccess','offscreen','sharing','appearance','app','appExited','appPolicy','processIdentity','target'];
-   report?.(typeof proof.source==='string'?reasons.indexOf(proof.source)+1:0);
-   if(proof.source==='secureInput')return fail('assist_capture_sensitive');
-   if(proof.source==='screenAccess')return fail('assist_permission');
-   if(proof.source!=='verified'||ref!==controlled(id)||ref.document!==document)return fail('assist_changed');
-   return {pid,window,stamp};
+   return verifyBoundSource(id,controlled(id),signalFor(signal),report);
   },
   async frontControl(signal:AbortSignal){
    const active=signalFor(signal),version=++generation;
