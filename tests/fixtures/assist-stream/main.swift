@@ -4,6 +4,65 @@ import Darwin
 import ScreenCaptureKit
 
 do {
+    let frame = CGRect(x:-75,y:121.5,width:60,height:20)
+    var point = frame.origin, size = frame.size
+    let data:[String:Any] = [kAXRoleAttribute:kAXStaticTextRole,
+        kAXPositionAttribute:AXValueCreate(.cgPoint,&point)!,kAXSizeAttribute:AXValueCreate(.cgSize,&size)!]
+    let digest = "7bcb60020d757ee04d230f4c50eb23734444559df5330cc780d733ed6852097c"
+    var reads = 0
+    func matches(_ data:[String:Any],_ text:String?="示例标题",_ box:CGRect?=nil,
+                 owner:pid_t=42,sameWindow:Bool=true) -> Bool {
+        AssistCapture.matchesConversationTitle(data,pid:42,owner:owner,sameWindow:sameWindow,
+                                                frame:box ?? frame,digest:digest) {
+            reads += 1
+            return text
+        } == true
+    }
+    precondition(matches(data))
+    precondition(!matches(data,"示例标题群") && !matches(data," 示例标题") && !matches(data,nil))
+    let prior = reads
+    precondition(!matches(data,owner:43) && !matches(data,sameWindow:false))
+    precondition(!matches(data,"示例标题",frame.offsetBy(dx:0.25,dy:0)))
+    precondition(!matches(data,"示例标题",frame.insetBy(dx:2,dy:0)))
+    let wrong:[String:Any] = [kAXRoleAttribute:kAXButtonRole,kAXSubroleAttribute:kAXSecureTextFieldSubrole,
+        kAXURLAttribute:"https://invalid.test",kAXEnabledAttribute:false,"AXHidden":true,"AXVisible":false]
+    for (key,value) in wrong {
+        var altered = data
+        altered[key] = value
+        precondition(!matches(altered))
+    }
+    precondition(prior == reads)
+    func stable(_ values:[Bool?],count:Int,cost:TimeInterval=0) -> Bool {
+        var clock:TimeInterval = 0, index = 0
+        let verified = AssistCapture.stableConversationHit(until:0.21,now:{ clock },wait:{ interval in
+            precondition(interval == 0.025)
+            clock += interval
+        }) {
+            defer { index += 1 }
+            clock += cost
+            return index < values.count ? values[index] : false
+        }
+        precondition(index == count)
+        return verified
+    }
+    precondition(stable([true,true],count:2))
+    precondition(stable([false,true,true],count:3))
+    precondition(stable([true,false,true,true],count:4))
+    precondition(!stable([false,true,false,true,false,true,false,true],count:8))
+    precondition(!stable([true,nil,true,true],count:2))
+    precondition(!stable([nil,true,true],count:1))
+    precondition(!stable([true,true],count:2,cost:0.1))
+    precondition(!stable([false,true,true],count:1,cost:0.195))
+    let request = ["conversationTitle","42","12","-75","121.5","60","20",digest]
+    for (i,invalid) in [(1,"0"),(2,"0"),(3,"nan"),(4,"-inf"),(5,"-1"),(6,"0"),(7,"示例标题"),
+                        (7,digest.uppercased()),(7,String(digest.dropLast()))] {
+        var args = request
+        args[i] = invalid
+        precondition(AssistCapture.run(args)["failed"] as? Bool == true)
+    }
+    precondition(AssistCapture.run(request+["extra"])["failed"] as? Bool == true)
+}
+do {
     func range(_ location:Int,_ length:Int) -> AXValue {
         var value = CFRange(location:location,length:length)
         return AXValueCreate(.cfRange,&value)!
@@ -122,6 +181,25 @@ do {
     precondition(resolve([external,actual],{ _,_,_ in true }) != 21)
     precondition(resolve([indicator,external,actual],{ _,_,_ in true }) != 21)
     precondition(resolve([indicator,placed(13,26,area)],{ _,_,_ in true }) != 26)
+    // A short AX failure can recover. Losing focus during the read,
+    // changed metadata or a mismatched binding never permits activation.
+    let verified:[String:Any] = ["pid":pid_t(12),"window":CGWindowID(21),"title":"A","stamp":"old","width":CGFloat(960)]
+    let originBinding = try! JSONSerialization.jsonObject(with:JSONSerialization.data(withJSONObject:verified)) as! NSDictionary
+    func source(_ row:[String:Any],_ held:Bool = true) -> String {
+        var reading = false
+        return AssistCapture.switchProof(originBinding,front:{ !reading || held },read:{ reading = true; return .success(row) })
+    }
+    precondition(source(verified) == "verified")
+    precondition(source(verified,false) == "foreground")
+    for (field,value,reason) in [("stamp","new","owner"),("title","B","title"),("document","file","document")] {
+        var changed = verified
+        changed[field] = value
+        precondition(source(changed) == reason)
+    }
+    var resized = verified
+    resized["width"] = 961.0
+    precondition(source(resized) == "geometry")
+    precondition(AssistCapture.switchProof(originBinding,front:{ false },read:{ fatalError() }) == "foreground")
     let limit = CGRect(x:badge.minX,y:badge.minY,width:160,height:44)
     precondition(resolve([placed(12,27,limit),actual],{ _,_,_ in true }) == 21)
     for shape in [
@@ -177,7 +255,7 @@ do {
                                              bundle:nil,name:nil,missing:true) == .app)
     func preflight(_ first:AXError?,active:Bool = true,second:Bool = true,reads:Int) -> Bool {
         var attempts = 0
-        let result = HostDisclosure.preflight(active:{ active }) { failed in
+        let result = AssistCapture.preflight(active:{ active }) { failed in
             attempts += 1
             if attempts > 1 {
                 if !second { failed(.cannotComplete) }

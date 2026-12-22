@@ -53,6 +53,91 @@ test('打开应用只核验一次前台和绑定，再次使用、意图不符�
   }finally{computer.close();}
  }
 });
+test('无可读窗口时只切换明确指定的应用，不向普通控件或图像规划器转交凭证',async()=>{
+ const source={pid:42,window:37,stamp:'switch1-'+'1'.repeat(64)},binding='b'.repeat(64);
+ for(const mode of ['activated','launched','notFound','ordinary','conversation','noGrant','changed','takeover','cancel'] as const){
+  const name='Project Board',question=mode==='ordinary'?'请在输入栏写一行字':mode==='conversation'?'打开小明发给我的消息':'请打开 '+name;
+  const calls:string[]=[];
+  const forbidden=():never=>{calls.push('unexpected');assert.fail('no screen, frame, UI action, search or model request');};
+  let interrupt:()=>void=forbidden;
+  const computer=new VoiceComputer({
+   async frontControl(){throw Error('assist_no_window');},
+   controlList:forbidden,startControl:forbidden,releaseControl:forbidden,applicationSource:forbidden,
+   observe:forbidden,checkControl:forbidden,perform:forbidden,guide:forbidden,close(){},
+   watchInput(){return {async check(){calls.push('verify');if(mode==='takeover')throw Error('assist_taken_over');},close(){}};}
+  },{
+   async source(signal){signal.throwIfAborted();calls.push('source');return source;},
+   async check(target,signal){
+    assert.equal(target,name);calls.push('lookup');
+    if(mode==='cancel'){interrupt();assert.ok(signal.aborted);}
+    return mode==='notFound'?{status:mode}:{status:mode==='launched'?'installed':'running',binding};
+   },
+   async perform(target,actual,token,signal){
+    calls.push('dispatch');signal.throwIfAborted();
+    assert.equal(target,name);assert.deepEqual(actual,source);assert.equal(token,binding);
+    if(mode!=='activated'&&mode!=='launched'&&mode!=='changed')return forbidden();
+    return mode;
+   }
+  });
+  interrupt=()=>computer.interrupt();
+  try{
+   const front=await computer.followFront();
+   assert.equal(computer.applicationOnly,true);
+   assert.equal(front.label,'仅可切换应用');
+   assert.ok(!JSON.stringify(front).includes(source.stamp));
+   assert.throws(()=>computer.startControl(),/assist_stale/);
+   await assert.rejects(computer.preview(),/assist_busy/);
+   computer.prefetch(forbidden);computer.prepareTurn(()=>true,true);
+   const run=computer.run({question,sequence:1,controlId:randomUUID(),localNavigation:mode!=='noGrant',
+    guard(){},async revalidate(){},request:forbidden,claimConversation:forbidden,
+    async claimApplication(){calls.push('claim');return name;},
+    async noWindow(){calls.push('release');}});
+   if(mode==='takeover'||mode==='changed'||mode==='cancel'){
+    await assert.rejects(run,{message:{takeover:'assist_taken_over',changed:'assist_changed',cancel:'assist_cancelled'}[mode]});
+   }else{
+    const message=JSON.stringify(await run);
+    assert.match(message,mode==='activated'?/已切换到/:mode==='launched'?/已启动并打开/:
+     mode==='notFound'?/没有找到这个应用/:/当前窗口无法查看/);
+    assert.ok(!message.includes(source.stamp));
+   }
+   assert.deepEqual(calls,mode==='ordinary'||mode==='conversation'||mode==='noGrant'?['source','release']:
+    mode==='cancel'?['source','lookup']:mode==='notFound'?['source','lookup','claim']:
+    ['source','lookup','claim','verify',...(mode==='takeover'?[]:['dispatch'])],mode);
+   assert.equal(computer.ready,false);
+   assert.equal(computer.applicationOnly,false);
+  }finally{computer.close();}
+ }
+});
+
+test('敏感界面、权限失败、前台失效和取消不降级，来源凭证缺失或取消后不能恢复授权',async()=>{
+ for(const reason of ['assist_capture_sensitive','assist_permission','assist_cancelled','assist_changed','assist_capture',
+  'assist_unavailable','assist_no_window','cancelSource','noWatch']){
+  let probes=0,cancel=()=>{};
+  const forbidden=():never=>assert.fail('no UI or launch');
+  const computer=new VoiceComputer({
+   async frontControl(){throw Error(reason==='cancelSource'||reason==='noWatch'?'assist_no_window':reason);},
+   startControl:forbidden,controlList:forbidden,observe:forbidden,perform:forbidden,close(){},
+   ...(reason!=='noWatch'?{watchInput:forbidden}:{})
+  },{
+   async source(signal){
+    probes++;
+    if(reason==='cancelSource'){
+     cancel();assert.ok(signal.aborted);
+     return {pid:1,window:2,stamp:'switch1-'+'a'.repeat(64)};
+    }
+    return undefined;
+   },
+   check:forbidden,perform:forbidden
+  });
+  cancel=()=>computer.interrupt();
+  try{
+   await assert.rejects(computer.followFront(),{message:reason==='cancelSource'?'assist_cancelled':reason==='noWatch'?'assist_no_window':reason});
+   assert.equal(probes,Number(reason==='assist_no_window'||reason==='cancelSource'),reason);
+   assert.equal(computer.applicationOnly,false);assert.equal(computer.ready,false);
+  }finally{computer.close();}
+ }
+});
+
 test('口述生成一行只在原生编辑区复核后显示成功，底部位置可消歧，无焦点时不猜测',async()=>{
  for(const mode of ['bottom','ambiguous','draft','uncertain','wrongId','extraAction']){
   const id=randomUUID(),app='测试',text='今天是美好的一天。',control=new VoiceControlSession();

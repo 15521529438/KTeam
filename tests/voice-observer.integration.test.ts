@@ -30,7 +30,7 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
  const store=new TeamStore(root),requests:any[]=[],attempts:string[]=[];
  const settings={roomId:'fixture',goal:'',mode:'mentions' as const,paused:false,quiet:false,revision:1,maxRuns:4,dailyCalls:20};
  const signal=new AbortController();
- let mode:'text'|'noUsage'|'tool'|'error'|'hold'|'truncated'|'usageTail'|'openTail'|'badTail'|'wrongId'|'contentTail'='text';
+ let mode:'text'|'plan'|'noUsage'|'tool'|'error'|'hold'|'truncated'|'usageTail'|'openTail'|'badTail'|'wrongId'|'contentTail'='text';
  let release=()=>{};
  const provider=createServer(async(req,res)=>{
   let raw='';
@@ -46,10 +46,10 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   res.writeHead(200,{'content-type':'text/event-stream'});
   const chunk=(delta:object,finish_reason:string|null)=>'data: '+JSON.stringify({
    id:'observer-fixture',object:'chat.completion.chunk',model:'fixture',choices:[{index:0,delta,finish_reason}],
-   ...(finish_reason&&(reply==='text'||reply==='tool')?{usage:{prompt_tokens:107,completion_tokens:9}}:{})
+   ...(finish_reason&&(reply==='text'||reply==='tool'||reply==='plan')?{usage:{prompt_tokens:107,completion_tokens:9}}:{})
   })+'\n\n';
   const result=reply==='tool'?{role:'assistant',tool_calls:[{index:0,id:'request',type:'function',
-   function:{name:'unexpected_tool',arguments:'{}'}}]}:{role:'assistant',content:'测试摘要_PRIVATE_42'};
+   function:{name:'unexpected_tool',arguments:'{}'}}]}:{role:'assistant',content:reply==='plan'?'{"action":"click","id":7}':'测试摘要_PRIVATE_42'};
   res.write(chunk(result,null));
   if(reply==='truncated'){res.end();return;}
   res.write(chunk({},reply==='tool'?'tool_calls':'stop'));
@@ -101,8 +101,10 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
   const invalid:Partial<typeof base>[]=[{requestKind:'chat'},{fingerprint:''},{images:[]},{images:[image,image]},
    {images:[{type:'text',text:'test'}]},{tools:[{}]},{disallowToolCalls:false},{maxIterations:2},
    {requestAccountingMode:'shadow'},{takePendingInput:()=>'追加'},{finalAnswerOnLimit:true}];
-  for(const voiceVision of ['summary','answer'] as const)for(const change of invalid)
+  for(const voiceVision of ['summary','answer','plan'] as const)for(const change of invalid)
    await assert.rejects(nativeTurn({...base,...change,voiceVision}),/assist_invalid/);
+  for(const change of [{onInputReady:()=>{}},{onText:()=>{}},{onToolAdmission:()=>{}}])
+   await assert.rejects(nativeTurn({...base,...change,voiceVision:'plan'}),/assist_invalid/);
   assert.equal(requests.length,0);
  });
 
@@ -236,6 +238,48 @@ test('实时观察通过成员视觉模型独立看图，按实际请求计费�
    const body=JSON.parse(preview.getObservationRequestPreview([],[],'返回 JSON',options).serializedBody);
    assert.deepEqual(body.response_format,baseUrl==='https://api.deepseek.com/v1'?{type:'json_object'}:undefined);
   }
+ });
+
+ await t.test('单图操作规划通过兼容适配器实际序列化 JSON 输出约束，传输仅抵达本地测试服务',async t=>{
+  const {image}=await core.prepareConversationImage(key.bytes,key.media);
+  const id='deepseek-v4-flash-vision-exp',endpoint='https://api.deepseek.com/v1';
+  const file=join(configRoot,'config.json'),saved=readFileSync(file);
+  const loopback='http://127.0.0.1:'+address.port+'/v1/chat/completions';
+  // Keep the adapter and SDK serialization intact. Substitute only the final
+  // destination, with no forwarded credentials and no external fallback.
+  const transport=globalThis.fetch;
+  const wire=t.mock.method(globalThis,'fetch',async(input:Parameters<typeof fetch>[0],init?:RequestInit)=>{
+   const request=new Request(input,init);
+   assert.equal(request.url,endpoint+'/chat/completions');
+   assert.equal(request.method,'POST');
+   return transport(loopback,{method:'POST',headers:{'content-type':'application/json'},
+    body:await request.text(),signal:request.signal,redirect:'error'});
+  });
+  const count=requests.length;
+  let admitted=0;
+  try{
+   mode='plan';
+   writeFileSync(file,JSON.stringify({...config,defaultModelId:id,defaultProvider:'deepseek',
+    models:{[id]:{provider:'deepseek',model:id,capabilities:['image_in','thinking']}},
+    providers:{deepseek:{type:'custom',protocol:'openai_legacy',baseUrl:endpoint,apiKey:'fictional-key'}}}));
+   const identity=await modelIdentity(id);
+   const result=await nativeTurn({modelId:id,fingerprint:identity.fingerprint,signal:AbortSignal.timeout(2500),
+    system:'仅输出一个 JSON 对象。',prompt:'点击列表入口',images:[image],tools:[],disallowToolCalls:true,maxIterations:1,
+    requestKind:'routing',voiceVision:'plan',onRequest:()=>{admitted++;}});
+   assert.equal(admitted,1);
+   assert.equal(wire.mock.calls.length,1);
+   assert.equal(requests.length,count+1);
+   assert.deepEqual(JSON.parse(result.text),{action:'click',id:7});
+   assert.equal(result.usageReported,true);
+   const body=requests[count];
+   assert.deepEqual(body.response_format,{type:'json_object'});
+   assert.deepEqual(body.thinking,{type:'disabled'});
+   assert.equal(body.tools?.length??0,0);
+   const raw=JSON.stringify(body);
+   assert.equal(raw.split(key.bytes.toString('base64')).length,2);
+   assert.match(raw,/点击列表入口/);
+   assert.match(raw,/当前主机时间/);
+  }finally{wire.mock.restore();mode='text';writeFileSync(file,saved);}
  });
 
  await t.test('原生 SSE 仅接收同次响应的独立用量包，长连接不等待断开，估算值仅供兼容',async()=>{

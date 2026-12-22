@@ -9,6 +9,7 @@ import {createServer} from 'node:http';
 import {join,resolve} from 'node:path';
 import sharp from 'sharp';
 import type {AssistView} from '../src/protocol/screen-assist.js';
+import {manualSendHint} from '../src/protocol/manual-send.js';
 import {createDesktopAPI,dispatchDesktop} from '../desktop/semantic-api.js';
 import {matchAssistAnchor} from '../desktop/assist-capture.js';
 import {ScreenAssist} from '../desktop/screen-assist.js';
@@ -17,7 +18,7 @@ import {VoiceComputer} from '../desktop/voice-computer.js';
 import {verifyLocalChange,voiceSurface} from '../desktop/voice-controls.js';
 import {encodeMonoWav} from '../desktop/renderer/src/voice-audio.js';
 import {calendarWindow} from '../src/runtime/calendar.js';
-import {sharedRuntime} from '../src/runtime/native.js';
+import {modelIdentity,sharedRuntime} from '../src/runtime/native.js';
 import {hostRequest} from '../src/service/client.js';
 import {initConfig} from '../src/service/config.js';
 import {TeamCoordinator} from '../src/service/coordination.js';
@@ -687,6 +688,138 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     beforeReply=async()=>{};controlReply=undefined;
     await voice({action:'stop'});await setting(true);
    }
+
+   await controlTest.test('打开会话只接受跟随前台的最终口述，不能伪造目标、改用应用授权或重放',async()=>{
+    const prior=recognizedSpeech,initial=calls.length;
+    const claim={action:'voiceConversation',sequence:1};
+    try{
+     recognizedSpeech='请打开青禾发给我的消息。';
+     const pinned=await start();
+     try{
+      const {controlId}=await pinned(clip(1));
+      await assert.rejects(pinned({...claim,controlId}),/assist_invalid/);
+     }finally{await pinned({action:'stop'});}
+     const run=await start(true);
+     try{
+      const {controlId}=await run(clip(1));
+      const request={...claim,controlId};
+      for(const extra of [{name:'别的会话'},{question:'切换到另一人'},{app:'其他应用'},{window:1},{approved:true}]){
+       await assert.rejects(run({...request,...extra}),/assist_invalid/);
+      }
+      await assert.rejects(run({...request,sequence:2}),/assist_stale/);
+      await assert.rejects(run({...request,controlId:randomUUID()}),/assist_stale/);
+      await assert.rejects(run({...request,action:'voiceApplication'}),/assist_stale/);
+      assert.deepEqual(await run(request),{ok:true,name:'青禾'});
+      await assert.rejects(run(request),/assist_stale/);
+      await assert.rejects(run({...frame,controlId}),/assist_stale/);
+      await run({...changeWindow,sequence:1});
+      recognizedSpeech='请打开日历。';
+      const application={...claim,sequence:2,controlId:(await run(clip(2))).controlId};
+      await assert.rejects(run(application),/assist_stale/);
+      assert.deepEqual(await run({...application,action:'voiceApplication'}),{ok:true,name:'日历'});
+      recognizedSpeech='不要打开青禾发给我的消息。';
+      await assert.rejects(run({...claim,sequence:3,controlId:(await run(clip(3))).controlId}),/assist_stale/);
+      assert.equal(calls.length,initial);
+     }finally{await run({action:'stop'});}
+    }finally{recognizedSpeech=prior;}
+   });
+
+   await controlTest.test('仅跟随前台的消息草稿可领取最终口述，拒绝自填收件人、正文、授权、重放及旁路',async()=>{
+    const prior=recognizedSpeech,initial=calls.length;
+    const claim={action:'voiceMessage',sequence:1};
+    try{
+     recognizedSpeech='给青禾发送一段文字消息，说午安！消息后面带上[测试]';
+     const pinned=await start();
+     try{await assert.rejects(pinned({...claim,controlId:(await pinned(clip(1))).controlId}),/assist_invalid/);}
+     finally{await pinned({action:'stop'});}
+     const run=await start(true);
+     try{
+      const request={...claim,controlId:(await run(clip(1))).controlId};
+      for(const extra of [{name:'其他'},{text:'替换'},{message:{name:'其他',text:'替换'}},{approved:true},
+       {send:true},{switchOnly:true},{followFront:true},{window:42}]){
+       await assert.rejects(run({...request,...extra}),/assist_invalid/);
+      }
+      await assert.rejects(run({...request,sequence:2}),/assist_stale/);
+      await assert.rejects(run({...request,controlId:randomUUID()}),/assist_stale/);
+      await assert.rejects(run({...request,action:'voiceApplication'}),/assist_stale/);
+      await assert.rejects(run({...request,action:'voiceConversation'}),/assist_stale/);
+      assert.deepEqual(await run(request),{ok:true,message:{name:'青禾',text:'午安！[测试]'}});
+      await assert.rejects(run(request),/assist_stale/);
+      await assert.rejects(run({...frame,controlId:request.controlId}),/assist_stale/);
+      await run({...changeWindow,sequence:1});
+      recognizedSpeech='给星禾发个消息';
+      assert.deepEqual(await run({...claim,sequence:2,controlId:(await run(clip(2))).controlId}),{ok:true,message:{name:'星禾'}});
+      recognizedSpeech='发消息说明天见。';
+      assert.deepEqual(await run({...claim,sequence:3,controlId:(await run(clip(3))).controlId}),{ok:true,message:{text:'明天见。'}});
+      recognizedSpeech='发消息';
+      const {controlId}=await run(clip(4));
+      await assert.rejects(run({...claim,sequence:4,controlId}),/assist_stale/);
+      const ordinary=await run({...frame,png:undefined,navigationOnly:true,sequence:4,controlId});
+      assert.deepEqual(ordinary.plan,{action:'answer',text:manualSendHint});
+      assert.equal(calls.length,initial);
+     }finally{await run({action:'stop'});}
+    }finally{recognizedSpeech=prior;}
+   });
+
+   await controlTest.test('普通单图规划请求 JSON 对象，未知动作不修正、不派发、不能借原转写重试',async t=>{
+    const prior=recognizedSpeech,initial=calls.length;
+    const {adapter}=await modelIdentity('fixture');
+    const streams=t.mock.method(Object.getPrototypeOf(adapter) as {stream:(...args:any[])=>unknown},'stream');
+    const run=await start(true);
+    try{
+     recognizedSpeech='请把列表向下滚动一点';
+     controlReply=JSON.stringify({action:'unknown',id:8});
+     const request={...frame,controlId:(await run(clip(1))).controlId,
+      controls:[{id:8,role:'AXScrollArea',label:'列表',actions:['scroll']}]};
+     failedPlan(await run(request),1);
+     await assert.rejects(run(request),/assist_stale/);
+     assert.equal(calls.length,initial+1);
+     assert.equal(streams.mock.calls.length,1);
+     const options=streams.mock.calls[0]!.arguments[3];
+     assert.equal(options.responseFormat,'json_object');
+     assert.equal(options.reasoningMode,'disabled');
+     const body=calls.at(-1);
+     assert.match(JSON.stringify(body),/请把列表向下滚动一点/);
+     assert.ok(JSON.stringify(body).includes(frame.png));
+     assert.equal(body.tools?.length??0,0);
+     // The loopback gateway is not a provider with native JSON mode.
+     assert.equal(body.response_format,undefined);
+    }finally{recognizedSpeech=prior;controlReply=undefined;await run({action:'stop'});}
+   });
+
+   await controlTest.test('语音应用纠字只接续同一前台的未派发建议，打断不能重放，换窗后清除',async()=>{
+    const prior=recognizedSpeech,initial=calls.length;
+    try{
+     recognizedSpeech='打开青期。';
+     const pinned=await start();
+     try{
+      const {controlId}=await pinned(clip(1));
+      await assert.rejects(pinned({action:'voiceApplicationHint',sequence:1,controlId}),/assist_invalid/);
+     }finally{await pinned({action:'stop'});}
+     for(const change of [true,false]){
+      const run=await start(true);
+      try{
+       recognizedSpeech='打开青期。';
+       const request={action:'voiceApplicationHint',sequence:1,controlId:(await run(clip(1))).controlId};
+       await assert.rejects(run({...request,prior:'其他应用'}),/assist_invalid/);
+       assert.deepEqual(await run(request),{ok:true,name:'青期'});
+       await assert.rejects(run({...request,action:'voiceApplication'}),/assist_stale/);
+       if(change)await run({...changeWindow,sequence:1});
+       recognizedSpeech='其实棋盘的棋。';
+       const result=await run({...clip(2),...(!change?{tentative:true}:{})});
+       if(!change)await run({...stopTurn,sequence:1});
+       assert.equal(result.spellingPrior,change?undefined:'青期');
+       const repair={action:'voiceSpelling',sequence:2,controlId:result.controlId};
+       await assert.rejects(run({...repair,name:'别的应用'}),/assist_invalid/);
+       await assert.rejects(run({...repair,action:'voiceApplication'}),/assist_stale/);
+       assert.deepEqual(await run(repair),change?{ok:true}:{ok:true,name:'青棋'});
+       await assert.rejects(run(repair),/assist_stale/);
+       assert.deepEqual(await run({...repair,sequence:3,controlId:(await run(clip(3))).controlId}),{ok:true});
+      }finally{await run({action:'stop'});}
+     }
+     assert.equal(calls.length,initial);
+    }finally{recognizedSpeech=prior;}
+   });
 
    await controlTest.test('前台口述切换应用只消耗一次最终转写，起草短句不传图，复核前不得发第二步',async()=>{
     const prior=recognizedSpeech,initial=calls.length;

@@ -50,7 +50,7 @@ function problem(error:unknown,control=false,acting=false):Notice{
  if(/assist_no_vision/.test(code))return {message:'请为这个成员选择支持图片的模型。',page:'models'};
  if(/assist_control_unavailable/.test(code))return {message:'看屏操作暂不可用，请检查电脑操作设置。',page:'computer'};
  if(/assist_capture_sensitive/.test(code))return {message:'窗口中检测到敏感内容，已停止看屏。请切到不含敏感信息的页面后重试。'};
- if(/assist_no_window/.test(code))return {message:'当前窗口无法操作。请先切到目标窗口，再唤起语音协作。'};
+ if(/assist_no_window/.test(code))return {message:'没能确定当前窗口，未执行操作。请关闭遮挡窗口的弹窗，或让要操作的窗口显示在最前面。'};
  if(/assist_capture/.test(code))return {message:'没有读到当前窗口。请检查屏幕录制权限，或切换窗口再试。',page:'computer'};
  if(/voice_asr_unconfigured|voice_call_key_required/.test(code))return {message:'请先配置语音识别。',page:'voice'};
  if(/voice_echo_unavailable/.test(code))return {message:'当前麦克风无法按所选方式处理电脑声音，请检查声音设置或更换麦克风。'};
@@ -374,7 +374,8 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
   {stage==='confirm'&&destination?<Confirm key={destination.control?.windowId} to={destination} select={id=>void inspect('pinned',id)} start={(o,h)=>void start(o,h,destination)}/>:<>
    {state?.phase==='unanswered'&&<div className="strip-detail strip-error" role="alert">
     {state.verifiedSteps&&`已核对 ${state.verifiedSteps} 步操作。`}
-    {state.issue==='capture'?'未能读取更新后的窗口，后续操作未执行。请核对窗口后继续说。':<>
+    {state.issue==='capture'?'未能读取更新后的窗口，后续操作未执行。请核对窗口后继续说。':
+     state.issue==='protocol'&&!state.verifiedSteps?'没能解析模型的回复，这一步未执行。请说出窗口里显示的完整名称，或说明目标的位置。':<>
      {state.issue==='protocol'?'模型回复格式异常':'模型请求失败'}
      {state.verifiedSteps?'，本轮已停止，不会重复执行。可以继续说。':'，本轮未能取得结果。请先核对窗口，再继续说。'}
     </>}

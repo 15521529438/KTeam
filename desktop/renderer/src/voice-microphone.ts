@@ -4,10 +4,12 @@ export async function openVoiceMicrophone(devices:Pick<MediaDevices,'getUserMedi
  mode:'conversation'|'control',hearComputer?:boolean){
  signal.throwIfAborted();
  const echo=hearComputer===undefined?undefined:hearComputer===true?false:'all';
+ const playback=mode==='control'&&hearComputer===true;
  const constraints:MediaTrackConstraints={
   channelCount:1,echoCancellation:echo===undefined?true:{exact:echo},
-  // Keep a stable level across the pauses used to identify interruptions.
-  noiseSuppression:true,autoGainControl:mode!=='control',
+  // A distant speaker is the desired source during opted-in playback.
+  // Keep browser noise filtering for normal speech, calls and dictation.
+  noiseSuppression:!playback,autoGainControl:mode!=='control',
  };
  let audio:MediaStream;
  try{audio=await devices.getUserMedia({audio:constraints});}
@@ -25,6 +27,17 @@ export async function openVoiceMicrophone(devices:Pick<MediaDevices,'getUserMedi
   // A device may silently ignore an unrecognised constraint. An ordinary
   // boolean true can cancel the app's audio yet leave other apps audible.
   if(echo!==undefined&&track.getSettings().echoCancellation!==echo)throw Error('voice_echo_unavailable');
-  return {audio,track,release};
+  // Playback reaching the mic may be much quieter than near-field speech.
+  // Apply fixed, peak-limited gain only to the opted-in control stream.
+  // Unlike device AGC, this never ramps up during a pause or changes macOS.
+  const prepare=playback?boostPlayback:undefined;
+  return {audio,track,release,prepare};
  }catch(error){release();throw error;}
+}
+
+function boostPlayback(frame:Int16Array){
+ for(let i=0;i<frame.length;i++){
+  const x=frame[i]!;
+  frame[i]=3*x/(1+2*Math.abs(x)/32768);
+ }
 }
