@@ -1,3 +1,4 @@
+import {pinyin} from 'pinyin-pro';
 import {sensitiveEntry} from './spoken-entry.js';
 
 type MessageDraft={app?:string;name?:string;text?:string};
@@ -12,6 +13,15 @@ const suffix=new RegExp(ending.source+String.raw`\s*[：:]?\s*(\[[^\[\]]{1,32}\]
 const spokenTag=new RegExp(ending.source+String.raw`\s*[，,：:]?\s*左(中|方)括号\s*[，,]?\s*([\p{L}\p{N}_-]{1,32})\s*[，,]?\s*右\1括号[。.]?$`,'u');
 
 const compact=(s:string)=>s.normalize('NFKC').replace(/\s+/gu,'');
+const chatSounds=new Set(['会话','对话','聊天'].map(word=>pinyin(word,{toneType:'num'})));
+function currentPrefix(command:string){
+ const exact=/^在(?:当前|这个|本)(?:会话|对话|聊天窗口|聊天)(?:里面|里|中)?[，,\s]*/u.exec(command);
+ if(exact)return exact[0];
+ // Only recover the UI noun in a complete current-chat dictation prefix.
+ // Never resolve an app, a recipient, the action or the body by sound.
+ const prefix=/^[在再](?:当前|这个)(\p{Script=Han}{2})(?:里面|里|中)[，,\s]*(?=发送?(?:一条)?(?:消息|信息)[，,\s]*(?:就说|说|内容|正文))/u.exec(command);
+ if(prefix&&chatSounds.has(pinyin(prefix[1]!,{toneType:'num'})))return prefix[0];
+}
 function recipient(raw:string){
  const name=raw.trim().replace(/^(?:【([^【】]+)】|「([^「」]+)」|“([^“”]+)”)$/u,'$1$2$3').trim();
  const token=compact(name);
@@ -34,7 +44,7 @@ function literal(raw:string){
 export function spokenMessage(speech:string):MessageDraft|undefined{
  if(speech.length>700||/[\p{C}\p{Zl}\p{Zp}]/u.test(speech))return;
  const command=speech.trim().replace(/^(?:现在)?(?:请|麻烦|劳驾)?(?:你)?(?:帮我|替我)?(?:直接)?\s*/u,'');
- const here=/^在(?:当前|这个|本)(?:会话|对话|聊天窗口|聊天)(?:里面|里|中)?[，,\s]*/u.exec(command)?.[0];
+ const here=currentPrefix(command);
  const where=here?undefined:/^在(.{1,40}?)(?:里|中)?[，,\s]*(?=给|向)/u.exec(command);
  const match=message.exec(command.slice(here?.length??where?.[0].length??0));
  if(!match||here&&match[1])return;

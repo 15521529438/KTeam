@@ -337,6 +337,9 @@ test('消息草稿只凭当前最终口述领取一次，目标与内容不能�
  for(const [speech,expected] of [
   ['给青禾发一段文字消息，说早上好。消息后面带上[测试]',{name:'青禾',text:'早上好。[测试]'}],
   ['给青禾发消息说早上好，后面加上左方括号，例会，右方括号。',{name:'青禾',text:'早上好[例会]'}],
+  ['在当前绘画里发消息说周五见，后面加上左方括号例会，右方括号。',{text:'周五见[例会]'}],
+  ['再这个对画里发送一条消息，内容是我在绘画。',{text:'我在绘画。'}],
+  ['给绘画发消息说会话',{name:'绘画',text:'会话'}],
   ['给青禾发个消息',{name:'青禾'}],['在当前会话里发消息说你好！',{text:'你好！'}]
  ] as const){
   const host=new VoiceControlSession(),id=speak(host,speech);
@@ -364,6 +367,8 @@ test('消息领取拒绝未说完、改口、取消和非消息口述，不消�
  host.interrupt(3);
  assert.throws(()=>host.claimMessage(cancelled,3,2),/assist_stale/);
  for(const text of ['不要给青禾发消息说早安','给青禾和星禾发个消息','给青禾发消息说验证码是示例',
+  '在当前绘画里发消息给青禾说早安','在当前绘画里发消息说早安然后点击发送','在当前绘画里发消息说取消',
+  '在当前回话里发消息说早安','在绘画里发消息说早安','在当前绘画里不要发消息说早安',
   '给青禾发消息说早安，后面加上左中括号例会右方括号','给青禾发消息说早安，后面加上左中括号例会']){
   const rejected=new VoiceControlSession(),invalid=speak(rejected,text);
   assert.throws(()=>rejected.claimMessage(invalid,1,0),/assist_stale/);
