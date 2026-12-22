@@ -31,7 +31,9 @@ for(const legacyRecovery of [false,true])test(legacyRecovery?'legacy single-coor
  let readyCount=0,releaseFive!:()=>void;
  const fiveReady=new Promise<void>(resolve=>releaseFive=resolve);
  const stages=()=>['Scope and acceptance criteria','Implement using the actual PM result','Independently verify the actual developer artifact'].map((message,index)=>({requests:[{botId:ids[index+1],message}],doneWhen:'Return verified stage '+index}));
- const server=createServer(async(req,res)=>{try{let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw),last=body.messages?.filter((m:any)=>m.role==='user').at(-1)?.content;let p:any;try{p=JSON.parse(typeof last==='string'?last:'');}catch{}
+ const server=createServer(async(req,res)=>{try{
+  req.setEncoding('utf8');
+  let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw),last=body.messages?.filter((m:any)=>m.role==='user').at(-1)?.content;let p:any;try{p=JSON.parse(typeof last==='string'?last:'');}catch{}
   // A restored capture wraps the active input. A tool receipt in retained history
   // only belongs to that input if it answers this source's own tool call.
   if(p?.kind==='context_capture_restored')p=p.content;
