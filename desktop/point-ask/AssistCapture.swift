@@ -424,9 +424,45 @@ enum AssistCapture {
         return Data(SHA256.hash(data:Data(text.utf8))).base64EncodedString()
     }
 
+    // A caption is only supporting evidence for the already identified
+    // conversation pane. Never search other text or return its contents.
+    static func matchesConversationTitle(_ hit:[String:Any],pid:pid_t,owner:pid_t,sameWindow:Bool,
+                                         frame:CGRect,digest:String,value:()->String?) -> Bool? {
+        guard pid > 0, pid == owner, sameWindow else { return nil }
+        guard hit[kAXRoleAttribute] as? String == kAXStaticTextRole,
+              hit[kAXSubroleAttribute] as? String != kAXSecureTextFieldSubrole,
+              hit["AXHidden"] as? Bool != true, hit["AXVisible"] as? Bool != false,
+              hit[kAXEnabledAttribute] as? Bool != false, hit[kAXURLAttribute] == nil,
+              let actual = bounds(hit), actual.size.width > 0, actual.size.height > 0,
+              actual.origin == frame.origin, actual.size == frame.size,
+              let text = value(), !text.isEmpty, text.utf8.count <= 512 else { return false }
+        return SHA256.hash(data:Data(text.utf8)).map { String(format:"%02x",$0) }.joined() == digest
+    }
+
+    // A web view may still answer the first hit test with its previous
+    // caption. Only two consecutive reads qualify. Loss of ownership or
+    // permission is terminal, even if the same window later returns.
+    static func stableConversationTitle(until deadline:TimeInterval,
+                                        now:()->TimeInterval = { ProcessInfo.processInfo.systemUptime },
+                                        wait:(TimeInterval)->Void = { Thread.sleep(forTimeInterval:$0) },
+                                        read:()->Bool?) -> Bool {
+        var prior = false
+        for attempt in 0..<8 {
+            if attempt > 0 {
+                guard now() + 0.025 < deadline else { return false }
+                wait(0.025)
+            }
+            guard now() < deadline, let matched = read(), now() <= deadline else { return false }
+            if prior && matched { return true }
+            prior = matched
+        }
+        return false
+    }
+
     // The driver exposes AXPress on some editors but omits AXFocused.
     // Focus checks never read the value, selected range or clipboard.
-    private static func fieldProof(pid:pid_t,id:CGWindowID,role:String?,frame:CGRect,entry:Bool) -> [String:Any] {
+    private static func fieldProof(pid:pid_t,id:CGWindowID,role:String?,frame:CGRect,entry:Bool,
+                                   titleDigest:String? = nil) -> [String:Any] {
         guard AXIsProcessTrusted() else { return ["permission":false] }
         guard let row = streamTarget(pid:pid,id:id), foreground(pid:pid,id:id),
               let x = row["x"] as? CGFloat, let y = row["y"] as? CGFloat,
@@ -450,6 +486,28 @@ enum AssistCapture {
                   var fresh = streamTarget(pid:pid,id:id), (row as NSDictionary).isEqual(to:fresh) else { return nil }
             fresh["frontmost"] = true
             return fresh
+        }
+        if let digest = titleDigest {
+            let system = AXUIElementCreateSystemWide()
+            guard role == kAXStaticTextRole, !entry,
+                  AXUIElementSetMessagingTimeout(system,0.04) == .success else { return ["windows":[]] }
+            let until = ProcessInfo.processInfo.systemUptime + 0.21
+            let stable = stableConversationTitle(until:until) {
+                var hit:AXUIElement?
+                guard AXIsProcessTrusted(), freshWindow() != nil,
+                      AXUIElementCopyElementAtPosition(system,Float(frame.midX),Float(frame.midY),&hit) == .success,
+                      let hit, AXUIElementGetPid(hit,&owner) == .success, owner == pid,
+                      let data = fields(hit,[kAXRoleAttribute,kAXSubroleAttribute,kAXWindowAttribute,
+                          kAXPositionAttribute,kAXSizeAttribute,kAXEnabledAttribute,kAXURLAttribute,"AXHidden","AXVisible"],until),
+                      let host = data[kAXWindowAttribute], !IsSecureEventInputEnabled() else { return nil }
+                return matchesConversationTitle(data,pid:pid,owner:owner,sameWindow:CFEqual(host as CFTypeRef,window),
+                                                frame:frame,digest:digest) {
+                    fields(hit,[kAXValueAttribute],until)?[kAXValueAttribute] as? String
+                }
+            }
+            guard stable, var fresh = freshWindow() else { return ["windows":[]] }
+            fresh["conversationTitle"] = true
+            return ["windows":[fresh]]
         }
         // A window with several editors and no active caret is ambiguous.
         // Preserve that distinction from losing the authorized window.
@@ -553,6 +611,18 @@ enum AssistCapture {
         if arguments == ["ocr-stream"] { serveOCR() }
         if arguments == ["controlList"] { return controlList() }
         if arguments == ["controlFront"] { return controlList(frontOnly:true) }
+        if arguments.first == "conversationTitle" {
+            guard arguments.count == 8, let pid = pid_t(arguments[1]), pid > 0,
+                  let id = CGWindowID(arguments[2]), id > 0,
+                  let x = Double(arguments[3]), let y = Double(arguments[4]),
+                  let w = Double(arguments[5]), let h = Double(arguments[6]),
+                  [x,y,w,h,x+w,y+h].allSatisfy({ Float($0).isFinite }), w > 0, h > 0,
+                  arguments[7].utf8.count == 64,
+                  arguments[7].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+                  else { return ["failed":true] }
+            return fieldProof(pid:pid,id:id,role:kAXStaticTextRole,frame:CGRect(x:x,y:y,width:w,height:h),
+                              entry:false,titleDigest:arguments[7])
+        }
         if arguments.first == "focusedEditor" {
             guard arguments.count == 3, let pid = pid_t(arguments[1]), pid > 0,
                   let id = CGWindowID(arguments[2]), id > 0 else { return ["failed":true] }

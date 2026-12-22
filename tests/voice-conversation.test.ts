@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {conversationOpened,conversationTarget} from '../desktop/voice-conversation.js';
+import {conversationOpened,conversationTarget,conversationTitle} from '../desktop/voice-conversation.js';
+import {conversationEvidence,readAssistTree} from '../desktop/assist-capture.js';
 
 type Node=Record<string,unknown>;
 const contact='乐闻';
@@ -191,5 +192,124 @@ test('标题按角色和位置核对，不能用辅助树中更早出现的正�
   const heading=add(right,role,386,43,115,23,other);
   if(role==='AXHeading')add(heading,'AXStaticText',386,43,115,23,other);
   assert.equal(conversationOpened(nodes,contact),false,role);
+ }
+});
+
+
+// Anonymous replay of a split view with a retained web document. No
+// transcript, real contact, application identifier or driver token is used.
+function flatFixture(retained=true){
+ const scene=fixture();
+ const {nodes,window,main,list,first,second,right,add}=scene;
+ window.frame={x:0,y:0,w:1504,h:900};
+ main.frame={x:0,y:31,w:1504,h:869};
+ list.frame={x:72,y:111,w:304,h:789};
+ right.frame={x:386,y:85,w:1118,h:815};
+ for(const [item,y] of [[first,119],[second,441]] as const){
+  item.row.frame={x:80,y,w:288,h:64};
+  item.icon.frame={x:96,y:y+12,w:40,h:40};
+  item.title.frame={x:144,y:y+15,w:27,h:16};
+  item.time.frame={x:326,y:y+16,w:30,h:14};
+  item.summary.frame={x:144,y:y+36,w:79,h:14};
+ }
+ nodes.splice(Number(right.element_index)+1);
+ if(retained){
+  add(right,'AXStaticText',398,99,68,22,{label:'明月',value:'明月'});
+  add(right,'AXLink',395,106,86,21,{label:contact,actions:['AXPress']});
+  add(right,'AXButton',672,152,72,34,{actions:['AXPress']});
+ }
+ const header=add(main,'AXStaticText',402,106,34,21,{label:contact,value:contact});
+ const tools=[1384,1424,1464].map(x=>add(main,'AXLink',x,105,24,24,{actions:['AXPress']}));
+ const history=add(main,'AXGroup',386,149,1118,551,{actions:['AXPress','AXShowMenu','AXScrollToVisible'],
+  enabled:true,element_token:'snapshot:'+nodes.length});
+ add(history,'AXStaticText',410,174,38,21,{label:contact,value:contact});
+ add(main,'AXList',386,701,1118,46);
+ const editor=add(main,'AXTextArea',386,747,1118,109);
+ add(main,'AXButton',1392,863,96,30,{actions:['AXPress']});
+ return {...scene,header,history,tools,editor};
+}
+
+test('会话正文命中敏感词时只保留标题核对所需的位置，不授予点击能力，不影响全屏保护',async()=>{
+ const {nodes,history,header,editor}=flatFixture();
+ const ref={pid:12,window:52},message='请保护验证码';
+ const read=async()=>({pid:ref.pid,window_id:ref.window,window_title:'收件箱',truncated:false,tree_format:'elements',
+  snapshot_id:'snapshot',elements_complete:false,elements:nodes,total_element_count:nodes.length,
+  element_count:nodes.length,returned_element_count:nodes.length});
+ const safe=await conversationEvidence(ref,read,contact);
+ assert.equal(safe.target?.status,'unique');
+ assert.equal(safe.receiptOnly,false);
+ history.label=history.description=message;
+ const row=nodes.find(n=>n.parent_index===history.element_index)!;
+ row.label=row.value=message;
+ await assert.rejects(readAssistTree(ref,read),/assist_capture_sensitive/);
+ const result=await conversationEvidence(ref,read,contact);
+ assert.equal(result.receiptOnly,true);
+ assert.equal(result.target,undefined);
+ assert.equal(result.opened,false);
+ assert.deepEqual(result.candidate,header.frame);
+ assert.doesNotMatch(JSON.stringify(result),/验证码|snapshot:\d+|乐闻/);
+ await assert.rejects(conversationEvidence(ref,read,'另一位'),/assist_capture_sensitive/);
+ editor.value=message;
+ await assert.rejects(conversationEvidence(ref,read,contact),/assist_capture_sensitive/);
+ delete editor.value;
+ editor.is_password=true;
+ await assert.rejects(conversationEvidence(ref,read,contact),/assist_capture/);
+});
+
+test('平铺会话标题与旧网页重叠时需独立命中，旧标题或链接不能证明打开成功',()=>{
+ const {nodes,header,second}=flatFixture();
+ const box={x:402,y:106,w:34,h:21};
+ const target=conversationTarget(nodes,contact);
+ assert.equal(target.status,'unique');
+ if(target.status==='unique')assert.equal(target.token,second.row.element_token);
+ assert.deepEqual(conversationTitle(nodes,contact),box);
+ assert.equal(conversationOpened(nodes,contact),false);
+ assert.equal(conversationOpened(nodes,contact,{x:398,y:99,w:68,h:22}),false);
+ assert.equal(conversationOpened(nodes,contact,{...box,y:box.y+1}),false);
+ assert.equal(conversationOpened(nodes,contact,box),true);
+ assert.equal(conversationTarget(nodes,'明月').status,'unique');
+ assert.equal(conversationTitle(nodes,'明月'),undefined);
+ assert.equal(conversationOpened(nodes,'明月'),false);
+ header.label=header.value='新标题';
+ assert.equal(conversationOpened(nodes,contact,box),false);
+ assert.equal(conversationTitle(nodes,contact),undefined);
+});
+
+test('平铺标题与正文和编辑区分离，整体缩放、移至副屏及无旧内容时仍可核对',()=>{
+ const {nodes,tools}=flatFixture(false);
+ tools[0]!.hidden=tools[1]!.hidden=true;
+ for(const n of nodes){
+  const {x,y,w,h}=n.frame as {x:number;y:number;w:number;h:number};
+  n.frame={x:x*1.25-2000,y:y*1.25+20,w:w*1.25,h:h*1.25};
+ }
+ assert.deepEqual(conversationTitle(nodes,contact),{x:-1497.5,y:152.5,w:42.5,h:26.25});
+ assert.equal(conversationOpened(nodes,contact),true);
+ assert.equal(conversationOpened(nodes,contact,{x:402,y:106,w:34,h:21}),false);
+});
+
+test('平铺复核拒绝混淆正文、标题冲突、遮挡和不完整或跨栏的内容布局，即便给出旧命中框',()=>{
+ const mutations:((s:ReturnType<typeof flatFixture>)=>void)[]=[
+  s=>{s.header.parent_index=s.history.element_index;},
+  s=>{s.header.frame={x:402,y:152,w:34,h:21};},
+  s=>{s.header.value='另一个人';},
+  s=>{s.header.actions=['AXPress'];},
+  s=>{s.header.hidden=true;},
+  s=>{s.history.frame={x:386,y:123,w:1118,h:580};},
+  s=>{s.history.hidden=true;},
+  s=>{s.editor.frame={x:386,y:650,w:1118,h:109};},
+  s=>{s.editor.frame={x:72,y:747,w:304,h:109};},
+  s=>{s.editor.hidden=true;},
+  s=>{s.editor.is_password=true;},
+  s=>{s.editor.parent_index=s.right.element_index;},
+  s=>{for(const tool of s.tools)tool.hidden=true;},
+  s=>{s.add(s.main,'AXStaticText',560,106,94,21,{label:'另一会话',value:'另一会话'});},
+  s=>{s.add(s.main,'AXButton',405,108,20,20);},
+  s=>{s.add(s.main,'AXHelpTag',402,106,40,24);},
+  s=>{s.first.row.selected=true;},
+ ];
+ for(const [i,mutate] of mutations.entries()){
+  const scene=flatFixture();mutate(scene);
+  assert.equal(conversationTitle(scene.nodes,contact),undefined,'mutation '+i);
+  assert.equal(conversationOpened(scene.nodes,contact,{x:402,y:106,w:34,h:21}),false,'mutation '+i);
  }
 });

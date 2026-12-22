@@ -12,7 +12,7 @@ import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
 import {AssistDriver} from './assist-driver.js';
-import {conversationOpened,conversationTarget} from './voice-conversation.js';
+import {conversationOpened,conversationTarget,conversationTitle} from './voice-conversation.js';
 import {join} from 'node:path';
 import type {AssistBox} from '../src/protocol/screen-assist.js';
 
@@ -144,7 +144,7 @@ async function windows(args:string[],signal?:AbortSignal){
  if(value.permission===false)return fail('assist_permission');
  if(value.sensitive===true)return fail('assist_capture_sensitive');
  if(!Array.isArray(value.windows))return fail();
- return value.windows.filter((row):row is WindowRef&{title?:unknown;focused?:unknown;focusedEditor?:unknown;entryDigest?:unknown}=>record(row)&&typeof row.bundle==='string'&&!!row.bundle&&
+ return value.windows.filter((row):row is WindowRef&{title?:unknown;focused?:unknown;focusedEditor?:unknown;entryDigest?:unknown;conversationTitle?:unknown}=>record(row)&&typeof row.bundle==='string'&&!!row.bundle&&
   typeof row.stamp==='string'&&!!row.stamp&&typeof row.app==='string'&&row.app.length<=128&&!/[\p{C}]/u.test(row.app)&&
   Number.isSafeInteger(row.pid)&&Number(row.pid)>0&&Number.isSafeInteger(row.window)&&Number(row.window)>0&&
   [row.width,row.height,row.x,row.y].every(Number.isFinite)&&Number(row.width)>0&&Number(row.height)>0&&
@@ -284,6 +284,43 @@ export async function readAssistTree(ref:Pick<WindowRef,'pid'|'window'>,read:(ar
   // Only explicitly complete, window-bound snapshots qualify for the
   // optional one-call receipt. Other drivers need an independent read.
   bounds:value.window_bounds,snapshot:value.elements_complete===true?snapshotId(value.snapshot_id):undefined};
+}
+
+// Keep a receipt for an already open chat separate from a usable click
+// target. A protected history must never authorize an input, be retained
+// by the image cache, or become model context. Require an independent
+// native title hit even if the remainder of the tree appears unambiguous.
+export async function conversationEvidence(ref:Pick<WindowRef,'pid'|'window'>,read:(args:Item)=>Promise<Item>,name:string){
+ let receiptOnly=false;
+ const tree=await readAssistTree(ref,async args=>{
+  const raw=await read(args);
+  if(!Array.isArray(raw.elements))return raw;
+  const elements=raw.elements;
+  const fields=['label','title','value','description','value_description','help','placeholder'];
+  return {...raw,elements:elements.map(n=>{
+   if(!record(n)||!fields.some(k=>sensitiveText(n[k])))return n;
+   const parent=elements[Number(n.parent_index)];
+   if(n.role!=='AXGroup'&&!(n.role==='AXStaticText'&&record(parent)&&parent.role==='AXGroup'))return n;
+   receiptOnly=true;
+   const shape={...n};
+   for(const key of fields)delete shape[key];
+   return shape;
+  })};
+ });
+ const nodes=tree.nodes as Item[];
+ const title=conversationTitle(nodes,name);
+ if(receiptOnly&&!title)return fail('assist_capture_sensitive');
+ return {title:tree.title,bounds:tree.bounds,snapshot:tree.entrySnapshot,
+  candidate:title,opened:conversationOpened(nodes,name),receiptOnly,
+  target:receiptOnly?undefined:conversationTarget(nodes,name)};
+}
+
+async function verifyConversationTitle(ref:WindowRef,name:string,box:NonNullable<ReturnType<typeof conversationTitle>>,signal:AbortSignal){
+ const rows=await windows(['conversationTitle',String(ref.pid),String(ref.window),
+  ...[box.x,box.y,box.w,box.h].map(String),createHash('sha256').update(name).digest('hex')],signal);
+ const row=rows[0];
+ return rows.length===1&&row?.conversationTitle===true&&row.pid===ref.pid&&row.window===ref.window&&row.stamp===ref.stamp&&
+  row.bundle===ref.bundle&&row.title===ref.frontTitle&&row.document===ref.document&&sameFrame(row,ref);
 }
 
 // A projected snapshot is only eligible for its specific toolbar proof.
@@ -1828,10 +1865,11 @@ export function createAssistCapture(){
    const result=await controlDriver.run(ref,signalFor(signal),async live=>{
     await verify(ref,'control',live);
     return driver(live);
-   },async ({client,treeText,command,version},live)=>{
+   },async ({client,command,version},live)=>{
     const read=async(beforeClick=false)=>{
      const call=await guardTools(client,live);
-     const tree=await readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
+     const tree=await conversationEvidence(ref,async args=>(await call('get_window_state',args)).data,name);
+     const confirmed=tree.candidate?await verifyConversationTitle(ref,name,tree.candidate,live):tree.opened;
      if(beforeClick){
       // The AX read can outlive a grant. Revalidate both the host and
       // the driver's permissions and recording state before dispatch.
@@ -1840,19 +1878,22 @@ export function createAssistCapture(){
      }
      const [,binary]=await Promise.all([verify(ref,'control',live),driver(live)]);
      if(command!==binary.command||version!==binary.version||ref!==controlled(id)||tree.title!==ref.frontTitle||
-        !tree.entrySnapshot||tree.bounds!=null&&!sameFrame(tree.bounds,ref))return fail('assist_changed');
+        !tree.snapshot||tree.bounds!=null&&!sameFrame(tree.bounds,ref))return fail('assist_changed');
      await watch.check();
      check(live);
-     return {nodes:tree.nodes as Item[],snapshot:tree.entrySnapshot};
+     return {target:tree.target,snapshot:tree.snapshot,confirmed,uncertain:!!tree.candidate&&!confirmed};
     };
     const first=await read();
-    const target=conversationTarget(first.nodes,name);
-    if(target.status!=='unique')return {frame:undefined,status:target.status};
+    const target=first.target;
+    if(target&&target.status!=='unique')return {frame:undefined,status:target.status};
     const current=await read(true);
-    const fresh=conversationTarget(current.nodes,name);
-    if(fresh.status!=='unique'||fresh.key!==target.key||first.snapshot===current.snapshot||
+    if(first.snapshot===current.snapshot)return fail('assist_changed');
+    if(first.confirmed&&current.confirmed)return {frame:undefined,status:'already' as const};
+    const fresh=current.target;
+    if(!target||!fresh)return fail('assist_capture_sensitive');
+    if(first.confirmed||current.confirmed||first.uncertain||current.uncertain||
+       fresh.status!=='unique'||fresh.key!==target.key||
        !target.token.startsWith(first.snapshot+':')||!fresh.token.startsWith(current.snapshot+':'))return fail('assist_changed');
-    if(conversationOpened(current.nodes,name))return {frame:undefined,status:'already' as const};
     const args={element_token:fresh.token,delivery_mode:'background'};
     await dispatchVoiceStep(live,beforeDispatch,()=>client.callTool({name:'run_steps',
      arguments:{pid:ref.pid,window_id:ref.window,steps:[{tool:'click',args}]}},{signal:live,timeout:5000}));
@@ -1861,7 +1902,7 @@ export function createAssistCapture(){
     try{
      do{
       const next=await read();
-      if(next.snapshot!==current.snapshot&&next.snapshot!==first.snapshot&&conversationOpened(next.nodes,name))
+      if(next.snapshot!==current.snapshot&&next.snapshot!==first.snapshot&&next.confirmed)
        return {frame:undefined,status:'opened' as const};
       await delay(60,undefined,{signal:live});
      }while(performance.now()<deadline);
