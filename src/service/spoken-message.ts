@@ -6,7 +6,10 @@ const message=/^(?:(?:给|向)\s*(.{1,44}?)\s*[，,]?\s*)?(?:发送|发)\s*(?:�
 const intro=/^(?:就说|说|告诉[他她]|(?:消息)?(?:内容|正文)(?:是|为)?)\s*[，,：:]?\s*/u;
 const quoted=/^(?:“(.*)”|「(.*)」|『(.*)』|"(.*)")[。.]?$/u;
 const ending=/(?:消息|内容|正文)?(?:的)?(?:后面|末尾|最后|结尾)(?:再)?(?:带上|附上|加上|追加|添加)/u;
-const suffix=/(?:消息|内容|正文)?(?:的)?(?:后面|末尾|最后|结尾)(?:再)?(?:带上|附上|加上|追加|添加)\s*[：:]?\s*(\[[^\[\]]{1,32}\]|【[^【】]{1,32}】|（[^（）]{1,32}）|\([^()]{1,32}\)|“[^“”]{1,32}”|「[^「」]{1,32}」|"[^"]{1,32}")[。.]?$/u;
+const suffix=new RegExp(ending.source+String.raw`\s*[：:]?\s*(\[[^\[\]]{1,32}\]|【[^【】]{1,32}】|（[^（）]{1,32}）|\([^()]{1,32}\)|“[^“”]{1,32}”|「[^「」]{1,32}」|"[^"]{1,32}")[。.]?$`,'u');
+// Dictation may spell out the delimiters. Only interpret a complete,
+// explicitly appended pair. Never substitute words in the body or name.
+const spokenTag=new RegExp(ending.source+String.raw`\s*[，,：:]?\s*左(中|方)括号\s*[，,]?\s*([\p{L}\p{N}_-]{1,32})\s*[，,]?\s*右\1括号[。.]?$`,'u');
 
 const compact=(s:string)=>s.normalize('NFKC').replace(/\s+/gu,'');
 function recipient(raw:string){
@@ -60,11 +63,13 @@ export function spokenMessage(speech:string):MessageDraft|undefined{
  if(!/^[，,：:“「『"]/u.test(tail)&&!intro.test(tail))return;
  const body=tail.replace(/^[，,：:]\s*/u,'').replace(intro,'');
  if(!body||/^[。.!！…]+$/u.test(body))return draft;
- const last=suffix.exec(body);
+ const spelled=spokenTag.exec(body);
+ if(spelled&&spelled[2]!.includes('括号'))return;
+ const last=spelled??suffix.exec(body);
  const raw=last?body.slice(0,last.index).trimEnd().replace(/[，,]$/u,'').trimEnd():body;
  if(!raw&&last)return draft;
  if(ending.test(raw))return;
- const content=literal(raw),tag=last?literal(last[1]!):'';
+ const content=literal(raw),tag=spelled?'['+spelled[2]+']':last?literal(last[1]!):'';
  if(!content?.trim()||tag===undefined)return;
  const text=content+tag;
  // Noun phrases about messaging and an explicit no-reply note are not
