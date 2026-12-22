@@ -12,11 +12,23 @@
  border-radius:50%;color:var(--strip-muted);-webkit-app-region:no-drag;
 }
 .voice-strip button:where(:not(.settings-switch)):hover,.strip-member:hover {background:var(--hover-surface);color:var(--green)}
+/* Draw inside the panel. Inactive panels don't reliably show native title tips. */
+.strip-icon {display:inline-flex;flex:none;position:relative;-webkit-app-region:no-drag}
+.voice-strip .strip-hint {
+ display:none;position:absolute;z-index:3;right:calc(100% + 6px);
+ top:50%;transform:translateY(-50%);padding:5px 9px;border-radius:7px;
+ color:var(--paper);background:var(--text-primary);box-shadow:0 2px 8px #0002;
+ white-space:nowrap;font-size:12px;line-height:18px;font-weight:500;pointer-events:none;user-select:none;
+}
+.strip-icon:hover>.strip-hint,.strip-icon>button:focus-visible+.strip-hint,
+.strip-member:is(:hover,:focus-within)>.strip-hint {display:block}
+.voice-strip .strip-head>.strip-icon:first-child>.strip-hint,.voice-strip .strip-member>.strip-hint {left:calc(100% + 6px);right:auto}
 .voice-strip .strip-mic {
  width:34px;height:34px;color:var(--on-accent);background:var(--green);
 }
 .voice-strip .strip-mic:hover {background:color-mix(in srgb,var(--green) 92%,var(--text-primary));color:var(--on-accent)}
 .voice-strip .strip-mic.is-on {color:white;background:#c04440}
+.voice-strip .strip-draft[aria-pressed="true"] {background:var(--green);color:var(--on-accent)}
 .voice-strip .strip-interrupt {background:var(--selected-surface);color:var(--green)}
 .strip-name,.strip-member {margin-left:6px;min-width:0;max-width:44%;font-weight:550}
 .strip-member {
@@ -26,7 +38,7 @@
 .strip-member select {position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
 .strip-member svg {flex:none;color:var(--strip-muted)}
 .strip-member:focus-within {outline:2px solid var(--green)}
-.strip-name strong,.strip-member span,.strip-name small {
+.strip-name strong,.strip-member>span:first-child,.strip-name small {
  display:block;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;
 }
 .strip-name small {font-size:11px;line-height:16px;color:var(--green);font-weight:500}
@@ -46,9 +58,12 @@
 .strip-confirm p,.strip-transcript,.strip-action small {font-size:12px;color:var(--strip-muted)}
 .strip-sound {justify-content:space-between;padding:3px 0}
 .strip-sound label {display:block;cursor:pointer}
-.strip-transcript {max-height:56px;overflow:auto}
+.strip-transcript {max-height:78px;overflow:auto;white-space:pre-wrap;overscroll-behavior:contain}
+.strip-transcript>div+div {margin-top:3px}
+.strip-transcript small {margin-left:6px;font-size:11px}
 .strip-error {justify-content:space-between;font-size:12px}
-.strip-output {max-height:310px;overflow-y:auto;user-select:text}
+.strip-output {max-height:310px;overflow-y:auto;user-select:text;-webkit-app-region:no-drag}
+.strip-result p,.strip-transcript {cursor:text;user-select:text}
 .strip-result p {white-space:pre-wrap;margin-top:7px;font-size:14px;line-height:1.6}
 .strip-result details {margin-top:8px;color:var(--strip-muted);font-size:12px}
 .strip-result details summary {cursor:pointer}
@@ -74,7 +89,7 @@
 .strip-progress {justify-content:space-between}
 .strip-progress p {white-space:pre-wrap;max-height:146px;overflow:auto}
 .strip-progress>div {flex:none}
-.strip-progress button:first-child {background:var(--hover-surface)}
+.strip-progress .strip-icon:first-child button {background:var(--hover-surface)}
 .voice-strip button:disabled {cursor:default;opacity:.5}
 .strip-option {display:flex;align-items:center;gap:7px;min-height:23px;cursor:pointer}
 .strip-option input[type=checkbox] {width:14px;height:14px;margin:0;accent-color:var(--strip-accent,currentColor)}

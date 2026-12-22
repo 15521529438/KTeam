@@ -467,15 +467,22 @@ test('仅已开始加载的新面板可在耗时首读后再核一次，首现�
   let reads=0;
   const miss={source:'old',observed:'first',paint:'p0',timing:{start:0,seen:new Set<PanelStage>()}};
   const verified=await verifyOpeningPanel(ref,source,click,cancel.signal,async()=>{
-   now+=++reads===1?560:90;
-   const snapshot=reads===2&&mode==='stale'?'first':'snap'+reads;
-   const controls=mode==='stalled'?[button]:reads===2&&mode!=='partial'?[back,menu,body]:[back,menu];
+   const start=now,tail=mode.startsWith('tail');
+   reads++;
+   now+=mode==='tailBudget'&&reads<6?112:tail?70:reads===1?560:90;
+   const snapshot=reads===2&&mode==='stale'||reads===7&&mode==='tailOld'?'first':'snap'+reads;
+   const controls=tail?(reads<6||mode==='tailEmpty'?[]:reads===6?[back,menu]:
+    mode==='tailSplit'?[{...body,element_index:3}]:[back,menu,body]):mode==='stalled'?[button]:
+    reads===2&&mode!=='partial'?[back,menu,body]:[back,menu];
    const elements=[root,...[page,link,...controls].map(n=>({...n,element_token:snapshot+':'+n.element_index}))];
    const tree=await readAssistTree(ref,async()=>({...full,elements,tree_format:'elements',element_count:elements.length,
     returned_element_count:elements.length,total_element_count:elements.length,snapshot_id:snapshot}));
-   if(reads===2&&mode==='abort')cancel.abort();
-   return {tree,revision:'p'+reads};
-  },async()=>true,miss,(event,elapsed)=>marks.push(event+'-'+elapsed));
+   if(reads===2&&mode==='abort'||reads===7&&mode==='tailAbort')cancel.abort();
+   return {tree,revision:'p'+reads,walk:tail?{start,end:now-10}:undefined};
+  },async revision=>{
+   if(mode==='tailReady')assert.fail('an advancing paint during a slow walk must not block on another frame');
+   return true;
+  },miss,(event,elapsed)=>marks.push(event+'-'+elapsed));
   return {verified,reads,marks};
  };
  const initial=['panelLauncherGone-560','panelInverse-560'];
@@ -483,4 +490,11 @@ test('仅已开始加载的新面板可在耗时首读后再核一次，首现�
  assert.deepEqual(await run('stalled'),{verified:false,reads:1,marks:[]});
  for(const mode of ['partial','stale'])assert.deepEqual(await run(mode),{verified:false,reads:2,marks:initial});
  await assert.rejects(run('abort'),/assist_cancelled/);
+ const published=['panelLauncherGone-70','panelInverse-420','panelPriorRead-350','panelBodyReadStart-420','panelBodyReadEnd-480','panelBody-490'];
+ assert.deepEqual(await run('tailReady'),{verified:true,reads:7,marks:published});
+ assert.deepEqual(await run('tailSplit'),{verified:false,reads:7,marks:published});
+ assert.deepEqual(await run('tailEmpty'),{verified:false,reads:6,marks:published.slice(0,1)});
+ assert.deepEqual(await run('tailBudget'),{verified:false,reads:6,marks:['panelLauncherGone-112','panelInverse-630']});
+ assert.deepEqual(await run('tailOld'),{verified:false,reads:7,marks:published.slice(0,2)});
+ await assert.rejects(run('tailAbort'),/assist_cancelled/);
 });

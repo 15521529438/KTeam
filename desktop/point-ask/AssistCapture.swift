@@ -9,7 +9,7 @@ import Vision
 enum AssistCapture {
     private static let flags = SecCSFlags(rawValue:0)
 
-    private static func identity(_ pid:pid_t, _ bundle:String) -> String? {
+    static func identity(_ pid:pid_t, _ bundle:String) -> String? {
         var state = proc_bsdinfo()
         let size = Int32(MemoryLayout.size(ofValue:state))
         var guest:SecCode?, code:SecStaticCode?, info:CFDictionary?
@@ -23,7 +23,18 @@ enum AssistCapture {
         return "\(state.pbi_start_tvsec).\(state.pbi_start_tvusec)-\(hash.base64EncodedString())"
     }
 
-    private static func document(_ app:NSRunningApplication, _ bundle:String) -> String? {
+    // A capture can add a sharing indicator after the original binding.
+    // Only a proven indicator may coexist with the single document.
+    static func documentWindow<T>(_ windows:[T],standard:(T)->Bool,indicator:(T)->Bool) -> T? {
+        guard (1...2).contains(windows.count), let index = windows.firstIndex(where:standard) else { return nil }
+        if windows.count == 2 {
+            let other = windows[1-index]
+            guard !standard(other), indicator(other) else { return nil }
+        }
+        return windows[index]
+    }
+
+    private static func document(_ app:NSRunningApplication, _ bundle:String, _ area:CGRect) -> String? {
         guard ["com.apple.TextEdit","com.apple.Preview"].contains(bundle),
               app.bundleURL?.path.hasPrefix("/System/Applications/") == true,
               AXIsProcessTrusted() else { return nil }
@@ -34,9 +45,14 @@ enum AssistCapture {
             guard AXUIElementCopyAttributeValue(element,name as CFString,&object) == .success else { return nil }
             return object
         }
-        guard let windows = attribute(root,kAXWindowsAttribute) as? [AXUIElement], windows.count == 1,
-              let window = windows.first,
-              attribute(window,kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.25
+        guard let windows = attribute(root,kAXWindowsAttribute) as? [AXUIElement],
+              let window = documentWindow(windows,standard:{ node in
+                  attribute(node,kAXSubroleAttribute) as? String == kAXStandardWindowSubrole
+              },indicator:{ node in
+                  proveIndicator(node,pid:app.processIdentifier,area:area,target:.null,until:deadline)
+              }),
+              let geometry = fields(window,[kAXPositionAttribute,kAXSizeAttribute],deadline), bounds(geometry) == area,
               let file = attribute(window,kAXDocumentAttribute) as? String, let url = URL(string:file),
               url.isFileURL, url.host?.isEmpty != false,
               let resource = try? url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.volumeIsLocalKey,.isUbiquitousItemKey]),
@@ -60,19 +76,167 @@ enum AssistCapture {
         return Data(SHA256.hash(data:Data(value.utf8))).base64EncodedString()
     }
 
-    private static func allowedApp(_ bundle:String, _ name:String) -> Bool {
+    static func allowedApp(_ bundle:String, _ name:String) -> Bool {
         let identifier = bundle.lowercased()
         return !identifier.hasPrefix("com.kteam.") &&
             !["password","securityagent","authenticator","loginwindow","keychain","wallet","systempreferences","systemsettings","notificationcenter","passkey","bitwarden","keepass","lastpass","dashlane","com.trycua.driver"].contains(where:identifier.contains) &&
             !["kteam","密码","钥匙串","系统设置"].contains(where:name.lowercased().contains)
     }
 
-    private static func controlList() -> [String:Any] {
-        guard !IsSecureEventInputEnabled() else { return ["failed":true] }
+    // The signed driver's cursor lives on a transparent display-sized layer.
+    // Match its geometry in the same Quartz coordinates as the window list.
+    static func cursorSurface(_ pid:pid_t,_ frame:CGRect) -> Bool {
+        guard NSRunningApplication(processIdentifier:pid)?.bundleIdentifier == "com.trycua.driver" else { return false }
+        var count:UInt32 = 0
+        guard CGGetActiveDisplayList(0,nil,&count) == .success, count > 0 else { return false }
+        var displays = [CGDirectDisplayID](repeating:0,count:Int(count))
+        guard CGGetActiveDisplayList(count,&displays,&count) == .success,
+              displays.prefix(Int(count)).contains(where:{ CGDisplayBounds($0) == frame }) else { return false }
+        let policy = #"identifier "com.trycua.driver" and anchor apple generic and certificate leaf[subject.OU] = "YCK386LBJ7""#
+        let flags = SecCSFlags(rawValue:0)
+        var requirement:SecRequirement?, guest:SecCode?
+        guard SecRequirementCreateWithString(policy as CFString,flags,&requirement) == errSecSuccess, let requirement,
+              SecCodeCopyGuestWithAttributes(nil,[kSecGuestAttributePid:pid] as CFDictionary,flags,&guest) == errSecSuccess,
+              let guest else { return false }
+        return SecCodeCheckValidity(guest,flags,requirement) == errSecSuccess
+    }
+
+    // A batch avoids one IPC round-trip per attribute. Unsupported optional
+    // attributes are absent. A timeout or any other AX failure rejects all.
+    static func fields(_ element:AXUIElement,_ keys:[String],_ deadline:TimeInterval,
+                               failed:(AXError) -> Void = { _ in }) -> [String:Any]? {
+        let time = deadline - ProcessInfo.processInfo.systemUptime
+        guard time > 0, AXUIElementSetMessagingTimeout(element,Float(min(0.015,time))) == .success else { return nil }
+        var array:CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(element,keys as CFArray,[],&array)
+        guard status == .success else { failed(status); return nil }
+        guard let values = array as? [AnyObject], values.count == keys.count else { return nil }
+        var result = [String:Any]()
+        for (key,value) in zip(keys,values) {
+            if value is NSNull { continue }
+            if CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError {
+                var error = AXError.failure
+                guard AXValueGetValue(value as! AXValue,.axError,&error),
+                      error == .attributeUnsupported || error == .noValue else { return nil }
+            } else { result[key] = value }
+        }
+        return result
+    }
+
+    static func bounds(_ row:[String:Any]) -> CGRect? {
+        var point = CGPoint.zero, size = CGSize.zero
+        guard let p = row[kAXPositionAttribute], let s = row[kAXSizeAttribute],
+              CFGetTypeID(p as CFTypeRef) == AXValueGetTypeID(), CFGetTypeID(s as CFTypeRef) == AXValueGetTypeID(),
+              AXValueGetValue(p as! AXValue,.cgPoint,&point), AXValueGetValue(s as! AXValue,.cgSize,&size) else { return nil }
+        return CGRect(origin:point,size:size)
+    }
+
+    // ScreenCaptureKit may attach a small nonmodal sharing indicator
+    // to the selected window. It is outside the document tree. Never
+    // accept the indicator as a target or allow it to overlap one.
+    static func clearIndicator(_ badge:CGRect,button:CGRect,title:String,area:CGRect,target:CGRect) -> Bool {
+        let content = badge.insetBy(dx:-2,dy:-2)
+        return title == "WindowSharingSessionButton" && badge.width > 0 && badge.height > 0 &&
+            badge.width <= 160 && badge.height <= 44 && area.contains(badge) &&
+            badge.minY <= area.minY + 32 && badge.minX <= area.minX + 32 &&
+            button.width > 0 && button.height > 0 && content.contains(button) &&
+            !content.intersects(target)
+    }
+
+    static func proveIndicator(_ badge:AXUIElement,pid:pid_t,area:CGRect,target:CGRect,until:TimeInterval,
+                               expected:CGRect? = nil) -> Bool {
+        let position = [kAXPositionAttribute,kAXSizeAttribute]
+        var appID:pid_t = 0
+        guard AXUIElementGetPid(badge,&appID) == .success, appID == pid,
+              let panel = fields(badge,position + [kAXRoleAttribute,kAXSubroleAttribute,kAXModalAttribute,
+                  kAXMinimizedAttribute,kAXMainAttribute,kAXFocusedAttribute,kAXChildrenAttribute],until),
+              panel[kAXRoleAttribute] as? String == kAXWindowRole,
+              panel[kAXSubroleAttribute] as? String == kAXDialogSubrole,
+              panel[kAXModalAttribute] as? Bool == false, panel[kAXMinimizedAttribute] as? Bool == false,
+              panel[kAXMainAttribute] as? Bool == false, panel[kAXFocusedAttribute] as? Bool == false,
+              let frame = bounds(panel), expected == nil || expected == frame,
+              let items = panel[kAXChildrenAttribute] as? [AXUIElement], items.count == 1,
+              AXUIElementGetPid(items[0],&appID) == .success, appID == pid,
+              let child = fields(items[0],position + [kAXRoleAttribute,kAXParentAttribute,kAXTitleAttribute,
+                  kAXFocusedAttribute,kAXChildrenAttribute],until),
+              let parent = child[kAXParentAttribute], CFEqual(parent as CFTypeRef,badge),
+              child[kAXRoleAttribute] as? String == kAXButtonRole,
+              child[kAXFocusedAttribute] as? Bool == false,
+              child[kAXChildrenAttribute] == nil || (child[kAXChildrenAttribute] as? [AXUIElement])?.isEmpty == true,
+              let name = child[kAXTitleAttribute] as? String, let button = bounds(child) else { return false }
+        return clearIndicator(frame,button:button,title:name,area:area,target:target)
+    }
+
+    static func sharingIndicator(_ pid:pid_t,_ expected:CGRect,_ area:CGRect) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        let end = ProcessInfo.processInfo.systemUptime + 0.045
+        guard let windows = fields(app,[kAXWindowsAttribute],end)?[kAXWindowsAttribute] as? [AXUIElement],
+              windows.count <= 64 else { return false }
+        for window in windows {
+            guard let geometry = fields(window,[kAXPositionAttribute,kAXSizeAttribute],end) else { return false }
+            if bounds(geometry) == expected {
+                return proveIndicator(window,pid:pid,area:area,target:.null,until:end,expected:expected)
+            }
+        }
+        return false
+    }
+
+    // Resolve the actual top window before any eligibility filter. A small,
+    // private or unavailable window in front never selects the one behind it.
+    static func frontWindow(_ rows:[[String:Any]],pid:pid_t,
+                            isCursor:(pid_t,CGRect)->Bool = cursorSurface,
+                            isIndicator:(pid_t,CGRect,CGRect)->Bool = sharingIndicator) -> CGWindowID? {
+        var candidate:CGRect?
+        for row in rows {
+            guard let layer = row[kCGWindowLayer as String] as? Int else { return nil }
+            if layer != 0 { continue }
+            guard let owner = row[kCGWindowOwnerPID as String] as? pid_t,
+                  let number = row[kCGWindowNumber as String] as? CGWindowID, number > 0 else { return nil }
+            if owner == pid {
+                guard let data = row[kCGWindowBounds as String] as? NSDictionary,
+                      let rect = CGRect(dictionaryRepresentation:data) else { return candidate == nil ? number : nil }
+                if let badge = candidate {
+                    guard rect.width >= 100, rect.height >= 64, rect.contains(badge),
+                          badge.minX <= rect.minX + 32, badge.minY <= rect.minY + 32,
+                          isIndicator(pid,badge,rect) else { return nil }
+                    return number
+                }
+                if rect.width > 0, rect.height > 0, rect.width <= 160, rect.height <= 44 {
+                    candidate = rect
+                    continue
+                }
+                return number
+            }
+            guard row[kCGWindowName as String] as? String == "",
+                  let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation:bounds),
+                  isCursor(owner,frame) else { return nil }
+        }
+        return nil
+    }
+    static func foreground(pid:pid_t,id:CGWindowID) -> Bool {
+        guard let current = NSWorkspace.shared.frontmostApplication, current.processIdentifier == pid,
+              let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],
+                  kCGNullWindowID) as? [[String:Any]], frontWindow(rows,pid:pid) == id else { return false }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    }
+    private static func controlList(frontOnly:Bool = false) -> [String:Any] {
+        guard !IsSecureEventInputEnabled() else { return frontOnly ? ["sensitive":true] : ["failed":true] }
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        var choices = windows(target:nil,pid:nil,bind:false)
-        if let front, let first = choices.firstIndex(where: { $0["pid"] as? pid_t == front }) {
+        if frontOnly && !CGPreflightScreenCaptureAccess() { return ["permission":false] }
+        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],
+            kCGNullWindowID) as? [[String:Any]] ?? []
+        let number = front.flatMap { frontWindow(rows,pid:$0) }
+        if frontOnly && number == nil { return ["windows":[]] }
+        var choices = windows(target:frontOnly ? number : nil,pid:frontOnly ? front : nil,bind:frontOnly,
+                              includeTitle:frontOnly,snapshot:rows)
+        if let front, let number, let first = choices.firstIndex(where: {
+            $0["pid"] as? pid_t == front && $0["window"] as? CGWindowID == number
+        }), !IsSecureEventInputEnabled(), foreground(pid:front,id:number) {
             choices[first]["frontmost"] = true
+        } else if frontOnly {
+            return ["windows":[]]
         }
         return ["windows":choices]
     }
@@ -101,12 +265,15 @@ enum AssistCapture {
     }
 
     private static func windows(target:CGWindowID?, pid:pid_t?, bind:Bool, includeTitle:Bool = false,
-                                original:NSDictionary? = nil, rejected:(StreamChange)->Void = { _ in }) -> [[String:Any]] {
+                                original:NSDictionary? = nil, snapshot:[[String:Any]]? = nil,
+                                rejected:(StreamChange)->Void = { _ in }) -> [[String:Any]] {
         // Avoid enumerating every other app during each selected-window check.
         // Including a window by ID can also return off-screen windows. If the
         // on-screen flag is unavailable, retain the original visibility filter.
         let rows:[[String:Any]]
-        if let target, target > 0, pid != nil,
+        if let snapshot {
+            rows = snapshot
+        } else if let target, target > 0, pid != nil,
            let subset = CGWindowListCopyWindowInfo([.optionIncludingWindow,.excludeDesktopElements],target) as? [[String:Any]],
            subset.count == 1, let row = subset.first, let visible = row[kCGWindowIsOnscreen as String] as? Bool {
             guard visible else { rejected(.offscreen); return [] }
@@ -146,7 +313,7 @@ enum AssistCapture {
             entry["app"] = name
             entry["bundle"] = bundle
             entry["stamp"] = stamp
-            if bind, let doc = document(app,bundle) { entry["document"] = doc }
+            if bind, let doc = document(app,bundle,frame) { entry["document"] = doc }
             results.append(entry)
         }
         return results
@@ -183,6 +350,151 @@ enum AssistCapture {
         let second = query()
         if case .success(let row) = second, !original.isEqual(to:row) { return .failure(.owner) }
         return second
+    }
+
+    // Resolve the centre in the front window without pressing anything.
+    // Text descendants may cover the editor after the write.
+    private static func entryElement(_ app:AXUIElement,_ role:String,_ frame:CGRect,_ deadline:TimeInterval) -> AXUIElement? {
+        var hit:AXUIElement?
+        guard AXUIElementCopyElementAtPosition(app,Float(frame.midX),Float(frame.midY),&hit) == .success,
+              var node = hit else { return nil }
+        for _ in 0...6 {
+            guard let data = fields(node,[kAXRoleAttribute,kAXParentAttribute],deadline),
+                  let kind = data[kAXRoleAttribute] as? String else { return nil }
+            if kind == role { return node }
+            guard [kAXGroupRole,kAXStaticTextRole].contains(kind), let parent = data[kAXParentAttribute],
+                  CFGetTypeID(parent as CFTypeRef) == AXUIElementGetTypeID() else { return nil }
+            node = parent as! AXUIElement
+        }
+        return nil
+    }
+
+    // Some web editors report a paragraph terminator for a blank document.
+    // A newline by itself is not evidence. Require an untouched caret and
+    // exactly one empty paragraph with no text, attachment or other child.
+    static func blankParagraph(_ editor:[String:Any], _ paragraph:[String:Any]) -> Bool {
+        func matches(_ key:String,_ length:Int) -> Bool {
+            var range = CFRange()
+            guard let value = editor[key], CFGetTypeID(value as CFTypeRef) == AXValueGetTypeID(),
+                  AXValueGetValue(value as! AXValue,.cfRange,&range) else { return false }
+            return range.location == 0 && range.length == length
+        }
+        return editor[kAXRoleAttribute] as? String == kAXTextAreaRole &&
+            editor["AXDOMClassList"] != nil && editor[kAXValueAttribute] as? String == "\n" &&
+            editor[kAXNumberOfCharactersAttribute] as? Int == 1 &&
+            matches(kAXSelectedTextRangeAttribute,0) && matches(kAXVisibleCharacterRangeAttribute,1) &&
+            (editor[kAXChildrenAttribute] as? [Any])?.count == 1 &&
+            paragraph[kAXRoleAttribute] as? String == kAXGroupRole &&
+            paragraph[kAXValueAttribute] as? String == "" &&
+            paragraph[kAXNumberOfCharactersAttribute] as? Int == 0 &&
+            (paragraph[kAXChildrenAttribute] as? [Any])?.isEmpty == true
+    }
+
+    // Read the editable value locally only for an explicitly bound entry.
+    // Neither raw editor text nor a selected range crosses the process boundary.
+    private static func entryDigest(_ element:AXUIElement,_ deadline:TimeInterval) -> String? {
+        var writable:DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(element,kAXValueAttribute as CFString,&writable) == .success, writable.boolValue,
+              let data = fields(element,[kAXRoleAttribute,kAXValueAttribute,kAXNumberOfCharactersAttribute,
+                                         kAXChildrenAttribute],deadline) else { return nil }
+        let length = data[kAXNumberOfCharactersAttribute] as? Int
+        var text = data[kAXValueAttribute] as? String
+        if text == nil, data[kAXValueAttribute] == nil, let length, (0...500).contains(length) {
+            if length == 0 { text = "" }
+            else {
+                var range = CFRange(location:0,length:length), raw:CFTypeRef?
+                guard let input = AXValueCreate(.cfRange,&range),
+                      AXUIElementCopyParameterizedAttributeValue(element,kAXStringForRangeParameterizedAttribute as CFString,
+                                                                input,&raw) == .success else { return nil }
+                text = raw as? String
+            }
+        }
+        guard let text, text.utf16.count <= 500, length == nil || length == text.utf16.count else { return nil }
+        if text.isEmpty, let children = data[kAXChildrenAttribute], (children as? [Any])?.isEmpty != true { return nil }
+        if text == "\n" {
+            let keys = [kAXRoleAttribute,kAXValueAttribute,kAXNumberOfCharactersAttribute,kAXChildrenAttribute]
+            guard let editor = fields(element,keys + ["AXDOMClassList",kAXSelectedTextRangeAttribute,kAXVisibleCharacterRangeAttribute],deadline),
+                  let children = editor[kAXChildrenAttribute] as? [Any], children.count == 1,
+                  CFGetTypeID(children[0] as CFTypeRef) == AXUIElementGetTypeID(),
+                  let group = fields(children[0] as! AXUIElement,keys + [kAXParentAttribute],deadline),
+                  let parent = group[kAXParentAttribute], CFEqual(parent as CFTypeRef,element),
+                  blankParagraph(editor,group) else { return nil }
+            return Data(SHA256.hash(data:Data())).base64EncodedString()
+        }
+        return Data(SHA256.hash(data:Data(text.utf8))).base64EncodedString()
+    }
+
+    // The driver exposes AXPress on some editors but omits AXFocused.
+    // Focus checks never read the value, selected range or clipboard.
+    private static func fieldProof(pid:pid_t,id:CGWindowID,role:String?,frame:CGRect,entry:Bool) -> [String:Any] {
+        guard AXIsProcessTrusted() else { return ["permission":false] }
+        guard let row = streamTarget(pid:pid,id:id), foreground(pid:pid,id:id),
+              let x = row["x"] as? CGFloat, let y = row["y"] as? CGFloat,
+              let w = row["width"] as? CGFloat, let h = row["height"] as? CGFloat else { return ["windows":[]] }
+        let area = CGRect(x:x,y:y,width:w,height:h)
+        let app = AXUIElementCreateApplication(pid)
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.12
+        var owner:pid_t = 0
+        guard role == nil || area.contains(frame), let state = fields(app,[kAXFocusedWindowAttribute,kAXFocusedUIElementAttribute],deadline),
+              let raw = state[kAXFocusedWindowAttribute], CFGetTypeID(raw as CFTypeRef) == AXUIElementGetTypeID()
+              else { return ["windows":[]] }
+        let window = raw as! AXUIElement
+        guard AXUIElementGetPid(window,&owner) == .success, owner == pid,
+              let info = fields(window,[kAXRoleAttribute,kAXSubroleAttribute,kAXMinimizedAttribute,kAXModalAttribute,
+                                        kAXPositionAttribute,kAXSizeAttribute],deadline),
+              info[kAXRoleAttribute] as? String == kAXWindowRole, info[kAXSubroleAttribute] as? String == kAXStandardWindowSubrole,
+              info[kAXMinimizedAttribute] as? Bool == false, info[kAXModalAttribute] as? Bool == false, bounds(info) == area
+              else { return ["windows":[]] }
+        func freshWindow() -> [String:Any]? {
+            guard !IsSecureEventInputEnabled(), foreground(pid:pid,id:id),
+                  var fresh = streamTarget(pid:pid,id:id), (row as NSDictionary).isEqual(to:fresh) else { return nil }
+            fresh["frontmost"] = true
+            return fresh
+        }
+        // A window with several editors and no active caret is ambiguous.
+        // Preserve that distinction from losing the authorized window.
+        func noEditor() -> [String:Any] {
+            guard role == nil, let fresh = freshWindow() else { return ["windows":[]] }
+            return ["windows":[fresh]]
+        }
+        let element:AXUIElement
+        if entry {
+            guard let role, let target = entryElement(app,role,frame,deadline) else { return ["windows":[]] }
+            element = target
+        } else {
+            // Missing focus data cannot prove a press is safe for an existing selection.
+            guard let focusedElement = state[kAXFocusedUIElementAttribute],
+                  CFGetTypeID(focusedElement as CFTypeRef) == AXUIElementGetTypeID() else { return noEditor() }
+            element = focusedElement as! AXUIElement
+        }
+        guard AXUIElementGetPid(element,&owner) == .success, owner == pid,
+              let field = fields(element,[kAXRoleAttribute,kAXSubroleAttribute,kAXFocusedAttribute,kAXEnabledAttribute,
+                                          kAXWindowAttribute,kAXPositionAttribute,kAXSizeAttribute],deadline),
+              let fieldRole = field[kAXRoleAttribute] as? String, !fieldRole.isEmpty,
+              field[kAXSubroleAttribute] as? String != kAXSecureTextFieldSubrole,
+              let fieldBounds = bounds(field), !fieldBounds.isEmpty,
+              let parent = field[kAXWindowAttribute], CFEqual(parent as CFTypeRef,window),
+              entry || field[kAXFocusedAttribute] as? Bool == true else { return noEditor() }
+        let matches = fieldRole == role && fieldBounds == frame
+        if matches && (!entry || field[kAXEnabledAttribute] != nil) && field[kAXEnabledAttribute] as? Bool != true {
+            return ["windows":[]]
+        }
+        if entry && !matches { return ["windows":[]] }
+        let digest = entry ? entryDigest(element,deadline) : nil
+        guard var fresh = freshWindow() else { return ["windows":[]] }
+        if entry {
+            fresh["entryDigest"] = digest
+            fresh["focused"] = field[kAXFocusedAttribute] as? Bool == true &&
+                state[kAXFocusedUIElementAttribute].map { CFEqual($0 as CFTypeRef,element) } == true
+        } else if role == nil {
+            if [kAXTextFieldRole,kAXTextAreaRole].contains(fieldRole), area.contains(fieldBounds),
+               field[kAXSubroleAttribute] as? String != "AXSearchField",
+               field[kAXEnabledAttribute] == nil || field[kAXEnabledAttribute] as? Bool == true {
+                fresh["focusedEditor"] = ["role":fieldRole,"x":fieldBounds.minX,"y":fieldBounds.minY,
+                                          "w":fieldBounds.width,"h":fieldBounds.height] as [String:Any]
+            }
+        } else { fresh["focused"] = matches }
+        return ["windows":[fresh]]
     }
 
     private static func recognize(_ data:Data) -> [String:Any]? {
@@ -240,6 +552,19 @@ enum AssistCapture {
         if arguments == ["takeover"] { AssistInputGuard.run() }
         if arguments == ["ocr-stream"] { serveOCR() }
         if arguments == ["controlList"] { return controlList() }
+        if arguments == ["controlFront"] { return controlList(frontOnly:true) }
+        if arguments.first == "focusedEditor" {
+            guard arguments.count == 3, let pid = pid_t(arguments[1]), pid > 0,
+                  let id = CGWindowID(arguments[2]), id > 0 else { return ["failed":true] }
+            return fieldProof(pid:pid,id:id,role:nil,frame:.null,entry:false)
+        }
+        if arguments.first == "fieldFocus" || arguments.first == "fieldEntry" {
+            guard arguments.count == 8, let pid = pid_t(arguments[1]), pid > 0, let id = CGWindowID(arguments[2]), id > 0,
+                  [kAXTextAreaRole,kAXTextFieldRole,"AXSearchField"].contains(arguments[3]),
+                  let x = Double(arguments[4]), let y = Double(arguments[5]), let w = Double(arguments[6]), let h = Double(arguments[7]),
+                  [x,y,w,h].allSatisfy({ $0.isFinite }), w >= 4, h >= 4 else { return ["failed":true] }
+            return fieldProof(pid:pid,id:id,role:arguments[3],frame:CGRect(x:x,y:y,width:w,height:h),entry:arguments.first == "fieldEntry")
+        }
         if arguments.first == "controlCheck" {
             guard arguments.count == 3, !IsSecureEventInputEnabled(),
                   let pid = pid_t(arguments[1]), pid > 0, let id = CGWindowID(arguments[2]), id > 0 else { return ["failed":true] }
@@ -256,6 +581,58 @@ enum AssistCapture {
     }
 }
 
+// The native panel receives the mouse events before the renderer can
+// shrink its window. Match one pair against HID counts, never against the
+// later pointer position or the window that happens to be underneath it.
+struct AssistClickGuard {
+    struct Counts: Equatable {
+        let down:UInt32, up:UInt32, drag:UInt32
+    }
+    enum Signal { case sample, approval, down, up, check }
+    private enum State { case idle, waiting, physical, synthetic }
+    private var state = State.idle
+    private var baseline:Counts
+    private var deadline:TimeInterval?
+    private var pressedAt:TimeInterval?
+    init(_ counts:Counts) { baseline = counts }
+
+    mutating func accept(_ event:Signal,_ counts:Counts,now:TimeInterval) -> Bool {
+        if let deadline, now > deadline { return false }
+        if let pressedAt, now - pressedAt > 2 { return false }
+        let down = counts.down &- baseline.down, up = counts.up &- baseline.up
+        guard down <= 1, up <= down, down == 1 || counts == baseline else { return false }
+        switch event {
+        case .approval:
+            guard state == .idle, counts == baseline else { return false }
+            state = .waiting
+        case .down:
+            guard state == .waiting else { return false }
+            // A non-HID click must never excuse a later physical click.
+            state = down == 1 ? .physical : .synthetic
+            pressedAt = now
+            deadline = nil
+        case .up:
+            guard state == .physical && down == 1 && up == 1 ||
+                state == .synthetic && counts == baseline else { return false }
+            baseline = counts
+            state = .idle
+            deadline = nil
+            pressedAt = nil
+        case .check:
+            // Even during the allowance for pipe latency, no dispatch may
+            // proceed with a button held or any unmatched input.
+            guard (state == .idle || state == .waiting), counts == baseline else { return false }
+            state = .idle
+        case .sample:
+            if state == .idle || state == .synthetic { return counts == baseline }
+            if (state == .waiting && down == 1 || state == .physical && up == 1), deadline == nil {
+                deadline = now + 0.12
+            }
+        }
+        return true
+    }
+}
+
 // Hardware activity only. No event tap, keystroke, text or cursor history.
 // A voice turn owns this process and ends the watch by closing its pipe.
 private final class AssistInputGuard {
@@ -264,39 +641,21 @@ private final class AssistInputGuard {
         CGEventSource.counterForEventType(source,eventType:type)
     }
     private static func otherActivity() -> UInt32 {
-        [.keyDown,.scrollWheel,.rightMouseDown,.otherMouseDown,.leftMouseDragged,
-         .rightMouseDragged,.otherMouseDragged].reduce(0) { $0 &+ counter($1) }
+        [.keyDown,.scrollWheel,.rightMouseDown,.otherMouseDown,.rightMouseDragged,.otherMouseDragged]
+            .reduce(0) { $0 &+ counter($1) }
     }
-    private let owner = getppid()
+    private static func counts() -> AssistClickGuard.Counts {
+        .init(down:counter(.leftMouseDown),up:counter(.leftMouseUp),drag:counter(.leftMouseDragged))
+    }
     private let baseline = otherActivity()
-    private var clicks = counter(.leftMouseDown)
-    private var panel:CGRect?
-
-    // Check window ownership at the time of the click. The approval panel
-    // can resize after a step arrives, so use its current floating frame.
-    private func onPanel() -> Bool {
-        guard let point = CGEvent(source:nil)?.location,
-              let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],
-                  kCGNullWindowID) as? [[String:Any]] else { return false }
-        for row in rows {
-            guard let layer = row[kCGWindowLayer as String] as? Int, layer >= 0,
-                  let alpha = row[kCGWindowAlpha as String] as? Double, alpha > 0,
-                  let bounds = row[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation:bounds), rect.contains(point) else { continue }
-            guard row[kCGWindowOwnerPID as String] as? pid_t == owner else { return false }
-            return layer > 0 && (panel == nil || rect.intersects(panel!))
-        }
-        return false
-    }
-    private func poll() {
-        let now = Self.counter(.leftMouseDown)
+    private var clicks = AssistClickGuard(counts())
+    private func poll(_ event:AssistClickGuard.Signal = .sample) {
         guard !IsSecureEventInputEnabled(), baseline == Self.otherActivity(),
-              now == clicks || (now &- clicks == 1 && onPanel()) else {
+              clicks.accept(event,Self.counts(),now:ProcessInfo.processInfo.systemUptime) else {
             print("takeover")
             fflush(stdout)
             exit(0)
         }
-        clicks = now
     }
     static func run() -> Never {
         let watch = AssistInputGuard()
@@ -309,14 +668,18 @@ private final class AssistInputGuard {
         timer.resume()
         while let line = readLine() {
             queue.sync {
-                let fields = line.split(separator:" ").compactMap { Double($0) }
-                if fields.count == 4, fields.allSatisfy({ $0.isFinite }), fields[2] > 0, fields[3] > 0 {
-                    watch.panel = CGRect(x:fields[0],y:fields[1],width:fields[2],height:fields[3])
-                } else if line == "check" { watch.panel = nil }
-                else { exit(1) }
-                watch.poll()
-                print("ok")
-                fflush(stdout)
+                switch line {
+                case "approval": watch.poll(.approval)
+                case "down": watch.poll(.down)
+                case "up": watch.poll(.up)
+                default:
+                    let fields = line.split(separator:" ").compactMap { Double($0) }
+                    guard line == "check" || fields.count == 4 && fields.allSatisfy({ $0.isFinite }) &&
+                          fields[2] > 0 && fields[3] > 0 else { exit(1) }
+                    watch.poll(.check)
+                    print("ok")
+                    fflush(stdout)
+                }
             }
         }
         timer.cancel()

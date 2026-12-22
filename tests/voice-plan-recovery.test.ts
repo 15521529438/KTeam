@@ -20,6 +20,64 @@ function start(text=prompt,controls=buttons){
  return {input,session,turn:session.claim(input,0)};
 }
 
+test('口述按当前界面按钮只绑定同名可点击控件，名称中的动作词不触发填写',async()=>{
+ const field={...buttons[1]!,label:'输入'};
+ for(const [speech,label] of [
+  ['按你这个界面的详情按钮','详情'],['请你帮我按下当前页面上的筛选按钮。','筛选'],
+  ['麻烦按一下这个窗口里的缩放按钮','缩放按钮'],['点一下这个界面的预览按钮','预览'],
+  ['帮我点击当前界面上的预览按钮','预览'],['按一按该屏幕上的搜索按钮吧','搜索']
+ ] as const){
+  const {turn}=start(speech,[{...buttons[0]!,label},field]);
+  assert.equal(turn.local,true,speech);
+  assert.equal(turn.readOnly,false,speech);
+  assert.equal(turn.finalAction,true,speech);
+  assert.deepEqual(await turn.generate(async()=>assert.fail('同名按钮无需模型重选')),click,speech);
+  assert.throws(()=>turn.finish(),/assist_stale/);
+ }
+});
+
+test('口述按键不放行转述、否定、询问、危险动作、同名歧义或无关控件',async()=>{
+ const input={...buttons[0]!,label:'输入'};
+ for(const speech of ['请不要按输入按钮','先别按你这个界面的输入按钮','按输入按钮会怎样？','刚才按下输入按钮','他说按输入按钮','按照输入按钮的样子','按住输入按钮']){
+  const {turn}=start(speech,[input]);
+  assert.equal(turn.readOnly,true,speech);
+  assert.throws(()=>turn.finish(JSON.stringify(click)),/assist_control_protocol/);
+ }
+ for(const [speech,visible] of [
+  ['按这个页面的输入按钮',[input,{...input,id:8}]],
+  ['按输入按钮',[{...input,actions:[]}]],['按下输入按钮',buttons],
+  ['按下输入按钮',[{...input,role:'AXRadioButton',value:'未选中'}]],
+  ['按你这个界面的发送按钮',[{...input,label:'发送'}]]
+ ] as [string,VoiceControl[]][]){
+  const {turn}=start(speech,visible);
+  assert.equal((await turn.generate(async()=>assert.fail('不可另选目标'))).action,'answer',speech);
+ }
+});
+
+test('绑定唯一按钮后模型误报只读只纠正一次，权限和歧义回答原样保留',async()=>{
+ const text='按你这个界面的筛选按钮',visible=[{...buttons[0]!,label:'列表筛选'},buttons[1]!];
+ const mismatch='当前只读，无法代为点击。';
+ const {turn}=start(text,visible);
+ assert.equal(turn.readOnly,false);
+ assert.deepEqual(JSON.parse(turn.prompt).controls,[visible[0]]);
+ const hints:(string|undefined)[]=[];
+ assert.deepEqual(await turn.generate(async hint=>{
+  hints.push(hint);
+  return hint?JSON.stringify(click):answer(mismatch);
+ }),click);
+ assert.equal(hints.length,2);
+ assert.match(hints[1]!,/readOnly 为 false/);
+ for(const message of ['当前只读，没有辅助功能权限，无法点击。','有多个对应按钮，无法点击。']){
+  const plan=await start(text,visible).turn.generate(async hint=>{assert.equal(hint,undefined);return answer(message);});
+  assert.deepEqual(plan,{action:'answer',text:message});
+ }
+ let calls=0;
+ const blocked=await start(text,visible).turn.generate(async()=>{calls++;return answer(mismatch);});
+ assert.equal(calls,2);
+ assert.ok(blocked.action==='answer'&&blocked.text.includes('未点击'));
+ await assert.rejects(start(text,visible).turn.generate(async hint=>hint?JSON.stringify({action:'setText',id:7,text:'字'}):answer(mismatch)),/assist_control_protocol/);
+});
+
 test('明确的操作请求遇到口头承诺或操作说明，只追加一次纠正，保留原控件范围',async()=>{
  for(const [speech,expected] of [
   [prompt,click],['麻烦帮我在左侧的条件里输入本季度',{action:'setText',id:7,text:'本季度'}],

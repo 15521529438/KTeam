@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {test} from 'node:test';
+import {voiceApplication} from '../desktop/voice-application.js';
+
+const source={pid:21,window:32,stamp:'100.23-'+Buffer.alloc(20).toString('base64')};
+const binding='f'.repeat(64);
+const signal=new AbortController().signal;
+
+test('切换应用拒绝 URL、路径、无效窗口身份和过期指令，无原生宿主时不启动进程',async()=>{
+ for(const invalid of ['--help','https://example.org','/Applications/Example.app','app;cmd','app\0name']){
+  assert.deepEqual(await voiceApplication.check(invalid,signal),{status:'blocked'});
+  assert.equal(await voiceApplication.perform(invalid,source,binding,signal),'blocked');
+ }
+ assert.equal(await voiceApplication.perform('Example',{...source,pid:0},binding,signal),'blocked');
+ assert.deepEqual(await voiceApplication.check('Example',AbortSignal.abort()),{status:'blocked'});
+});
+
+test('原生应用识别与切换分流覆盖运行、冷启动、重名、接管、退出重启和回执丢失，独立探针没有执行权限',
+ {skip:process.platform!=='darwin',timeout:120_000},async()=>{
+ const folder=mkdtempSync(join(tmpdir(),'kteam-app-switch-'));
+ const prior=Object.getOwnPropertyDescriptor(process,'resourcesPath');
+ try{
+  for(const path of ['Helpers','Resources'])mkdirSync(join(folder,path));
+  Object.defineProperty(process,'resourcesPath',{value:join(folder,'Resources'),configurable:true});
+  const helper=join(folder,'Helpers','KTeamPoint');
+  execFileSync('xcrun',['--sdk','macosx','swiftc','-swift-version','5','-target',
+   (process.arch==='arm64'?'arm64':'x86_64')+'-apple-macos12.0',
+   'desktop/point-ask/AssistCapture.swift','desktop/point-ask/AssistApplication.swift',
+   'tests/fixtures/assist-application/main.swift','-o',helper],{timeout:90_000});
+  assert.equal(execFileSync(helper,[],{encoding:'utf8',timeout:5_000}).trim(),'passed');
+  assert.deepEqual(await voiceApplication.check('MissingApp'+process.pid,signal),{status:'notFound'});
+  if(existsSync('/System/Applications/Calculator.app')){
+   const found=await voiceApplication.check('Calculator',signal);
+   assert.ok('binding' in found);
+   assert.match(found.binding,/^[a-f0-9]{64}$/);
+   assert.equal(await voiceApplication.perform('Calculator',source,found.binding,signal),'blocked');
+  }
+  // Check the subprocess wire format using an isolated file, without access
+  // to an installed host or any operation that can activate an application.
+  const log=join(folder,'requests.jsonl');
+  rmSync(helper);
+  writeFileSync(helper,'#!/usr/bin/env node\n'+
+   'const args=process.argv.slice(2);\n'+
+   'require("node:fs").appendFileSync('+JSON.stringify(log)+',JSON.stringify(args)+"\\n");\n'+
+   'if(args[1]==="Malformed")console.log(JSON.stringify({status:"already",binding:"f".repeat(64),extra:true}));\n'+
+   'else if(args[1]==="Slow")setTimeout(()=>{},30000);\n'+
+   'else console.log(JSON.stringify({status:"activated"}));\n',{mode:0o700});
+  for(const invalid of ['--help','https://example.org','/Applications/Example.app','app;cmd','app\0name']){
+   assert.deepEqual(await voiceApplication.check(invalid,signal),{status:'blocked'});
+   assert.equal(await voiceApplication.perform(invalid,source,binding,signal),'blocked');
+  }
+  for(const ref of [{...source,window:0},{...source,stamp:'fake'},{...source,argument:'other'}])
+   assert.equal(await voiceApplication.perform('Example',ref,binding,signal),'blocked');
+  assert.equal(await voiceApplication.perform('Example',source,'invalid',signal),'blocked');
+  assert.equal(await voiceApplication.perform('Example',source,binding,AbortSignal.abort()),'takenOver');
+  assert.equal(existsSync(log),false);
+  assert.equal(await voiceApplication.perform('Example 图形',source,binding,signal),'activated');
+  assert.deepEqual(JSON.parse(readFileSync(log,'utf8')),['--assist-application','Example 图形','21','32',source.stamp,binding]);
+  assert.deepEqual(await voiceApplication.check('Malformed',signal),{status:'blocked'});
+  assert.equal(await voiceApplication.perform('Malformed',source,binding,signal),'unknown');
+  assert.equal(await voiceApplication.perform('Slow',source,binding,AbortSignal.timeout(150)),'unknown');
+  assert.ok(readFileSync(log,'utf8').trim().split('\n').length<=4);
+ }finally{
+  if(prior)Object.defineProperty(process,'resourcesPath',prior);else Reflect.deleteProperty(process,'resourcesPath');
+  rmSync(folder,{recursive:true,force:true});
+ }
+});

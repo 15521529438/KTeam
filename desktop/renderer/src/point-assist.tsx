@@ -15,6 +15,7 @@ declare global{
    target():Promise<Selection>;
    onVoiceProgress?(callback:(value:{id:string;progress:import('./voice-strip').Progress})=>void):()=>void;
    voiceBar(input:unknown):Promise<any>;
+   copyVoiceResult(result:string):Promise<void>;
    screenInChat():Promise<void>;
    onToggle(callback:()=>void):()=>void;
    choose(roomId:string):Promise<PointAssistTarget>;
@@ -42,6 +43,7 @@ function memberLabels(choices:PointAssistTarget[]){
 function Panel(){
  const [state,setState]=useState<Selection>(),[notice,setNotice]=useState('');
  const [choosing,setChoosing]=useState(false),[screen,setScreen]=useState(false);
+ const [autoStart,setAutoStart]=useState(true);
  const switching=useRef(false),openingSettings=useRef(false),loading=useRef(false);
  const {target,choices}=state??{};
  function load(){
@@ -73,7 +75,7 @@ function Panel(){
  </div>;
  async function choose(roomId:string){
   if(switching.current)return;
-  switching.current=true;setChoosing(true);
+  switching.current=true;setChoosing(true);setAutoStart(false);
   try{setState({choices,target:await panel.choose(roomId)});}
   catch{setNotice('未能切换成员，请关闭后重新打开。');}
   finally{switching.current=false;setChoosing(false);}
@@ -82,8 +84,9 @@ function Panel(){
   openingSettings.current=true;
   void panel.finish(page);
  }
- if(!screen)return <VoiceStrip key={target.roomId} target={target} choices={choices} choosing={choosing} choose={choose}
+ if(!screen)return <VoiceStrip key={target.roomId} target={target} choices={choices} choosing={choosing} choose={choose} autoStart={autoStart}
   settings={settings} screen={()=>{
+   setAutoStart(false);
    if(!state?.fromChat)setScreen(true);
    else void panel.screenInChat().catch(()=>setNotice('无法返回原会话，请关闭后重试。'));
   }}/>;

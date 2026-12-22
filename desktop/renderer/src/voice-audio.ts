@@ -23,8 +23,8 @@ export async function prepareVoiceAudio(blob:Blob,provider:string){
  return {audioBase64,mimeType:audio.type};
 }
 
-export type SpeechBoundary='open'|'sentence'|'navigation'|'disclosure'|'sequence'|'halt';
-export type SpeechEndpoint=Exclude<SpeechBoundary,'halt'|'disclosure'>|'default';
+export type SpeechBoundary='open'|'sentence'|'navigation'|'disclosure'|'sequence'|'halt'|'continuation';
+export type SpeechEndpoint=Exclude<SpeechBoundary,'halt'|'disclosure'|'continuation'>|'default';
 
 // A single knock or an initial pause must not complete an utterance.
 export class PauseDetector {
@@ -104,7 +104,10 @@ export class PauseDetector {
   // A stable sentence hint may shorten a pause, never replace PCM silence.
   let endpoint=this.pauseMs;
   let kind:SpeechEndpoint='default';
-  if(allowClausePause&&(this.samples>=25||boundary==='open'||boundary==='halt')){
+  if(boundary==='continuation'){
+   endpoint=Math.max(endpoint,2200);
+   kind='open';
+  }else if(allowClausePause&&(this.samples>=25||boundary==='open'||boundary==='halt')){
    kind=boundary==='halt'?'sentence':boundary==='disclosure'?'navigation':boundary??'default';
    if(boundary==='navigation')endpoint=240;
    // A complete toggle can also be the first half of a reversible pair.

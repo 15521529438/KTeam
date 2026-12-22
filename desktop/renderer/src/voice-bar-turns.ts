@@ -13,14 +13,15 @@ type Transcript={text?:string};
 type Options={
  signal:AbortSignal;streaming:boolean;control?:boolean;
  onSpeechStart?():void;onSpeechQuiet?():void;onSpeechEnd?(silentMs:number,kind?:SpeechEndpoint):void;
+ onTranscript?:(segment:number,text:string,final:boolean)=>void;
  request:(input:Input)=>Promise<Transcript&{id?:string;answer?:AssistText;partial?:PartialControlResult;ok?:boolean}>;
  update:(state:VoiceBarState)=>void;fail:(error:unknown)=>void;
 };
 type Draft={sequence?:number;answer?:AssistText};
 type Turn={
- frames:Int16Array[];count:number;ended:boolean;id?:string;next:number;sending:boolean;
+ segment:number;frames:Int16Array[];count:number;ended:boolean;id?:string;next:number;sending:boolean;
  boundary?:SpeechBoundary;boundaryFrame?:number;quietStableFrom?:number;grewAt?:number;resumedAt?:number;tailRevised?:boolean;quietTail?:boolean;
- text:string;stable:number;previewClosed:boolean;final:boolean;draft?:Draft;
+ text:string;continuing?:boolean;stable:number;previewClosed:boolean;final:boolean;draft?:Draft;
 };
 
 // ASR commonly adds a sentence stop in its final packet. Question marks,
@@ -142,7 +143,7 @@ function encode(frames:Int16Array[],wave:boolean){
 
 /** Audio keeps flowing while a provisional draft is in flight. Each lane has
  * its own handoff so a slow model can never hold up the next microphone frame. */
-export function voiceBarTurns({signal,streaming,control=false,request,update,fail,onSpeechStart,onSpeechQuiet,onSpeechEnd}:Options){
+export function voiceBarTurns({signal,streaming,control=false,request,update,fail,onSpeechStart,onSpeechQuiet,onSpeechEnd,onTranscript}:Options){
  // Preserve the 100 ms preview cadence while speaking. Use shorter packets
  // only during the decision window. The 200 ms catch-up cap still applies.
  const packetFrames=control?10:5;
@@ -151,7 +152,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
  // dispatch first. The final ASR result decides which turn survives.
  let held:{turn:Turn;onset:PauseDetector;settled:Promise<void>;release:()=>void}|undefined;
  const lead:Int16Array[]=[];
- let audioGate=Promise.resolve(),modelGate=Promise.resolve(),sequence=0;
+ let audioGate=Promise.resolve(),modelGate=Promise.resolve(),sequence=0,segment=0;
  function stop(){
   running=false;clear(lead);
   held?.release();held=undefined;
@@ -255,6 +256,12 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   if(current!==turn)return;
   const text=result.text?.trim()??'';
   if(text.length>2000)throw Error('voice_transcript_too_long');
+  // Display partial text independently. Only a final, nonempty recognition
+  // can authorize this segment's control request.
+  if(text&&(final||turn.text!==text)){
+   onTranscript?.(turn.segment,text,final);
+   turn.continuing=!final&&/(?:[，,、：:…]|(?:然后|接着|以及|并且|还有|但是|因为|我想|帮我看一下|先把|改成|改为|比如|我说的是|\b(?:and|then|because))[。.!！]?)$/iu.test(text);
+  }
   if(control&&!final){
    // Acknowledgements carry snapshots. Measure their age at the end of
    // the dispatched packet, never at the time a delayed reply arrives.
@@ -412,6 +419,10 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   if(navigationHint(hint)&&current?.sending)hint=undefined;
   if(hint&&hint!=='open'&&current&&(current.frames.length>=5||
      current.count-(current.boundaryFrame??0)>=(hint==='sentence'?15:8)))hint=undefined;
+  // Keep a breath after a trailing connector in the same recording. Do
+  // not delay a stop, a correction, or a complete navigation command.
+  if(!held&&current?.continuing&&!current.ended&&!navigationHint(hint)&&hint!=='halt')
+   hint='continuation';
   const priorQuiet=detector.silentMs;
   const started=detector.started,ended=detector.push(pcm,replacing,control,hint);
   if(!detector.started){
@@ -426,7 +437,7 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
    if(replacing&&current&&number!==undefined)hold(current,number);
    else discard();
    const frames=lead.splice(0);
-   current={frames,count:frames.length,ended:false,next:0,sending:false,text:'',stable:0,previewClosed:false,final:false};
+   current={segment:++segment,frames,count:frames.length,ended:false,next:0,sending:false,text:'',stable:0,previewClosed:false,final:false};
    if(streaming)startStream(current);
    update({phase:held?'checking':'speaking',text:''});
   }

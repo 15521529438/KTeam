@@ -1,8 +1,17 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {controlStepLimit,type VoiceControl} from '../src/protocol/voice-control.js';
-import {compactVoiceReadPrompt,parseControlPlan,silentControlTranscript,VoiceControlSession} from '../src/service/voice-control.js';
+import {controlPlan,controlStepLimit,focusLabel,verifiedControlResult,type VoiceControl} from '../src/protocol/voice-control.js';
+import {compactVoiceReadPrompt,controlFailureCode,parseControlPlan,silentControlTranscript,VoiceControlSession,voiceProviderError} from '../src/service/voice-control.js';
+
+test('服务商明确给出余额或用量时单独提示，单凭 429 不推断余额',()=>{
+ const error=Object.assign(Error('private'),{status:429});
+ for(const category of [undefined,'rate_limit','balance','quota']){
+  const failure=voiceProviderError(error,category);
+  assert.throws(()=>controlFailureCode(failure),{message:'assist_model_'+(category??'rate_limit')});
+ }
+ assert.equal(controlFailureCode(voiceProviderError(Error('private 429'))),'assist_control_provider');
+});
 
 const controls:VoiceControl[]=[
  {id:3,role:'AXButton',label:'明细',actions:['click']},
@@ -349,6 +358,76 @@ test('末尾漏识别目标时仅请求补充，不猜唯一控件或向模型�
  }
 });
 
+test('点击输入框只放入光标，优先于旁边的按钮，复核绑定原字段且不能重复派发',()=>{
+ const field:VoiceControl={id:8,role:'AXTextArea',label:'',value:'未发送的草稿',actions:['focus']};
+ const search:VoiceControl={id:3,role:'AXSearchField',label:'搜索',actions:['setText','focus']};
+ const inputButton:VoiceControl={id:4,role:'AXButton',label:'输入',actions:['click']};
+ for(const [speech,target] of [
+  ['按你这个界面的输入按钮',field],['点一下这个输入框',field],['请帮我点下面的文字输入框',field],
+  ['按这个输入按钮',field],['请把光标放到这个页面的输入框里',field],['点击底部的文本框',field],
+  ['请在这个窗口中点一下底部的输入框',field],['按这个界面最下面那个输入框',field],
+  ['请聚焦搜索框',search],['请点击备注输入框',{...field,label:'备注'}],
+  ['点一下消息输入框',{...field,label:'消息'}]
+ ] as const){
+  const session=new VoiceControlSession(),controlId=speak(session,speech);
+  const visible=[inputButton,{...inputButton,id:10,label:'发送'},search,target===search?field:target];
+  const input={...step(controlId),controls:visible};
+  const offer=session.claimNavigation(input,0)!;
+  assert.equal(offer?.local,true,speech);
+  assert.equal(offer.readOnly,false);
+  assert.equal(offer.finalAction,true);
+  assert.doesNotMatch(offer.prompt,/未发送的草稿/);
+  assert.deepEqual(offer.finish(),{action:'focus',id:target.id},speech);
+  assert.throws(()=>offer.finish(),/assist_stale/);
+  assert.throws(()=>session.claimNavigation(input,0),/assist_stale/);
+  const receipt={...input,step:2,controls:[],results:[verifiedControlResult(focusLabel(target.label))]};
+  assert.throws(()=>session.claimNavigation({...receipt,results:[verifiedControlResult(focusLabel('其他'))]},1),/assist_stale/);
+  assert.deepEqual(session.claimNavigation(receipt,1)?.finish(),{action:'answer',text:'光标已放入输入框。'});
+  assert.throws(()=>session.claimNavigation(receipt,1),/assist_stale/);
+ }
+});
+
+test('满百项控件的窗口只按桌面提供的聚焦能力放置光标，不把填写能力当作聚焦',()=>{
+ for(const permitted of [false,true]){
+  const visible=Array.from({length:100},(_,i):VoiceControl=>({id:i+1,role:'AXButton',label:'条目'+i,actions:['click']}));
+  visible[75]={id:76,role:'AXTextArea',label:'文本框',actions:permitted?['setText','focus']:['setText']};
+  const host=new VoiceControlSession();
+  const result=host.claimNavigation({...step(speak(host,'按你这个界面的输入按钮')),controls:visible},0)?.finish();
+  if(permitted)assert.deepEqual(result,{action:'focus',id:76});
+  else assert.equal(result?.action,'answer');
+ }
+});
+
+test('聚焦拒绝歧义、越权、否定、询问、陈述、取消与模型代发，不降级到填写或点击按钮',()=>{
+ const field:VoiceControl={id:2,role:'AXTextArea',label:'备注',actions:['focus','setText']};
+ const action={action:'focus',id:field.id};
+ assert.deepEqual(controlPlan.parse(action),action);
+ assert.equal(controlPlan.safeParse({...action,text:'不可携带文本'}).success,false);
+ assert.throws(()=>parseControlPlan(JSON.stringify(action),[field],false),/assist_control_protocol/);
+ for(const [speech,label] of [['点击消息输入框','收件人'],['点击聊天输入框','邮件标题'],['点击对话输入框','备注'],['点击消息搜索框','消息']] as const){
+  const host=new VoiceControlSession();
+  const stepOne=host.claimNavigation({...step(speak(host,speech)),controls:[{...field,label}]},0);
+  assert.equal(stepOne?.finish().action,'answer',speech);
+ }
+ for(const list of [[],[field,{...field,id:6}],[{...field,role:'AXSearchField'}],[{...field,label:'密码'}],
+  [{...field,actions:['setText'] as VoiceControl['actions']}],[field,{...field,role:'AXButton'}],
+  [{...field,role:'AXButton',label:'输入'}]]){
+  const session=new VoiceControlSession();
+  const offer=session.claimNavigation({...step(speak(session,'按你这个界面的输入按钮')),controls:list},0)!;
+  assert.equal(offer.finish().action,'answer');
+ }
+ for(const text of ['按下输入按钮会怎样？','不要点击输入框','他说点击底部的输入框','刚才点了一下输入框','按住输入按钮','我想知道按输入框是什么效果']){
+  const host=new VoiceControlSession();
+  const turn=host.claim({...step(speak(host,text)),controls:[field]},0);
+  assert.equal(turn.readOnly,true,text);
+  assert.throws(()=>turn.finish(JSON.stringify(action)),/assist_control_protocol/);
+ }
+ const session=new VoiceControlSession();
+ const turn=session.claimNavigation({...step(speak(session,'请点击输入框')),controls:[field]},0)!;
+ session.interrupt(1);
+ assert.throws(()=>turn.finish(),/assist_stale/);
+});
+
 test('明确指定唯一文本字段与原文时只产生一笔待核对填写，复核不得换目标、换内容或复用',()=>{
  for(const q of ['请在备注文本框里填写周三复核。','请再备注文本框里填写周三复核。','请把备注输入框里的内容改为周三复核。','把备注改成周三复核']){
   const host=new VoiceControlSession();
@@ -362,6 +441,63 @@ test('明确指定唯一文本字段与原文时只产生一笔待核对填写�
   assert.throws(()=>host.claimNavigation({...receipt,results:['将「备注」填写为「周四复核」，已核对窗口变化']},1),/assist_stale/);
   assert.deepEqual(host.claimNavigation(receipt,1)?.finish(),{action:'answer',text:'已核对「备注」中的文字。未提交。'});
   assert.throws(()=>host.claimNavigation(receipt,1),/assist_stale/);
+ }
+});
+
+test('口述原文只绑定唯一的非搜索编辑框，保留标点，不采纳模型改写且只接受匹配的复核',()=>{
+ const visible=Array.from({length:100},(_,i):VoiceControl=>({id:i+1,role:'AXButton',label:'条目'+i,actions:['click']}));
+ visible[0]={id:1,role:'AXSearchField',label:'历史',actions:['setText']};
+ visible[1]={id:2,role:'AXTextField',label:'Search messages',actions:['setText']};
+ visible[99]={id:100,role:'AXTextArea',label:'文本框',actions:['setText','focus']};
+ for(const [speech,text] of [
+  ['请在当前输入框里输入明天上午开会','明天上午开会'],['输入明天上午开会。','明天上午开会'],
+  ['请在当前输入框里，输入明天上午开会。','明天上午开会'],
+  ['帮我输入：你好，明天 10:30 开会！','你好，明天 10:30 开会！'],['请在当前输入框输入下周三','下周三'],
+  ['请在底部的文字输入框里写入“周一、周二都行。”','周一、周二都行。'],
+  ['把明早 9 点写到输入框里','明早 9 点'],['请把「A-1, B-2」写进当前窗口的输入框','A-1, B-2']
+ ] as const){
+  const host=new VoiceControlSession();
+  const input={...step(speak(host,speech)),controls:visible};
+  const first=host.claimNavigation(input,0)!;
+  assert.equal(first?.local,true,speech);
+  assert.equal(first.finalAction,true);
+  assert.deepEqual(first.finish(JSON.stringify({action:'setText',id:1,text:'模型改写'})),{action:'setText',id:100,text});
+  assert.throws(()=>host.claimNavigation(input,0),/assist_stale/);
+  const receipt={...input,step:2,controls:[],results:['将「文本框」填写为「'+text+'」，已核对窗口变化']};
+  assert.throws(()=>host.claimNavigation({...receipt,results:['将「文本框」填写为「模型改写」，已核对窗口变化']},1),/assist_stale/);
+  assert.equal(host.claimNavigation(receipt,1)?.finish().action,'answer');
+ }
+});
+
+test('泛指输入要求字段唯一，不能改填搜索框、敏感字段或只可聚焦的编辑器，有多个字段须按原名指定',()=>{
+ const target:VoiceControl={id:8,role:'AXTextArea',label:'文本框',actions:['setText']};
+ const note=controls[1]!;
+ for(const visible of [
+  [],[note,target],[target,{...note,actions:[]}],[{...target,actions:['focus']}],
+  [target,{...note,id:target.id}],[{...target,role:'AXSearchField'}],[{...target,label:'搜索会话'}],
+  [{...target,label:'验证码'}],[{...target,label:'API Key'}],[{...target,label:'密 码'}]
+ ] satisfies VoiceControl[][]){
+  const host=new VoiceControlSession();
+  const first=host.claimNavigation({...step(speak(host,'输入周三')),controls:visible},0);
+  assert.equal(first?.finish().action,'answer');
+ }
+ const host=new VoiceControlSession();
+ const input={...step(speak(host,'把周三写到备注输入框里')),controls:[target,note]};
+ assert.deepEqual(host.claimNavigation(input,0)?.finish(),{action:'setText',id:note.id,text:'周三'});
+});
+
+test('听到输入相关的叙述、敏感内容、改口和复合动作均不能直接写入',()=>{
+ for(const speech of [
+  '输入框里有原来的内容','输入法切换了','输入的是一行字','输入过周三','输入这段话','我说输入周三',
+  '输入周三到搜索框','输入周三到备注里','输入 一下','输入内容','输入周三改成周四','输入周三，改一下，周四',
+  '输入周三不对周四','输入周三，等一下','输入周三算了',
+  '别输入周三','输入周三，不对，改为周四','把周三写到输入框里吗','帮我输入周三，然后点击按钮',
+  '请在当前输入框里输入周三并发送','输入周三，发给同事','输入周三，按下回车','把密码写到输入框里',
+  '输入令牌 1234','输入这行再输入下一行','输入周三，取消','输入周三，打开日历','输入周三，点右侧按钮','输入周三\n周四'
+ ]){
+  const host=new VoiceControlSession();
+  const first=host.claimNavigation(step(speak(host,speech)),0);
+  assert.notEqual(first?.finish().action,'setText',speech);
  }
 });
 

@@ -1,7 +1,8 @@
 import {samePanelEntry,webPanel,openedWebPanel,changedSection,type PanelStage} from './voice-panel.js';
 import {recordPassiveText,recordRemoteClock} from './voice-passive-text.js';
 import {createHash} from 'node:crypto';
-import {clickLabel,entryLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
+import {sensitiveEntry} from '../src/service/spoken-entry.js';
+import {clickLabel,entryLabel,focusLabel,dangerousVoiceControl as danger,type ControlPlan,type VoiceControl} from '../src/protocol/voice-control.js';
 
 export type VoiceAction=Exclude<ControlPlan,{action:'answer'}>;
 export type VoiceSurface={
@@ -11,6 +12,7 @@ export type VoiceSurface={
 type Rect={x:number;y:number;width:number;height:number};
 type Data=Record<string,unknown>;
 const hash=(value:string|Buffer)=>createHash('sha256').update(value).digest('hex');
+export const voiceWindowIdentity=(app:string,title:string)=>hash(JSON.stringify([app,title]));
 const record=(value:unknown):value is Data=>!!value&&typeof value==='object'&&!Array.isArray(value);
 const fail=():never=>{throw Error('assist_control_blocked');};
 const safeNavigation=/^(?:[上下前后]一?(?:页|張|张|个|条|步|项)|(?:展开|收起|显示|隐藏)(?:详情|明细|更多|详细信息)?|放大|缩小|返回|前进|后退|刷新视图|(?:show|hide)(?: more| details)?|(?:next|previous)(?: page| item)?|back|forward|expand|collapse|zoom in|zoom out)$/iu;
@@ -34,7 +36,12 @@ type Box={x:number;y:number;w:number;h:number};
 // exact local matches; the index retains no text, tokens or node references.
 type Choice={key:string;index:number;rows:(Box&{selected:boolean})[]};
 type State={key:string;kind:'selected'|'expanded';value:boolean;choice?:Choice};
-type Guides={panel?:ReturnType<typeof webPanel>;states:Map<number,State>;actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null};
+type FocusSite={role:string;frame:Box;key:string;entryCandidate:boolean;pressable:boolean};
+type Guides={
+ front:boolean;editor?:{id:number;source:'focus'|'bottom'};
+ panel?:ReturnType<typeof webPanel>;states:Map<number,State>;inputs:Map<number,FocusSite>;nativeEntries:Set<number>;
+ actions:Map<number,Box>;groups:Map<string,Box|null>;anchors:Map<string,Box|null>;send?:Box|null;
+};
 // Web toggle buttons expose their pressed state in AXValue. Their row
 // selection may stay false across both states. Bind that representation
 // across reads so a change of state channel cannot count as a click.
@@ -195,9 +202,9 @@ function wheelTarget(area:Data,nodes:Data[]){
 
 // Driver tokens are single-snapshot capabilities. Only the opaque indices and
 // visible descriptions go to the planner. Field contents stay in the image.
-export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknown[],png:Buffer,observations:unknown[]=[]){
+export function voiceSurface(app:string,title:string,bounds:Rect&{frontTitle?:string},elements:unknown[],png:Buffer,observations:unknown[]=[]){
  const controls:VoiceControl[]=[],fields:VoiceSurface['fields']=[],tokens=new Map<number,string>();
- const guide:Guides={states:new Map(),actions:new Map(),anchors:new Map(),groups:new Map()};
+ const guide:Guides={front:bounds.frontTitle===title,states:new Map(),inputs:new Map(),nativeEntries:new Set(),actions:new Map(),anchors:new Map(),groups:new Map()};
  const stable:unknown[]=[];
  const links=new Map<number,{row:number;node:Data}>();
  const variants:{parent:number;child:number;name:string;link:Box;width:number}[]=[];
@@ -243,6 +250,9 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   if(seen.has(token))duplicates.add(token);
   seen.add(token);
  }
+ const candidates:{node:Data;role:string;subrole:unknown;label:string;value:string;token:string;
+  action:VoiceControl['actions'][number];wheel:ReturnType<typeof wheelTarget>}[]=[];
+ let visibleInputs=0,remainingInputs=0;
  for(const node of [...nodes,...regions]){
   const {role,subrole}=node;
   if(typeof role!=='string')continue;
@@ -281,13 +291,27 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
    if(box)guide.send=guide.send===undefined?box:null;
   }
   const action=allowedRole(role);
+  if(action==='setText'&&node.enabled!==false&&node.hidden!==true&&node.visible!==false)visibleInputs++;
   const wheel=action==='scroll'?wheelTarget(node,nodes):undefined;
   const token=wheel?.token??node.element_token;
-  if(!action||(action==='scroll'?(!wheel||node.enabled===false):node.enabled!==true)||node.hidden===true||node.visible===false||node.is_password===true||
+  // Some editable native documents have no AXEnabled attribute. Offer
+  // them only in a front-bound window and only for native-verified entry.
+  const nativeEditor=action==='setText'&&bounds.frontTitle===title&&node.enabled===undefined;
+  if(!action||(action==='scroll'?(!wheel||node.enabled===false):!nativeEditor&&node.enabled!==true)||node.hidden===true||node.visible===false||node.is_password===true||
      typeof token!=='string'||!token||label.length>160||
      (action==='click'&&(!label||!Array.isArray(node.actions)||!node.actions.includes('AXPress')))||
      /(?:Close|Zoom|Minimize|FullScreen|Secure|Toolbar|Window|Menu)/i.test(String(subrole))||
      danger.test([label,node.title,node.description,node.placeholder,node.help].map(normal).join(' ')))continue;
+  if(action==='setText')remainingInputs++;
+  candidates.push({node,role,subrole,label,value,action,wheel,token});
+ }
+ // Preserve reading order, reserving room for editors near the end of
+ // a long window. A partial set of fields cannot establish uniqueness.
+ const completeInputs=visibleInputs===remainingInputs&&remainingInputs<=100&&
+  !observations.some(n=>record(n)&&typeof n.role==='string'&&allowedRole(n.role)==='setText'&&inside(n.frame,bounds));
+ for(const {node,role,subrole,label,value,action,wheel,token} of candidates){
+  if(action==='setText')remainingInputs--;
+  const include=controls.length<100&&(action==='setText'||controls.length+remainingInputs<100);
   // Keep checking uniqueness after the planner's 100-control limit.
   let duplicate=false;
   if(action==='click'||action==='setText'&&label){
@@ -297,14 +321,16 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
     guide.actions.delete(prior);
     tokens.delete(prior);
     duplicate=true;
-   }else if(controls.length<100)targets.set(key,controls.length+1);
+   }else if(include)targets.set(key,controls.length+1);
   }
-  if(controls.length>=100)continue;
+  if(!include)continue;
   const id=controls.length+1;
+  if(action==='setText'&&node.enabled!==true)guide.nativeEntries.add(id);
   const checked=role==='AXCheckBox'||role==='AXRadioButton'?selected(node):undefined;
   const blank=node.value===''&&role!=='AXTextArea';
   const display=action==='setText'?(blank?'空白':'需确认填写'):checked===undefined?undefined:checked?'已选中':'未选中';
-  controls.push({id,role,label:label||(action==='scroll'?'滚动区':'文本框'),actions:[action],...(display?{value:display}:{})});
+  const controlRole=action==='setText'&&subrole==='AXSearchField'?'AXSearchField':role;
+  controls.push({id,role:controlRole,label:label||(action==='scroll'?'滚动区':'文本框'),actions:[action],...(display?{value:display}:{})});
   // Keep the full inventory so an overlay never looks like a successful
   // navigation. Withhold the token if the target might be obscured.
   const box=node.frame as Box;
@@ -314,6 +340,26 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
   const location=tokens.has(id)&&guidanceBox(box,bounds,tip);
   if(location){
    guide.actions.set(id,location);
+   // Only pressable fields are focus targets. Editing requires a
+   // separate writable-value check, independent of the press action.
+   if(completeInputs&&action==='setText'&&
+      node.editable!==false&&node.read_only!==true&&node.focusable!==false&&
+      !duplicates.has(token)&&
+      Number.isSafeInteger(node.element_index)&&token.endsWith(':'+node.element_index)){
+    const {x,y,w,h}=box;
+    const key=hash(JSON.stringify([role,subrole,node.identifier,index(node.parent_index),x,y,w,h,label,value,
+     node.help,node.description,node.title,node.placeholder,node.actions,node.in_web_content,node.value_description]));
+    // A web editor can expose its empty paragraph as a single newline.
+    // Only the native reader may verify that structure before dispatch.
+    const paragraph=guide.front&&role==='AXTextArea'&&node.in_web_content===true&&node.value==='\n';
+    const entryCandidate=(node.value==null||node.value===''||paragraph)&&
+     (node.value_description==null||node.value_description==='')&&
+     !/(?:secure|password|passcode|secret|token|credential|otp)/iu.test(normal(node.identifier))&&
+     ![node.identifier,node.title,node.label,node.placeholder,node.description,node.help].map(normal)
+      .some(text=>sensitiveEntry(text)||sensitiveEntry(text.replace(/([a-z])([A-Z])/gu,'$1 $2').replace(/[_-]/gu,' ')));
+    const pressable=node.enabled===true&&Array.isArray(node.actions)&&node.actions.includes('AXPress');
+    guide.inputs.set(id,{role,frame:{x,y,w,h},key,entryCandidate,pressable});
+   }
    if(action==='click')anchor(guide,label,location);
    if(role==='AXButton'||role==='AXRadioButton'||role==='AXCheckBox'||role==='AXTab'||role==='AXDisclosureTriangle'){
     const kind=role==='AXDisclosureTriangle'||role==='AXButton'&&node.expanded!=null?'expanded':'selected';
@@ -329,10 +375,13 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
    }
   }
   const anchorKey=action==='setText'?hash(JSON.stringify([role,subrole,node.identifier,box.x,box.y])):undefined;
-  fields.push({id,role,label,digest:hash(value),blank,checked,scroll:wheel?.scroll,anchor:anchorKey});
+  fields.push({id,role:controlRole,label,digest:hash(value),blank,checked,scroll:wheel?.scroll,anchor:anchorKey});
  }
  // Duplicates found past the inventory limit also invalidate the receipt.
  for(const field of fields)if(field.anchor&&!tokens.has(field.id))delete field.anchor;
+ for(const [id,site] of guide.inputs){
+  if(site.pressable&&tokens.has(id))controls[id-1]!.actions.push('focus');
+ }
  if(controls.length<100){
   if(controls.some(c=>c.role==='AXRadioButton'||c.role==='AXTab'))recordChoices(tree,guide,tokens,bounds);
   guide.panel=webPanel(nodes,controls,tokens,panelGroups);
@@ -341,7 +390,7 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
    controls[launcher.id-1]!.panelLauncher=true;
   }
  }
- const identity=hash(JSON.stringify([app,title]));
+ const identity=voiceWindowIdentity(app,title);
  const image=hash(png);
  const axRevision=hash(JSON.stringify([identity,stable,controls,fields]));
  const revision=hash(JSON.stringify([axRevision,image]));
@@ -375,31 +424,119 @@ export function voiceSurface(app:string,title:string,bounds:Rect,elements:unknow
  guides.set(surface,guide);
  return {surface,tokens};
 }
-function find(surface:VoiceSurface,plan:VoiceAction){
+function find(surface:VoiceSurface,plan:VoiceAction,direct=false){
  const field=surface.fields.find(f=>f.id===plan.id)??fail();
  const control=surface.controls.find(c=>c.id===plan.id)??fail();
- if(!control.actions.includes(plan.action)||surface.fields.filter(f=>f.role===field.role&&f.label===field.label).length!==1)fail();
+ const selected=direct&&plan.action==='setText'&&guides.get(surface)?.editor?.id===plan.id;
+ if(!control.actions.includes(plan.action)||!selected&&surface.fields.filter(f=>f.role===field.role&&f.label===field.label).length!==1)fail();
  return {field,control};
 }
-export function describeAction(surface:VoiceSurface,plan:VoiceAction){
- const {field,control}=find(surface,plan);
+export function describeAction(surface:VoiceSurface,plan:VoiceAction,direct=false){
+ const {field,control}=find(surface,plan,direct);
  const label='「'+control.label+'」';
+ if(plan.action==='focus'){
+  if(!focusSite(surface,plan))return fail();
+  return {label:focusLabel(control.label),confirm:false};
+ }
  if(plan.action==='scroll')return {label:'向'+(plan.direction==='down'?'下':'上')+'滚动'+label,confirm:false};
  if(plan.action==='setText'){
+  if(!direct&&guides.get(surface)?.nativeEntries.has(plan.id))return fail();
   if(!plan.text.trim()||/[\p{C}]/u.test(plan.text)||field.digest===hash(plan.text))return fail();
   return {label:entryLabel(control.label,plan.text),confirm:true};
  }
  const toggle=['AXDisclosureTriangle','AXTab'].includes(control.role);
  return {label:clickLabel(control.label),confirm:!toggle&&(control.role!=='AXButton'||!safeNavigation.test(control.label))};
 }
-export function actionStep(surface:VoiceSurface,tokens:Map<number,string>,plan:VoiceAction){
- describeAction(surface,plan);
+function fieldSite(surface:VoiceSurface,id:number,direct=false){
+ const field=surface.fields.find(f=>f.id===id);
+ const selected=direct&&guides.get(surface)?.editor?.id===id;
+ if(!field?.anchor||surface.fields.filter(f=>f.anchor===field.anchor||!selected&&f.role===field.role&&f.label===field.label).length!==1)return;
+ return guides.get(surface)?.inputs.get(id);
+}
+export function focusSite(surface:VoiceSurface,plan:VoiceAction){
+ if(plan.action!=='focus'||!surface.controls.some(c=>c.id===plan.id&&c.actions.includes('focus')))return;
+ return fieldSite(surface,plan.id);
+}
+// Bind the user's spatial phrase or the native caret to one editor. The
+// binding lives on this host snapshot only. Do not rank by emptiness.
+function chooseEditor(surface:VoiceSurface,source:'focus'|'bottom',matches:(site:FocusSite,id:number,guide:Guides)=>boolean){
+ const guide=guides.get(surface);
+ if(!guide?.front||!guide.inputs.size)return;
+ const fields=surface.controls.filter(c=>c.actions.includes('setText'));
+ if(fields.length!==guide.inputs.size)return;
+ const candidates=[...guide.inputs].filter(([id,site])=>matches(site,id,guide));
+ if(candidates.length!==1)return;
+ const [id,site]=candidates[0]!;
+ const control=fields.find(c=>c.id===id);
+ if(!control||control.role==='AXSearchField'||/搜\s*索|查\s*找|\b(?:search|find)\b/iu.test(control.label.normalize('NFKC'))||
+    !site.entryCandidate||guide.editor&&(guide.editor.id!==id||guide.editor.source!==source))return;
+ const {x,y,w,h}=site.frame;
+ for(const [otherId,{frame:b}] of guide.inputs){
+  if(otherId!==id&&x<b.x+b.w&&y<b.y+b.h&&x+w>b.x&&y+h>b.y)return;
+ }
+ guide.editor={id,source};
+ return id;
+}
+export function bottomEditor(surface:VoiceSurface){
+ return chooseEditor(surface,'bottom',({frame},id,guide)=>{
+  const box=guide.actions.get(id);
+  return !!box&&box.y>=0.5&&[...guide.inputs].every(([otherId,{frame:b}])=>otherId===id||b.y+b.h<=frame.y);
+ });
+}
+export function bindFocusedEditor(surface:VoiceSurface,proof:unknown){
+ if(!record(proof))return;
+ return chooseEditor(surface,'focus',({role,frame:{x,y,w,h}})=>
+  role===proof.role&&x===proof.x&&y===proof.y&&w===proof.w&&h===proof.h);
+}
+export function needsEditorFocus(surface:VoiceSurface){
+ return guides.get(surface)?.editor?.source==='focus';
+}
+export function sameDirectEntry(before:VoiceSurface,plan:VoiceAction,current:VoiceSurface){
+ const site=directEntrySite(before,plan),a=guides.get(before),b=guides.get(current);
+ if(!site||!a||!b||before.identity!==current.identity||before.axRevision!==current.axRevision||
+    a.front!==b.front||a.inputs.size!==b.inputs.size)return false;
+ for(const [id,field] of a.inputs)if(b.inputs.get(id)?.key!==field.key)return false;
+ if(a.editor){
+  const id=a.editor.source==='bottom'?bottomEditor(current):bindFocusedEditor(current,{role:site.role,...site.frame});
+  if(id!==plan.id)return false;
+ }
+ return directEntrySite(current,plan)?.key===site.key;
+}
+// The complete editor inventory, token uniqueness, visibility and
+// sensitivity checks that gate focus also gate direct entry. The native
+// reader must still prove that this exact editor is empty before dispatch.
+export function directEntrySite(surface:VoiceSurface,plan:VoiceAction){
+ if(plan.action!=='setText')return;
+ const guide=guides.get(surface);
+ if(!guide||guide.editor&&guide.editor.id!==plan.id)return;
+ const site=fieldSite(surface,plan.id,true);
+ if(!site?.entryCandidate||!canVerifyEntry(surface,plan,true))return;
+ // The native reader resolves the centre of this rectangle. A different
+ // editor under that point could otherwise satisfy the empty-value check.
+ const {x,y,w,h}=site.frame;
+ for(const field of surface.fields){
+  if(field.id===plan.id||!field.anchor)continue;
+  const other=guide.inputs.get(field.id)?.frame;
+  if(!other||x+w/2>=other.x&&x+w/2<=other.x+other.w&&y+h/2>=other.y&&y+h/2<=other.y+other.h)return;
+ }
+ return site;
+}
+// A caret can blink without changing the tree, and a repaint cannot
+// establish focus. The caller must also obtain the foreground AX proof.
+export function sameFocusSite(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
+ const site=focusSite(before,plan);
+ return !!site&&before.identity===after.identity&&site.key===focusSite(after,plan)?.key;
+}
+export function actionStep(surface:VoiceSurface,tokens:Map<number,string>,plan:VoiceAction,direct=false){
+ if(direct&&!directEntrySite(surface,plan))return fail();
+ describeAction(surface,plan,direct);
  const element_token=tokens.get(plan.id)??fail();
  if(plan.action==='setText')return {tool:'set_value',args:{element_token,value:plan.text}};
  if(plan.action==='scroll')return {tool:'scroll',args:{element_token,direction:plan.direction,amount:4,delivery_mode:'background'}};
  return {tool:'click',args:{element_token,delivery_mode:'background'}};
 }
 export function verifyAction(before:VoiceSurface,plan:VoiceAction,after:VoiceSurface){
+ if(plan.action==='focus')return false;
  if(before.identity!==after.identity||before.revision===after.revision)return false;
  const {field,control}=find(before,plan);
  const matches=after.fields.filter(f=>f.role===field.role&&f.label===field.label);
@@ -465,9 +602,9 @@ export function webPanelTarget(before:VoiceSurface,plan:VoiceAction){
 
 // A text receipt is a terminal read after explicit approval. Keep this
 // separate from click eligibility, which also controls image rechecks.
-export function canVerifyEntry(before:VoiceSurface,plan:VoiceAction){
+export function canVerifyEntry(before:VoiceSurface,plan:VoiceAction,direct=false){
  if(plan.action!=='setText')return false;
- const {field}=find(before,plan);
+ const {field}=find(before,plan,direct);
  return !!field.anchor&&!!localGuideTarget(before,plan)&&field.digest!==hash(plan.text)&&
   before.fields.filter(f=>f.anchor===field.anchor).length===1;
 }

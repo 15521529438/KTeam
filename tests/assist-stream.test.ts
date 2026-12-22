@@ -24,8 +24,8 @@ function fixture(t:TestContext){
  // Only this test's child receives the protocol. No screen or permission APIs are involved.
  writeFileSync(helper,`#!/usr/bin/env node
 const {appendFileSync}=require('node:fs');
-require('node:assert/strict').deepEqual(process.argv.slice(2),['--assist-stream','123','45']);
-const {mode,patch,log}=require(__filename+'.json');
+const {mode,patch,log,front}=require(__filename+'.json');
+require('node:assert/strict').deepEqual(process.argv.slice(2),['--assist-stream','123','45',...(front?['front']:[])]);
 let number=0;
 require('node:readline').createInterface({input:process.stdin}).on('line',command=>{
  const requested=command.startsWith('video ');
@@ -43,6 +43,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',comman
   ...(mode==='codec'&&!video?command==='prewarm'?{videoHardware:!patch.videoUnavailable}:{}:
       mode==='button'?command.startsWith('roi ')?{webReader:true,...patch.region}:command.startsWith('web ')?patch.web??{webInverse:true}:pin?patch.pin??{pinned:true}:prove?patch.prove??{proven:true}:{}:
       mode==='wait'&&command==='check'?{revision:'2'}:mode==='cached'?{}:patch)};
+ if(image&&patch.backgroundFrame)header.frontmost=false;
  const line=Buffer.from(JSON.stringify(header)+'\\n');
  const packet=Buffer.concat([line,pixels,frame]);
  const mark=()=>appendFileSync(log,process.pid+' '+command+'\\n');
@@ -78,17 +79,17 @@ require('node:readline').createInterface({input:process.stdin}).on('line',comman
 });
 `,{mode:0o700});
  let index=0;
- return (mode:Mode,patch:Record<string,unknown>={})=>{
+ return (mode:Mode,patch:Record<string,unknown>={},front=false)=>{
   const log=join(dir,++index+'.log');
-  writeFileSync(helper+'.json',JSON.stringify({mode,patch,log}));
+  writeFileSync(helper+'.json',JSON.stringify({mode,patch,log,front}));
   // Check the newly created executable once with an empty input pipe.
   // Keep first-launch validation of a temporary script out of the protocol
   // tests. Each stream still starts its own process with the real timeout.
   if(index===1){
-   assert.equal(execFileSync(helper,['--assist-stream','123','45'],{input:'',timeout:10000}).length,0);
+   assert.equal(execFileSync(helper,['--assist-stream','123','45',...(front?['front']:[])],{input:'',timeout:10000}).length,0);
    assert.equal(existsSync(log),false);
   }
-  const stream=new WindowStream(helper,ref);
+  const stream=new WindowStream(helper,front?{...ref,frontTitle:title}:ref);
   t.after(()=>stream.close());
   return {stream,log};
  };
@@ -101,6 +102,20 @@ async function waitUntil(done:()=>boolean){
   await delay(10);
  }
 }
+
+test('跟随前台在新流上重新核对标题、文档和前台身份，缺失或切换均不接收画面',posix,async t=>{
+ const next=fixture(t);
+ for(const patch of [{},{frontmost:false},{frontmost:true,title:'其他视图'},{frontmost:true,document:'file:///other'}]){
+  const {stream}=next('reply',patch,true);
+  await assert.rejects(stream.check(signal),/assist_changed/);
+ }
+ const changing=next('reply',{frontmost:true,backgroundFrame:true},true).stream;
+ assert.equal((await changing.check(signal)).frontmost,true);
+ await assert.rejects(changing.frame(title,signal),/assist_changed/);
+ const {stream}=next('reply',{frontmost:true},true);
+ assert.equal((await stream.check(signal)).frontmost,true);
+ assert.equal((await stream.frame(title,signal)).width,2);
+});
 
 test('单窗流在同一进程串行检查和取帧，拼接分段 UTF-8 与 BGRA 并验证 PNG 像素',posix,async t=>{
  const {stream,log}=fixture(t)('split',{frontmost:false});

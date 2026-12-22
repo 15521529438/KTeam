@@ -3,6 +3,139 @@ import AppKit
 import Darwin
 import ScreenCaptureKit
 
+do {
+    func range(_ location:Int,_ length:Int) -> AXValue {
+        var value = CFRange(location:location,length:length)
+        return AXValueCreate(.cfRange,&value)!
+    }
+    let editor:[String:Any] = [kAXRoleAttribute:kAXTextAreaRole,kAXValueAttribute:"\n",
+        kAXNumberOfCharactersAttribute:1,kAXChildrenAttribute:[1],"AXDOMClassList":["example"],
+        kAXSelectedTextRangeAttribute:range(0,0),kAXVisibleCharacterRangeAttribute:range(0,1)]
+    let paragraph:[String:Any] = [kAXRoleAttribute:kAXGroupRole,kAXValueAttribute:"",
+        kAXNumberOfCharactersAttribute:0,kAXChildrenAttribute:[]]
+    precondition(AssistCapture.blankParagraph(editor,paragraph))
+    for key in editor.keys {
+        var missing = editor
+        missing.removeValue(forKey:key)
+        precondition(!AssistCapture.blankParagraph(missing,paragraph))
+    }
+    let edits:[(String,Any)] = [(kAXRoleAttribute,kAXTextFieldRole),(kAXValueAttribute," "),
+        (kAXValueAttribute,"\n\n"),(kAXNumberOfCharactersAttribute,2),(kAXChildrenAttribute,[1,2]),
+        (kAXSelectedTextRangeAttribute,range(1,0)),(kAXSelectedTextRangeAttribute,range(0,1)),
+        (kAXVisibleCharacterRangeAttribute,range(1,0))]
+    for (key,value) in edits {
+        var draft = editor
+        draft[key] = value
+        precondition(!AssistCapture.blankParagraph(draft,paragraph))
+    }
+    let contents:[(String,Any)] = [(kAXRoleAttribute,kAXImageRole),(kAXChildrenAttribute,[1]),
+        (kAXValueAttribute," "),(kAXNumberOfCharactersAttribute,1)]
+    for (key,value) in contents {
+        var draft = paragraph
+        draft[key] = value
+        precondition(!AssistCapture.blankParagraph(editor,draft))
+    }
+}
+
+// HID sampling may precede Electron delivery or run after the row collapsed.
+do {
+    let none = AssistClickGuard.Counts(down:6,up:6,drag:1)
+    let held = AssistClickGuard.Counts(down:7,up:6,drag:1)
+    let released = AssistClickGuard.Counts(down:7,up:7,drag:2)
+    let repeated = AssistClickGuard.Counts(down:8,up:7,drag:2)
+    var guardState = AssistClickGuard(none)
+    precondition(!guardState.accept(.sample,held,now:0))
+    precondition(!guardState.accept(.down,held,now:0))
+    precondition(!guardState.accept(.approval,held,now:0))
+    precondition(!guardState.accept(.sample,.init(down:6,up:6,drag:2),now:0))
+    precondition(guardState.accept(.approval,none,now:1))
+    precondition(!guardState.accept(.up,released,now:1))
+    precondition(!guardState.accept(.check,held,now:1))
+    precondition(guardState.accept(.sample,held,now:1))
+    var outside = guardState
+    precondition(!outside.accept(.sample,held,now:1.2))
+    precondition(!outside.accept(.down,held,now:1.2))
+    precondition(guardState.accept(.down,held,now:1.01))
+    precondition(!guardState.accept(.down,held,now:1.01))
+    precondition(!guardState.accept(.check,released,now:1.02))
+    precondition(!guardState.accept(.up,held,now:1.03))
+    precondition(!guardState.accept(.sample,repeated,now:1.04))
+    precondition(guardState.accept(.sample,released,now:1.05))
+    precondition(guardState.accept(.up,released,now:1.06))
+    precondition(!guardState.accept(.up,released,now:1.07))
+    precondition(guardState.accept(.check,released,now:1.08))
+    precondition(!guardState.accept(.sample,repeated,now:1.09))
+    precondition(guardState.accept(.approval,released,now:2))
+    precondition(guardState.accept(.down,released,now:2.01))
+    precondition(!guardState.accept(.up,repeated,now:2.02))
+    precondition(guardState.accept(.up,released,now:2.03))
+    precondition(guardState.accept(.check,released,now:2.04))
+    var fast = AssistClickGuard(none)
+    precondition(fast.accept(.approval,none,now:0))
+    precondition(fast.accept(.down,released,now:0.1))
+    precondition(fast.accept(.up,released,now:0.1))
+    precondition(fast.accept(.check,released,now:0.1))
+}
+
+// Resolve z-order before filtering by size, sensitivity, visibility or app.
+do {
+    func window(_ owner:pid_t,_ id:CGWindowID,_ layer:Int = 0) -> [String:Any] {
+        [kCGWindowOwnerPID as String:owner,kCGWindowNumber as String:id,kCGWindowLayer as String:layer]
+    }
+    let strip = window(8,1,3), front = window(12,2), other = window(12,3)
+    precondition(AssistCapture.frontWindow([strip,front,other],pid:12) == 2)
+    precondition(AssistCapture.frontWindow([window(9,7),front],pid:12) == nil)
+    precondition(AssistCapture.frontWindow([window(12,0),other],pid:12) == nil)
+    precondition(AssistCapture.frontWindow([strip],pid:12) == nil)
+    var overlay = window(24,5)
+    overlay[kCGWindowName as String] = ""
+    let display = CGRect(x:0,y:0,width:1024,height:768)
+    overlay[kCGWindowBounds as String] = display.dictionaryRepresentation
+    precondition(AssistCapture.frontWindow([overlay,front],pid:12,isCursor:{ _,_ in false }) == nil)
+    precondition(AssistCapture.frontWindow([overlay,front],pid:12,isCursor:{ $0 == 24 && $1 == display }) == 2)
+    overlay[kCGWindowName as String] = "窗格"
+    precondition(AssistCapture.frontWindow([overlay,front],pid:12,isCursor:{ _,_ in true }) == nil)
+
+    // The sharing indicator is a separate layer-zero window. Only a verified
+    // indicator may yield to its immediate owner window, including on a second display.
+    func placed(_ owner:pid_t,_ id:CGWindowID,_ rect:CGRect) -> [String:Any] {
+        var row = window(owner,id)
+        row[kCGWindowBounds as String] = rect.dictionaryRepresentation
+        row[kCGWindowName as String] = ""
+        row[kCGWindowAlpha as String] = 1.0
+        row[kCGWindowSharingState as String] = 1
+        return row
+    }
+    let area = CGRect(x:-1120,y:60,width:960,height:700)
+    let badge = CGRect(x:area.minX+16,y:area.minY+16,width:66,height:20)
+    let actual = placed(12,21,area), indicator = placed(12,22,badge)
+    let duplicate = placed(12,23,badge), external = placed(13,24,badge)
+    let otherWindow = placed(12,25,area.offsetBy(dx:90,dy:60))
+    func resolve(_ rows:[[String:Any]],_ proof:(pid_t,CGRect,CGRect)->Bool) -> CGWindowID? {
+        AssistCapture.frontWindow(rows,pid:12,isCursor:{ _,_ in false },isIndicator:proof)
+    }
+    precondition(resolve([strip,indicator,actual,otherWindow],{ $0 == 12 && $1 == badge && $2 == area }) == 21)
+    precondition(resolve([indicator,actual],{ _,_,_ in false }) != 21)
+    precondition(resolve([otherWindow,actual],{ _,_,_ in true }) == 25)
+    precondition(resolve([indicator,otherWindow,actual],{ _,_,_ in true }) != 21)
+    precondition(resolve([indicator,duplicate,actual],{ _,_,_ in true }) != 21)
+    precondition(resolve([external,actual],{ _,_,_ in true }) != 21)
+    precondition(resolve([indicator,external,actual],{ _,_,_ in true }) != 21)
+    precondition(resolve([indicator,placed(13,26,area)],{ _,_,_ in true }) != 26)
+    let limit = CGRect(x:badge.minX,y:badge.minY,width:160,height:44)
+    precondition(resolve([placed(12,27,limit),actual],{ _,_,_ in true }) == 21)
+    for shape in [
+        CGRect(x:badge.minX,y:badge.minY,width:161,height:20),
+        CGRect(x:badge.minX,y:badge.minY,width:66,height:45),
+        CGRect(x:badge.minX,y:badge.minY,width:0,height:20),
+        CGRect(x:badge.minX,y:badge.minY,width:66,height:0),
+        badge.offsetBy(dx:-17,dy:0),badge.offsetBy(dx:0,dy:-17),
+        badge.offsetBy(dx:17,dy:0),badge.offsetBy(dx:0,dy:17)
+    ] {
+        precondition(resolve([placed(12,28,shape),actual],{ _,_,_ in true }) != 21)
+    }
+}
+
 #if KTEAM_HOST_DISCLOSURE
 // Pure envelope/target checks. No valid request is submitted to the OS.
 do {
@@ -16,6 +149,54 @@ do {
     }
     let valid = HostDisclosure.decode(payload())!
     precondition(valid.matches(row))
+    // An incomplete, non-conflicting app record can be read again. A
+    // replacement owner or document must not survive the second lookup.
+    var partial = row
+    partial.removeValue(forKey:"bundle")
+    partial.removeValue(forKey:"app")
+    let incomplete = AssistCapture.incompleteApp(original:valid.expectedOwner,observed:partial,
+                                                 bundle:nil,name:nil,missing:true)
+    precondition(incomplete == .appMissing)
+    for replaced in [false,true] {
+        var reads = 0
+        let result = AssistCapture.readTarget(original:valid.expectedOwner) {
+            reads += 1
+            if reads == 1 { return .failure(incomplete) }
+            var current = row
+            if replaced { current["stamp"] = "replacement" }
+            return .success(current)
+        }
+        precondition(reads == 2)
+        switch result {
+        case .failure(let error): precondition(replaced && error == .owner)
+        case .success(let current): precondition(!replaced && valid.matches(current))
+        }
+    }
+    let file = HostDisclosure.decode(payload(["document":"file"]))!
+    precondition(AssistCapture.incompleteApp(original:file.expectedOwner,observed:partial,
+                                             bundle:nil,name:nil,missing:true) == .app)
+    func preflight(_ first:AXError?,active:Bool = true,second:Bool = true,reads:Int) -> Bool {
+        var attempts = 0
+        let result = HostDisclosure.preflight(active:{ active }) { failed in
+            attempts += 1
+            if attempts > 1 {
+                if !second { failed(.cannotComplete) }
+                return second
+            }
+            if let first { failed(first) }
+            return first == .success
+        }
+        precondition(attempts == reads)
+        return result
+    }
+    precondition(preflight(.success,reads:1))
+    precondition(preflight(.cannotComplete,reads:2))
+    precondition(!preflight(.cannotComplete,second:false,reads:2))
+    precondition(!preflight(.cannotComplete,active:false,reads:1))
+    precondition(!preflight(nil,reads:1))
+    for reason in [AXError.invalidUIElement,.apiDisabled,.illegalArgument,.failure,.attributeUnsupported] {
+        precondition(!preflight(reason,reads:1))
+    }
     let frame = CGRect(x:-99.5,y:16,width:25,height:23)
     precondition(valid.matchesButton(["显示侧边栏",""],frame:frame))
     precondition(!valid.matchesButton(["隐藏侧边栏"],frame:frame))
@@ -42,10 +223,19 @@ do {
     let badge = CGRect(x:6,y:6,width:66,height:20)
     let area = CGRect(x:0,y:0,width:840,height:600)
     func clear(_ target:CGRect,_ title:String = "WindowSharingSessionButton",_ shift:CGFloat = 0) -> Bool {
-        HostDisclosure.clearIndicator(badge,button:badge.insetBy(dx:-1,dy:-1).offsetBy(dx:shift,dy:0),
+        AssistCapture.clearIndicator(badge,button:badge.insetBy(dx:-1,dy:-1).offsetBy(dx:shift,dy:0),
                                       title:title,area:area,target:target)
     }
     let separate = CGRect(x:88,y:7,width:32,height:32)
+    func document(_ windows:[String]) -> String? {
+        AssistCapture.documentWindow(windows,standard:{ $0 == "document" },indicator:{ $0 == "indicator" })
+    }
+    precondition(document(["document"]) == "document")
+    precondition(document(["indicator","document"]) == "document")
+    precondition(document(["document","indicator"]) == "document")
+    for list in [[],["indicator"],["document","dialog"],["document","document"],["document","indicator","dialog"]] {
+        precondition(document(list) == nil)
+    }
     precondition(clear(separate))
     precondition(!clear(separate,"显示侧边栏"))
     precondition(!clear(separate,"WindowSharingSessionButton",30))
@@ -243,7 +433,83 @@ if #available(macOS 14.2,*) {
     precondition(AssistStream.headingWindow("document","",focused:true) == nil)
     let sectionBudget = AssistStream.buttonBudget(section:true)
     precondition(sectionBudget > 0.065 && sectionBudget <= 0.125)
+    func center(_ responses:[HeadingRead.Hit<Int>],_ expectedHits:Int,_ expectedBindings:Int,
+                remaining:TimeInterval = 0.125) -> Int? {
+        var hits = 0, bindings = 0, waits = 0
+        let value = HeadingRead.center(hit:{
+            defer { hits += 1 }
+            precondition(hits < responses.count)
+            return responses[hits]
+        },refresh:{ page in
+            bindings += 1
+            return page == 1
+        },remaining:{ remaining },pause:{ delay in
+            precondition(delay == 0.008)
+            waits += 1
+        })
+        precondition(hits == expectedHits && bindings == expectedBindings)
+        precondition(waits == max(0,bindings-1))
+        return value
+    }
+    precondition(center([.button(9)],1,0) == 9)
+    precondition(center([.layout(1),.layout(1),.button(9)],3,2) == 9)
+    precondition(center([.layout(1),.layout(2),.button(9)],2,2) == nil)
+    precondition(center([.layout(1),.refused,.button(9)],2,1) == nil)
+    precondition(center([.refused,.button(9)],1,0) == nil)
+    precondition(center([.layout(1),.button(9)],1,0,remaining:0.010) == nil)
+    precondition(center([.layout(1),.layout(1),.layout(1),.layout(1),.button(9)],4,3) == nil)
+    let structure = HeadingRead.structure as NSArray
+    precondition(structure.isEqual(to:[kAXRoleAttribute,kAXSubroleAttribute,kAXChildrenAttribute]))
+    func absentAttribute(_ error:AXError) -> AXValue {
+        var code = error
+        return AXValueCreate(.axError,&code)!
+    }
+    for missing in [NSNull(),absentAttribute(.noValue),absentAttribute(.attributeUnsupported)] as [Any] {
+        let node = HeadingRead.node([kAXStaticTextRole,missing,missing])
+        precondition(node?.role == kAXStaticTextRole && node?.children.isEmpty == true)
+    }
+    let child = AXUIElementCreateApplication(getpid())
+    let siblings = HeadingRead.node(["AXWebArea","",[child,child]])
+    precondition(siblings?.children.count == 2)
+    let noNodes = [AXUIElement]()
+    precondition(HeadingRead.node([kAXButtonRole,"",noNodes])?.role == kAXButtonRole)
+    for role in ["AXSheet","AXDialog","AXPopover","AXDrawer","AXSystemDialog","AXMenu",""] {
+        precondition(HeadingRead.node([role,"",noNodes]) == nil)
+    }
+    for subrole in ["AXSecureTextField","AXDialog","AXSystemDialog",absentAttribute(.cannotComplete),42] as [Any] {
+        precondition(HeadingRead.node([kAXGroupRole,subrole,noNodes]) == nil)
+    }
+    precondition(HeadingRead.node([kAXGroupRole,"",absentAttribute(.cannotComplete)]) == nil)
+    precondition(HeadingRead.node([kAXGroupRole,""]) == nil)
+    precondition(HeadingRead.node([NSNull(),"",noNodes]) == nil)
+    var walk = HeadingRead()
+    precondition(!walk.retry(.invalidUIElement,remaining:sectionBudget))
+    precondition(!walk.retry(.apiDisabled,remaining:sectionBudget))
+    precondition(!walk.retry(.cannotComplete,remaining:0.001))
+    precondition(walk.retry(.cannotComplete,remaining:sectionBudget))
+    precondition(!walk.retry(.cannotComplete,remaining:sectionBudget))
+    func transition(_ initial:Bool,_ values:[Any?],_ expectedReads:Int,remaining:TimeInterval = 0.125) -> Bool {
+        var reads = 0, waits = 0
+        let result = HeadingRead.settled(values[0],initial:initial,remaining:{ remaining },read:{
+            reads += 1
+            precondition(reads < values.count)
+            return values[reads]
+        },pause:{ delay in
+            precondition(delay > 0 && delay <= 0.004)
+            waits += 1
+        })
+        precondition(reads == expectedReads && waits == reads)
+        return result
+    }
     for initial in [true,false] {
+        precondition(transition(initial,[!initial],0))
+        precondition(transition(initial,[initial,initial,!initial],2))
+        precondition(!transition(initial,[initial,initial,initial,initial,!initial],3))
+        precondition(!transition(initial,[initial,!initial],0,remaining:0.05))
+        for bad in [nil,NSNull(),1,"false"] as [Any?] {
+            precondition(!transition(initial,[bad,!initial],0))
+            precondition(!transition(initial,[initial,bad,!initial],1))
+        }
         for after in [true,false] {
             let expected = after ? !initial : initial
             precondition(AssistStream.expansionMatches(expected,initial:initial,after:after))
@@ -340,10 +606,18 @@ if #available(macOS 14.2,*) {
             copy[offset] ^= 1
             CVPixelBufferUnlockBaseAddress(next,[])
         }
+        let corner = CGRect(x:-200,y:-100,width:50,height:50)
+        precondition(local.panelWake(corner.offsetBy(dx:-1,dy:0),window:window).isEmpty)
+        let panel = local.panelWake(corner,window:window)
+        precondition(panel.count == 2 && panel.allSatisfy { $0.changed(first) == false })
+        precondition(panel.allSatisfy { $0.changed(first,now:.infinity) == nil })
+        precondition(local.panelWake(corner.offsetBy(dx:150,dy:150),window:window).count == 2)
         flip(0) // A press at the heading itself is not a content paint.
         flip(nextStride+4)
+        precondition(panel.allSatisfy { $0.changed(next) == false })
         precondition(hint.changed(next) == false)
         flip(nextStride)
+        precondition(panel.filter { $0.changed(next) == true }.count == 1)
         precondition(hint.changed(next) == true)
         local.offer(.complete,at:2,image:next)
         try local.waitForChange(since:baseline,section:hint)

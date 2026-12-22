@@ -1,6 +1,7 @@
 import {appendVoiceMetrics} from '../src/service/voice-diagnostics.js';
 
 const fields=[
+ 'failureKind',
  'effect1Ms','effect2Ms','effect3Ms','effect4Ms','effect5Ms','effect6Ms','effect7Ms',
  'webInverse1','webInverse2','webInverse3','webInverse4','webInverse5','webInverse6','webInverse7',
  'driverAckMs','repaintWaitMs','axReadMs','receiptCheckMs','nativePinned','nativeProven','earlyReceipt','nativeDispatch',
@@ -10,7 +11,7 @@ const fields=[
  'videoClipMs','videoFirstSampleMs','videoFirstTicketMs','videoFirstBaseMs',
  'videoReused','videoDeferred','videoInitial','videoWindow','videoGeometry','videoDepth','videoSpread','videoAx','videoOversize','videoDelta','videoMulti','videoRegions',
  'visionStartMs','videoKeyFrames','videoMoving','videoTiles','videoDuplicates','videoSimilar','videoSkipped','videoKeyBytes','videoTileBytes',
- 'stopToTurnMs','tailHintLeadMs','quietMs','boundaryKind','nativeObservations','localPlans','localReceiptMs','panelLauncherGoneMs','panelInverseMs','panelBodyMs','sequence','spokenMs','stopToPlanMs','stopToDispatchMs','stopToEffectMs','stopToAnswerMs','elapsedMs','approvalMs','firstApprovalMs',
+ 'stopToTurnMs','tailHintLeadMs','quietMs','boundaryKind','nativeObservations','localPlans','localReceiptMs','panelPriorReadMs','panelBodyReadStartMs','panelBodyReadEndMs','panelLauncherGoneMs','panelInverseMs','panelToolbarMs','panelBodyMs','sequence','spokenMs','stopToPlanMs','stopToDispatchMs','stopToEffectMs','stopToAnswerMs','elapsedMs','approvalMs','firstApprovalMs',
  'stopToTargetMs','stopToAcceptedMs','stopToVerifiedMs',
  'verified','interruptions','observations','observeMs','prefetched','calls','inputTokens','outputTokens','usageReported',
  'localModelCalls','localReadCalls','localModelMs','localModelFallbacks','localModelSkipped','localInputTokens','localOutputTokens',

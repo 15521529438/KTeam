@@ -7,6 +7,9 @@ func parse(_ row:[String:Any]) -> GuideCommand? {
 let binding:[String:Any] = ["kind":"bind","stamp":"signed","bundle":"org.test","x":-100,"y":200,"width":1000,"height":800]
 guard case let .bind(bound) = parse(binding) else { fatalError() }
 precondition(bound.stamp == "signed" && bound.bundle == "org.test" && bound.frame.minX == -100)
+guard case let .bind(front) = parse(binding.merging(["frontTitle":"题目"]){ _,new in new }) else { fatalError() }
+precondition(front.frontTitle == "题目")
+precondition(parse(binding.merging(["frontTitle":false]){ _,new in new }) == nil)
 for bad in [["width":0],["x":"-100"],["height":true],["stamp":""],["app":"other"]] as [[String:Any]] {
     precondition(parse(binding.merging(bad){ _,new in new }) == nil)
 }

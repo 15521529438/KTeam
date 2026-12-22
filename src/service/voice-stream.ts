@@ -74,6 +74,7 @@ function write(capture:Capture,pcm:Buffer,final:boolean,quiet:boolean){
 }
 export class VoiceStream {
  private active?:Capture;
+ get occupied(){return !!this.active;}
  private timeout?:NodeJS.Timeout;
  private stopped=false;
  private end(capture?:Capture){

@@ -382,17 +382,38 @@ export class TeamStore {
   const job=JSON.parse(String(row.value_json));job.state='routing';job.claimedAt=new Date().toISOString();const changed=this.db.prepare("UPDATE team_jobs SET state='routing',value_json=? WHERE id=? AND state='queued'").run(JSON.stringify(job),job.id);return changed.changes===1?job:null;
  }
  reserveCall(job:any,team:TeamSettings,persistJob=true,witness?:any){
-  if(this.workPaused())throw new KTeamError('team_paused',409);
+  this.recordCall(job,team,persistJob?'job':'service',witness);
+ }
+ // Only the host's validated voice lease or local warm-up may use this
+ // admission path. Never infer it from a caller-supplied job or request ID.
+ reserveVoiceCall(budget:{id:string;calls:number},team:TeamSettings,witness?:unknown){
+  this.recordCall(budget,team,'voice',witness);
+ }
+ private recordCall(job:any,team:TeamSettings,source:'job'|'service'|'voice',witness?:any){
+  const persistJob=source==='job',roomId=source==='voice'?team.roomId:job.roomId;
   const previousCalls=job.calls;
   this.db.exec('BEGIN IMMEDIATE');try{
+   if(this.workPaused())throw new KTeamError('team_paused',409);
+   if(source==='voice'){
+    const current=this.settings(roomId);
+    if(current?.paused)throw new KTeamError('team_paused',409);
+    if(!current||current.revision!==team.revision||current.delivery==='external-agent'||
+       current.kind!=='assistant'&&current.kind!=='direct'||this.state('deleted-conversation:'+roomId))
+     throw new KTeamError('assist_changed',409);
+   }
    const receiptId=witness?'request-attempt:'+witness.attemptId:undefined;const priorReceipt=receiptId?this.operation(receiptId):null;
-   if(priorReceipt&&(priorReceipt.jobId!==job.id||priorReceipt.roomId!==job.roomId||['logicalCallId','adapter','kind','requestDigest'].some(k=>priorReceipt.witness[k]!==witness[k])))throw new KTeamError('request_witness_changed',409);
+   if(priorReceipt&&(priorReceipt.jobId!==job.id||priorReceipt.roomId!==roomId||['logicalCallId','adapter','kind','requestDigest'].some(k=>priorReceipt.witness[k]!==witness[k])))throw new KTeamError('request_witness_changed',409);
    if(priorReceipt?.counted){this.db.exec('COMMIT');return;}
-   const day=calendarWindow().today+':'+team.roomId;const calls=Number(this.db.prepare('SELECT calls FROM team_call_budgets WHERE day=?').get(day)?.calls??0);
-   if(job.calls>=team.maxRuns||calls>=team.dailyCalls)throw new KTeamError('team_budget_exhausted',409);
+   // Keep dates sortable and all existing keys intact. A distinct separator
+   // prevents a room named "voice:…" from colliding with voice usage.
+   const day=calendarWindow().today+(source==='voice'?'/voice:':':')+team.roomId;
+   if(source!=='voice'){
+    const calls=Number(this.db.prepare('SELECT calls FROM team_call_budgets WHERE day=?').get(day)?.calls??0);
+    if(job.calls>=team.maxRuns||calls>=team.dailyCalls)throw new KTeamError('team_budget_exhausted',409);
+   }
    this.db.prepare('INSERT INTO team_call_budgets VALUES(?,1) ON CONFLICT(day) DO UPDATE SET calls=calls+1').run(day);
    const budgetRoot=persistJob&&job.id?chargeWork(this,job,team,'call',!!receiptId):undefined;
-   job.calls++;if(persistJob)this.save(job);if(receiptId){const prior=this.operation(receiptId);this.saveOperation({...prior,id:receiptId,roomId:job.roomId,jobId:job.id,witness,budgetRoot,counted:true,createdAt:prior?.createdAt??Date.now()},prior?.revision??0);}this.db.exec('COMMIT');
+   job.calls++;if(persistJob)this.save(job);if(receiptId){const prior=this.operation(receiptId);this.saveOperation({...prior,id:receiptId,roomId,jobId:job.id,witness,budgetRoot,counted:true,createdAt:prior?.createdAt??Date.now()},prior?.revision??0);}this.db.exec('COMMIT');
   }catch(e){this.db.exec('ROLLBACK');job.calls=previousCalls;throw e;}
  }
  withModelBudgetEvidence(job:any){

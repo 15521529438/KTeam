@@ -149,7 +149,34 @@ export function samePanelEntry(before:Panel|undefined,after:Panel|undefined,id:n
  return !!l&&!!r&&l.key===r.key&&same(l.box,r.box);
 }
 
-export type PanelStage='panelLauncherGone'|'panelInverse'|'panelBody';
+// A toolbar toggle cannot corroborate the content of its own panel.
+// Follow actual adjacent siblings in either direction on either axis.
+function toolbarChoices(back:Site,sites:Site[]){
+ const choices=new Set<Site>();
+ for(const axis of [(r:Box)=>r,swap]){
+  const origin=axis(back.box);
+  const line=sites.filter(s=>{
+   if(!['AXButton','AXCheckBox','AXRadioButton'].includes(s.role))return false;
+   const b=axis(s.box);
+   return near(origin.y,b.y)&&near(origin.h,b.h);
+  }).sort((a,b)=>axis(a.box).x-axis(b.box).x);
+  const start=line.indexOf(back);
+  for(const direction of [-1,1]){
+   let last=origin;
+   for(let i=start+direction;line[i];i+=direction){
+    const item=line[i]!,box=axis(item.box);
+    const [left,right]=direction===1?[last,box]:[box,last];
+    if(!near(left.x+left.w,right.x))break;
+    if(item.role!=='AXButton')choices.add(item);
+    last=box;
+   }
+  }
+ }
+ return choices;
+}
+
+export type PanelStage='panelLauncherGone'|'panelInverse'|'panelToolbar'|'panelBody';
+export type PanelReadStage='panelPriorRead'|'panelBodyReadStart'|'panelBodyReadEnd';
 export function openedWebPanel(before:Panel|undefined,after:Panel|undefined,target:number,progress?:(stage:PanelStage)=>void){
  const old=before?.launcher;
  if(!old||!after||old.id!==target||before.scope!==after.scope||!same(before.area,after.area))return;
@@ -166,10 +193,11 @@ export function openedWebPanel(before:Panel|undefined,after:Panel|undefined,targ
  if(inverses.length!==1&&!progress)return;
  const moved=new Set(before.sites.filter(b=>!after.sites.some(a=>a.key===b.key&&same(a.box,b.box))).map(b=>b.key));
  const fresh=after.sites.filter(s=>!moved.has(s.key)&&!before.sites.some(b=>same(b.box,s.box)));
- const bodies=fresh.filter(s=>['AXTextArea','AXTextField','AXSearchField','AXCheckBox','AXRadioButton'].includes(s.role));
+ const back=inverses.length===1?fresh.find(s=>s.role==='AXButton'&&s.name===inverses[0]):undefined;
+ const toggles=back&&back.expanded!==false?toolbarChoices(back,fresh):undefined;
+ if(toggles?.size)progress?.('panelToolbar');
+ const bodies=fresh.filter(s=>!toggles?.has(s)&&['AXTextArea','AXTextField','AXSearchField','AXCheckBox','AXRadioButton'].includes(s.role));
  if(bodies.length)progress?.('panelBody');
- if(inverses.length!==1)return;
- const back=fresh.find(s=>s.role==='AXButton'&&s.name===inverses[0]);
  if(!back||back.expanded===false)return;
  progress?.('panelInverse');
  // Prefer an explicit, newly named scope when present. Conflicting group

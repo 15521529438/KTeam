@@ -1,5 +1,6 @@
 import {VoiceMedia,mediaSignal} from '../src/service/voice-media.js';
-import {test} from 'node:test';
+import {test,type TestContext} from 'node:test';
+import {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
 import {WebSocketServer} from 'ws';
 import assert from 'node:assert/strict';
@@ -15,6 +16,7 @@ import {VoiceBar} from '../desktop/voice-bar.js';
 import {VoiceComputer} from '../desktop/voice-computer.js';
 import {verifyLocalChange,voiceSurface} from '../desktop/voice-controls.js';
 import {encodeMonoWav} from '../desktop/renderer/src/voice-audio.js';
+import {calendarWindow} from '../src/runtime/calendar.js';
 import {sharedRuntime} from '../src/runtime/native.js';
 import {hostRequest} from '../src/service/client.js';
 import {initConfig} from '../src/service/config.js';
@@ -306,6 +308,27 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    audioBase64:Buffer.from(encodeMonoWav(new Float32Array(1600))).toString('base64')}};
   const draft={action:'voiceDraft',sequence:1,question:'请起草简短回复'};
   const interrupt={action:'interrupt',sequence:1,kind:'voiceDraft'};
+  const trackCalls=(context:TestContext)=>{
+   const policy=new TeamStore(root),prior=policy.settings(roomId)!;
+   const ledger=new DatabaseSync(join(root,'team-extensions.sqlite'),{readOnly:true});
+   context.after(()=>{
+    try{policy.configure(prior,policy.settings(roomId)!.revision);}
+    finally{ledger.close();policy.close();}
+   });
+   const read=ledger.prepare('SELECT calls FROM team_call_budgets WHERE day=?');
+   const count=(separator:string)=>Number(read.get(calendarWindow().today+separator+roomId)?.calls??0);
+   const before=count('/voice:');
+   return {policy,prior,ordinary:()=>count(':'),charged:()=>count('/voice:')-before};
+  };
+  const exhaustCalls=(context:TestContext)=>{
+   const {policy,prior,ordinary,charged}=trackCalls(context);
+   policy.reserveCall({calls:0},prior,false);
+   const limit=policy.configure({...prior,maxRuns:1,dailyCalls:1},prior.revision);
+   const before=ordinary();
+   // A job cannot opt out of limits by copying a voice call ID.
+   assert.throws(()=>policy.reserveCall({id:'assist:'+randomUUID(),calls:0},limit,false),/team_budget_exhausted/);
+   return {policy,limit,charged:()=>{assert.equal(ordinary(),before);return charged();}};
+  };
 
   await t.test('voice and screen leases cannot be interchanged or extended by guessed identities',async()=>{
    integrations(true);
@@ -340,6 +363,24 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    assert.equal(remote.provider,'https://text.example.invalid');
    assert.doesNotMatch(JSON.stringify(remote),/private|fixture-key/);
    assert.equal(calls.length,count);
+  });
+
+  await t.test('语音计量保留同一房间当天剩余的普通任务额度',async context=>{
+   integrations(true);
+   const {policy,prior,ordinary,charged}=trackCalls(context);
+   const before=ordinary();
+   const limit=policy.configure({...prior,maxRuns:1,dailyCalls:before+1},prior.revision);
+   const voice=await launch();
+   try{
+    await voice(draft);
+    await voice({...draft,sequence:2});
+   }finally{await voice({action:'stop'});}
+   assert.equal(ordinary(),before);
+   assert.equal(charged(),2);
+   policy.reserveCall({calls:0},limit,false);
+   assert.equal(ordinary(),before+1);
+   assert.throws(()=>policy.reserveCall({calls:0},limit,false),/team_budget_exhausted/);
+   assert.equal(charged(),2);
   });
 
   await t.test('voice drafting without screen permission fences late and early interrupts and stays out of the chat',async()=>{
@@ -425,16 +466,17 @@ test('isolated screen and voice turns refuse the other client, discard late resu
   await t.test('控制租约校验窗口授权和转写，仅对最终口述按序给出经过约束的单步计划',async controlTest=>{
    const inspect={...voiceTarget,control:true};
    const setting=async(continuous:boolean)=>api.assistPreferences({...enable,continuous,expectedRevision:(await api.assistPreferences()).revision});
-   const start=async()=>{
+   const start=async(followFront=false)=>{
     const {stamp}=await call(route,inspect);
     const auth=authorize();
-    const lease=await call(route,{...auth,...target,action:'beginVoice',control:true,stamp,confirmed:true});
+    const lease=await call(route,{...auth,...target,action:'beginVoice',control:true,stamp,confirmed:true,...(followFront?{followFront:true}:{})});
     assert.equal(lease.localNavigation,true);
     return (request:object)=>call(route,{...auth,...request});
    };
    const controls=[{id:7,role:'AXButton',label:'查看明细',actions:['click']}];
    const frame={action:'controlStep',sequence:1,step:1,app:'项目',controls,png:png.toString('base64'),results:[],controlId:randomUUID()};
    const stopTurn={...interrupt,kind:'controlStep'};
+   const changeWindow={action:'changeVoiceWindow',sequence:0};
    const clip=(sequence:number)=>({...recordingPacket,sequence,packet:{...recordingPacket.packet,id:randomUUID()}});
    const click=JSON.stringify({action:'click',id:7});
    const reply=JSON.stringify({action:'answer',text:'明细已显示'});
@@ -446,6 +488,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
       inputTokens:13*reported,outputTokens:4*reported}});
    };
    const ordinary=await launch();
+   await assert.rejects(ordinary(changeWindow),/assist_invalid/);
    await assert.rejects(ordinary(clip(1)),/assist_invalid/);
    await assert.rejects(ordinary({...recordingPacket,tentative:true}),/assist_invalid/);
    await assert.rejects(ordinary(frame),/assist_invalid/);
@@ -471,6 +514,93 @@ test('isolated screen and voice turns refuse the other client, discard late resu
    await assert.rejects(call(route,{...begin,stamp:voiceInfo.stamp,control:true}),/assist_changed/);
    await assert.rejects(call(route,{...begin,stamp:controlInfo.stamp}),/assist_changed/);
    await assert.rejects(call(route,{...begin,stamp:controlInfo.stamp,control:true,confirmed:false}),/assist_invalid/);
+   await controlTest.test('语音条持续心跳可静默等待，停止、断联、撤权仍生效，普通看屏仍有期限',async()=>{
+    const db=new TeamStore(root),stopped:string[]=[];
+    let clock=0;
+    const local=new ScreenAssistHost(f.upstream,db,new TeamCoordinator(f.upstream,db,host!.epoch),id=>stopped.push(id),()=>clock);
+    const initial=calls.length;
+    const open=async(options:object)=>{
+     const auth=authorize();
+     await local.invoke({...target,...auth,...options});
+     const invoke=(action:string)=>local.invoke({...auth,action});
+     const pulse=async(times:number)=>{
+      for(let i=0;i<times;i++){clock+=2500;await invoke('heartbeat');}
+     };
+     return {auth,invoke,pulse};
+    };
+    try{
+     const voice={action:'beginVoice',confirmed:true,stamp:voiceInfo.stamp};
+     const live=await open({...voice,control:true,stamp:controlInfo.stamp});
+     await live.pulse(241);
+     assert.equal(stopped.length,0);
+     await assert.rejects(local.invoke({...live.auth,key:randomUUID(),action:'heartbeat'}),/assist_expired/);
+     await live.invoke('stop');
+     await assert.rejects(live.invoke('heartbeat'),/assist_expired/);
+     const dictation=await open(voice);
+     await dictation.pulse(25);
+     clock+=3000;
+     await assert.rejects(dictation.invoke('heartbeat'),/assist_expired/);
+     const revoked=await open(voice);
+     integrations(true,{asrEnabled:false});
+     await assert.rejects(revoked.invoke('heartbeat'),/assist_changed/);
+     integrations(true);
+     await assert.rejects(revoked.invoke('heartbeat'),/assist_expired/);
+     const rebound=await open(voice),path=join(modelRoot,'config.json'),saved=readFileSync(path);
+     try{
+      const changed=JSON.parse(saved.toString());
+      changed.models.fixture.model='replacement';
+      writeFileSync(path,JSON.stringify(changed));
+      await assert.rejects(rebound.invoke('heartbeat'),/assist_changed/);
+     }finally{writeFileSync(path,saved);}
+     await assert.rejects(rebound.invoke('heartbeat'),/assist_expired/);
+     const screen={action:'begin',continuous:false,stamp:(await call(route,{action:'inspect',...target})).stamp};
+     const idle=await open(screen);
+     await idle.pulse(23);clock+=2500;
+     await assert.rejects(idle.invoke('heartbeat'),/assist_expired/);
+     const extended=await open(screen);
+     for(let i=0;i<12;i++){await extended.pulse(19);await extended.invoke('extend');}
+     await extended.pulse(11);clock+=2500;
+     await assert.rejects(extended.invoke('heartbeat'),/assist_expired/);
+     assert.deepEqual(stopped,[live,dictation,revoked,rebound,idle,extended].map(s=>s.auth.assistId));
+     assert.equal(calls.length,initial);
+    }finally{local.close();db.close();integrations(true);}
+   });
+   await controlTest.test('切窗只在空闲时生效，保留录音防重和序号，隔离旧画面和指令',async()=>{
+    const session=await start(),client=new VoiceMedia();
+    try{
+     await assert.rejects(session({...changeWindow,key:randomUUID()}),/assist_expired/);
+     await assert.rejects(session({...changeWindow,app:'其他'}),/assist_invalid/);
+     await assert.rejects(session({...changeWindow,sequence:1}),/assist_stale/);
+     assert.deepEqual(await session(changeWindow),{ok:true});
+     const original=clip(1);
+     beforeRecognition=async()=>{await assert.rejects(session(changeWindow),/assist_busy/);};
+     const first={...frame,controlId:(await session(original)).controlId};
+     beforeRecognition=async()=>{};
+     await assert.rejects(session(changeWindow),/assist_busy/);
+     controlReply=click;
+     assert.deepEqual((await session(first)).plan,JSON.parse(click));
+     await assert.rejects(session(changeWindow),/assist_stale/);
+     await client.offer(async offer=>mediaSignal.parse((await session({action:'voiceMedia',offer})).answer));
+     for(let i=0;i<120&&!client.ready;i++)await new Promise(done=>setTimeout(done,20));
+     const oldPicture=await client.send('screen',png);
+     assert.ok(oldPicture);
+     assert.deepEqual(await session({...changeWindow,sequence:1}),{ok:true});
+     await assert.rejects(session({...first,step:2,results:['旧窗口结果']}),/assist_stale/);
+     await assert.rejects(session(clip(1)),/assist_stale/);
+     await assert.rejects(session({...original,sequence:2}),/voice_stream_closed/);
+     assert.deepEqual(await session({...changeWindow,sequence:1}),{ok:true});
+     const second={...frame,app:'清单',sequence:2,controlId:(await session(clip(2))).controlId};
+     await assert.rejects(session({...second,previous:{question:'旧窗口',suggestion:'',tradeoff:'',draft:''}}),/assist_invalid/);
+     assert.equal((await session({...second,png:undefined,navigationOnly:true})).needsFrame,true);
+     await assert.rejects(session({...changeWindow,sequence:1}),/assist_busy/);
+     assert.equal((await session({...second,png:oldPicture})).mediaMissing,true);
+     controlReply=reply;
+     assert.deepEqual((await session(second)).plan,JSON.parse(reply));
+     assert.doesNotMatch(JSON.stringify(calls.at(-1)),/旧窗口/);
+     assert.deepEqual(await session({...changeWindow,sequence:2}),{ok:true});
+     await assert.rejects(session({...clip(3),tentative:true}),/assist_stale/);
+    }finally{beforeRecognition=async()=>{};controlReply=undefined;client.close();await session({action:'stop'});}
+   });
    const voice=await start();
    const rtc=new VoiceMedia();
    try{
@@ -543,6 +673,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     try{
      await started;
      await assert.rejects(voice(fifth),/assist_stale/);
+     await assert.rejects(voice({...changeWindow,sequence:5}),/assist_busy/);
      const replacement=await voice(clip(6));
      await voice({...stopTurn,sequence:5});
      beforeReply=async()=>{};controlReply=reply;
@@ -556,6 +687,51 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     beforeReply=async()=>{};controlReply=undefined;
     await voice({action:'stop'});await setting(true);
    }
+
+   await controlTest.test('前台口述切换应用只消耗一次最终转写，起草短句不传图，复核前不得发第二步',async()=>{
+    const prior=recognizedSpeech,initial=calls.length;
+    try{
+     recognizedSpeech='请打开日历。';
+     const app={action:'voiceApplication',sequence:1};
+     const pinned=await start();
+     try{await assert.rejects(pinned({...app,controlId:(await pinned(clip(1))).controlId}),/assist_invalid/);}
+     finally{await pinned({action:'stop'});}
+     const run=await start(true);
+     try{
+      const open={...app,controlId:(await run(clip(1))).controlId};
+      await assert.rejects(run({...open,name:'其他应用'}),/assist_invalid/);
+      await assert.rejects(run({...open,controlId:randomUUID()}),/assist_stale/);
+      assert.deepEqual(await run(open),{ok:true,name:'日历'});
+      await assert.rejects(run(open),/assist_stale/);
+      await run({...changeWindow,sequence:1});
+      assert.equal(calls.length,initial);
+      recognizedSpeech='请再输入栏里写行字。';
+      const request={...frame,sequence:2,navigationOnly:true,png:undefined,controlId:(await run(clip(2))).controlId,
+       controls:[{id:6,label:'备注',role:'AXTextArea',actions:['setText']}]};
+      await assert.rejects(run({...app,sequence:2,controlId:request.controlId}),/assist_stale/);
+      controlReply='愿你今天过得愉快。';
+      const response=await run(request);
+      assert.deepEqual(response.plan,{action:'setText',id:6,text:controlReply});
+      assert.equal(response.finalAction,true);
+      assert.equal(response.localNavigation,true);
+      assert.equal(calls.length,initial+1);
+      assert.doesNotMatch(JSON.stringify(calls.at(-1)),/data:image|备注|AXTextArea/);
+      await assert.rejects(run(request),/assist_stale/);
+      const second={...request,controls:[],step:2};
+      await assert.rejects(run({...second,results:['已写入']}),/assist_stale/);
+      const done=await run({...second,results:['将「备注」填写为「愿你今天过得愉快。」，已核对窗口变化']});
+      assert.match(JSON.stringify(done.plan),/未提交/);
+      assert.equal(calls.length,initial+1);
+      recognizedSpeech='在输入框里写一句话';
+      controlReply=click;
+      const forged=await run({...request,sequence:3,controlId:(await run(clip(3))).controlId});
+      assert.equal(forged.controlError,'assist_control_protocol');
+      assert.equal(forged.plan,undefined);
+      recognizedSpeech='请帮我启动计算器';
+      assert.equal((await run({...app,sequence:4,controlId:(await run(clip(4))).controlId})).name,'计算器');
+     }finally{await run({action:'stop'});}
+    }finally{recognizedSpeech=prior;controlReply=undefined;}
+   });
 
    const named=await start();
    try{
@@ -586,7 +762,8 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     assert.equal(calls.length,initial);
    }finally{recognizedSpeech='核实范围';await named({action:'stop'});}
 
-   await controlTest.test('本地选择只用本轮控件文字，降级与撤销沿用当前授权、预算及单次派发',async localTest=>{
+   await controlTest.test('后台额度已用完时，本地预热、控件选择与回退仍须授权、计量且单次派发',async localTest=>{
+    const {charged}=exhaustCalls(localTest);
     const probe='/v1/model-settings/test-local';
     const settings=await api.modelSettings();
     const testInput={expectedRevision:settings.revision,modelId:'local-picker'};
@@ -678,10 +855,12 @@ test('isolated screen and voice turns refuse the other client, discard late resu
       await run({...stopTurn,sequence:seq});
      }
      pickerContent='{"id":0}';
+     const priorCharges=charged();
      const abstain=await pick(run,5);
      assert.deepEqual(abstain.plan,JSON.parse(click));
      assert.partialDeepStrictEqual(abstain.metrics,{calls:2,inputTokens:28,outputTokens:9,usageReported:true});
      assert.equal(calls.length,initial+1);
+     assert.equal(charged(),priorCharges+2);
      await run({...stopTurn,sequence:5});
      pickerContent='{"id":9}';
      assert.partialDeepStrictEqual(await pick(run,6),{metrics:{calls:2}});
@@ -756,8 +935,10 @@ test('isolated screen and voice turns refuse the other client, discard late resu
       await call(route,request);
       assert.equal(picks.length,count);
       const active={...request,expectedRevision:enabled.revision};
+      const priorCharges=charged();
       await Promise.all([call(route,active),call(route,{...active,id:randomUUID()})]);
       assert.equal(picks.length,count+1);
+      assert.equal(charged(),priorCharges+1);
       assert.deepEqual(picks.at(-1),{model:'local-text',stream:false,temperature:0,max_tokens:1,
        messages:[{role:'user',content:'准备界面协作，只回复好。'}]});
       assert.equal(preparations().length,logged+1);
@@ -959,10 +1140,9 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     assert.equal(calls.length,started+2);
    }finally{beforeReply=async()=>{};providerDown=false;controlReply=undefined;await recover({action:'stop'});}
 
-   // A new frame is still part of the same utterance and its model-call limit.
-   const policy=new TeamStore(root),prior=policy.settings(roomId)!;
-   try{
-    policy.configure({...prior,maxRuns:1},prior.revision);
+   await controlTest.test('语音多步、纠错和起草独立于后台次数上限，保留逐次计量和暂停保护',async over=>{
+    const {policy,limit,charged}=exhaustCalls(over);
+    const priorReceipts=new Set(policy.operations().map(o=>o.id));
     const limited=await start();
     try{
      const request={...frame,controlId:(await limited(clip(1))).controlId};
@@ -970,21 +1150,45 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      controlReply=click;
      await limited(request);
      assert.equal(calls.length,initial+1);
-     await assert.rejects(limited({...request,step:2,results:['已展开']}),/team_budget_exhausted/);
-     assert.equal(calls.length,initial+1);
      controlReply=reply;
+     const nextStep={...request,step:2,results:['已展开']};
+     assert.deepEqual((await limited(nextStep)).plan,JSON.parse(reply));
+     await assert.rejects(limited(nextStep),/assist_stale/);
+     assert.equal(calls.length,initial+2);
+     assert.equal(charged(),2);
      const next=await limited({...request,sequence:2,controlId:(await limited(clip(2))).controlId});
      assert.deepEqual(next.plan,JSON.parse(reply));
      const exhausted={...request,sequence:3,controlId:(await limited(clip(3))).controlId};
      controlReply='{';
      const total=calls.length;
-     await assert.rejects(limited(exhausted),/team_budget_exhausted/);
-     assert.equal(calls.length,total+1);
+     failedPlan(await limited(exhausted),2);
+     assert.equal(calls.length,total+2);
      await assert.rejects(limited(exhausted),/assist_stale/);
+     assert.equal(charged(),5);
     }finally{controlReply=undefined;await limited({action:'stop'});}
-   }finally{
-    policy.configure(prior,policy.settings(roomId)!.revision);policy.close();
-   }
+    const voice=await launch();
+    try{
+     await assert.rejects(voice({...draft,skipBudget:true}),/assist_invalid/);
+     assert.equal(((await voice(draft)).answer as {draft:string}).draft,answer.draft);
+     await assert.rejects(voice(draft),/assist_stale/);
+     assert.equal(charged(),6);
+     const receipts=policy.operations().filter(o=>!priorReceipts.has(o.id)&&o.jobId?.startsWith('assist:')&&o.roomId===roomId&&o.counted);
+     assert.equal(receipts.length,6);
+     assert.equal(new Set(receipts.map(o=>o.witness.attemptId)).size,6);
+     const {jobId:id,witness}=receipts[0]!,budget={id,calls:1};
+     policy.reserveVoiceCall(budget,limit,witness);
+     assert.equal(budget.calls,1);
+     assert.throws(()=>policy.reserveVoiceCall(budget,limit,{...witness,adapter:'other'}),/request_witness_changed/);
+     policy.setState('all-work-paused',true);
+     try{assert.throws(()=>policy.reserveVoiceCall(budget,limit),/team_paused/);}
+     finally{policy.setState('all-work-paused',false);}
+     assert.deepEqual(policy.settings(roomId),limit);
+     policy.configure({...limit,paused:true},limit.revision);
+     await assert.rejects(voice({...draft,sequence:2}),/assist_expired|assist_changed/);
+     await assert.rejects(launch(),/team_paused/);
+     assert.equal(charged(),6);
+    }finally{await voice({action:'stop'});}
+   });
   });
 
   await t.test('桌面完成两步导航不传图片，视觉提问按需补图，回执异常不重发且新口述能恢复',async()=>{
@@ -1062,6 +1266,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
   });
 
   await t.test('an in-flight voice draft does not block ASR, cancellation or the corrected draft',async streams=>{
+   const {charged}=exhaustCalls(streams);
    const server=new WebSocketServer({server:provider});
    const endpoint=baseUrl.replace('http:','ws:');
    await api.saveIntegrationSettings({section:'voice',expectedRevision:(await api.integrationSettings()).revision,
@@ -1164,13 +1369,16 @@ test('isolated screen and voice turns refuse the other client, discard late resu
      try{
       const first=await invoke({action:'voiceAudio',packet:{action:'start'},sequence:1});
       assert.ok(Number.isSafeInteger(first.visionStartMs));
+      await assert.rejects(invoke({action:'changeVoiceWindow',sequence:0}),/assist_busy/);
       assert.equal((await invoke(frame)).skipped,true);
       await invoke({action:'voiceAudio',packet:{action:'cancel',id:first.id}});
+      assert.deepEqual(await invoke({action:'changeVoiceWindow',sequence:0}),{ok:true});
       assert.equal((await invoke({...frame,clip:first.id})).skipped,true);
      }finally{await invoke({action:'stop'});}
      await assert.rejects(invoke(frame),/assist_expired/);
     });
     await streams.test('试探录音保留上句在途看屏回执，只有确认改口才清除摘要',async()=>{
+     const priorCharges=charged();
      const db=new TeamStore(root);
      const local=new ScreenAssistHost(f.upstream,db,new TeamCoordinator(f.upstream,db,host!.epoch),()=>{});
      const auth=authorize();
@@ -1217,6 +1425,7 @@ test('isolated screen and voice turns refuse the other client, discard late resu
       assert.equal(lease.observer,undefined);
       assert.equal(lease.visionSequence,undefined);
       assert.equal(calls.length,initial+1);
+      assert.equal(charged(),priorCharges+1);
      }finally{
       resume();beforeReply=async()=>{};controlReply=undefined;finalSpeech='最终修改';
       local.close();db.close();

@@ -1,7 +1,7 @@
 import {pinyin} from 'pinyin-pro';
 import {controlStepLimit,dangerousVoiceControl,type VoiceControl,type ControlPlan} from '../protocol/voice-control.js';
 
-type Target={label:string;role:string;panelLauncher?:true;checkbox?:string};
+type Target={label:string;role:string;panelLauncher?:true;spelled?:true;checkbox?:string};
 export type Navigation={targets:Target[];notice?:string;missing?:true};
 const blocked=(notice:string):Navigation=>({targets:[],notice});
 const unclear=()=>blocked('没有找到唯一匹配的控件。请说出窗口上的完整名称。');
@@ -32,6 +32,29 @@ export function narrationOnly(speech:string){
  const text=clean(speech);
  return question.test(text)||stop.test(text)||negative.test(text)||
   /^["'「“【<]|(?:例如|比如|原话|示例|假设|写着|提到|转述|描述|读出|念出|说的是|意思是|这句|刚才|刚刚|已经|试想|就会|会不会|的话|以后|之后会|的时候|好像|是不是|对不对)/u.test(text);
+}
+
+// The verb 按 can also introduce a criterion (按日期排序). Callers must require
+// a complete control noun. Only strip references to the current surface.
+const currentSurface=/^(?:你)?(?:这个|当前(?:这个)?|现在的|该)?(?:界面|页面|窗口|屏幕)(?:[里中上]的?|的|(?=最?(?:底部|下方|下边|下面|底下)))/u;
+export function spokenControlNoun(speech:string){
+ const text=clean(speech).replace(end,'');
+ if(text.length>160||narrationOnly(text))return;
+ const command=text.replace(/^(?:现在)?(?:请|麻烦|劳驾)?(?:你)?(?:帮我|替我|给我)?(?:先|直接)?/u,'');
+ const phrase=command.startsWith('在')&&currentSurface.test(command.slice(1))?command.slice(1).replace(currentSurface,''):command;
+ const verb=/^(?:按一下|按一按|按下(?!方|边|面|一[页项步])|按(?!照|顺序|次序|住|着|了|过)|点击|点按|单击|点一下|点下(?!方|边|面|一[页项步])|点|聚焦到?|把光标放到|把光标移到)/u.exec(phrase)?.[0];
+ if(!verb)return;
+ const raw=phrase.slice(verb.length).replace(/吧$/u,'');
+ if(!/^[\p{L}\p{N}_-]{1,76}$/u.test(raw)||/^(?:了|过|的是)|别|勿|取消|再按|再点|然后|接着|并且|或|还是|不想|暂缓|先停/u.test(raw))return;
+ const target=raw.replace(currentSurface,'');
+ return {verb,target,scoped:raw!==target||phrase!==command};
+}
+export function spokenButtonName(speech:string){
+ const phrase=spokenControlNoun(speech);
+ if(!phrase||/^(?:聚焦|把光标)/u.test(phrase.verb)||!phrase.verb.startsWith('按')&&!phrase.scoped)return;
+ const name=/^(.+?)(?:按钮|按键)$/u.exec(phrase.target)?.[1];
+ if(!name||/^(?:这个|那个|哪个|任意|随便|一个|一下|一按|下|了|过)$|按钮|按键/u.test(name))return;
+ return name;
 }
 
 // A prefix is sufficient to block an operation, but never sufficient to
@@ -74,8 +97,9 @@ export function operationRequested(speech:string,step:number){
 }
 function imperative(phrase:string){
  const verb=phrase.replace(/^(?:现在)?(?:请|麻烦|劳驾)?(?:你)?(?:帮我|替我|给我)?(?:先|依次|直接)?/u,'');
- return change.test(verb)||expand.test(verb)||
+ return change.test(verb)||expand.test(verb)||!!spokenButtonName(phrase)||
   /^(?:按一下|勾选|选取|填写|填入|输入|键入|写入|滚动|滑动|翻到|翻页|下拉|上滑|下滑|[向往][上下](?:滚|滑|翻))/u.test(verb)||
+  /^在[\p{L}\p{N}_-]{0,61}(?:输入框|输入栏|输入区|文本框|编辑框|字段)(?:里面|中|里|内)?,?(?:随便)?写(?!了|过|着|有|的).+/u.test(verb)||
   /^(?:把|将|在).{1,100}(?:点击|点一下|切换|切到|展开|收起|勾选|选中|滚动|填写|填入|输入|键入|写入|改成|改为)/u.test(verb);
 }
 
@@ -197,6 +221,33 @@ function panelLauncher(name:string,controls:VoiceControl[]){
  return button;
 }
 
+// Dictation can separate individually pronounced letters with commas and
+// group a pair as an initialism. A fragment that is itself a control or a
+// disclosure target makes the spelling ambiguous, including on refresh.
+function spelledLauncher(name:string,controls:VoiceControl[]){
+ const button=panelLauncher(name,controls);
+ if(!button)return;
+ for(const other of controls){
+  if(other===button)continue;
+  for(const label of names(clean(other.label))){
+   const part=label.replace(/^(?:展开|收起|显示|隐藏|打开|折叠)/u,'').replace(/按钮$/u,'');
+   if(/^(?:点击|点按|单击|按钮)$/u.test(label)||part&&name.includes(part))return;
+  }
+ }
+ return button;
+}
+
+function spelledDisclosure(speech:string,controls:VoiceControl[]){
+ const match=/^请?(?:(点击|点按|单击)[,。]?[ \t]*)?展开[,。]?[ \t]*([a-zA-Z]+(?:[ \t,]+[a-zA-Z]+){2,23})(?:[ \t]*(?:[,。][ \t]*)?(按钮))?[。.!]?$/u.exec(speech.normalize('NFKC').trim());
+ if(!match||Boolean(match[1])!==Boolean(match[3]))return;
+ const parts=match[2]!.split(/[ \t,]+/u);
+ if(parts.filter(p=>p.length===1).length<2||parts.some(p=>p.length!==1&&!/^[A-Z]{2}$/u.test(p)))return;
+ const name=parts.join('').toLowerCase();
+ const button=spelledLauncher(name,controls);
+ if(!button)return unclear();
+ return {targets:[{role:button.role,label:button.label,panelLauncher:true,spelled:true}]} satisfies Navigation;
+}
+
 // Only a named, reversible button can offer its actual label for confirmation.
 // Keep the original transcript and use the visible name for the approval.
 function disclosureCandidate(verb:string,heard:string,controls:VoiceControl[]):Navigation{
@@ -246,12 +297,23 @@ export function spokenNavigation(speech:string,controls:VoiceControl[]):Navigati
   text=correction[1]!;
  }
  if(narrationOnly(text))return;
+ const buttonName=spokenButtonName(text);
+ if(buttonName){
+  if(dangerousVoiceControl.test(buttonName)||controls.length>=100)return unclear();
+  const matches=controls.filter(c=>c.role==='AXButton'&&[buttonName,buttonName+'按钮',buttonName+'按键'].includes(clean(c.label)));
+  const target=matches[0];
+  if(!target)return {...unclear(),missing:true};
+  if(matches.length!==1||!target.actions.includes('click')||dangerousVoiceControl.test(target.label))return unclear();
+  return {targets:[{role:target.role,label:target.label}]};
+ }
  // A clipped utterance may contain only the verb. It does not identify
  // a target, even when there is only one likely match in this window.
  if(/^(?:请|麻烦)?(?:你)?(?:帮我)?(?:先)?(?:展开|显示|打开|隐藏|切换到|切换至|选择|点击|点按|单击)$/u.test(text))
   return blocked('只听到了操作，没听清目标。请再说一次操作和控件名称。');
  // Composite requests involving content, input or scrolling need the full scene.
  if(/填写|输入|写入|勾选|滚动|查找|搜索|阅读|并告诉/u.test(text))return;
+ const spelled=spelledDisclosure(speech,controls);
+ if(spelled)return spelled;
  // A pause can separate a disclosure verb and a complete Latin name.
  // Do not join a split word, a list of controls or two instructions.
  const named=/^(?:请)?(?:展开([\p{L}\p{M}]{2,24})|(?:点击|点按|单击)展开([\p{L}\p{M}]{2,24})按钮)$/u.exec(text);
@@ -369,7 +431,7 @@ export function navigationStep(plan:Navigation,step:number,controls:VoiceControl
  const matching=candidates(new Set([clean(target.label)]),controls);
  const current=matching[0];
  if(matching.length!==1||!current||current.role!==target.role||current.label!==target.label||target.checkbox!==undefined&&current.value!==target.checkbox||
-    target.panelLauncher&&panelLauncher(clean(target.label),controls)!==current)
+    target.panelLauncher&&(target.spelled?spelledLauncher:panelLauncher)(clean(target.label),controls)!==current)
   return answer('已核对 '+verified+' 步。下一项控件已变化，已停止。');
  if(current.role==='AXRadioButton'&&current.value!=='未选中'){
   if(current.value==='已选中'&&plan.targets.length===1)return answer('「'+target.label+'」已经选中，无需切换。');

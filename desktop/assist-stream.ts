@@ -7,6 +7,7 @@ import {dangerousVoiceControl} from '../src/protocol/voice-control.js';
 
 export type StreamWindow={
  pid:number;window:number;stamp:string;bundle:string;app:string;document?:string;
+ frontTitle?:string;
  x:number;y:number;width:number;height:number
 };
 export type HardwareVideoFrame={
@@ -129,7 +130,8 @@ export class WindowStream{
  private open(){
   if(this.dead)throw unavailable();
   if(this.child)return this.child;
-  const child=this.child=spawn(this.helper,['--assist-stream',String(this.ref.pid),String(this.ref.window)],
+  const child=this.child=spawn(this.helper,['--assist-stream',String(this.ref.pid),String(this.ref.window),
+   ...(this.ref.frontTitle!==undefined?['front']:[])],
     {stdio:['pipe','pipe','ignore']});
   const stop=()=>this.close();
   child.on('error',stop);
@@ -197,6 +199,7 @@ export class WindowStream{
       }
       if(typeof h.title!=='string'||this.ref.document&&this.ref.document!==h.document||
          h.document!==undefined&&typeof h.document!=='string')throw invalid();
+      if(this.ref.frontTitle!==undefined&&(h.frontmost!==true||this.ref.frontTitle!==h.title||this.ref.document!==h.document))throw invalid();
       if(this.binding&&(this.binding.title!==h.title||this.binding.document!==h.document))throw invalid();
       if((command==='wait'||command==='pin'||command==='exp'||command==='pnl'||command==='prove'||command==='web'||h.revision!==undefined)&&!isRevision(h.revision))throw invalid();
       if(command==='roi'){

@@ -21,6 +21,7 @@ export class AssistVoiceAudio{
  private stream?:VoiceStream;
  private current?:{id:string;controller:AbortController};
  private used=new Set<string>();
+ get occupied(){return !!this.current||!!this.stream?.occupied;}
  constructor(private revision:string,streaming:boolean,private signal:AbortSignal){
   if(streaming)this.stream=new VoiceStream();
   signal.addEventListener('abort',()=>this.stream?.close(),{once:true});

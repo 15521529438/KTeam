@@ -8,6 +8,13 @@ const refreshFields={initial:'videoInitial',window:'videoWindow',geometry:'video
 // Stable numeric codes in the order in which the bounded observer
 // accepted images. Join to usage by visionStartMs and observation index.
 const reasonCode={initial:1,window:2,geometry:3,depth:4,spread:5,ax:6,oversize:7,delta:8,multi:9} as const;
+// Stable identifiers only. Do not store messages, transcripts or provider payloads.
+const failures=new Map<string,number>([
+ ['team_budget_exhausted',1],['team_paused',2],['assist_model_rate_limit',3],['assist_model_quota',4],
+ ['assist_model_balance',5],['assist_control_protocol',6],['assist_control_provider',7],['assist_capture',8],
+ ['assist_changed',9],['assist_taken_over',10],['assist_recheck_failed',11],['assist_effect_unknown',12],
+ ['assist_capture_sensitive',13],['assist_permission',14],['assist_timeout',15],
+]);
 const videoFields={reused:'videoReused',deferred:'videoDeferred',moving:'videoMoving',key:'videoKeyFrames',tile:'videoTiles',same:'videoDuplicates',near:'videoSimilar',skipped:'videoSkipped'} as const;
 type Mark={frames?:number;video?:Record<string,number>;start:number;hintAt?:number;stop?:number;quiet?:number;kind?:number;base:Stats};
 const empty=()=>({audioBytes:0,screenBytes:0,audioPackets:0,screenFrames:0,fallbacks:0});
@@ -112,7 +119,8 @@ export class VoiceTiming{
     case 'approval':n.approvalMs+=ms;if(values.stopToDispatchMs===undefined)values.firstApprovalMs=n.approvalMs;break;
     case 'native':values.nativeObservations=(values.nativeObservations??0)+1;break;
     case 'localPlan':values.localPlans=(values.localPlans??0)+1;break;
-    case 'panelLauncherGone':case 'panelInverse':case 'panelBody':
+    case 'panelPriorRead':case 'panelBodyReadStart':case 'panelBodyReadEnd':
+    case 'panelLauncherGone':case 'panelInverse':case 'panelToolbar':case 'panelBody':
      if(dispatch!==undefined)values[event+'Ms']??=ms;
      break;
     case 'localReceipt':values.localReceiptMs??=ms;break;
@@ -142,9 +150,10 @@ export class VoiceTiming{
    if(m.corrected)n.corrected++;
    if(!m.usageReported)n.usageReported=0;
   };
-  const finish=(failed=false,interrupted=false)=>{
+  const finish=(failed=false,interrupted=false,error?:unknown)=>{
    if(done)return;
    done=true;
+   if(failed&&!interrupted)values.failureKind=error instanceof Error?failures.get(error.message)??0:0;
    const current=media?.stats??empty();
    for(const key of Object.keys(current) as (keyof Stats)[])values[key]=current[key]-this.previous[key];
    values.audioBytes=audioBytes;values.audioPackets=audioPackets;
