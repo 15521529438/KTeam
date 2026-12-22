@@ -2,8 +2,18 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import {VoiceComputer} from '../desktop/voice-computer.js';
+import {createAssistCapture} from '../desktop/assist-capture.js';
 import {spokenConversation} from '../src/service/spoken-conversation.js';
 import {VoiceControlSession} from '../src/service/voice-control.js';
+
+test('无效窗口无法启动会话查找或点击，也不能获取一次性的控制授权',async()=>{
+ const capture=createAssistCapture();
+ const forbidden=():never=>assert.fail('invalid binding reached privileged operation');
+ try{
+  await assert.rejects(capture.openConversation(randomUUID(),'乐闻',new AbortController().signal,
+   {check:forbidden,close(){}},forbidden,forbidden),/assist_changed/);
+ }finally{capture.close();}
+});
 
 test('只从完整的打开来信指令提取姓名，不纠正同音字，也不把发送或串联指令改成开会话',()=>{
  for(const phrase of ['请打开乐闻发给我的消息。','麻烦帮我打开乐闻发来的消息','把乐闻给我发的那条消息打开','切换到我和乐闻的会话','查看乐闻的消息'])

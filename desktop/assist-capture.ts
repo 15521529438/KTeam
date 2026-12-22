@@ -1829,9 +1829,15 @@ export function createAssistCapture(){
     await verify(ref,'control',live);
     return driver(live);
    },async ({client,treeText,command,version},live)=>{
-    const read=async()=>{
+    const read=async(beforeClick=false)=>{
      const call=await guardTools(client,live);
      const tree=await readAssistTree(ref,async args=>(await call('get_window_state',args)).data,treeText);
+     if(beforeClick){
+      // The AX read can outlive a grant. Revalidate both the host and
+      // the driver's permissions and recording state before dispatch.
+      await revalidate();
+      if((await call('get_recording_state',{})).data.enabled!==false)return fail();
+     }
      const [,binary]=await Promise.all([verify(ref,'control',live),driver(live)]);
      if(command!==binary.command||version!==binary.version||ref!==controlled(id)||tree.title!==ref.frontTitle||
         !tree.entrySnapshot||tree.bounds!=null&&!sameFrame(tree.bounds,ref))return fail('assist_changed');
@@ -1842,8 +1848,7 @@ export function createAssistCapture(){
     const first=await read();
     const target=conversationTarget(first.nodes,name);
     if(target.status!=='unique')return {frame:undefined,status:target.status};
-    await revalidate();
-    const current=await read();
+    const current=await read(true);
     const fresh=conversationTarget(current.nodes,name);
     if(fresh.status!=='unique'||fresh.key!==target.key||first.snapshot===current.snapshot||
        !target.token.startsWith(first.snapshot+':')||!fresh.token.startsWith(current.snapshot+':'))return fail('assist_changed');
