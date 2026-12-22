@@ -1,7 +1,7 @@
 import {appendVoiceMetrics} from '../src/service/voice-diagnostics.js';
 
 const fields=[
- 'failureKind',
+ 'failureKind','sourceCheck',
  'effect1Ms','effect2Ms','effect3Ms','effect4Ms','effect5Ms','effect6Ms','effect7Ms',
  'webInverse1','webInverse2','webInverse3','webInverse4','webInverse5','webInverse6','webInverse7',
  'driverAckMs','repaintWaitMs','axReadMs','receiptCheckMs','nativePinned','nativeProven','earlyReceipt','nativeDispatch',

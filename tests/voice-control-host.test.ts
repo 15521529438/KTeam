@@ -333,6 +333,68 @@ test('流式叫停和维持现状在主机结束，旧动作作废且不需要�
  }
 });
 
+test('消息草稿只凭当前最终口述领取一次，目标与内容不能被应用、会话或视觉规划复用',()=>{
+ for(const [speech,expected] of [
+  ['给青禾发一段文字消息，说早上好。消息后面带上[测试]',{name:'青禾',text:'早上好。[测试]'}],
+  ['给青禾发消息说早上好，后面加上左方括号，例会，右方括号。',{name:'青禾',text:'早上好[例会]'}],
+  ['在当前绘画里发消息说周五见，后面加上左方括号例会，右方括号。',{text:'周五见[例会]'}],
+  ['再这个对画里发送一条消息，内容是我在绘画。',{text:'我在绘画。'}],
+  ['给绘画发消息说会话',{name:'绘画',text:'会话'}],
+  ['给青禾发个消息',{name:'青禾'}],['在当前会话里发消息说你好！',{text:'你好！'}]
+ ] as const){
+  const host=new VoiceControlSession(),id=speak(host,speech);
+  for(const args of [[randomUUID(),1,0],[id,2,0],[id,1,1]] as const){
+   assert.throws(()=>host.claimMessage(args[0],args[1],args[2]),/assist_stale/);
+  }
+  assert.throws(()=>host.claimConversation(id,1,0),/assist_stale/);
+  assert.throws(()=>host.claimApplication(id,1,0),/assist_stale/);
+  assert.deepEqual(host.claimMessage(id,1,0),expected);
+  assert.throws(()=>host.claimMessage(id,1,0),/assist_stale/);
+  assert.throws(()=>host.claimNavigation(step(id),0),/assist_stale/);
+  assert.throws(()=>host.claim(step(id),0),/assist_stale/);
+  assert.equal(host.canChangeWindow(1),true);
+ }
+});
+
+test('消息领取拒绝未说完、改口、取消和非消息口述，不消耗其他有效操作',()=>{
+ const host=new VoiceControlSession(),id=speak(host,'给青禾发消息说早安');
+ const capture=host.audio({action:'transcribe',id:randomUUID(),audioBase64:''},0,2,true);
+ assert.throws(()=>host.claimMessage(id,1,0),/assist_stale/);
+ const next=capture.finish({text:'给星禾发消息说午安'})!;
+ assert.throws(()=>host.claimMessage(id,1,0),/assist_stale/);
+ assert.deepEqual(host.claimMessage(next,2,1),{name:'星禾',text:'午安'});
+ const cancelled=speak(host,'给星禾发个消息',3);
+ host.interrupt(3);
+ assert.throws(()=>host.claimMessage(cancelled,3,2),/assist_stale/);
+ for(const text of ['不要给青禾发消息说早安','给青禾和星禾发个消息','给青禾发消息说验证码是示例',
+  '在当前绘画里发消息给青禾说早安','在当前绘画里发消息说早安然后点击发送','在当前绘画里发消息说取消',
+  '在当前回话里发消息说早安','在绘画里发消息说早安','在当前绘画里不要发消息说早安',
+  '给青禾发消息说早安，后面加上左中括号例会右方括号','给青禾发消息说早安，后面加上左中括号例会']){
+  const rejected=new VoiceControlSession(),invalid=speak(rejected,text);
+  assert.throws(()=>rejected.claimMessage(invalid,1,0),/assist_stale/);
+ }
+ const read=new VoiceControlSession(),conversation=speak(read,'打开青禾发给我的消息');
+ assert.throws(()=>read.claimMessage(conversation,1,0),/assist_stale/);
+ assert.equal(read.claimConversation(conversation,1,0),'青禾');
+ const application=speak(read,'打开日历',2);
+ assert.throws(()=>read.claimMessage(application,2,1),/assist_stale/);
+ assert.equal(read.claimApplication(application,2,1),'日历');
+});
+
+test('只说发消息仍使用手动引导，视觉通路不能借草稿请求执行动作或将正文传给模型',async()=>{
+ for(const text of ['发消息','给青禾发送一段文字消息，内容是“明天见。”','发消息说你明天有空吗？']){
+  for(const local of [true,false]){
+   const host=new VoiceControlSession(),id=speak(host,text);
+   if(text==='发消息')assert.throws(()=>host.claimMessage(id,1,0),/assist_stale/);
+   const offer=local?host.claimNavigation(step(id),0):host.claim(step(id),0);
+   assert.ok(offer?.local);
+   const plan=await offer.generate(async()=>assert.fail('消息草稿不应进入模型规划'));
+   assert.ok(plan.action==='answer'&&plan.text.includes('手动发送'));
+   assert.throws(()=>host.claimMessage(id,1,0),/assist_stale/);
+  }
+ }
+});
+
 test('明确发送请求在主机本地结束，只引导人工核对，不调用模型、不产生可执行步骤',async()=>{
  const session=new VoiceControlSession();
  const input=step(speak(session,'请帮我发消息给同事'));

@@ -201,14 +201,14 @@ test('句中停顿后续说即作废前半句提示，滞后的短句不能抢�
 });
 
 test('未说完时允许换气两秒，续说只交付本段终稿，未续说也有明确的等待上限',async()=>{
- for(const resume of [true,false]){
-  let partial='先帮我看一下';
+ for(const [start,finished,frames] of [['先帮我看一下','先帮我看一下左下角',40],['请帮我打开。','请帮我打开日历',19]] as const)for(const resume of [true,false]){
+  let partial:string=start;
   const s=session(action=>{
    if(action.action==='audio'&&['audio','finish'].includes(action.packet.action))return Promise.resolve({text:partial});
   });
-  await s.feed(40,1100);await s.feed(100,0);
+  await s.feed(frames,1100);await s.feed(100,0);
   assert.deepEqual(s.edges,['start']);assert.deepEqual(s.model(),[]);
-  if(resume){partial+='左下角';await s.feed(30,1200);}
+  if(resume){partial=finished;await s.feed(30,1200);}
   await s.feed(110,0);
   assert.deepEqual(s.ends,[resume?1300:2200]);
   assert.deepEqual(s.actions.filter(a=>a.action==='draft'),[{action:'draft',sequence:1,question:partial}]);

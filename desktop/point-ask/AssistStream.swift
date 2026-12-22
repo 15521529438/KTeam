@@ -461,15 +461,6 @@ struct HostDisclosure:Decodable {
         return row
     }
 
-    // A transient AX transport failure invalidates the entire read. Rebind
-    // from scratch once, under the original input counters and deadline.
-    static func preflight(active:() -> Bool,inspect:(_ failed:(AXError) -> Void) -> Bool) -> Bool {
-        var transient = false
-        if inspect({ transient = $0 == .cannotComplete }) { return true }
-        guard transient, active() else { return false }
-        return inspect({ _ in })
-    }
-
     fileprivate func checkOrSubmit(_ submit:Bool) -> Bool {
         guard Self.lock.try() else { return false }
         defer { Self.lock.unlock() }
@@ -478,7 +469,7 @@ struct HostDisclosure:Decodable {
             guard let row = checked(gate,preflight:false) else { return false }
             return PinnedButton.checkedSidebar(self,gate,row:row,submit:true)
         }
-        return Self.preflight(active:{ gate.active }) { failed in
+        return AssistCapture.preflight(active:{ gate.active }) { failed in
             guard let row = checked(gate,preflight:true) else { return false }
             return PinnedButton.checkedSidebar(self,gate,row:row,submit:false,failed:failed)
         }

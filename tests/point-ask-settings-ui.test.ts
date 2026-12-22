@@ -43,7 +43,10 @@ test('随处问快捷键紧跟通用设置中的发送消息，按实际快捷�
   assert.match(both, /单独按下左或右 Option.*切换输入法/);
   assert.doesNotMatch(tap, /如与切换输入法冲突/);
   const primary = voice('Command+Shift+Alt+Space');
-  assert.match(primary, /语音协作快捷键.*不会自动开麦或共享画面/);
+  for (const hint of [primary, tap, both]) {
+    assert.match(hint, /语音协作快捷键.*唤起后自动开启麦克风.*操作模式.*按需将当前窗口画面发给模型/);
+    assert.doesNotMatch(hint, /不会自动开麦/);
+  }
   assert.match(primary, /value="Command\+Shift\+Alt\+Space" selected="">⇧⌥⌘ 空格/);
   assert.doesNotMatch(primary, /disabled|role="alert"/);
   assert.match(voice('Control+Shift+Space', true), /selected="">⌃⇧ 空格.*不可用.*保留当前设置/);
