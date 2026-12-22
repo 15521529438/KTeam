@@ -88,11 +88,12 @@ enum AssistApplication {
         "界面","详情","应用","程序","软件","助手","工具","浏览器","桌面","系统","权限","账户","账号","帮助"
     ]
 
-    private static func pronunciation(_ name:String) -> String? {
-        // Ignore tone differences in a suggestion, keeping syllable
-        // boundaries and the distinction between u and ü.
+    private static func pronunciation(_ name:String,withTones:Bool = false) -> String? {
+        // Keep syllable boundaries and the distinction between u and ü.
+        // Only the candidate search may ignore tones.
         guard let pinyin = name.applyingTransform(.mandarinToLatin,reverse:false),
               pinyin.split(separator:" ").count == name.count else { return nil }
+        if withTones { return pinyin }
         let tones = CharacterSet(charactersIn:"\u{0300}\u{0301}\u{0304}\u{030C}")
         return String(pinyin.decomposedStringWithCanonicalMapping.unicodeScalars.filter { !tones.contains($0) })
     }
@@ -112,7 +113,7 @@ enum AssistApplication {
 
         // The persistent reader indexes all names once. Single-shot checks
         // and execution prepare only what their one request can use.
-        init(_ entries:[Names],only:String? = nil,suggestions:Bool = true) {
+        init(_ entries:[Names],only:String? = nil) {
             self.entries = entries
             for (index,entry) in entries.enumerated() {
                 for alias in Set(entry.aliases.compactMap(key)) { exact[alias,default:[]].append(index) }
@@ -124,7 +125,7 @@ enum AssistApplication {
                     if Self.eligible(tail) { suffixes[tail,default:[]].insert(label) }
                 }
             }
-            guard suggestions, only.map({ suffixes[$0] == nil }) ?? true else { return }
+            guard only.map({ suffixes[$0] == nil }) ?? true else { return }
             for (tail,labels) in suffixes {
                 if let sound = pronunciation(tail) { sounds[sound,default:[]].formUnion(labels) }
             }
@@ -133,13 +134,25 @@ enum AssistApplication {
         func match(_ name:String,inspect:Bool) throws -> NameMatch {
             if let found = exact[name] { return NameMatch(indices:found,fullName:nil,suggestion:false) }
             guard Self.eligible(name) else { throw Status.notFound }
-            let suggestion = suffixes[name] == nil
-            let labels = suffixes[name] ?? (inspect ? pronunciation(name).flatMap { sounds[$0] } : nil)
+            let literal = suffixes[name]
+            let labels = literal ?? pronunciation(name).flatMap { sounds[$0] }
             guard let labels, let full = labels.first, let normalized = key(full), let copies = exact[normalized]
                 else { throw Status.notFound }
             guard labels.count == 1, copies.allSatisfy({ named(normalized,aliases:entries[$0].declared) })
                 else { throw Status.ambiguous }
-            return NameMatch(indices:copies,fullName:full,suggestion:suggestion)
+            // Never break a tie by similarity or running state. For a unique
+            // name allow one substituted character only when the entire
+            // spoken name (including tones) still matches the declared tail.
+            let tail = String(full.suffix(name.count))
+            let hintOnly = literal == nil && !Self.sameReading(name,tail)
+            guard inspect || !hintOnly else { throw Status.notFound }
+            return NameMatch(indices:copies,fullName:full,suggestion:hintOnly)
+        }
+
+        private static func sameReading(_ heard:String,_ tail:String) -> Bool {
+            guard zip(heard,tail).filter({ $0 != $1 }).count == 1,
+                  let reading = pronunciation(heard,withTones:true) else { return false }
+            return reading == pronunciation(tail,withTones:true)
         }
     }
 
@@ -323,10 +336,10 @@ enum AssistApplication {
         let entries:[Entry]
         let index:NameIndex
         let expires:TimeInterval
-        init(_ version:Version,only:String? = nil,inspect:Bool = true) {
+        init(_ version:Version,only:String? = nil) {
             self.version = version
             entries = inventory(version)
-            index = NameIndex(entries.map(\.names),only:only,suggestions:inspect)
+            index = NameIndex(entries.map(\.names),only:only)
             expires = ProcessInfo.processInfo.systemUptime + 30
         }
     }
@@ -631,7 +644,7 @@ enum AssistApplication {
         guard trustedParent, args.count == (inspect ? 1 : 5), let name = key(args[0]) else { return report(.blocked) }
         let watch = Guard()
         do {
-            let catalog = Catalog(Version(),only:name,inspect:inspect)
+            let catalog = Catalog(Version(),only:name)
             let (plan,selected) = try resolve(name,inspect:inspect,catalog:catalog)
             if inspect { return selected.preview(plan) }
             guard !selected.suggestion else { return report(.blocked) }

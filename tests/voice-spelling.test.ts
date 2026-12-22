@@ -10,6 +10,41 @@ function say(host:VoiceControlSession,question:string,sequence:number,committed=
 }
 const forbidden=():never=>assert.fail('unexpected access to model, screen or window action');
 
+test('唯一同音应用按本轮原名领取和派发，不能改写用户明确指定的字',async()=>{
+ for(const question of ['打开青河','打开星河青河','打开青合，河流的河']){
+  const spelling=question.includes('，'),name=question.includes('星河')?'星河青河':'青河';
+  const session=new VoiceControlSession(),controlId=say(session,question,1);
+  const source={pid:2,window:3,stamp:'window'},binding='c'.repeat(64);
+  const issued:string[]=[];
+  const computer=new VoiceComputer({
+   async frontControl(){return {id:randomUUID(),app:'示例',label:'示例',identity:'a',windowKey:'a'};},
+   startControl(){},watchInput(){return {async check(){},close(){}};},async applicationSource(){return source;},
+   close(){},controlList:forbidden,observe:forbidden,perform:forbidden
+  },{
+   async check(heard){
+    assert.equal(heard,name);
+    return {status:'running',fullName:'星河青禾',binding};
+   },
+   async perform(heard,actual,key){
+    assert.equal(key,binding);assert.equal(actual,source);issued.push(heard);
+    return 'activated';
+   }
+  });
+  try{
+   await computer.followFront();
+   const result=await computer.run({question,sequence:1,controlId,localNavigation:true,guard(){},async revalidate(){},
+    async claimApplication(clarify){
+     assert.equal(clarify,false);
+     return session.claimApplication(controlId,1,0,clarify);
+    },
+    async claimSpelling(){return session.claimSpelling(controlId,1,0).name;},request:forbidden});
+   assert.match(JSON.stringify(result),spelling?/未切换/:/已切换到星河青禾/);
+   assert.deepEqual(issued,spelling?[]:[name]);
+   assert.throws(()=>session.claimApplication(controlId,1,0),/assist_stale/);
+  }finally{computer.close();}
+ }
+});
+
 test('同音建议不启动，口述纠字只切换一次，重复解释不会再次执行或发给视觉模型',async()=>{
  for(const mode of ['separate','merged','mismatch','takeover','unknown'] as const){
   const session=new VoiceControlSession();

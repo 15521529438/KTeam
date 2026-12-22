@@ -58,6 +58,24 @@ let heard = try match("清河",in:pair,inspect:true)
 precondition(heard.indices == [0,1] && heard.suggestion && heard.fullName == "星河青禾")
 let differentTone = try match("晴河",in:pair,inspect:true)
 precondition(differentTone.suggestion && differentTone.fullName == "星河青禾")
+for name in ["青河","星河青河"] {
+    for inspect in [true,false] {
+        for only:String? in [nil,name] {
+            let resolved = try Action.NameIndex(pair,only:only).match(name,inspect:inspect)
+            precondition(!resolved.suggestion && resolved.indices == [0,1] && resolved.fullName == "星河青禾")
+        }
+        let literal = try match(name,in:pair + [appName(name)],inspect:inspect)
+        precondition(literal.indices == [2] && literal.fullName == nil && !literal.suggestion)
+        nameFailure(name,pair + [appName("星河清禾")],.ambiguous,inspect:inspect)
+        nameFailure(name,pair + [.init(file:"星河青禾",declared:["Other"])],.ambiguous,inspect:inspect)
+        nameFailure(name,[.init(file:"星河青禾",declared:["Other"])],inspect:inspect)
+    }
+}
+let toneMismatch = try match("晴禾",in:pair,inspect:true)
+precondition(toneMismatch.suggestion)
+nameFailure("晴禾",pair,inspect:false)
+nameFailure("设置",[appName("星河设至")],inspect:false)
+nameFailure("青期",pair,inspect:false)
 nameFailure("清河",pair,inspect:false)
 nameFailure("青禾",pair + [appName("山间青禾")],.ambiguous)
 nameFailure("清河",pair + [appName("山间青禾")],.ambiguous)

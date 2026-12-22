@@ -605,6 +605,9 @@ export class VoiceComputer{
       if(claimed!==target.name)throw failure('assist_invalid');
       guard();
       input.metric?.('localPlan');input.metric?.('plan');
+      // An explicit spelling must not be corrected back to a homophone.
+      if(spelling&&'fullName' in match&&match.fullName&&!match.fullName.endsWith(target.name))
+       return answer('没有找到用字为「'+target.name+'」的应用，未切换。');
       if(!('binding' in match)){
        if(match.status==='suggestion')return answer('你说的是「'+match.fullName+'」吗？可以说「打开'+match.fullName+'」，或告诉我哪个字听错了。');
        if(match.status==='ambiguous')return answer('有多个同名应用，未切换。请说出完整的应用名称。');
