@@ -10,8 +10,10 @@ export function spokenConversation(speech:string){
  const open=/^(?:打开|切到|切换到|进入|查看|看一下|看看|点开)(?:一下)?\s*(.+?)\s*(?:吧)?$/u.exec(command)?.[1]??
   /^(?:把|将)\s*(.+?)\s*(?:打开|点开|调出来)$/u.exec(command)?.[1];
  if(!open)return;
- const sender=/^(?:来自\s*)?(.+?)(?:刚刚|刚才|刚)?(?:发给我|发送给我|给我发来|给我发|发来|给我发送)(?:的)?(?:(?:最近|最新|最后)的?)?(?:一条|那条|这条)?(?:消息|信息|私信|短信)$/u.exec(open)?.[1]??
-  /^(?:(?:我)?(?:和|与|跟))?(.+?)的(?:对话|会话|聊天|私信|消息|聊天窗口)$/u.exec(open)?.[1];
+ // A trailing 刚 or leading 和 can be part of the person's name. A
+ // missing exact row is safer than stripping a syllable to find another.
+ const sender=/^(.+?)(?:\s+刚(?:刚|才)?\s*)?(?:发给我|发送给我|给我发来|给我发|发来|给我发送)(?:的)?(?:(?:最近|最新|最后)的?)?(?:一条|那条|这条)?(?:消息|信息|私信|短信)$/u.exec(open)?.[1]??
+  /^(?:我(?:和|与|跟)|来自)?(.+?)的(?:对话|会话|聊天|私信|消息|聊天窗口)$/u.exec(open)?.[1];
  if(!sender)return;
  const name=sender.trim().replace(/ +/gu,' ');
  if(!/^[\p{L}\p{N}][\p{L}\p{N} ·_-]{0,39}$/u.test(name)||dangerousVoiceControl.test(name)||

@@ -67,11 +67,13 @@ test('另一种原生分栏清单可用独立时间列和标题组，姓名有�
  const name='Mina Park';
  second.row.label=name+' 10:21 会议记录';
  second.title.label=second.title.value=name;
- title.role='AXHeading';
+ title.role='AXHeading';title.label=title.value=name;
  add(title,'AXStaticText',386,56,92,21,{label:name,value:name});
  assert.equal(conversationTarget(nodes,'Mina').status,'missing');
  assert.equal(conversationTarget(nodes,name).status,'unique');
  assert.equal(conversationOpened(nodes,name),true);
+ title.label=title.value='另一会话';
+ assert.equal(conversationOpened(nodes,name),false);
 });
 
 test('列表重名不猜测，即使同名项隐藏、不可执行或缺令牌也拒绝自动打开',()=>{
@@ -132,4 +134,62 @@ test('复核必须有另一个详情面板的顶部标题，列表选中、正�
  const {nodes,right}=fixture();
  right.hidden=true;
  assert.equal(conversationOpened(nodes,contact),false);
+});
+
+test('正文摘要可以引用操作词和网址，只豁免被动文本与行标签中完全一致的末尾',()=>{
+ for(const body of ['请确认一下','已发送','我已经提交了','https://example.org/weekly']){
+  const {nodes,second}=fixture();
+  const before=conversationTarget(nodes,contact);
+  assert.equal(before.status,'unique');
+  second.row.label=contact+' 10:21 '+body;
+  second.summary.label=second.summary.value=body;
+  second.summary.actions=['AXShowMenu','AXScrollToVisible'];
+  assert.deepEqual(conversationTarget(nodes,contact),before,body);
+  assert.equal(conversationOpened(nodes,contact),true,body);
+  for(const [field,value] of [['url','https://example.org'],['href','https://example.org'],['description',body],
+   ['title',body],['help',body],['label',contact+' 删除 '+body],['label',contact+' '+body+' 更多']] as const){
+   const previous=second.row[field];
+   second.row[field]=value;
+   assert.equal(conversationTarget(nodes,contact).status,'unavailable',field);
+   second.row[field]=previous;
+  }
+  for(const patch of [{label:'另一条'},{value:'另一条'},{actions:['AXPress']},{actions:['AXOpen']},
+   {url:'https://example.org'},{href:'https://example.org'},{sensitive:true},{is_password:true},{hidden:true}]){
+   const old={...second.summary};
+   Object.assign(second.summary,patch);
+   assert.equal(conversationTarget(nodes,contact).status,'unavailable',JSON.stringify(patch));
+   nodes[second.summary.element_index as number]=second.summary=old;
+  }
+ }
+});
+
+test('右侧内容里的名单不能当会话选择器，无独立同级右栏也不允许派发',()=>{
+ const {nodes,add,main,list,right,second}=fixture();
+ const nested=add(right,'AXList',397,191,790,410);
+ const row=add(nested,'AXLink',409,222,724,66,{actions:['AXPress'],enabled:true,selected:false,
+  label:'秋白 09:21 资料',element_token:'snapshot:'+nodes.length});
+ add(row,'AXImage',419,231,42,42);
+ add(row,'AXStaticText',475,231,46,20,{label:'秋白',value:'秋白'});
+ add(row,'AXStaticText',475,261,86,20,{label:'资料',value:'资料'});
+ assert.equal(conversationTarget(nodes,'秋白').status,'missing');
+ assert.equal(conversationTarget(nodes,contact).status,'unique');
+ const prefix=nodes.slice(0,right.element_index as number);
+ assert.notEqual(conversationTarget(prefix,contact).status,'unique');
+ right.parent_index=list.element_index;
+ assert.notEqual(conversationTarget(nodes,contact).status,'unique');
+ right.parent_index=main.element_index;
+ right.frame=second.row.frame;
+ assert.notEqual(conversationTarget(nodes,contact).status,'unique');
+});
+
+test('标题按角色和位置核对，不能用辅助树中更早出现的正文姓名掩盖冲突',()=>{
+ for(const role of ['AXHeading','AXStaticText']){
+  const {nodes,add,right,title,second}=fixture();
+  second.row.selected=true;
+  title.frame={x:386,y:79,w:80,h:22};
+  const other={label:'另一个会话',value:'另一个会话'};
+  const heading=add(right,role,386,43,115,23,other);
+  if(role==='AXHeading')add(heading,'AXStaticText',386,43,115,23,other);
+  assert.equal(conversationOpened(nodes,contact),false,role);
+ }
 });

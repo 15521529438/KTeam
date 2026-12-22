@@ -6,9 +6,12 @@ import {spokenConversation} from '../src/service/spoken-conversation.js';
 import {VoiceControlSession} from '../src/service/voice-control.js';
 
 test('只从完整的打开来信指令提取姓名，不纠正同音字，也不把发送或串联指令改成开会话',()=>{
- for(const phrase of ['请打开乐闻发给我的消息。','麻烦帮我打开乐闻刚发来的消息','把乐闻给我发的那条消息打开','切换到我和乐闻的会话','查看乐闻的消息'])
+ for(const phrase of ['请打开乐闻发给我的消息。','麻烦帮我打开乐闻发来的消息','把乐闻给我发的那条消息打开','切换到我和乐闻的会话','查看乐闻的消息'])
   assert.equal(spokenConversation(phrase),'乐闻',phrase);
  assert.equal(spokenConversation('打开月文发给我的消息'),'月文');
+ assert.equal(spokenConversation('打开乐刚发给我的消息'),'乐刚');
+ assert.equal(spokenConversation('打开和欣的消息'),'和欣');
+ assert.equal(spokenConversation('打开乐刚刚发来的消息'),'乐刚刚');
  assert.equal(spokenConversation('请打开 Taylor Green 发给我的消息'),'Taylor Green');
  for(const phrase of ['不要打开乐闻发给我的消息','打开应用','打开最近的消息','帮我发给乐闻的消息','打开他们的消息',
   '打开乐闻的消息并回复收到','打开乐闻的消息然后打开测试的消息','查看 https://example.org 的私信','打开乐闻的消息吗？',
