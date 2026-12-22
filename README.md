@@ -22,6 +22,8 @@ Opening voice control starts listening immediately. Each utterance follows the c
 
 A short pause keeps each spoken segment. If a sentence is clearly unfinished, KTeam waits 2.2 seconds before cutting it. Asking to focus a text field focuses only the one field that can be checked. A short phrase you clearly spoke can be written into the only empty field the system has verified, then read back. Text already in the field stays. Sending and deleting stay manual.
 
+Say “open” followed by an app name to launch it or switch to its window. If the name was misheard, you can correct the spelling in the next turn. In a chat app, ask to open a message from someone whose conversation is visible and uniquely identified. If two contacts have the same name, select the conversation first, then dictate a message for that conversation. Review the text and click Send yourself.
+
 The system screen-sharing indicator is not treated as a window switch. The voice bar no longer closes just because a minute passed without speech, or because ten minutes elapsed. Revoking access, disconnecting or locking the screen still stops it.
 
 ### The default model, and a safer runtime
@@ -38,7 +40,7 @@ The system screen-sharing indicator is not treated as a window switch. The voice
 
 1. Open **Settings → 模型设置** (Models). Add a model with the **本地模型** (local model) preset. Enter the local service URL, choose or enter a model ID, save and test the connection.
 2. In **Settings → 语音 → 语音协作** (Voice control), select that model and enable **优先使用本地模型** (Prefer a local model). It can help choose controls and answer simple read-only questions. Members keep their existing model assignments.
-3. If your model accepts images, you can also enable **本地看屏摘要** (Local screen summaries). On the voice bar, choose **看屏并操作**, select a window and turn on **实时看屏** (live screen sharing). KTeam sends a thumbnail of that window to the local model first.
+3. If your model accepts images, you can also enable **本地看屏摘要** (Local screen summaries). On the voice bar, open **语音选项** (Voice options), check **说话时就把窗口画面发给模型** (Send window images while speaking) and choose **应用并继续聆听** (Apply and keep listening). KTeam sends a thumbnail of the current window to the local model first.
 
 Both local options are off by default. For complex questions, changed screen regions or local service failures, the member’s original model may still receive text or images and incur charges. The configured speech service continues to handle transcription.
 
