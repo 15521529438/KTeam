@@ -47,6 +47,8 @@ const request=z.discriminatedUnion('action',[
  z.strictObject({action:z.literal('beginVoice'),...target,...authorize,stamp:id,confirmed:z.literal(true),control:z.literal(true).optional(),
   followFront:z.literal(true).optional(),realtime:z.literal(true).optional(),brief:z.literal(true).optional(),remember:appDigest.nullable().optional()}),
  z.strictObject({action:z.literal('voiceApplication'),...authorize,sequence:seq,controlId:z.string().uuid()}),
+ z.strictObject({action:z.literal('voiceApplicationHint'),...authorize,sequence:seq,controlId:z.string().uuid()}),
+ z.strictObject({action:z.literal('voiceSpelling'),...authorize,sequence:seq,controlId:z.string().uuid()}),
  z.strictObject({action:z.literal('voiceConversation'),...authorize,sequence:seq,controlId:z.string().uuid()}),
  z.strictObject({action:z.literal('voiceMessage'),...authorize,sequence:seq,controlId:z.string().uuid()}),
  z.strictObject({action:z.literal('voiceVideo'),...authorize,...voiceFrameFields,choiceReady:z.literal(true).optional(),frame:z.string().max(112)}),
@@ -317,7 +319,7 @@ export class ScreenAssistHost{
    if(this.current&&this.active(this.current.assistId,this.current.roomId))throw new KTeamError('assist_busy',409);
    const now=this.now(),controller=new AbortController();
    const voice=s.audioRoute&&new AssistVoiceAudio(s.revision,s.audioRoute.streaming,controller.signal);
-   const control=input.action==='beginVoice'&&input.control?new VoiceControlSession():undefined;
+   const control=input.action==='beginVoice'&&input.control?new VoiceControlSession(this.now):undefined;
    // This explicit choice only applies to this one selected window. It
    // never changes a bot's model or the default microphone destination.
    let realtime:LiveVoiceSession|undefined;
@@ -350,15 +352,21 @@ export class ScreenAssistHost{
    this.verify(l);
    return {ok:true,...(l.realtime?{liveState:l.realtime.ready?'ready':l.realtime.failed?'fallback':'opening'}:l.sampled?{liveState:l.observer?.unavailable?'fallback':'ready'}:{})};
   }
-  if(input.action==='voiceApplication'||input.action==='voiceConversation'||input.action==='voiceMessage'){
+  if(input.action==='voiceApplication'||input.action==='voiceApplicationHint'||input.action==='voiceSpelling'||
+     input.action==='voiceConversation'||input.action==='voiceMessage'){
    const {voice,control}=l;
    if(!voice||!control||!l.followFront)throw invalid();
    await this.revalidate(l);
    this.verify(l);
    if(l.control!==control||l.busy||l.audioPending||voice.occupied||l.liveClip)throw new KTeamError('assist_busy',409);
-   const result=input.action==='voiceMessage'?{message:control.claimMessage(input.controlId,input.sequence,l.sequence)}:
-    {name:input.action==='voiceApplication'?control.claimApplication(input.controlId,input.sequence,l.sequence):
-     control.claimConversation(input.controlId,input.sequence,l.sequence)};
+   const args=[input.controlId,input.sequence,l.sequence] as const;
+   const result=input.action==='voiceMessage'?{message:control.claimMessage(...args)}:
+    input.action==='voiceSpelling'?control.claimSpelling(...args):
+    input.action==='voiceConversation'?{name:control.claimConversation(...args)}:
+    {name:control.claimApplication(...args,input.action==='voiceApplicationHint')};
+   // A local answer can still be in transit when the next final speech
+   // interrupts it. Retire exactly that sequence, as for controlStep.
+   l.turn={kind:'controlStep',controller:new AbortController()};
    l.sequence=input.sequence;
    return {ok:true,...result};
   }
@@ -379,7 +387,7 @@ export class ScreenAssistHost{
    l.observer?.close();l.observer=undefined;
    l.frames?.close();l.frames=undefined;l.visionSequence=undefined;
    l.realtime?.close();l.media?.clearWindow();
-   l.control=new VoiceControlSession();l.windowStart=l.sequence;
+   l.control=new VoiceControlSession(this.now);l.windowStart=l.sequence;
    return {ok:true};
   }
   if(input.action==='voiceMedia'){
@@ -531,7 +539,8 @@ export class ScreenAssistHost{
      }
      revoke();
     }
-    return controlId?{...result,controlId}:result;
+    const prior=controlId&&l.followFront?l.control?.spellingPrior(controlId):undefined;
+    return controlId?{...result,controlId,...(prior?{spellingPrior:prior}:{})}:result;
    }catch(error){
     if('id'in packet&&(packet.id===l.liveClip||finishing&&!l.liveClip)){
      l.liveClip=undefined;l.frames?.close();l.frames=undefined;

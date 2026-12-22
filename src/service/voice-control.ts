@@ -8,6 +8,7 @@ import type {VoicePacket} from '../protocol/assist-voice.js';
 import {navigationStep,operationRequested,spokenNavigation,visualOperationRequested,type Navigation} from './spoken-navigation.js';
 import {spokenEntry,spokenFieldFocus,spokenComposition,sensitiveEntry,type EntryRequest} from './spoken-entry.js';
 import {spokenApplication} from './spoken-application.js';
+import {isApplicationSpelling,repairApplication} from './spoken-application-repair.js';
 import {spokenConversation} from './spoken-conversation.js';
 import {spokenMessage} from './spoken-message.js';
 import {verifiedControlResult,clickLabel,entryLabel,focusLabel,controlPlan,controlStepLimit,type ControlPlan,type VoiceControl} from '../protocol/voice-control.js';
@@ -160,7 +161,9 @@ export function parseControlPlan(raw:string,controls:VoiceControl[],readOnly:boo
 }
 
 type Step={controlId:string;sequence:number;step:number;app:string;controls:VoiceControl[];cornerIds?:number[];results:string[];previous?:unknown};
+type PendingName={name:string;sequence:number;expires:number};
 type Instruction={id:string;clip:string;question:string;sequence:number;next:number;results:string[];navigation?:Navigation;entry?:EntryRequest;manualSend?:boolean;corrected?:boolean;
+ spelling?:{prior?:PendingName};
  compose?:{id:number};focus?:VoiceFocus;awaitingFrame?:string;budget:{id:string;calls:number}};
 export function safeComposedLine(value:string){
  return value.length<=80&&/^[\p{L}\p{N}][\p{L}\p{N} ，、。！？,.!?]*$/u.test(value)&&
@@ -185,6 +188,8 @@ export function silentControlTranscript(text:string,tentative:boolean){
 // One final ASR receipt owns at most one plan. Advancing requires one fresh
 // observation and one new execution receipt. An unknown step is never retried.
 export class VoiceControlSession{
+ private pendingName?:PendingName;
+ constructor(private readonly now=()=>performance.now()){}
  private app?:string;
  private capture?:{id?:string;sequence:number;tentative:boolean};
  private answered?:number;
@@ -213,7 +218,7 @@ export class VoiceControlSession{
        packet.action==='transcribe'&&packet.id===this.latest?.clip)throw stale();
    }else{this.latest=undefined;this.answered=undefined;}
    this.capture={sequence,id:packet.action==='transcribe'?packet.id:undefined,tentative};
-  }else if(cancel){this.latest=undefined;this.capture=undefined;}
+  }else if(cancel){this.latest=undefined;this.capture=undefined;this.pendingName=undefined;}
   else if(packet.action==='cancel'&&this.capture?.id===packet.id)this.capture=undefined;
   const capture=this.capture;
   return {revoke:start&&!tentative||cancel,tentative:!!capture?.tentative,abandon:(inactive=false)=>{
@@ -234,12 +239,34 @@ export class VoiceControlSession{
    if(silentControlTranscript(question,capture.tentative))return;
    if(question.length>2000)throw new KTeamError('voice_transcript_too_long');
    const id=randomUUID();
+   const previous=this.latest;
+   let pending=this.pendingName;
+   this.pendingName=undefined;
+   const spelling=isApplicationSpelling(question);
+   // A final correction may arrive while the first lookup is still
+   // suspended. Only an unclaimed opener can survive that interruption.
+   if(spelling&&capture.tentative&&previous&&previous.next===1&&!previous.awaitingFrame&&
+      previous.sequence+1===capture.sequence){
+    const opener=spokenApplication(previous.question),prior=previous.spelling?.prior;
+    const original=prior&&repairApplication(previous.question,prior.name);
+    if(prior&&original&&prior.expires>this.now()&&original.name===repairApplication(question,prior.name)?.name)
+     pending={...prior,sequence:previous.sequence};
+    else if(!previous.spelling&&opener&&!spokenConversation(previous.question)&&!spokenMessage(previous.question))
+     pending={name:opener.name,sequence:previous.sequence,expires:this.now()+30000};
+   }
+   const prior=pending&&pending.sequence+1===capture.sequence&&pending.expires>this.now()?pending:undefined;
    this.answered=undefined;
-   this.latest={id,clip:packet.id,sequence:capture.sequence,question,next:1,results:[],budget:{id:'assist:'+randomUUID(),calls:0}};
+   this.latest={id,clip:packet.id,sequence:capture.sequence,question,next:1,results:[],budget:{id:'assist:'+randomUUID(),calls:0},
+    ...(spelling?{spelling:{prior}}:{})};
    return id;
   }};
  }
+ spellingPrior(controlId:string){
+  const item=this.latest;
+  if(item?.id===controlId&&item.spelling?.prior&&item.spelling.prior.expires>this.now())return item.spelling.prior.name;
+ }
  interrupt(sequence:number){
+  if(this.pendingName?.sequence===sequence)this.pendingName=undefined;
   if(this.capture?.sequence===sequence||this.capture?.tentative&&this.capture.sequence===sequence+1)this.capture=undefined;
   if(this.answered===sequence)this.answered=undefined;
   if(this.latest?.sequence===sequence)this.latest=undefined;
@@ -270,14 +297,27 @@ export class VoiceControlSession{
  claimConversation(controlId:string,sequence:number,committed:number){
   return this.claimFinal(controlId,sequence,committed,speech=>spokenMessage(speech)?undefined:spokenConversation(speech));
  }
- claimApplication(controlId:string,sequence:number,committed:number){
-  return this.claimFinal(controlId,sequence,committed,speech=>
-   spokenMessage(speech)||spokenConversation(speech)?undefined:spokenApplication(speech)?.name);
+ claimApplication(controlId:string,sequence:number,committed:number,clarify=false){
+  const name=this.claimFinal(controlId,sequence,committed,speech=>
+   this.latest?.spelling||spokenMessage(speech)||spokenConversation(speech)?undefined:spokenApplication(speech)?.name);
+  // Never remember an executable grant. Only a lookup that issued no
+  // launch may supply a name to the very next utterance in this window.
+  if(clarify)this.pendingName={name,sequence,expires:this.now()+30000};
+  return name;
+ }
+ claimSpelling(controlId:string,sequence:number,committed:number){
+  return this.claimFinal(controlId,sequence,committed,speech=>{
+   const spelling=this.latest?.spelling;
+   if(!spelling)return;
+   const prior=this.spellingPrior(controlId);
+   const target=repairApplication(speech,prior);
+   return target?{name:target.name}:{};
+  });
  }
  claimNavigation(input:Step,sequence:number){
   const item=this.check(input,sequence);
   if(item.awaitingFrame)throw stale();
-  if(!item.navigation&&!item.manualSend&&!item.entry&&!item.compose){
+  if(!item.spelling&&!item.navigation&&!item.manualSend&&!item.entry&&!item.compose){
    if(input.step!==1)throw stale();
    item.awaitingFrame=scene(input);
    return;
@@ -297,6 +337,7 @@ export class VoiceControlSession{
      (this.app!==undefined&&this.app!==input.app)||
      item.sequence!==input.sequence||input.sequence!==(input.step===1?sequence+1:sequence)||
      item.results.some((v,i)=>input.results[i]!==v))throw stale();
+  if(item.spelling)return item;
   if(input.step===1){
    if(!item.awaitingFrame){
     item.manualSend=asksToSend(item.question)||!!spokenMessage(item.question);
@@ -334,7 +375,8 @@ export class VoiceControlSession{
   item.next=0;
   this.app=input.app;
   const readOnly=input.step===controlStepLimit||typeof item.entry==='string'||(!item.navigation&&!item.entry&&!visualOperationRequested(item.question));
-  const local:ControlPlan|undefined=item.entry?entryStep(item.entry,input.step):
+  const local:ControlPlan|undefined=item.spelling?{action:'answer',text:'听到了字词说明。要打开应用，请说「打开」加应用全名。'}:
+   item.entry?entryStep(item.entry,input.step):
    item.manualSend?{action:'answer',text:manualSendHint}:item.navigation&&navigationStep(item.navigation,input.step,input.controls);
   const compose=item.compose;
   const focus=item.focus;

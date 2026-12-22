@@ -391,6 +391,12 @@ if CommandLine.arguments.dropFirst() == ["--voice-option"] {
     VoiceOption.run()
 }
 
+if CommandLine.arguments.dropFirst().first == "--assist-application-index" {
+    guard CommandLine.arguments.count == 2 else { exit(1) }
+    AssistApplication.serveIndex()
+    exit(0)
+}
+
 if CommandLine.arguments.dropFirst().first == "--assist-application-source" {
     emit(AssistApplication.sourceCredential(Array(CommandLine.arguments.dropFirst(2)),
                                             trustedParent:PointPermission.runningApp != nil))

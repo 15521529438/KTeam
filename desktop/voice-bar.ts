@@ -47,8 +47,8 @@ type Session=Target&{
  followFront?:true;front?:{identity:string;label:string};
  speech?:{ended:boolean;probing?:boolean;binding?:Promise<void>;bound?:boolean};
  assistId:string;key:string;stamp:string;ready:boolean;streaming:boolean;beat:number;
- sequence:number;failedControl?:number;turn?:{question:string;answer?:AssistText;hold?:Hold};previous?:Context;interrupting:boolean;
- computer?:VoiceComputer;instruction?:{question:string;controlId:string;clip:string;sequence:number};
+ sequence:number;failedControl?:number;turn?:{question:string;answer?:AssistText;hold?:Hold;localOnly?:boolean};previous?:Context;interrupting:boolean;
+ computer?:VoiceComputer;instruction?:{question:string;controlId:string;clip:string;sequence:number;spellingPrior?:string};
  stream?:{id?:string;next:number;pending:boolean;sequence:number;hold?:Hold;speech?:Session['speech']};segments:Set<string>;
 };
 const fail=(code:string)=>new KTeamError(code,409);
@@ -151,6 +151,7 @@ export class VoiceBar{
    if(s.computer){
     if(!s.followFront)s.computer.startControl();
     s.localNavigation=started.localNavigation===true;
+    if(s.followFront&&s.localNavigation)s.computer.prepareApplications?.();
     s.timing=new VoiceTiming(this.now,this.events?.performance);
     if(started.media==='rtc-v1'){
      const media=s.media=new VoiceMedia();
@@ -329,7 +330,7 @@ export class VoiceBar{
   };
   // Only a final response from this audio stream can authorize a planner
   // request. The renderer never receives the single-use host receipt.
-  const transcript=(result:{text?:string;controlId?:string},capture:NonNullable<Session['stream']>)=>{
+  const transcript=(result:{text?:string;controlId?:string;spellingPrior?:string},capture:NonNullable<Session['stream']>)=>{
    if(s.stream!==capture)throw fail('assist_cancelled');
    if(capture.hold){
     const turn=s.turn;
@@ -349,7 +350,7 @@ export class VoiceBar{
    if(s.computer&&packet.action!=='audio'&&text?.trim()){
     if(!result.controlId||!id.safeParse(result.controlId).success)throw fail('assist_invalid');
     if(!capture.id||capture.sequence!==s.sequence+1)throw fail('assist_cancelled');
-    s.instruction={question:text.trim(),controlId:result.controlId,clip:capture.id,sequence:capture.sequence};
+    s.instruction={question:text.trim(),controlId:result.controlId,clip:capture.id,sequence:capture.sequence,spellingPrior:result.spellingPrior};
    }
    if(s.followFront&&!capture.hold&&(packet.action==='finish'||packet.action==='transcribe')&&!text?.trim()&&
       capture.speech===s.speech)s.computer?.releaseFront();
@@ -491,9 +492,18 @@ export class VoiceBar{
     guard();
     return result.name;
    }:undefined,
-   claimApplication:s.followFront?async()=>{
+   spellingPrior:instruction!.spellingPrior,
+   claimSpelling:s.followFront?async()=>{
     guard();
-    const result=await this.remote(s,'voiceApplication',{sequence,controlId:instruction!.controlId});
+    turn.localOnly=true;
+    const result=await this.remote(s,'voiceSpelling',{sequence,controlId:instruction!.controlId});
+    guard();
+    return result.name;
+   }:undefined,
+   claimApplication:s.followFront?async clarify=>{
+    guard();
+    turn.localOnly=true;
+    const result=await this.remote(s,clarify?'voiceApplicationHint':'voiceApplication',{sequence,controlId:instruction!.controlId});
     guard();
     return result.name;
    }:undefined,
@@ -675,7 +685,7 @@ export class VoiceBar{
    case 'accept':
     if(!s.turn?.answer||s.turn.hold||s.sequence!==input.sequence)throw fail('assist_stale');
     s.computer?.acceptGuide(input.sequence);
-    s.previous=spokenMessage(s.turn.question)?undefined:{question:s.turn.question,...s.turn.answer};
+    s.previous=s.turn.localOnly||spokenMessage(s.turn.question)?undefined:{question:s.turn.question,...s.turn.answer};
     s.turn=undefined;
     return ok;
   }

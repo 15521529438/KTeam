@@ -9,9 +9,10 @@ import {KTeamError} from '../src/errors.js';
 import {genericEntryTarget,spokenComposition,spokenEntry} from '../src/service/spoken-entry.js';
 import {safeComposedLine} from '../src/service/voice-control.js';
 import {spokenApplication} from '../src/service/spoken-application.js';
+import {isApplicationSpelling,repairApplication} from '../src/service/spoken-application-repair.js';
 import {spokenConversation} from '../src/service/spoken-conversation.js';
 import {spokenMessage} from '../src/service/spoken-message.js';
-import {voiceApplication} from './voice-application.js';
+import {applicationSession,type voiceApplication} from './voice-application.js';
 import {bottomEditor} from './voice-controls.js';
 import {pureNavigationStop} from '../src/service/spoken-navigation.js';
 import {controlPlan,controlStepLimit,verifiedControlResult,type PartialControlResult} from '../src/protocol/voice-control.js';
@@ -36,7 +37,9 @@ type Input={
  localNavigation?:boolean;
  quickNavigation?:boolean;
  directEntry?:boolean;
- claimApplication?:()=>Promise<string>;
+ claimApplication?:(clarify?:boolean)=>Promise<string>;
+ spellingPrior?:string;
+ claimSpelling?:()=>Promise<string|undefined>;
  claimConversation?:()=>Promise<string>;
  claimMessage?:()=>Promise<NonNullable<ReturnType<typeof spokenMessage>>>;
  noWindow?:()=>Promise<void>;
@@ -274,7 +277,9 @@ export class VoiceComputer{
   return this.capture.observe(windowId,signal);
  }
  private lifetime=new AbortController();
- constructor(private capture:Capture=createAssistCapture(),private applications:Pick<typeof voiceApplication,'check'|'perform'>&Partial<Pick<typeof voiceApplication,'source'>>=voiceApplication){}
+ constructor(private capture:Capture=createAssistCapture(),private applications:Pick<typeof voiceApplication,'check'|'perform'>&
+  Partial<Pick<typeof voiceApplication,'source'>>&{prepare?:()=>void;close?:()=>void}=applicationSession()){}
+ prepareApplications(){this.applications.prepare?.();}
  get applicationOnly(){return !!this.selected?.switchOnly;}
  setVideoSink(sink?:VideoSink,unavailable?:()=>void){
   if(this.lifetime.signal.aborted)return;
@@ -372,7 +377,7 @@ export class VoiceComputer{
   this.releaseFront();
  }
  close(){
-  this.setVideoSink();this.interrupt();this.lifetime.abort();this.capture.close();
+  this.setVideoSink();this.interrupt();this.lifetime.abort();this.applications.close?.();this.capture.close();
   this.choices=undefined;this.selected=undefined;
  }
  async preview(requested?:string){
@@ -573,7 +578,20 @@ export class VoiceComputer{
     return answer('无法确认「'+sender+'」的会话入口。请先显示会话列表。');
    }
    if(!sender&&this.front&&watch&&input.question&&input.localNavigation&&input.claimApplication&&(selected.switchOnly||this.capture.applicationSource)){
-    const target=spokenApplication(input.question);
+    const spelling=isApplicationSpelling(input.question);
+    const target=spelling?repairApplication(input.question,input.spellingPrior):spokenApplication(input.question);
+    if(spelling&&!target){
+     this.discardWarm();
+     while(turn.held)await turn.held;
+     guard();
+     if(!input.claimSpelling)throw failure('assist_control_blocked');
+     if(await input.claimSpelling()!==undefined)throw failure('assist_invalid');
+     guard();
+     // A repeated explanation is never a second launch instruction.
+     const last=input.question.trim().replace(/[。.!！]+$/u,'').at(-1);
+     if(last&&!selected.switchOnly&&selected.app.endsWith(last))return answer(selected.app+'已在前台。');
+     return answer('听到了字词说明。要打开应用，请说「打开」加应用全名。');
+    }
     if(target){
      guard();
      const match=await this.applications.check(target.name,signal);
@@ -582,10 +600,13 @@ export class VoiceComputer{
       this.discardWarm();
       while(turn.held)await turn.held;
       guard();
-      if(await input.claimApplication()!==target.name)throw failure('assist_invalid');
+      const claimed=spelling?await input.claimSpelling?.():
+       await input.claimApplication(match.status==='suggestion'||match.status==='notFound');
+      if(claimed!==target.name)throw failure('assist_invalid');
       guard();
       input.metric?.('localPlan');input.metric?.('plan');
       if(!('binding' in match)){
+       if(match.status==='suggestion')return answer('你说的是「'+match.fullName+'」吗？可以说「打开'+match.fullName+'」，或告诉我哪个字听错了。');
        if(match.status==='ambiguous')return answer('有多个同名应用，未切换。请说出完整的应用名称。');
        if(match.status==='blocked')return answer('无法安全打开这个应用，请手动打开。');
        return answer('没有找到这个应用，请核对应用名称。');
@@ -605,7 +626,8 @@ export class VoiceComputer{
       if(outcome!=='activated'&&outcome!=='launched'&&outcome!=='already')throw failure('assist_effect_unknown');
       unverified=false;
       input.metric?.('verified');
-      return answer(outcome==='activated'?'已切换到'+target.name+'。':outcome==='launched'?'已启动并打开'+target.name+'。':target.name+'已在前台。');
+      const label=match.fullName??target.name;
+      return answer(outcome==='activated'?'已切换到'+label+'。':outcome==='launched'?'已启动并打开'+label+'。':label+'已在前台。');
      }
     }
    }

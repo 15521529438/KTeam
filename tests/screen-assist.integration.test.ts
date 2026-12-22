@@ -787,6 +787,40 @@ test('isolated screen and voice turns refuse the other client, discard late resu
     }finally{recognizedSpeech=prior;controlReply=undefined;await run({action:'stop'});}
    });
 
+   await controlTest.test('语音应用纠字只接续同一前台的未派发建议，打断不能重放，换窗后清除',async()=>{
+    const prior=recognizedSpeech,initial=calls.length;
+    try{
+     recognizedSpeech='打开青期。';
+     const pinned=await start();
+     try{
+      const {controlId}=await pinned(clip(1));
+      await assert.rejects(pinned({action:'voiceApplicationHint',sequence:1,controlId}),/assist_invalid/);
+     }finally{await pinned({action:'stop'});}
+     for(const change of [true,false]){
+      const run=await start(true);
+      try{
+       recognizedSpeech='打开青期。';
+       const request={action:'voiceApplicationHint',sequence:1,controlId:(await run(clip(1))).controlId};
+       await assert.rejects(run({...request,prior:'其他应用'}),/assist_invalid/);
+       assert.deepEqual(await run(request),{ok:true,name:'青期'});
+       await assert.rejects(run({...request,action:'voiceApplication'}),/assist_stale/);
+       if(change)await run({...changeWindow,sequence:1});
+       recognizedSpeech='其实棋盘的棋。';
+       const result=await run({...clip(2),...(!change?{tentative:true}:{})});
+       if(!change)await run({...stopTurn,sequence:1});
+       assert.equal(result.spellingPrior,change?undefined:'青期');
+       const repair={action:'voiceSpelling',sequence:2,controlId:result.controlId};
+       await assert.rejects(run({...repair,name:'别的应用'}),/assist_invalid/);
+       await assert.rejects(run({...repair,action:'voiceApplication'}),/assist_stale/);
+       assert.deepEqual(await run(repair),change?{ok:true}:{ok:true,name:'青棋'});
+       await assert.rejects(run(repair),/assist_stale/);
+       assert.deepEqual(await run({...repair,sequence:3,controlId:(await run(clip(3))).controlId}),{ok:true});
+      }finally{await run({action:'stop'});}
+     }
+     assert.equal(calls.length,initial);
+    }finally{recognizedSpeech=prior;}
+   });
+
    await controlTest.test('前台口述切换应用只消耗一次最终转写，起草短句不传图，复核前不得发第二步',async()=>{
     const prior=recognizedSpeech,initial=calls.length;
     try{

@@ -53,10 +53,94 @@ enum AssistApplication {
         return value.split(separator:" ").joined(separator:" ")
     }
 
-    // A short name must be declared by the app itself, not guessed from
-    // a word, product suffix or a substring of its bundle identifier.
     static func named(_ name:String,aliases:[String]) -> Bool {
         aliases.contains { key($0) == name }
+    }
+
+    struct Names {
+        let file:String
+        let declared:[String]
+        var aliases:[String] { [file] + declared }
+    }
+
+    struct NameMatch {
+        let indices:[Int]
+        let fullName:String?
+        let suggestion:Bool
+
+        func preview(_ plan:Plan) -> [String:Any] {
+            if suggestion {
+                guard let fullName else { return ["status":Status.blocked.rawValue] }
+                return ["status":"suggestion","fullName":fullName]
+            }
+            var reply:[String:Any] = ["status":plan.status.rawValue,"binding":plan.binding]
+            reply["fullName"] = fullName
+            return reply
+        }
+    }
+
+    // Leave ordinary screen commands to the window planner. This applies
+    // only to inferred names. Exact application names still take priority.
+    private static let screenTerms:Set<String> = [
+        "消息","信息","会话","聊天","通讯录","联系人","通知","邮件","群聊","记录","历史","历史记录","搜索","设置",
+        "文件","文件夹","目录","图片","文档","附件","视频","音频","链接","网页","网址","页面","首页",
+        "菜单","按钮","侧栏","侧边栏","工具栏","输入框","窗口","新窗口","标签","标签页","面板","列表",
+        "界面","详情","应用","程序","软件","助手","工具","浏览器","桌面","系统","权限","账户","账号","帮助"
+    ]
+
+    private static func pronunciation(_ name:String) -> String? {
+        // Ignore tone differences in a suggestion, keeping syllable
+        // boundaries and the distinction between u and ü.
+        guard let pinyin = name.applyingTransform(.mandarinToLatin,reverse:false),
+              pinyin.split(separator:" ").count == name.count else { return nil }
+        let tones = CharacterSet(charactersIn:"\u{0300}\u{0301}\u{0304}\u{030C}")
+        return String(pinyin.decomposedStringWithCanonicalMapping.unicodeScalars.filter { !tones.contains($0) })
+    }
+
+    // Rank across the whole inventory before validating the winning copies.
+    // A renamed .app directory cannot supply a shortened or phonetic name.
+    struct NameIndex {
+        private let entries:[Names]
+        private var exact:[String:[Int]] = [:]
+        private var suffixes:[String:Set<String>] = [:]
+        private var sounds:[String:Set<String>] = [:]
+
+        private static func eligible(_ word:String) -> Bool {
+            (2...8).contains(word.count) && word.unicodeScalars.allSatisfy { $0.properties.isIdeographic } &&
+                !screenTerms.contains(word)
+        }
+
+        // The persistent reader indexes all names once. Single-shot checks
+        // and execution prepare only what their one request can use.
+        init(_ entries:[Names],only:String? = nil,suggestions:Bool = true) {
+            self.entries = entries
+            for (index,entry) in entries.enumerated() {
+                for alias in Set(entry.aliases.compactMap(key)) { exact[alias,default:[]].append(index) }
+            }
+            if let only, exact[only] != nil || !Self.eligible(only) { return }
+            for label in Set(entries.flatMap(\.declared)) where (2...16).contains(label.count) && key(label) != nil {
+                for length in 2...min(label.count,8) where only == nil || length == only?.count {
+                    let tail = String(label.suffix(length))
+                    if Self.eligible(tail) { suffixes[tail,default:[]].insert(label) }
+                }
+            }
+            guard suggestions, only.map({ suffixes[$0] == nil }) ?? true else { return }
+            for (tail,labels) in suffixes {
+                if let sound = pronunciation(tail) { sounds[sound,default:[]].formUnion(labels) }
+            }
+        }
+
+        func match(_ name:String,inspect:Bool) throws -> NameMatch {
+            if let found = exact[name] { return NameMatch(indices:found,fullName:nil,suggestion:false) }
+            guard Self.eligible(name) else { throw Status.notFound }
+            let suggestion = suffixes[name] == nil
+            let labels = suffixes[name] ?? (inspect ? pronunciation(name).flatMap { sounds[$0] } : nil)
+            guard let labels, let full = labels.first, let normalized = key(full), let copies = exact[normalized]
+                else { throw Status.notFound }
+            guard labels.count == 1, copies.allSatisfy({ named(normalized,aliases:entries[$0].declared) })
+                else { throw Status.ambiguous }
+            return NameMatch(indices:copies,fullName:full,suggestion:suggestion)
+        }
     }
 
     static func allowed(_ bundle:String,_ aliases:[String]) -> Bool {
@@ -160,24 +244,50 @@ enum AssistApplication {
 
     private static let services = "/System/Library/CoreServices"
 
-    private static func installed(_ name:String) throws -> [App] {
+    private static let roots = ["/System/Applications","/System/Applications/Utilities","/Applications","/Applications/Utilities",
+                                "/System/Volumes/Preboot/Cryptexes/App/System/Applications",
+                                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path,services]
+
+    struct Modification:Equatable {
+        let inode:ino_t
+        let seconds:Int
+        let nanos:Int
+        init?(_ path:String) {
+            var item = stat()
+            guard lstat(path,&item) == 0 else { return nil }
+            inode = item.st_ino
+            seconds = item.st_mtimespec.tv_sec
+            nanos = item.st_mtimespec.tv_nsec
+        }
+    }
+
+    private struct Version:Equatable {
+        let directories = roots.map(Modification.init)
+        // Never enumerate or cold-start system services. Only index regular
+        // running applications, as presented by the application switcher.
+        let runningServices:[URL] = NSWorkspace.shared.runningApplications.compactMap { process in
+            guard process.activationPolicy == .regular, let url = process.bundleURL,
+                  url.deletingLastPathComponent().path == services else { return nil }
+            return url
+        }.sorted { $0.path < $1.path }
+    }
+
+    private struct Entry {
+        let url:URL
+        let identifier:String
+        let names:Names
+        let modified:Modification?
+    }
+
+    private static func inventory(_ version:Version) -> [Entry] {
         let fm = FileManager.default
-        let roots = ["/System/Applications","/System/Applications/Utilities","/Applications","/Applications/Utilities",
-                     "/System/Volumes/Preboot/Cryptexes/App/System/Applications",
-                     fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path,services]
-        var result:[App] = []
+        var inventory:[Entry] = []
         for root in roots {
             let folder = URL(fileURLWithPath:root,isDirectory:true)
             guard folder.resolvingSymlinksInPath().path == root else { continue }
             let entries:[URL]
             if root == services {
-                // Never enumerate or cold-start system services. A running
-                // regular GUI app can already be chosen in the app switcher.
-                entries = NSWorkspace.shared.runningApplications.compactMap { process in
-                    guard process.activationPolicy == .regular, let url = process.bundleURL,
-                          url.deletingLastPathComponent().path == root else { return nil }
-                    return url
-                }
+                entries = version.runningServices
             } else {
                 entries = (try? fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil,options:.skipsHiddenFiles)) ?? []
             }
@@ -186,7 +296,7 @@ enum AssistApplication {
                       let bundle = Bundle(url:url), let identifier = bundle.bundleIdentifier,
                       root == services || bundle.infoDictionary?["CFBundlePackageType"] as? String == "APPL" else { continue }
                 let fields = ["CFBundleDisplayName","CFBundleName","CFBundleSpokenName"]
-                var aliases = [url.deletingPathExtension().lastPathComponent]
+                var aliases:[String] = []
                 for field in fields {
                     if let value = bundle.infoDictionary?[field] as? String { aliases.append(value) }
                     if let value = bundle.object(forInfoDictionaryKey:field) as? String { aliases.append(value) }
@@ -200,18 +310,45 @@ enum AssistApplication {
                         if label != field { aliases.append(label) }
                     }
                 }
-                guard named(name,aliases:aliases) else { continue }
-                guard allowed(identifier,aliases),
-                      let executable = bundle.executableURL,
-                      executable.resolvingSymlinksInPath().path.hasPrefix(url.path + "/Contents/MacOS/"),
-                      ["LSUIElement","LSBackgroundOnly"].allSatisfy({ key in
-                          guard let value = bundle.infoDictionary?[key] else { return true }
-                          return ["0","false","no"].contains(String(describing:value).lowercased())
-                      }) else { throw Status.blocked }
-                result.append(try signed(url,identifier:identifier))
+                let names = Names(file:url.deletingPathExtension().lastPathComponent,declared:aliases)
+                inventory.append(Entry(url:url,identifier:identifier,names:names,
+                                       modified:Modification(url.appendingPathComponent("Contents/Info.plist").path)))
             }
         }
-        return result
+        return inventory
+    }
+
+    private struct Catalog {
+        let version:Version
+        let entries:[Entry]
+        let index:NameIndex
+        let expires:TimeInterval
+        init(_ version:Version,only:String? = nil,inspect:Bool = true) {
+            self.version = version
+            entries = inventory(version)
+            index = NameIndex(entries.map(\.names),only:only,suggestions:inspect)
+            expires = ProcessInfo.processInfo.systemUptime + 30
+        }
+    }
+
+    private static func installed(_ name:String,inspect:Bool,catalog:Catalog) throws -> ([App],NameMatch) {
+        let selected = try catalog.index.match(name,inspect:inspect)
+        let apps = try selected.indices.map { index in
+            let entry = catalog.entries[index]
+            let url = entry.url, identifier = entry.identifier
+            guard url.resolvingSymlinksInPath().path == url.path,
+                  entry.modified == Modification(url.appendingPathComponent("Contents/Info.plist").path),
+                  let bundle = Bundle(url:url), bundle.bundleIdentifier == identifier else { throw Status.changed }
+            guard allowed(identifier,entry.names.aliases),
+                  let executable = bundle.executableURL,
+                  executable.resolvingSymlinksInPath().path.hasPrefix(url.path + "/Contents/MacOS/"),
+                  ["LSUIElement","LSBackgroundOnly"].allSatisfy({ key in
+                      guard let value = bundle.infoDictionary?[key] else { return true }
+                      return ["0","false","no"].contains(String(describing:value).lowercased())
+                  }) else { throw Status.blocked }
+            return try signed(url,identifier:identifier)
+        }
+        return (apps,selected)
     }
 
     private static func visible(_ pid:pid_t) -> Bool {
@@ -226,14 +363,77 @@ enum AssistApplication {
         }
     }
 
-    private static func resolve(_ name:String) throws -> Plan {
-        let matches = try installed(name)
+    private static func resolve(_ name:String,inspect:Bool,catalog:Catalog) throws -> (Plan,NameMatch) {
+        let (matches,selected) = try installed(name,inspect:inspect,catalog:catalog)
         guard let first = matches.first else { throw Status.notFound }
         let live = try NSRunningApplication.runningApplications(withBundleIdentifier:first.bundle).map {
             try running($0,identifier:first.bundle)
         }
         if live.isEmpty && first.url.deletingLastPathComponent().path == services { throw Status.changed }
-        return try choose(name,matches,live,front:NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        let bound = selected.fullName.map { name + "\0" + $0 } ?? name
+        let plan = try choose(bound,matches,live,front:NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        return (plan,selected)
+    }
+
+    // Queries on the index pipe are data, never helper arguments. Bound the
+    // frame before parsing and reject duplicate keys and extra fields.
+    static func indexName(_ line:Data) -> String? {
+        guard !line.isEmpty, line.count <= 1024, !line.contains(0), line.filter({ $0 == 58 }).count == 1,
+              let object = try? JSONSerialization.jsonObject(with:line) as? [String:String],
+              object.count == 1, let raw = object["name"] else { return nil }
+        return key(raw)
+    }
+
+    // Cache only the local name inventory. Signing, process identity,
+    // visibility and foreground state are verified again on every lookup.
+    // Dispatch is a separate invocation with a freshly built inventory.
+    private static func query(_ line:Data,catalog:inout Catalog) -> [String:Any] {
+        guard let name = indexName(line) else { return ["status":"blocked"] }
+        // AppKit updates NSRunningApplication objects on a run-loop turn.
+        RunLoop.current.run(until:Date(timeIntervalSinceNow:0.001))
+        let version = Version()
+        if catalog.version != version || ProcessInfo.processInfo.systemUptime >= catalog.expires {
+            catalog = Catalog(version)
+        }
+        do {
+            let (plan,selected) = try resolve(name,inspect:true,catalog:catalog)
+            return selected.preview(plan)
+        } catch let status as Status {
+            if status == .changed { catalog = Catalog(Version()) }
+            return ["status":status.rawValue]
+        } catch { return ["status":"blocked"] }
+    }
+
+    static func serveIndex(idle:TimeInterval = 90) {
+        let parent = getppid()
+        guard parent > 1 else { return }
+        var catalog = autoreleasepool { Catalog(Version()) }
+        var line = Data(), bytes = [UInt8](repeating:0,count:2048)
+        var deadline = ProcessInfo.processInfo.systemUptime + idle
+        while getppid() == parent {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { return }
+            var item = pollfd(fd:STDIN_FILENO,events:Int16(POLLIN),revents:0)
+            let ready = Darwin.poll(&item,1,Int32(ceil(remaining * 1000)))
+            if ready < 0 && errno == EINTR { continue }
+            guard ready > 0, item.revents & Int16(POLLIN) != 0 else { return }
+            let count = bytes.withUnsafeMutableBytes { Darwin.read(STDIN_FILENO,$0.baseAddress,$0.count) }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { return }
+            for byte in bytes.prefix(count) {
+                if byte != 10 {
+                    if line.count <= 1024 { line.append(byte) }
+                    continue
+                }
+                guard getppid() == parent else { return }
+                let reply = autoreleasepool { query(line,catalog:&catalog) }
+                line.removeAll(keepingCapacity:true)
+                guard var data = try? JSONSerialization.data(withJSONObject:reply), getppid() == parent else { return }
+                data.append(10)
+                do { try FileHandle.standardOutput.write(contentsOf:data) } catch { return }
+                deadline = ProcessInfo.processInfo.systemUptime + idle
+            }
+        }
     }
 
     // The helper never receives keystrokes or pointer locations. Any
@@ -431,8 +631,10 @@ enum AssistApplication {
         guard trustedParent, args.count == (inspect ? 1 : 5), let name = key(args[0]) else { return report(.blocked) }
         let watch = Guard()
         do {
-            let plan = try resolve(name)
-            if inspect { return ["status":plan.status.rawValue,"binding":plan.binding] }
+            let catalog = Catalog(Version(),only:name,inspect:inspect)
+            let (plan,selected) = try resolve(name,inspect:inspect,catalog:catalog)
+            if inspect { return selected.preview(plan) }
+            guard !selected.suggestion else { return report(.blocked) }
             guard let pid = pid_t(args[1]), pid > 0, let id = CGWindowID(args[2]),
                   id > 0 || args[3].hasPrefix("switch1-"), !args[3].isEmpty, args[3].utf8.count <= 256 else { return report(.blocked) }
             return report(execute(plan,binding:args[4],guard:watch,pid:pid,id:id,stamp:args[3]))

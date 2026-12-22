@@ -4,7 +4,7 @@ import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {voiceApplication} from '../desktop/voice-application.js';
+import {applicationSession,voiceApplication} from '../desktop/voice-application.js';
 
 const source={pid:21,window:32,stamp:'100.23-'+Buffer.alloc(20).toString('base64')};
 const binding='f'.repeat(64);
@@ -41,6 +41,14 @@ test('原生应用识别与切换分流覆盖运行、冷启动、重名、接�
    assert.ok('binding' in found);
    assert.match(found.binding,/^[a-f0-9]{64}$/);
    assert.equal(await voiceApplication.perform('Calculator',source,found.binding,signal),'blocked');
+   const session=applicationSession();
+   try{
+    session.prepare();
+    assert.deepEqual(await session.check('Calculator',signal),found);
+    assert.deepEqual(await session.check('MissingApp'+process.pid,signal),{status:'notFound'});
+    assert.deepEqual(await session.check('Calculator',signal),found);
+   }finally{session.close();}
+   assert.deepEqual(await session.check('Calculator',signal),{status:'blocked'});
   }
   // Check the subprocess wire format using an isolated file, without access
   // to an installed host or any operation that can activate an application.
@@ -79,6 +87,29 @@ test('原生应用识别与切换分流覆盖运行、冷启动、重名、接�
     assert.equal(await voiceApplication.perform('Example',result,binding,signal),'activated');
    }else assert.equal(result,undefined);
   }
+  writeFileSync(helper,`#!/usr/bin/env node
+const args=process.argv.slice(2);
+if(args[0]==='--assist-application-index'){
+ const rl=require('node:readline').createInterface({input:process.stdin});
+ rl.on('line',line=>{
+  const {name}=JSON.parse(line);
+  if(name==='Hang')return;
+  if(name==='Invalid')return console.log(JSON.stringify({status:'suggestion',fullName:'Other',binding:'b'.repeat(64)}));
+  console.log(JSON.stringify({status:'suggestion',fullName:'Example '+process.pid}));
+ });
+}else if(args[0]==='--assist-application-check')console.log(JSON.stringify({status:'notFound'}));
+else process.exit(1);
+`);
+  const session=applicationSession();
+  try{
+   const lookup=await session.check('One',signal);
+   assert.equal(lookup.status,'suggestion');
+   assert.deepEqual(await session.check('Two',signal),lookup);
+   assert.deepEqual(await session.check('Invalid',signal),{status:'notFound'});
+   assert.notDeepEqual(await session.check('Three',signal),lookup);
+   assert.deepEqual(await session.check('Hang',AbortSignal.timeout(100)),{status:'blocked'});
+   assert.equal((await session.check('Four',signal)).status,'suggestion');
+  }finally{session.close();}
  }finally{
   if(prior)Object.defineProperty(process,'resourcesPath',prior);else Reflect.deleteProperty(process,'resourcesPath');
   rmSync(folder,{recursive:true,force:true});

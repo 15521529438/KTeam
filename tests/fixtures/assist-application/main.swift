@@ -6,6 +6,10 @@ typealias Status = Action.Status
 
 // Exercise the shipped resolver on this Mac, but never authorize a launch
 // from the fixture process.
+if CommandLine.arguments.dropFirst() == ["--assist-application-index"] {
+    Action.serveIndex()
+    exit(0)
+}
 if CommandLine.arguments.count > 1 {
     let inspect = CommandLine.arguments[1] == "--assist-application-check"
     let args = Array(CommandLine.arguments.dropFirst(2))
@@ -33,6 +37,43 @@ precondition(!Action.named("example",aliases:aliases))
 precondition(!Action.named("studio",aliases:["Example Studio"]))
 precondition(!Action.named("studio",aliases:["Studio Beta"]))
 precondition(!Action.named("studio",aliases:["Studios"]))
+
+func match(_ name:String,in entries:[Action.Names],inspect:Bool) throws -> Action.NameMatch {
+    try Action.NameIndex(entries).match(name,inspect:inspect)
+}
+func appName(_ label:String) -> Action.Names { .init(file:label,declared:[label,label]) }
+func nameFailure(_ name:String,_ entries:[Action.Names],_ status:Status = .notFound,inspect:Bool = true) {
+    do {
+        _ = try match(name,in:entries,inspect:inspect)
+        fatalError("unexpected short application name match")
+    } catch { precondition(error as? Status == status) }
+}
+let full = appName("星河青禾")
+let pair = [full,Action.Names(file:"Example",declared:["Example","星河青禾"])]
+let exact = try match("青禾",in:pair + [appName("青禾")],inspect:true)
+precondition(exact.indices == [2] && !exact.suggestion && exact.fullName == nil)
+let short = try match("青禾",in:pair + [appName("清河")],inspect:false)
+precondition(short.indices == [0,1] && !short.suggestion && short.fullName == "星河青禾")
+let heard = try match("清河",in:pair,inspect:true)
+precondition(heard.indices == [0,1] && heard.suggestion && heard.fullName == "星河青禾")
+let differentTone = try match("晴河",in:pair,inspect:true)
+precondition(differentTone.suggestion && differentTone.fullName == "星河青禾")
+nameFailure("清河",pair,inspect:false)
+nameFailure("青禾",pair + [appName("山间青禾")],.ambiguous)
+nameFailure("清河",pair + [appName("山间青禾")],.ambiguous)
+nameFailure("禾",pair)
+nameFailure("河青",pair)
+nameFailure("星河",pair)
+nameFailure("青禾",[appName("星河青禾专业版")])
+nameFailure("青禾",[.init(file:"星河青禾",declared:["Other"])])
+nameFailure("青禾",pair + [.init(file:"星河青禾",declared:["Other"])],.ambiguous)
+nameFailure("青禾",[.init(file:"Other",declared:["bad://青禾"])])
+nameFailure("studio",[appName("Example Studio")])
+for word in ["侧边栏","联系人","信息","面板","输入框","消息","设置","文档","助手"] {
+    nameFailure(word,[appName("示例" + word)])
+    let explicit = try match(word,in:[appName(word)],inspect:true)
+    precondition(explicit.fullName == nil && !explicit.suggestion)
+}
 
 // A switch binding exposes no application, process start, window title,
 // document or capture stamp. It cannot survive input or a window change.
@@ -126,6 +167,13 @@ let running = try Action.choose("example",instances,[current],front:8)
 let already = try Action.choose("example",instances,[current],front:42)
 let restore = try Action.choose("example",instances,[hidden],front:42)
 let replaced = try Action.choose("example",instances,[restarted],front:8)
+precondition(Set(exact.preview(cold).keys) == Set(["status","binding"]))
+precondition(Set(short.preview(running).keys) == Set(["status","binding","fullName"]))
+precondition(short.preview(running)["status"] as? String == "running")
+precondition(short.preview(running)["binding"] as? String == running.binding)
+precondition(Set(heard.preview(running).keys) == Set(["status","fullName"]))
+precondition(heard.preview(running)["status"] as? String == "suggestion")
+precondition(heard.preview(running)["fullName"] as? String == "星河青禾")
 precondition(!cold.activateOnly && !restore.activateOnly && running.activateOnly)
 precondition(cold.verifies(8,"1.2-one") && !cold.verifies(8,"1.2-changed"))
 precondition(cold.app == first && cold.status == .installed)
