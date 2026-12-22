@@ -376,7 +376,7 @@ enum AssistCapture {
             guard original.isEqual(to:row) else {
                 if original["title"] as? String != row["title"] as? String { return "title" }
                 if original["document"] as? String != row["document"] as? String { return "document" }
-                if ["x","y","width","height"].contains(where:{ original[$0] as? Double != row[$0] as? Double }) {
+                if ["x","y","width","height"].contains(where:{ original[$0] as? NSNumber != row[$0] as? NSNumber }) {
                     return "geometry"
                 }
                 return "owner"

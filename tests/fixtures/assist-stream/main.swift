@@ -183,8 +183,8 @@ do {
     precondition(resolve([indicator,placed(13,26,area)],{ _,_,_ in true }) != 26)
     // A short AX failure can recover. Losing focus during the read,
     // changed metadata or a mismatched binding never permits activation.
-    let originBinding:NSDictionary = ["pid":12,"window":21,"title":"A","stamp":"old","width":960]
-    let verified = originBinding as! [String:Any]
+    let verified:[String:Any] = ["pid":pid_t(12),"window":CGWindowID(21),"title":"A","stamp":"old","width":CGFloat(960)]
+    let originBinding = try! JSONSerialization.jsonObject(with:JSONSerialization.data(withJSONObject:verified)) as! NSDictionary
     func source(_ row:[String:Any],_ held:Bool = true) -> String {
         var reading = false
         return AssistCapture.switchProof(originBinding,front:{ !reading || held },read:{ reading = true; return .success(row) })
