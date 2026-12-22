@@ -71,7 +71,14 @@ func window(_ front:[[String:Any]],_ all:[[String:Any]]?,_ owners:Set<pid_t>=[])
 precondition(window(visible,visible) == 0)
 precondition(window([menu,document,background],nil) == 37)
 precondition(window(visible + [document],visible + [document]) == nil)
-precondition(window(visible,visible + [document]) == nil)
+precondition(window(visible,visible + [document]) == 0)
+var otherSpace = document
+otherSpace[kCGWindowIsOnscreen as String] = false
+precondition(window(visible,visible + [otherSpace]) == 0)
+otherSpace[kCGWindowIsOnscreen as String] = true
+precondition(window(visible,visible + [otherSpace]) == nil)
+otherSpace[kCGWindowIsOnscreen as String] = "unknown"
+precondition(window(visible,visible + [otherSpace]) == nil)
 precondition(window(visible,nil) == nil && window(visible,[]) == nil)
 precondition(window(visible,[background]) == nil)
 precondition(window(visible,visible + [[:]]) == nil)

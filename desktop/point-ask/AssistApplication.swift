@@ -296,15 +296,19 @@ enum AssistApplication {
             if owner == pid && layer == 0 { hasWindow = true }
         }
         if hasWindow { return AssistCapture.frontWindow(rows,pid:pid) }
-        // Zero means a verified windowless desktop. Never turn an obscured,
-        // minimized, off-space or unidentifiable window into that exception.
+        // An active app may keep every window off the current desktop.
+        // The all-spaces inventory omits kCGWindowIsOnscreen for hidden
+        // rows. Never bind to one of those windows or the app underneath.
         guard let inventory = all(), !inventory.isEmpty else { return nil }
         var complete = Set<CGWindowID>()
         for row in inventory {
             guard let owner = row[kCGWindowOwnerPID as String] as? pid_t, owner > 0,
                   let layer = row[kCGWindowLayer as String] as? Int,
                   let id = row[kCGWindowNumber as String] as? CGWindowID, id > 0,
-                  complete.insert(id).inserted, owner != pid || layer != 0 else { return nil }
+                  complete.insert(id).inserted else { return nil }
+            if owner == pid && layer == 0, let shown = row[kCGWindowIsOnscreen as String] {
+                guard shown as? Bool == false else { return nil }
+            }
         }
         return visible.isSubset(of:complete) ? 0 : nil
     }
