@@ -389,7 +389,7 @@ enum AssistCapture {
         guard !IsSecureEventInputEnabled() else { return ["source":"secureInput"] }
         guard CGPreflightScreenCaptureAccess() else { return ["source":"screenAccess"] }
         let bytes = FileHandle.standardInput.readDataToEndOfFile()
-        guard bytes.count <= 65536, let original = try? JSONSerialization.jsonObject(with:bytes) as? NSDictionary,
+        guard bytes.count <= 512*1024, let original = try? JSONSerialization.jsonObject(with:bytes) as? NSDictionary,
               let pid = original["pid"] as? pid_t, pid > 0,
               let id = original["window"] as? CGWindowID, id > 0 else { return ["failed":true] }
         let proof = switchProof(original,front:{

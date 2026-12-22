@@ -146,6 +146,8 @@ test('正文摘要可以引用操作词和网址，只豁免被动文本与行�
   second.summary.label=second.summary.value=body;
   second.summary.actions=['AXShowMenu','AXScrollToVisible'];
   assert.deepEqual(conversationTarget(nodes,contact),before,body);
+  second.row.description=second.row.label;
+  assert.deepEqual(conversationTarget(nodes,contact),before,body);
   assert.equal(conversationOpened(nodes,contact),true,body);
   for(const [field,value] of [['url','https://example.org'],['href','https://example.org'],['description',body],
    ['title',body],['help',body],['label',contact+' 删除 '+body],['label',contact+' '+body+' 更多']] as const){

@@ -120,10 +120,11 @@ function rowToken(tree:Tree,list:Node,row:Node,name:string){
   }
  }
  if(!preview||!context)return;
- // A passive preview may quote an action or URL. Exempt only that exact
- // suffix, never a link attribute, action description or intervening text.
+ // Some accessibility bridges repeat the whole row label as its description.
+ // Only trim a proven passive suffix from identical copies of that label.
  const prefix=row.label.endsWith(' '+preview)?row.label.slice(0,-preview.length-1):row.label;
- if(navigates(row,prefix)||[row.title,row.description,row.help,row.value,prefix].some(v=>typeof v==='string'&&sensitiveEntry(v)))return;
+ const description=row.description===row.label?prefix:row.description;
+ if(navigates({...row,description},prefix)||[row.title,description,row.help,row.value,prefix].some(v=>typeof v==='string'&&sensitiveEntry(v)))return;
  const token=targetToken(tree,row);
  if(!token)return;
  const snapshot=token.slice(0,token.lastIndexOf(':'));
