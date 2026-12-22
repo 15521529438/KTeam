@@ -10,28 +10,27 @@ Collaboration runs on **AIMP (Agent Intent Messaging Protocol)**. Chat text is n
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Current version 0.16.1** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.16.1](#whats-new-in-0161) or [Earlier versions (brief)](#earlier-versions-brief).
+**Current version 0.16.2** · [Download from GitHub Releases](https://github.com/kaisersong/KTeam/releases/latest) for Apple silicon Macs (arm64), Windows x64 or Windows ARM64. The Mac and Windows installers support automatic updates. Update portable builds manually. See [What's new in 0.16.2](#whats-new-in-0162) or [Earlier versions (brief)](#earlier-versions-brief).
 
 ---
 
-## What's new in 0.16.1
+## What's new in 0.16.2
 
-### Open saved chats after a cold start
+### Voice control follows the front window
 
-On a cold start, or when the phone reconnects after the network drops, KTeam first restores the last synced sessions, messages and file index from the encrypted cache on that phone. The Teams / Chats list and the Files page no longer start out empty. While the cache is being read, they say that saved content is loading. If the cache cannot be opened, the app says so instead of leaving the lists blank.
+Opening voice control starts listening immediately. Each utterance follows the current front window, and the voice bar shows that window’s icon. You do not pick a window first. Switching to draft-only shows a pen icon; switching back continues with the front window and keeps the transcript already on the panel. Drafting stays off until you turn it on.
 
-Saved history is no longer deleted after 24 hours. KTeam trims it by last access: the 32 most recently opened chats, and at most 240 files or 24 MB of saved files. Revoking the phone, losing access to a chat, or a change in team scope still deletes the corresponding cache.
+A short pause keeps each spoken segment. If a sentence is clearly unfinished, KTeam waits 2.2 seconds before cutting it. Asking to focus a text field focuses only the one field that can be checked. A short phrase you clearly spoke can be written into the only empty field the system has verified, then read back. Text already in the field stays. Sending and deleting stay manual.
 
-While the phone is offline or reconnecting, you can open a chat or file you have already viewed.
+The system screen-sharing indicator is not treated as a window switch. The voice bar no longer closes just because a minute passed without speech, or because ten minutes elapsed. Revoking access, disconnecting or locking the screen still stops it.
 
-### Continue, approvals, live screen sharing and file previews
+### The default model, and a safer runtime
 
-- After an approval wait times out, **Continue** uses the new task’s deadline. The original task and automatic retries still use the original deadline.
-- On Mac and Linux, a text write inside Space with a closed `cat` document can skip a repeat approval. On Mac, a Chrome version check in the default install location reads the app bundle and does not start the browser. Deny and always-ask rules still apply.
-- With local-first mode on, KTeam warms the local model once after the Mac window is ready. Live screen sharing keeps the first frame for each spoken clip. The voice bar’s **听取电脑声音** applies to this session only and starts off.
-- A filename-only reply followed by its file card shows as one card. An acceptance follow-up that cites the same path can open the original preview.
+- **Settings → 模型设置** (Models) shows the current default model at the top: its provider, display name and model ID. If none is set, or the saved default is no longer in the list, the page says **未设置默认模型** (No default model).
+- Voice drafting, screen reading, selection and rollback that you start yourself are counted separately. They do not use the team’s daily limit or a task’s call limit.
+- The desktop app runs on Electron 45.8.2, including the fix for a V8 `JSON.parse` memory-corruption issue (CVE-2026-143945). The bundled Node runtime is 24.24.0. Running from source requires Node 22.24.0 or newer.
 
-[Full 0.16.1 release notes](release-notes/0.16.1.md)
+[Full 0.16.2 release notes](release-notes/0.16.2.md)
 
 ## Voice control on Mac
 
@@ -292,6 +291,7 @@ Official releases publish automatically after GitHub Actions passes Mac/Windows 
 
 See [release notes](release-notes/) for the full history.
 
+- **0.16.1** — [Saved chats on a cold start, manual Continue and the first live-screen frame](release-notes/0.16.1.md)
 - **0.16.0** — [Local models for Mac voice control and step-by-step checks](release-notes/0.16.0.md)
 - **0.15.0** — [Project review, cross-device text checks and voice control on Mac](release-notes/0.15.0.md)
 - **0.14.2** — [Reply-To for drafts and recipient details on send approvals](release-notes/0.14.2.md)
