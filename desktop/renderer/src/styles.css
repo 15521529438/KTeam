@@ -484,9 +484,15 @@ button.artifact-review-number[aria-disabled="false"]:hover{text-decoration:under
 .group-topics{display:flex;align-items:center;gap:6px;padding:0 25px 8px;flex-shrink:0;min-width:0}
 .group-topic-tabs{display:flex;align-items:center;gap:5px;min-width:0;overflow-x:auto;scrollbar-width:none}
 .group-topic-tabs::-webkit-scrollbar{display:none}
-.group-topic-tab{padding:6px 13px;border-radius:16px;font-size:12px;color:var(--text-secondary,#7d8872);border:1px solid transparent;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis}
-.group-topic-tab:hover{background:var(--surface-panel,#f0f3eb);color:var(--text-primary,#5c6856)}
-.group-topic-tab.active{background:var(--surface-panel,#edf3e6);border-color:var(--line,#dce5d4);color:var(--text-primary,#3f5932);font-weight:550}
+.group-topic-item{display:flex;align-items:center;gap:1px;flex-shrink:0;max-width:240px;border-radius:16px;border:1px solid transparent}
+.group-topic-item:hover{background:var(--surface-panel,#f0f3eb)}
+.group-topic-item.active{background:var(--surface-panel,#edf3e6);border-color:var(--line,#dce5d4)}
+.group-topic-tab{padding:6px 4px 6px 13px;border-radius:16px;font-size:12px;color:var(--text-secondary,#7d8872);white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.group-topic-tab.no-delete{padding-right:13px}
+.group-topic-tab:hover{color:var(--text-primary,#5c6856)}
+.group-topic-item.active .group-topic-tab{color:var(--text-primary,#3f5932);font-weight:550}
+.group-topic-delete{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;margin-right:4px;border-radius:50%;flex-shrink:0;color:var(--text-secondary,#8b9581)}
+.group-topic-delete:hover,.group-topic-delete:focus-visible{background:color-mix(in srgb,#c44040 12%,transparent);color:#c44040}
 .group-topic-add{position:relative;flex-shrink:0}
 .group-topic-add-button{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:8px;color:var(--text-secondary,#7d8872)}
 .group-topic-add-button:hover,.group-topic-add-button[aria-expanded=true]{background:var(--surface-panel,#edf3e6);color:var(--text-primary,#3f5932)}

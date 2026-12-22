@@ -61,3 +61,16 @@ test('deleting a group removes its topic rooms with it and clears the topic list
   await assert.rejects(f.upstream.membership(f.roomId),/room_not_found/);
  }finally{await f.close();}
 });
+test('deleting one topic removes only that topic and keeps the group and sibling topics',async()=>{
+ const f=await fixture();try{
+  const first=await f.coordinator.createGroupTopic({roomId:f.roomId,requestId:'topic-del-1'},user),second=await f.coordinator.createGroupTopic({roomId:f.roomId,requestId:'topic-del-2'},user),sidebar=new ConversationSidebar(f.upstream,f.store,async roomId=>{f.store.pause(roomId);});
+  const snapshot=await f.upstream.membership(first.topic.roomId),input={action:'delete',expectedRevision:0,expectedRoomRevision:Number((snapshot.room as any).revision),requestId:'delete-topic-1'};
+  const receipt=await sidebar.control(first.topic.roomId,input);
+  assert.equal(receipt.ok,true);assert.deepEqual(await sidebar.control(first.topic.roomId,input),receipt);
+  assert.deepEqual(listGroupTopics(f.store,f.roomId).map(topic=>topic.roomId),[second.topic.roomId]);
+  await assert.rejects(f.upstream.membership(first.topic.roomId),/room_not_found/);
+  assert.equal((await f.upstream.membership(f.roomId)).room.roomId,f.roomId);assert.equal((await f.upstream.membership(second.topic.roomId)).room.roomId,second.topic.roomId);
+  const secondSnapshot=await f.upstream.membership(second.topic.roomId);await sidebar.control(second.topic.roomId,{action:'delete',expectedRevision:0,expectedRoomRevision:Number((secondSnapshot.room as any).revision),requestId:'delete-topic-2'});
+  assert.equal(listGroupTopics(f.store,f.roomId).length,0);assert.equal((await f.upstream.membership(f.roomId)).room.roomId,f.roomId);
+ }finally{await f.close();}
+});
