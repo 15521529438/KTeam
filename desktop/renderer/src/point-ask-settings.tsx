@@ -173,7 +173,7 @@ export function VoiceShortcutField({settings, busy, error, onSave}: {
   const keys = shortcutKeys(settings.shortcut);
   return <>
     <label className="settings-field">
-      <span>语音协作快捷键<small>在任意应用中打开协作面板。{keys.includes('OptionTap') && '单独按下左或右 Option，松开时触发，组合键不触发。再次轻按可收起空白语音条或打断当前一轮。'}不会自动开麦或共享画面。{keys.includes('Control+Space') && inputSourceHint}</small></span>
+      <span>语音协作快捷键<small>唤起后自动开启麦克风。在操作模式下，KTeam 会按需将当前窗口画面发给模型。{keys.includes('OptionTap') && '单独按下左或右 Option，松开时触发，组合键不触发。再次轻按可收起空白语音条或打断当前一轮。'}{keys.includes('Control+Space') && inputSourceHint}</small></span>
       <select aria-label="语音协作快捷键" disabled={busy} value={settings.shortcut}
         onChange={event => onSave(event.target.value as VoiceShortcut)}>
         {voiceShortcuts.map(([key, title]) => <option key={key} value={key}>{title}</option>)}
