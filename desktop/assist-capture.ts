@@ -100,7 +100,7 @@ async function point(helper:string,args:string[],signal?:AbortSignal,input?:Buff
   const reply=JSON.parse(await run(helper,['--assist',...args],signal,input));
   if(!record(reply)||reply.failed)fail();
   return reply;
- }catch{check(signal);return fail(input?'assist_ocr':'assist_capture');}
+ }catch{check(signal);return fail(args[0]==='ocr'?'assist_ocr':'assist_capture');}
 }
 
 const sensitive=/(?:验证码|驗證碼|动态口令|短信口令|密码|密碼|付款|收款码|支付|轉帳|转账|安全码|银行卡号|安全性与隐私|隐私与安全性|系统授权|请求访问|想要访问|\b(?:passwords?|passcode|passkey|verification code|security code|one[- ]time (?:code|pin|password)|card number|cvv|pay now|payment|confirm transfer|privacy & security|would like to access)\b)/iu;
@@ -1961,16 +1961,24 @@ export function createAssistCapture(){
    });
    return result.status;
   },
-  async applicationSource(id:string,signal:AbortSignal){
+  async applicationSource(id:string,signal:AbortSignal,report?:(code:number)=>void){
    const ref=controlled(id);
    if(ref.frontTitle===undefined)return fail('assist_changed');
    // Switching apps needs the actual signed foreground window, not the
    // pixel stream. Dropping speculative image work may retire that stream.
    const active=signalFor(signal);
-   await verify(ref,'control',active);
+   const {pid,window,stamp,bundle,app,frontTitle:title,x,y,width,height,document}=ref;
+   // The title and document stay off argv and out of diagnostics.
+   const binding=Buffer.from(JSON.stringify({pid,window,stamp,bundle,app,title,x,y,width,height,document}));
+   const proof=await point(pointProgram(),['controlSource'],active,binding).finally(()=>binding.fill(0));
    check(active);
-   if(ref!==controlled(id))return fail('assist_changed');
-   return {pid:ref.pid,window:ref.window,stamp:ref.stamp};
+   const reasons=['verified','foreground','owner','title','document','geometry','appMissing','appMetadata',
+    'secureInput','screenAccess','offscreen','sharing','appearance','app','appExited','appPolicy','processIdentity','target'];
+   report?.(typeof proof.source==='string'?reasons.indexOf(proof.source)+1:0);
+   if(proof.source==='secureInput')return fail('assist_capture_sensitive');
+   if(proof.source==='screenAccess')return fail('assist_permission');
+   if(proof.source!=='verified'||ref!==controlled(id)||ref.document!==document)return fail('assist_changed');
+   return {pid,window,stamp};
   },
   async frontControl(signal:AbortSignal){
    const active=signalFor(signal),version=++generation;

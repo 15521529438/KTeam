@@ -181,6 +181,25 @@ do {
     precondition(resolve([external,actual],{ _,_,_ in true }) != 21)
     precondition(resolve([indicator,external,actual],{ _,_,_ in true }) != 21)
     precondition(resolve([indicator,placed(13,26,area)],{ _,_,_ in true }) != 26)
+    // A short AX failure can recover. Losing focus during the read,
+    // changed metadata or a mismatched binding never permits activation.
+    let originBinding:NSDictionary = ["pid":12,"window":21,"title":"A","stamp":"old","width":960]
+    let verified = originBinding as! [String:Any]
+    func source(_ row:[String:Any],_ held:Bool = true) -> String {
+        var reading = false
+        return AssistCapture.switchProof(originBinding,front:{ !reading || held },read:{ reading = true; return .success(row) })
+    }
+    precondition(source(verified) == "verified")
+    precondition(source(verified,false) == "foreground")
+    for (field,value,reason) in [("stamp","new","owner"),("title","B","title"),("document","file","document")] {
+        var changed = verified
+        changed[field] = value
+        precondition(source(changed) == reason)
+    }
+    var resized = verified
+    resized["width"] = 961.0
+    precondition(source(resized) == "geometry")
+    precondition(AssistCapture.switchProof(originBinding,front:{ false },read:{ fatalError() }) == "foreground")
     let limit = CGRect(x:badge.minX,y:badge.minY,width:160,height:44)
     precondition(resolve([placed(12,27,limit),actual],{ _,_,_ in true }) == 21)
     for shape in [
@@ -236,7 +255,7 @@ do {
                                              bundle:nil,name:nil,missing:true) == .app)
     func preflight(_ first:AXError?,active:Bool = true,second:Bool = true,reads:Int) -> Bool {
         var attempts = 0
-        let result = HostDisclosure.preflight(active:{ active }) { failed in
+        let result = AssistCapture.preflight(active:{ active }) { failed in
             attempts += 1
             if attempts > 1 {
                 if !second { failed(.cannotComplete) }

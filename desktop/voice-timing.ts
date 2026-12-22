@@ -84,6 +84,7 @@ export class VoiceTiming{
   const metric=(event:StepEvent,ms=0)=>{
    if(done)return;
    switch(event){
+    case 'sourceCheck':values.sourceCheck=ms;break;
     case 'plan':values.stopToPlanMs??=since();break;
     case 'target':values.stopToTargetMs??=since();break;
     case 'dispatch':
