@@ -10,6 +10,7 @@ import {genericEntryTarget,spokenComposition,spokenEntry} from '../src/service/s
 import {safeComposedLine} from '../src/service/voice-control.js';
 import {spokenApplication} from '../src/service/spoken-application.js';
 import {spokenConversation} from '../src/service/spoken-conversation.js';
+import {spokenMessage} from '../src/service/spoken-message.js';
 import {voiceApplication} from './voice-application.js';
 import {bottomEditor} from './voice-controls.js';
 import {pureNavigationStop} from '../src/service/spoken-navigation.js';
@@ -20,7 +21,7 @@ import type {PanelBounds,InputWatch} from './voice-takeover.js';
 import {canVerifyEntry,canVerifyLocally,describeAction,directEntrySite,disclosureControl,quickNavigationTarget,sameFocusSite,webPanelTarget,verifyAction,verifiedLocalTarget,verifyLocalChange,type VoiceAction,type VoiceSurface} from './voice-controls.js';
 
 type Capture=Pick<ReturnType<typeof createAssistCapture>,'controlList'|'observe'|'perform'|'close'>&
- Partial<Pick<ReturnType<typeof createAssistCapture>,'frontControl'|'releaseControl'|'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'|'reviewAfter'|'fieldFocused'|'focusedEditor'|'applicationSource'|'openConversation'>>;
+ Partial<Pick<ReturnType<typeof createAssistCapture>,'frontControl'|'releaseControl'|'checkControl'|'startControl'|'localReceipt'|'guide'|'watchInput'|'setVideoSink'|'reviewAfter'|'fieldFocused'|'focusedEditor'|'applicationSource'|'openConversation'|'writeConversation'>>;
 type Observation=Awaited<ReturnType<Capture['observe']>>;
 type Selection={windowId:string;identity:string;app:string;switchOnly?:Awaited<ReturnType<typeof voiceApplication.source>>};
 type Warm={selected:Selection;reading:boolean;capturedAt?:number;extended?:boolean;controller:AbortController;read:Promise<Observation|undefined>;expires?:NodeJS.Timeout;
@@ -37,6 +38,7 @@ type Input={
  directEntry?:boolean;
  claimApplication?:()=>Promise<string>;
  claimConversation?:()=>Promise<string>;
+ claimMessage?:()=>Promise<NonNullable<ReturnType<typeof spokenMessage>>>;
  noWindow?:()=>Promise<void>;
  panelBounds?:PanelBounds;
  onTakeover?:()=>void;
@@ -484,6 +486,62 @@ export class VoiceComputer{
     input.onTakeover?.();
    });
    signal.addEventListener('abort',()=>watch?.close(),{once:true});
+   const message=input.question&&spokenMessage(input.question);
+   if(message&&(message.text||message.name)&&!selected.switchOnly&&this.front&&input.localNavigation){
+    this.discardWarm();
+    if(!input.claimMessage)throw failure('assist_control_blocked');
+    while(turn.held)await turn.held;
+    guard();
+    const claimed=await input.claimMessage();
+    guard();
+    if(claimed.app!==message.app||claimed.name!==message.name||claimed.text!==message.text)throw failure('assist_invalid');
+    if(message.app&&message.app!==selected.app)return answer('请先切到「'+message.app+'」再说，未写入或发送。');
+    if(!input.directEntry||!watch||!this.capture.writeConversation)return answer('请切到要发消息的聊天窗口，开启窗口操作后再说。');
+    const {name,text}=message;
+    if(!text)return answer('要给「'+name+'」发什么？请说「给'+name+'发消息说」并接上正文。');
+    const revalidate=async()=>{guard();await input.revalidate();guard();};
+    const beforeDispatch=()=>{
+     guard();
+     if(turn.held||turn.generation||unverified)throw failure('assist_taken_over');
+     input.metric?.('dispatch');unverified=true;
+    };
+    const settled=()=>{
+     guard();
+     if(turn.held||turn.generation)throw failure(unverified?'assist_effect_unknown':'assist_taken_over');
+    };
+    input.metric?.('localPlan');input.metric?.('plan');
+    turn.progress.message='正在核对收件人和输入框';
+    input.notify?.({...turn.progress});
+    try{
+     const write=()=>this.capture.writeConversation!(windowId,name,text,signal,watch!,revalidate,beforeDispatch);
+     let draft=await write();
+     settled();
+     // Only a proven absence before any write permits navigation.
+     if(!draft&&name&&!unverified&&this.capture.openConversation){
+      const outcome=await this.capture.openConversation(windowId,name,signal,watch,revalidate,beforeDispatch);
+      settled();
+      if(outcome==='opened'){
+       unverified=false;
+       input.metric?.('verified');
+       draft=await write();
+       settled();
+      }else if(!unverified&&outcome==='ambiguous')return answer('有多个同名会话。请打开要联系的会话，未写入或发送。');
+     }
+     if(!draft){
+      if(unverified)throw failure('assist_effect_unknown');
+      return answer('未能核对'+(name?'「'+name+'」的':'当前')+'聊天输入框。请打开对应会话后再说。');
+     }
+     if(!unverified||name&&draft.name!==name)throw failure('assist_effect_unknown');
+     unverified=false;
+     input.metric?.('verified');
+     if(draft.send)this.answerHint={sequence,guide:{kind:'point',text:'',...draft.send}};
+     return answer('已写入「'+draft.name+'」的输入框，尚未发送。请核对后点发送。');
+    }catch(error){
+     if(unverified)throw failure('assist_effect_unknown');
+     if(error instanceof Error&&error.message==='assist_entry_not_empty')return answer('无法确认聊天输入框为空，已保留原内容，未写入或发送。');
+     throw error;
+    }
+   }
    const sender=this.front&&input.question&&input.localNavigation&&spokenConversation(input.question);
    if(sender&&!selected.switchOnly){
     if(!watch||!input.claimConversation||!this.capture.openConversation)throw failure('assist_control_blocked');

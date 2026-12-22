@@ -9,6 +9,7 @@ import {navigationStep,operationRequested,spokenNavigation,visualOperationReques
 import {spokenEntry,spokenFieldFocus,spokenComposition,sensitiveEntry,type EntryRequest} from './spoken-entry.js';
 import {spokenApplication} from './spoken-application.js';
 import {spokenConversation} from './spoken-conversation.js';
+import {spokenMessage} from './spoken-message.js';
 import {verifiedControlResult,clickLabel,entryLabel,focusLabel,controlPlan,controlStepLimit,type ControlPlan,type VoiceControl} from '../protocol/voice-control.js';
 
 export const voiceControlSystem=[
@@ -249,23 +250,29 @@ export class VoiceControlSession{
   const focus=this.latest?.awaitingFrame?this.latest.focus:undefined;
   return focus&&('ids' in focus?{ids:[...focus.ids]}:{...focus});
  }
- claimConversation(controlId:string,sequence:number,committed:number){
+ // The route chooses a parser, never a target or body. A successful claim
+ // consumes the same final ASR receipt across every local and visual route.
+ private claimFinal<T>(controlId:string,sequence:number,committed:number,parse:(speech:string)=>T|undefined){
   const item=this.latest;
   if(this.capture||!item||item.id!==controlId||item.next!==1||item.awaitingFrame||
      item.sequence!==sequence||sequence!==committed+1)throw stale();
-  const name=spokenConversation(item.question);
-  if(!name)throw stale();
+  const value=parse(item.question);
+  if(value===undefined)throw stale();
   this.latest=undefined;this.answered=sequence;
-  return name;
+  return value;
+ }
+ claimMessage(controlId:string,sequence:number,committed:number){
+  return this.claimFinal(controlId,sequence,committed,speech=>{
+   const message=spokenMessage(speech);
+   return message?.name||message?.text?message:undefined;
+  });
+ }
+ claimConversation(controlId:string,sequence:number,committed:number){
+  return this.claimFinal(controlId,sequence,committed,speech=>spokenMessage(speech)?undefined:spokenConversation(speech));
  }
  claimApplication(controlId:string,sequence:number,committed:number){
-  const item=this.latest;
-  if(this.capture||!item||item.id!==controlId||item.next!==1||item.awaitingFrame||
-     item.sequence!==sequence||sequence!==committed+1)throw stale();
-  const app=spokenApplication(item.question);
-  if(!app||spokenConversation(item.question))throw stale();
-  this.latest=undefined;this.answered=sequence;
-  return app.name;
+  return this.claimFinal(controlId,sequence,committed,speech=>
+   spokenMessage(speech)||spokenConversation(speech)?undefined:spokenApplication(speech)?.name);
  }
  claimNavigation(input:Step,sequence:number){
   const item=this.check(input,sequence);
@@ -292,7 +299,7 @@ export class VoiceControlSession{
      item.results.some((v,i)=>input.results[i]!==v))throw stale();
   if(input.step===1){
    if(!item.awaitingFrame){
-    item.manualSend=asksToSend(item.question);
+    item.manualSend=asksToSend(item.question)||!!spokenMessage(item.question);
     if(!item.manualSend){
      item.entry=spokenFieldFocus(item.question,input.controls);
      if(!item.entry)item.navigation=spokenNavigation(item.question,input.controls);

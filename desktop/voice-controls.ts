@@ -159,7 +159,7 @@ export function localGuideTarget(surface:VoiceSurface,target:{id:number}|{phrase
  return index.anchors.get(hash(normal(target.phrase)));
 }
 
-function guidanceBox(box:Box,b:Rect,tip?:Box){
+export function guidanceBox(box:Box,b:Rect,tip?:Box){
  const {x,y,w,h}=box;
  if(![x,y,w,h,b.x,b.y,b.width,b.height].every(Number.isFinite)||b.width<=0||b.height<=0||w<4||h<4||
     x<b.x||y<b.y||x+w>b.x+b.width||y+h>b.y+b.height||

@@ -34,7 +34,7 @@ do {
     precondition(prior == reads)
     func stable(_ values:[Bool?],count:Int,cost:TimeInterval=0) -> Bool {
         var clock:TimeInterval = 0, index = 0
-        let verified = AssistCapture.stableConversationTitle(until:0.21,now:{ clock },wait:{ interval in
+        let verified = AssistCapture.stableConversationHit(until:0.21,now:{ clock },wait:{ interval in
             precondition(interval == 0.025)
             clock += interval
         }) {

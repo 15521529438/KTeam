@@ -48,6 +48,7 @@ const request=z.discriminatedUnion('action',[
   followFront:z.literal(true).optional(),realtime:z.literal(true).optional(),brief:z.literal(true).optional(),remember:appDigest.nullable().optional()}),
  z.strictObject({action:z.literal('voiceApplication'),...authorize,sequence:seq,controlId:z.string().uuid()}),
  z.strictObject({action:z.literal('voiceConversation'),...authorize,sequence:seq,controlId:z.string().uuid()}),
+ z.strictObject({action:z.literal('voiceMessage'),...authorize,sequence:seq,controlId:z.string().uuid()}),
  z.strictObject({action:z.literal('voiceVideo'),...authorize,...voiceFrameFields,choiceReady:z.literal(true).optional(),frame:z.string().max(112)}),
  z.strictObject({action:z.literal('controlStep'),...authorize,sequence:seq,step:seq.max(controlStepLimit),controlId:z.string().uuid(),
   app:z.string().trim().min(1).max(128),png:z.string().min(1).max(5592408).optional(),navigationOnly:z.literal(true).optional(),
@@ -349,16 +350,17 @@ export class ScreenAssistHost{
    this.verify(l);
    return {ok:true,...(l.realtime?{liveState:l.realtime.ready?'ready':l.realtime.failed?'fallback':'opening'}:l.sampled?{liveState:l.observer?.unavailable?'fallback':'ready'}:{})};
   }
-  if(input.action==='voiceApplication'||input.action==='voiceConversation'){
+  if(input.action==='voiceApplication'||input.action==='voiceConversation'||input.action==='voiceMessage'){
    const {voice,control}=l;
    if(!voice||!control||!l.followFront)throw invalid();
    await this.revalidate(l);
    this.verify(l);
    if(l.control!==control||l.busy||l.audioPending||voice.occupied||l.liveClip)throw new KTeamError('assist_busy',409);
-   const name=input.action==='voiceApplication'?control.claimApplication(input.controlId,input.sequence,l.sequence):
-    control.claimConversation(input.controlId,input.sequence,l.sequence);
+   const result=input.action==='voiceMessage'?{message:control.claimMessage(input.controlId,input.sequence,l.sequence)}:
+    {name:input.action==='voiceApplication'?control.claimApplication(input.controlId,input.sequence,l.sequence):
+     control.claimConversation(input.controlId,input.sequence,l.sequence)};
    l.sequence=input.sequence;
-   return {ok:true,name};
+   return {ok:true,...result};
   }
   if(input.action==='changeVoiceWindow'){
    const {voice,control}=l;

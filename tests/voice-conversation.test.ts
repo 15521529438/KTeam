@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {conversationOpened,conversationTarget,conversationTitle} from '../desktop/voice-conversation.js';
+import {conversationComposer,conversationOpened,conversationTarget,conversationTitle} from '../desktop/voice-conversation.js';
 import {conversationEvidence,readAssistTree} from '../desktop/assist-capture.js';
 
 type Node=Record<string,unknown>;
@@ -312,4 +312,157 @@ test('平铺复核拒绝混淆正文、标题冲突、遮挡和不完整或跨�
   assert.equal(conversationTitle(scene.nodes,contact),undefined,'mutation '+i);
   assert.equal(conversationOpened(scene.nodes,contact,{x:402,y:106,w:34,h:21}),false,'mutation '+i);
  }
+});
+
+function draftFixture(){
+ const f=flatFixture(),send=f.nodes.at(-1)!;
+ for(const node of [f.editor,send])Object.assign(node,{actions:['AXPress','AXShowMenu','AXScrollToVisible'],
+  enabled:true,in_web_content:true,element_token:'snapshot:'+node.element_index});
+ send.title=send.label='发送';
+ return {...f,send};
+}
+
+test('当前会话只给出精确标题、编辑区及其令牌，发送按钮只提供屏幕坐标',()=>{
+ const {nodes,editor,send,header,history,add}=draftFixture();
+ const expected={name:contact,title:header.frame,editor:editor.frame,token:editor.element_token,send:send.frame};
+ assert.deepEqual(conversationComposer(nodes),expected);
+ assert.deepEqual(conversationComposer(nodes,contact),expected);
+ for(const wrong of ['','乐',contact+' ','明月'])assert.equal(conversationComposer(nodes,wrong),undefined);
+ // Neither the body nor the current draft supplies identity or authority.
+ history.label='确认收到';
+ editor.value='https://example.org/meeting';
+ const paragraph=add(editor,'AXGroup',395,750,1080,25);
+ add(paragraph,'AXStaticText',398,752,110,20,{label:editor.value,value:editor.value});
+ assert.deepEqual(conversationComposer(nodes,contact),expected);
+ send.enabled=false;send.actions=[];
+ assert.deepEqual(conversationComposer(nodes),{name:contact,title:header.frame,editor:editor.frame,token:editor.element_token});
+});
+
+test('当前编辑区识别无需左侧列表、残留文档或标题按钮，适配副屏与不同缩放',()=>{
+ const {nodes,main,header,editor,send}=draftFixture();
+ const band=nodes.filter(n=>n===header||Number(n.element_index)>Number(header.element_index)&&n.role!=='AXLink');
+ const active=[nodes[0]!,main,...band];
+ const ids=new Map(active.map((n,i)=>[n.element_index,i]));
+ for(const [i,node] of active.entries()){
+  node.element_index=i;
+  if(node.element_token)node.element_token='new:'+i;
+  node.parent_index=ids.get(node.parent_index);
+  const {x,y,w,h}=node.frame as {x:number;y:number;w:number;h:number};
+  node.frame={x:x*0.75-1800,y:y*0.75-20,w:w*0.75,h:h*0.75};
+ }
+ header.label=header.value='Ari Lo';
+ send.title=send.label='Send';
+ assert.deepEqual(conversationComposer(active,'Ari Lo'),{name:'Ari Lo',title:header.frame,editor:editor.frame,
+  token:editor.element_token,send:send.frame});
+});
+
+test('不把敏感、只读、搜索、受遮挡或缺少单次凭据的编辑器当成可写会话',()=>{
+ for(const patch of [{enabled:false},{hidden:true},{editable:false},{read_only:true},{focusable:false},
+  {actions:['AXShowMenu']},{sensitive:true},{is_password:true},{secure:true},{title:'验证码'},{label:'支付'},
+  {is_editable:false},{is_read_only:true},{value_description:'银行卡'},{placeholder:'Search'},
+  {url:'https://example.org'},{subrole:'AXSearchField'},{element_token:undefined},
+  {element_token:'snapshot:999'}]){
+  const f=draftFixture();
+  Object.assign(f.editor,patch);
+  assert.equal(conversationComposer(f.nodes),undefined,JSON.stringify(patch));
+ }
+ const mutations:((s:ReturnType<typeof draftFixture>)=>void)[]=[
+  s=>{s.editor.element_token='stale:'+s.editor.element_index;},
+  s=>{s.history.element_token=s.editor.element_token;},
+  s=>{s.header.label=s.header.value='验证码';},
+  s=>{s.header.value='另一人';},
+  s=>{s.header.hidden=true;},
+  s=>{s.header.parent_index=s.history.element_index;},
+  s=>{s.history.role='AXList';},
+  s=>{s.history.hidden=true;},
+  s=>{s.history.frame={x:386,y:149,w:1118,h:608};},
+  s=>{s.editor.parent_index=s.right.element_index;},
+  s=>{s.editor.frame={x:72,y:747,w:304,h:109};},
+  s=>{s.send.parent_index=s.right.element_index;},
+  s=>{s.send.title='删除';},
+  s=>{s.send.hidden=true;},
+  s=>{s.send.url='https://example.org';},
+  s=>{s.send.frame={x:410,y:863,w:96,h:30};},
+  s=>{s.add(s.main,'AXTextArea',386,747,1118,109);},
+  s=>{s.add(s.main,'AXStaticText',602,106,64,21,{label:'另一人',value:'另一人'});},
+  s=>{s.add(s.main,'AXButton',1160,863,96,30,{label:'发送',actions:['AXPress']});},
+  s=>{s.add(s.main,'AXHelpTag',400,756,100,20);},
+  s=>{s.add(s.main,'AXHelpTag',1400,866,36,20);},
+  s=>{s.add(s.editor,'AXLink',400,750,64,21,{actions:['AXPress']});},
+ ];
+ for(const [i,mutate] of mutations.entries()){
+  const f=draftFixture();mutate(f);
+  assert.equal(conversationComposer(f.nodes,contact),undefined,'mutation '+i);
+ }
+});
+
+test('有两个可写会话时，即使只指定其中一个姓名也不猜测活动窗格',()=>{
+ const {nodes,main,window,add}=draftFixture();
+ (window.frame as {w:number}).w=(main.frame as {w:number}).w=2700;
+ const title=add(main,'AXStaticText',1550,106,44,21,{label:'晓朗',value:'晓朗'});
+ add(main,'AXGroup',1530,149,1118,551);
+ add(main,'AXTextArea',1530,747,1118,109,{enabled:true,actions:['AXPress'],element_token:'snapshot:'+nodes.length});
+ add(main,'AXButton',2536,863,96,30,{enabled:true,label:'发送',actions:['AXPress']});
+ assert.equal(conversationComposer(nodes),undefined);
+ assert.equal(conversationComposer(nodes,contact),undefined);
+ assert.equal(conversationComposer(nodes,'晓朗'),undefined);
+ title.label=title.value=contact;
+ assert.equal(conversationComposer(nodes,contact),undefined);
+});
+
+function statusFixture(){
+ const f=draftFixture();
+ f.header.frame={x:402,y:97,w:51,h:22};
+ const icon=f.add(f.main,'AXImage',402,120,18,19,{actions:['AXShowMenu','AXScrollToVisible']});
+ const status=f.add(f.main,'AXStaticText',425,122,147,14,{label:'明月',value:'明月'});
+ return {...f,icon,status};
+}
+
+test('状态行必须由独立小图标和小字组成，即使它匹配列表中的另一个人也只核对主标题',()=>{
+ const {nodes,header,status,editor,send}=statusFixture();
+ const hit={x:402,y:97,w:51,h:22};
+ assert.deepEqual(conversationTitle(nodes,contact),hit);
+ assert.equal(conversationOpened(nodes,contact,hit),true);
+ assert.deepEqual(conversationComposer(nodes),{name:contact,title:hit,editor:editor.frame,token:editor.element_token,send:send.frame});
+ assert.equal(conversationComposer(nodes,'明月'),undefined);
+ assert.equal(conversationTitle(nodes,'明月'),undefined);
+ assert.equal(conversationOpened(nodes,'明月',{x:425,y:122,w:147,h:14}),false);
+ // AX order may differ from visual order.
+ const before={...header};
+ Object.assign(header,status,{element_index:before.element_index});
+ Object.assign(status,before,{element_index:status.element_index});
+ assert.deepEqual(conversationComposer(nodes,contact)?.title,hit);
+ assert.deepEqual(conversationTitle(nodes,contact),hit);
+});
+
+test('多行同级标题、遮挡、错误位置、交互控件以及缺失主标题均不能混作状态行',()=>{
+ const mutations:((f:ReturnType<typeof statusFixture>)=>void)[]=[
+  f=>{f.header.hidden=true;},f=>{f.icon.hidden=true;},f=>{f.icon.parent_index=f.history.element_index;},
+  f=>{f.icon.actions=['AXPress'];},f=>{f.icon.url='https://example.org';},f=>{f.status.actions=['AXPress'];},
+  f=>{f.status.value='其他';},f=>{f.status.role='AXHeading';},f=>{f.status.frame={x:425,y:122,w:147,h:22};},
+  f=>{f.status.frame={x:425,y:118,w:147,h:14};},f=>{f.status.frame={x:417,y:122,w:147,h:14};},
+  f=>{f.icon.frame={x:402,y:117,w:18,h:19};},f=>{f.icon.frame={x:401,y:120,w:8,h:19};},
+  f=>{f.add(f.main,'AXButton',443,125,18,12);},f=>{f.add(f.main,'AXImage',403,120,18,19);},
+  f=>{f.add(f.main,'AXStaticText',589,122,75,14,{label:'另一行',value:'另一行'});},
+ ];
+ for(const [i,mutate] of mutations.entries()){
+  const f=statusFixture();mutate(f);
+  assert.equal(conversationComposer(f.nodes),undefined,'mutation '+i);
+  assert.equal(conversationTitle(f.nodes,contact),undefined,'mutation '+i);
+  assert.equal(conversationTitle(f.nodes,'明月'),undefined,'mutation '+i);
+ }
+});
+
+test('写入后只有精确回显的正文可与编辑器标签区分，原有敏感控件仍拦截',()=>{
+ const {nodes,editor}=statusFixture();
+ const text='这是通知发送流程演示。';
+ editor.value=editor.label=text;
+ assert.equal(conversationComposer(nodes,contact),undefined);
+ assert.equal(conversationComposer(nodes,contact,'别的内容'),undefined);
+ assert.ok(conversationComposer(nodes,contact,text)?.send);
+ editor.value='另一个草稿';
+ assert.equal(conversationComposer(nodes,contact,text),undefined);
+ editor.value=text;
+ editor.placeholder='密码';
+ assert.equal(conversationComposer(nodes,contact,text),undefined);
 });

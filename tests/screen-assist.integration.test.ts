@@ -9,6 +9,7 @@ import {createServer} from 'node:http';
 import {join,resolve} from 'node:path';
 import sharp from 'sharp';
 import type {AssistView} from '../src/protocol/screen-assist.js';
+import {manualSendHint} from '../src/protocol/manual-send.js';
 import {createDesktopAPI,dispatchDesktop} from '../desktop/semantic-api.js';
 import {matchAssistAnchor} from '../desktop/assist-capture.js';
 import {ScreenAssist} from '../desktop/screen-assist.js';
@@ -718,6 +719,43 @@ test('isolated screen and voice turns refuse the other client, discard late resu
       assert.deepEqual(await run({...application,action:'voiceApplication'}),{ok:true,name:'日历'});
       recognizedSpeech='不要打开青禾发给我的消息。';
       await assert.rejects(run({...claim,sequence:3,controlId:(await run(clip(3))).controlId}),/assist_stale/);
+      assert.equal(calls.length,initial);
+     }finally{await run({action:'stop'});}
+    }finally{recognizedSpeech=prior;}
+   });
+
+   await controlTest.test('仅跟随前台的消息草稿可领取最终口述，拒绝自填收件人、正文、授权、重放及旁路',async()=>{
+    const prior=recognizedSpeech,initial=calls.length;
+    const claim={action:'voiceMessage',sequence:1};
+    try{
+     recognizedSpeech='给青禾发送一段文字消息，说午安！消息后面带上[测试]';
+     const pinned=await start();
+     try{await assert.rejects(pinned({...claim,controlId:(await pinned(clip(1))).controlId}),/assist_invalid/);}
+     finally{await pinned({action:'stop'});}
+     const run=await start(true);
+     try{
+      const request={...claim,controlId:(await run(clip(1))).controlId};
+      for(const extra of [{name:'其他'},{text:'替换'},{message:{name:'其他',text:'替换'}},{approved:true},
+       {send:true},{switchOnly:true},{followFront:true},{window:42}]){
+       await assert.rejects(run({...request,...extra}),/assist_invalid/);
+      }
+      await assert.rejects(run({...request,sequence:2}),/assist_stale/);
+      await assert.rejects(run({...request,controlId:randomUUID()}),/assist_stale/);
+      await assert.rejects(run({...request,action:'voiceApplication'}),/assist_stale/);
+      await assert.rejects(run({...request,action:'voiceConversation'}),/assist_stale/);
+      assert.deepEqual(await run(request),{ok:true,message:{name:'青禾',text:'午安！[测试]'}});
+      await assert.rejects(run(request),/assist_stale/);
+      await assert.rejects(run({...frame,controlId:request.controlId}),/assist_stale/);
+      await run({...changeWindow,sequence:1});
+      recognizedSpeech='给星禾发个消息';
+      assert.deepEqual(await run({...claim,sequence:2,controlId:(await run(clip(2))).controlId}),{ok:true,message:{name:'星禾'}});
+      recognizedSpeech='发消息说明天见。';
+      assert.deepEqual(await run({...claim,sequence:3,controlId:(await run(clip(3))).controlId}),{ok:true,message:{text:'明天见。'}});
+      recognizedSpeech='发消息';
+      const {controlId}=await run(clip(4));
+      await assert.rejects(run({...claim,sequence:4,controlId}),/assist_stale/);
+      const ordinary=await run({...frame,png:undefined,navigationOnly:true,sequence:4,controlId});
+      assert.deepEqual(ordinary.plan,{action:'answer',text:manualSendHint});
       assert.equal(calls.length,initial);
      }finally{await run({action:'stop'});}
     }finally{recognizedSpeech=prior;}

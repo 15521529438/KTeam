@@ -12,7 +12,9 @@ import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {connectDriver as connectTools,driver,guardTools,treeBudget} from './assist-connection.js';
 import {AssistDriver} from './assist-driver.js';
-import {conversationOpened,conversationTarget,conversationTitle} from './voice-conversation.js';
+import {conversationComposer,conversationOpened,conversationTarget,conversationTitle} from './voice-conversation.js';
+import {guidanceBox} from './voice-controls.js';
+import {controlPlan} from '../src/protocol/voice-control.js';
 import {join} from 'node:path';
 import type {AssistBox} from '../src/protocol/screen-assist.js';
 
@@ -180,7 +182,7 @@ async function verify(ref:WindowRef,bind:boolean|'control',signal:AbortSignal){
 
 // Native evidence is always bound to the same signed process, front
 // window, document and editor. A focus probe never asks for its value.
-async function editorProof(ref:WindowRef,surface:VoiceSurface,signal:AbortSignal,command:string,args:string[]=[]){
+async function editorProof(ref:WindowRef,surface:Pick<VoiceSurface,'identity'>,signal:AbortSignal,command:string,args:string[]=[]){
  const rows=await windows([command,String(ref.pid),String(ref.window),...args],signal);
  check(signal);
  const row=rows[0];
@@ -1857,6 +1859,54 @@ export function createAssistCapture(){
   return withControl(id,ref,signal,(connection,active,stream)=>sample(ref,connection,active,review,stream),prefetch&&'observe' in review);
  }
  return {
+  async writeConversation(id:string,name:string|undefined,text:string,signal:AbortSignal,watch:InputWatch,revalidate:()=>Promise<void>,beforeDispatch:()=>void){
+   const ref=controlled(id);
+   if(ref.frontTitle===undefined||!controlPlan.safeParse({action:'setText',id:1,text}).success||sensitiveText(text))return fail('assist_control_blocked');
+   const surface={identity:voiceWindowIdentity(ref.app,ref.frontTitle)};
+   const result=await controlDriver.run(ref,signalFor(signal),async live=>{
+    await verify(ref,'control',live);
+    return driver(live);
+   },async ({client,command,version},live)=>{
+    // No image or planner. The receipt-only projection for opening a
+    // conversation must never supply a writable editor.
+    const read=async(phase:'initial'|'dispatch'|'receipt')=>{
+     const call=await guardTools(client,live);
+     const tree=await readAssistTree(ref,async args=>(await call('get_window_state',args)).data);
+     const snapshot=tree.entrySnapshot;
+     if(!snapshot||tree.title!==ref.frontTitle||tree.bounds!=null&&!sameFrame(tree.bounds,ref))return fail('assist_changed');
+     const site=conversationComposer(tree.nodes as Item[],name,phase==='receipt'?text:undefined);
+     if(!site)return;
+     if(!site.token.startsWith(snapshot+':')||!await verifyConversationTitle(ref,site.name,site.title,live))return fail('assist_changed');
+     const {x,y,w,h}=site.editor;
+     const proof=await editorProof(ref,surface,live,'conversationEntry',['AXTextArea',...[x,y,w,h].map(String)]);
+     if(phase==='dispatch'){
+      await revalidate();
+      if((await call('get_recording_state',{})).data.enabled!==false)return fail();
+     }
+     const [,binary]=await Promise.all([verify(ref,'control',live),driver(live)]);
+     if(command!==binary.command||version!==binary.version||ref!==controlled(id))return fail('assist_changed');
+     await watch.check();
+     check(live);
+     return {site,snapshot,key:JSON.stringify([site.name,site.title,site.editor]),digest:proof.entryDigest};
+    };
+    const first=await read('initial');
+    if(!first)return {frame:undefined,draft:undefined};
+    if(first.digest!==entryDigest(''))return fail('assist_entry_not_empty');
+    const current=await read('dispatch');
+    if(!current||current.key!==first.key||first.snapshot===current.snapshot)return fail('assist_changed');
+    if(current.digest!==entryDigest(''))return fail('assist_entry_not_empty');
+    const args={element_token:current.site.token,value:text};
+    await dispatchVoiceStep(live,beforeDispatch,()=>client.callTool({name:'run_steps',
+     arguments:{pid:ref.pid,window_id:ref.window,steps:[{tool:'set_value',args}]}},{signal:live,timeout:5000}));
+    // No retry, no send token. Read back the same native editor and
+    // resolve the optional pointer from the post-write snapshot only.
+    const after=await read('receipt');
+    if(!after||after.key!==current.key||after.snapshot===current.snapshot||after.snapshot===first.snapshot||
+       after.digest!==entryDigest(text))return fail('assist_effect_unknown');
+    return {frame:undefined,draft:{name:after.site.name,send:after.site.send&&guidanceBox(after.site.send,ref)}};
+   });
+   return result.draft;
+  },
   async openConversation(id:string,name:string,signal:AbortSignal,watch:InputWatch,revalidate:()=>Promise<void>,beforeDispatch:()=>void){
    const ref=controlled(id);
    if(ref.frontTitle===undefined)return fail('assist_changed');

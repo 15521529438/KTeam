@@ -1,4 +1,5 @@
 import {voiceFocus} from '../src/protocol/voice-focus.js';
+import {spokenMessage} from '../src/service/spoken-message.js';
 import {windowScope,type VoiceWindowPreferences} from './voice-window-preferences.js';
 import {voiceAppHint,windowPreference} from '../src/service/voice-preferences.js';
 import type {VideoSink} from './assist-capture.js';
@@ -478,6 +479,12 @@ export class VoiceBar{
     await this.remote(s,'interrupt',{kind:'controlStep',sequence});
     guard();
    }:undefined,
+   claimMessage:s.followFront?async()=>{
+    guard();
+    const result=await this.remote(s,'voiceMessage',{sequence,controlId:instruction!.controlId});
+    guard();
+    return result.message;
+   }:undefined,
    claimConversation:s.followFront?async()=>{
     guard();
     const result=await this.remote(s,'voiceConversation',{sequence,controlId:instruction!.controlId});
@@ -668,7 +675,7 @@ export class VoiceBar{
    case 'accept':
     if(!s.turn?.answer||s.turn.hold||s.sequence!==input.sequence)throw fail('assist_stale');
     s.computer?.acceptGuide(input.sequence);
-    s.previous={question:s.turn.question,...s.turn.answer};
+    s.previous=spokenMessage(s.turn.question)?undefined:{question:s.turn.question,...s.turn.answer};
     s.turn=undefined;
     return ok;
   }
