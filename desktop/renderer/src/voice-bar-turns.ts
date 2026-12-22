@@ -31,6 +31,7 @@ function comparable(text:string){
 }
 // Endpoints affect only the wait for silence. No label or action inferred
 // here is used to plan or authorize a step.
+const missingTarget=/^(?:现在)?(?:请|麻烦|劳驾)?你?(?:帮我|替我|给我)?(?:直接)?(?:打开|启动|调出|切换到|切到|切回|点击|单击|点按|选择)(?:一下)?[。.!！]?$/u;
 const single=/^(?:请|麻烦)?(?:帮我)?(?:点击|单击|点按|选[择中]|切(?:换)?[到回至]|回到|恢复|打开|展开|折叠|收起|显示|隐藏)[\p{L}\p{N}]{0,20}(?:按钮|标签页|选项卡|选项|菜单|窗口|视图|工具栏|边栏|导航栏|面板|页面|目录)$/u;
 const command=/^(?:点击|单击|点按|点|选择|选中|切(?:换)?[到回至]|回到|打开|展开|折叠|收起|显示|隐藏)[\p{L}\p{N}]{2,20}$/u;
 const postfix=/^(?:请|麻烦)?(?:帮我)?把([\p{L}\p{N}]{0,18}(?:菜单|窗口|工具栏|边栏|导航栏|面板|目录)|它)(?:重新)?(展开|收起|折叠|显示|隐藏|打开)(?:来)?$/u;
@@ -260,7 +261,8 @@ export function voiceBarTurns({signal,streaming,control=false,request,update,fai
   // can authorize this segment's control request.
   if(text&&(final||turn.text!==text)){
    onTranscript?.(turn.segment,text,final);
-   turn.continuing=!final&&/(?:[，,、：:…]|(?:然后|接着|以及|并且|还有|但是|因为|我想|帮我看一下|先把|改成|改为|比如|我说的是|\b(?:and|then|because))[。.!！]?)$/iu.test(text);
+   turn.continuing=!final&&(control&&missingTarget.test(text.replace(/ +/gu,''))||
+    /(?:[，,、：:…]|(?:然后|接着|以及|并且|还有|但是|因为|我想|帮我看一下|先把|改成|改为|比如|我说的是|\b(?:and|then|because))[。.!！]?)$/iu.test(text));
   }
   if(control&&!final){
    // Acknowledgements carry snapshots. Measure their age at the end of

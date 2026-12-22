@@ -20,6 +20,9 @@ test('voice strip suppresses system playback by default and accepts speaker inpu
    assert.deepEqual(d.requests,[{audio:{channelCount:1,noiseSuppression:true,autoGainControl:mode!=='control',
     echoCancellation:hear===undefined?true:{exact:echo}}}]);
    assert.equal(d.stopped(),0);
+   const pcm=Int16Array.of(-32768,-120,0,120,32767);
+   mic.prepare?.(pcm);
+   assert.deepEqual([...pcm],mode==='control'&&hear===true?[-32768,-357,0,357,32767]:[-32768,-120,0,120,32767]);
    mic.release();
    assert.equal(d.stopped(),1);
   }

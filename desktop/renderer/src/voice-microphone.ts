@@ -25,6 +25,17 @@ export async function openVoiceMicrophone(devices:Pick<MediaDevices,'getUserMedi
   // A device may silently ignore an unrecognised constraint. An ordinary
   // boolean true can cancel the app's audio yet leave other apps audible.
   if(echo!==undefined&&track.getSettings().echoCancellation!==echo)throw Error('voice_echo_unavailable');
-  return {audio,track,release};
+  // Playback reaching the mic may be much quieter than near-field speech.
+  // Apply fixed, peak-limited gain only to the opted-in control stream.
+  // Unlike device AGC, this never ramps up during a pause or changes macOS.
+  const prepare=mode==='control'&&hearComputer===true?boostPlayback:undefined;
+  return {audio,track,release,prepare};
  }catch(error){release();throw error;}
+}
+
+function boostPlayback(frame:Int16Array){
+ for(let i=0;i<frame.length;i++){
+  const x=frame[i]!;
+  frame[i]=3*x/(1+2*Math.abs(x)/32768);
+ }
 }

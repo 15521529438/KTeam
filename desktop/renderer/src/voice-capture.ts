@@ -23,7 +23,7 @@ export async function microphone(signal:AbortSignal,receive:(pcm:Int16Array)=>vo
 }
 
 async function capture(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailure:()=>void,mode:'conversation'|'control',hearComputer?:boolean){
- const {audio,track,release:stopTracks}=await openVoiceMicrophone(navigator.mediaDevices,signal,mode,hearComputer);
+ const {audio,track,release:stopTracks,prepare}=await openVoiceMicrophone(navigator.mediaDevices,signal,mode,hearComputer);
  let context:AudioContext|undefined,node:AudioWorkletNode|undefined,closed=false;
  const release=()=>{
   if(closed)return;
@@ -47,7 +47,11 @@ async function capture(signal:AbortSignal,receive:(pcm:Int16Array)=>void,onFailu
   await context.audioWorklet.addModule(new URL('./voice-pcm.js',document.baseURI).href);
   check();
   node=new AudioWorkletNode(context,'voice-pcm',{channelCount:1,channelCountMode:'explicit'});
-  node.port.onmessage=e=>{if(!closed&&!signal.aborted)receive(e.data);};
+  node.port.onmessage=e=>{
+   if(closed||signal.aborted)return;
+   prepare?.(e.data);
+   receive(e.data);
+  };
   node.onprocessorerror=failed;
   context.createMediaStreamSource(audio).connect(node).connect(context.destination);
   await context.resume();
