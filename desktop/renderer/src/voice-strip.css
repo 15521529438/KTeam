@@ -30,7 +30,7 @@
 .voice-strip .strip-mic.is-on {color:white;background:#c04440}
 .voice-strip .strip-draft[aria-pressed="true"] {background:var(--green);color:var(--on-accent)}
 .voice-strip .strip-interrupt {background:var(--selected-surface);color:var(--green)}
-.strip-name,.strip-member {margin-left:6px;min-width:0;max-width:44%;font-weight:550}
+.strip-name,.strip-member {margin-left:6px;min-width:0;max-width:48%;font-weight:550}
 .strip-member {
  position:relative;display:flex;align-items:center;padding:6px;gap:6px;
  border-radius:7px;-webkit-app-region:no-drag;
@@ -41,7 +41,16 @@
 .strip-name strong,.strip-member>span:first-child,.strip-name small {
  display:block;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;
 }
+.strip-name strong {display:flex;align-items:center;gap:5px}
+.strip-name strong span {min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.strip-window-icon {flex:none;color:var(--strip-muted)}
 .strip-name small {font-size:11px;line-height:16px;color:var(--green);font-weight:500}
+.voice-strip .strip-stop {
+ width:auto;min-width:52px;height:28px;padding:0 10px;border-radius:8px;
+ color:white;background:#c04440;font-size:12px;font-weight:600;letter-spacing:.02em;
+ -webkit-app-region:no-drag;
+}
+.voice-strip .strip-stop:hover {background:#a93835;color:white}
 .strip-wave {flex:1;min-width:22px;height:36px;display:flex;align-items:center;justify-content:center;gap:2px;overflow:hidden;color:var(--green);opacity:.55}
 .strip-wave i {flex:0 0 2px;border-radius:2px;background:currentColor}
 .voice-strip.is-live .strip-wave {opacity:1}

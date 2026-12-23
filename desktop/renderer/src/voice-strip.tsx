@@ -22,8 +22,27 @@ type Stage='idle'|'checking'|'confirm'|'opening'|'live'|'stopping';
 type ListenMode='current'|'draft';
 type Caption={segment:string;text:string;final:boolean};
 const labels={
- listening:'正在听',checking:'已暂停，正在听',speaking:'正在听',drafting:'起草中',acting:'正在看屏',preview:'临时草稿',ready:'继续说',unanswered:'继续说',interrupted:'已打断，请继续说',
+ listening:'正在听',checking:'已暂停，正在听',speaking:'正在听',drafting:'起草中',acting:'正在查看窗口',preview:'临时草稿',ready:'继续说',unanswered:'继续说',interrupted:'已打断，请继续说',
 };
+function presentAction(message:string){
+ const text=message.trim();
+ if(!text||/^(正在|等待|已)/.test(text))return text;
+ const click=/^点击「([^」]+)」$/.exec(text);
+ if(click)return '正在点击 '+click[1];
+ const scroll=/^向([上下])滚动/.exec(text);
+ if(scroll)return '正在向'+scroll[1]+'滚动';
+ const write=/^将「([^」]+)」填写为/.exec(text);
+ if(write)return '正在写入'+write[1];
+ const focus=/^聚焦「([^」]+)」$/.exec(text);
+ if(focus)return '正在聚焦 '+focus[1];
+ return text;
+}
+function progressLabel(progress:Progress){
+ if(progress.approval)return '等待确认';
+ const text=presentAction(progress.message);
+ if(text)return text;
+ return progress.step>6?'核对结果':'正在查看窗口';
+}
 function IconButton({hint,children,...props}:ButtonHTMLAttributes<HTMLButtonElement>&{hint:string}){
  return <span className="strip-icon">
   <button type="button" {...props} aria-label={hint}>{children}</button>
@@ -130,7 +149,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
  const panel=window.pointAssist;
  const [stage,setStage]=useState<Stage>('idle'),[destination,setDestination]=useState<Destination>();
  const [state,setState]=useState<VoiceBarState>(),[notice,setNotice]=useState<Notice>(),[copied,setCopied]=useState('');
- const [progress,setProgress]=useState<Progress>();
+ const [progress,setProgress]=useState<Progress>(),[halt,setHalt]=useState('');
  const [captions,setCaptions]=useState<Caption[]>([]);
  const transcript=useRef<HTMLDivElement>(null),followEnd=useRef(true);
  const [expanded,setExpanded]=useState(true),[samples,setSamples]=useState<number[]>([]);
@@ -156,7 +175,9 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
   const epoch=++ticket.current;
   current.current=undefined;
   job?.controller.abort();
-  setNotice(error??(job?.sequence?{message:'已停止，已发出的操作可能仍在进行，无法撤回。'}:undefined));
+  const stopped=error??(job?.sequence?{message:'已停止，已发出的操作可能仍在进行，无法撤回。'}:undefined);
+  setNotice(stopped);
+  setHalt(stopped?.message??(job?'已停止':''));
   setDestination(undefined);setFrontName('');setProgress(undefined);setSamples([]);
   setState(last.current);
   if(!job){setStage('idle');return;}
@@ -164,7 +185,8 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
   void panel.voiceBar(job.id?{action:'stop',id:job.id}:{action:'cancelBegin',stamp:job.stamp}).catch(()=>{
    if(epoch===ticket.current){
     next.current=undefined;
-    setNotice({message:'麦克风已关，未能确认服务已停止。'});
+    const failed={message:'麦克风已关，未能确认服务已停止。'};
+    setNotice(failed);setHalt(failed.message);
    }
   }).finally(()=>{if(epoch===ticket.current)setStage('idle');});
  },[panel]);
@@ -206,7 +228,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
   if(stage!==(windowId?'confirm':'idle')||choosing||current.current)return;
   const operate=mode!=='draft';
   const epoch=++ticket.current;
-  setStage('checking');setNotice(undefined);setCopied('');setDestination(undefined);
+  setStage('checking');setNotice(undefined);setHalt('');setCopied('');setDestination(undefined);
   try{
    const result:Destination=await panel.voiceBar({action:'inspect',...(operate?{control:true}:{}),
     ...(windowId?{windowId}:{}),...(mode==='current'?{followFront:true}:{})});
@@ -234,7 +256,7 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
   const job:Recording={controller:new AbortController(),stamp:destination.stamp};
   current.current=job;
   const {signal}=job.controller;
-  setStage('opening');setNotice(undefined);
+  setStage('opening');setNotice(undefined);setHalt('');
   const fail=(error:unknown)=>{if(!signal.aborted)stop(problem(error,control,job.sequence!==undefined));};
   try{
    const {id}=await panel.voiceBar({action:'begin',confirmed:true,stamp:destination.stamp,...(control?{control:true,...options}:{})});
@@ -344,7 +366,9 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
  }
  const responseName=!answer?'转写':state?.control?'结果':'草稿';
  const action=active?'停止语音':stage==='checking'||stage==='confirm'?'取消开启':stage==='stopping'?'正在停止':'开启语音协作';
- const status=live&&state?(progress?.approval?'等待确认':progress?(progress.step>6?'核对结果':'看屏中 · 第 '+progress.step+' 步'):labels[state.phase]):stage==='opening'?'正在接通':stage==='stopping'?'正在停止':stage==='checking'?'正在检查':'';
+ const executing=live&&!draftOnly&&(!!progress||pending||state?.phase==='acting'||state?.phase==='checking');
+ const status=live&&state?(progress?progressLabel(progress):state.phase==='ready'&&state.control?'已完成 · 已核对':labels[state.phase]):stage==='opening'?'正在接通':stage==='stopping'?'正在停止':stage==='checking'?'正在检查':stage==='idle'?halt:'';
+ const title=draftOnly?'仅起草，不操作窗口':windowName??target.name;
  return <section className={'voice-strip'+(live?' is-live':'')} aria-label="语音协作">
   <div className="strip-head">
    <IconButton className={active?'strip-mic is-on':stage==='idle'?'strip-mic':''} hint={action} disabled={choosing||stage==='stopping'}
@@ -357,8 +381,9 @@ export function VoiceStrip({target,choices,choose,choosing,settings,screen,autoS
      {choices.map(c=><option key={c.roomId} value={c.roomId}>{c.name}</option>)}
     </select>
     <span className="strip-hint" role="tooltip">切换协作成员</span>
-   </label>:<div className="strip-name"><strong>{draftOnly?'仅起草，不操作窗口':windowName??target.name}</strong>{status&&<small role="status">{status}</small>}</div>}
+   </label>:<div className="strip-name"><strong>{!draftOnly&&windowName&&<Monitor className="strip-window-icon" size={14} aria-hidden="true"/>}<span>{title}</span></strong>{status&&<small role="status">{status}</small>}</div>}
    <Wave ref={wave} samples={live?samples:undefined}/>
+   {executing&&<button type="button" className="strip-stop" aria-label="停止当前操作" onClick={()=>cancel()}>停止</button>}
    {(stage==='idle'||live&&!destination?.control)&&<IconButton className="strip-draft" aria-pressed={draftOnly}
     hint={draftOnly?'仅起草中，切回操作当前窗口':live?'当前可操作窗口，切为只起草':'只起草，不操作窗口'} disabled={choosing||live&&pending&&!draftOnly}
     onMouseDown={e=>e.preventDefault()} onClick={()=>live?stop(undefined,{mode:draftOnly?'current':'draft'}):void inspect('draft')}>{live&&!draftOnly?<MousePointerClick size={17}/>:<FilePenLine size={17}/>}</IconButton>}

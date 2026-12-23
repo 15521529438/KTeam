@@ -211,7 +211,9 @@ test('看屏入口展示窗口预览和去向，确认后才开麦，单次确�
   assert.deepEqual(actions.at(-1),{action:'begin',stamp:'stamp',confirmed:true,control:true,quickNavigation:true});
   assert.doesNotMatch(dom.markup(),/data:image/);
   await say();
-  assert.match(dom.markup(),/正在看屏/);
+  assert.match(dom.markup(),/正在查看窗口/);
+  assert.match(dom.markup(),/清单/);
+  assert.match(dom.markup(),/停止当前操作/);
   progress={sequence:1,step:1,message:'正在检查',approval:{id:'one',label:'点击概览'}};
   await beat();
   assert.match(dom.markup(),/等待确认/);assert.match(dom.markup(),/点击概览/);
@@ -221,6 +223,7 @@ test('看屏入口展示窗口预览和去向，确认后才开麦，单次确�
   assert.doesNotMatch(dom.markup(),/允许本次/);
   await act(async()=>replies.get(1)!({answer:{suggestion:'已显示概览',draft:'',tradeoff:''}}));
   assert.match(dom.markup(),/已显示概览/);
+  assert.match(dom.markup(),/已完成 · 已核对/);
   await say();await beat();
   assert.doesNotMatch(dom.markup(),/允许本次|已显示概览/);
   progress={sequence:2,step:2,message:'正在查看第二项'};
@@ -243,6 +246,71 @@ test('看屏入口展示窗口预览和去向，确认后才开麦，单次确�
   assert.deepEqual(actions.at(-1),{action:'stop',id:'run'});
   await act(async()=>replies.get(4)!({answer:{suggestion:'过时结果',draft:'',tradeoff:''}}));
   assert.doesNotMatch(dom.markup(),/允许本次|不可重复|过时结果/);
+  assert.match(dom.markup(),/已停止，已发出的操作可能仍在进行，无法撤回/);
+ });
+});
+
+test('看屏执行时展示具体动作、完成后标明已核对，停止按钮走原有取消路径并留下停止原因',async t=>{
+ const VoiceStrip=await loadStrip(t);
+ t.mock.timers.enable({apis:['setInterval']});
+ const actions:any[]=[];
+ let receive!:(pcm:Int16Array)=>void,progress:any,capture:AbortSignal|undefined;
+ const replies=new Map<number,(response:unknown)=>void>();
+ await withClickDom(async dom=>{
+  supportSelect();
+  const beat=()=>act(async()=>{t.mock.timers.tick(750);});
+  const say=()=>act(async()=>{
+   for(let i=0;i<45;i++)receive(new Int16Array(320).fill(i<12?1500:0));
+  });
+  Object.assign(window,{
+   pointAssist:{
+    onToggle:()=>()=>{},
+    voiceBar:async(input:any)=>{
+     actions.push(input);
+     if(input.action==='inspect')return destination;
+     if(input.action==='begin')return {id:'run'};
+     if(input.action==='heartbeat')return {ok:true,progress};
+     if(input.action==='audio')return {text:'打开计算器'};
+     if(input.action==='draft')return new Promise(resolve=>replies.set(input.sequence,resolve));
+     return {ok:true};
+    }
+   },
+   capture:async(signal:AbortSignal,feed:typeof receive)=>{capture=signal;receive=feed;}
+  });
+  await dom.mount(createElement(VoiceStrip,{target}));
+  await dom.click('看屏并操作');await previewEvent('onLoad');await dom.click('确认并开始看屏操作');
+  await say();
+  assert.match(dom.markup(),/清单/);
+  assert.match(dom.markup(),/停止当前操作/);
+  assert.match(dom.markup(),/>停止</);
+  progress={sequence:1,step:1,message:'正在启动应用'};
+  await beat();
+  assert.match(dom.markup(),/正在启动应用/);
+  progress={sequence:1,step:1,message:'点击「计算器」'};
+  await beat();
+  assert.match(dom.markup(),/正在点击 计算器/);
+  assert.match(dom.markup(),/清单/);
+  progress={sequence:1,step:2,message:'向下滚动「内容」'};
+  await beat();
+  assert.match(dom.markup(),/正在向下滚动/);
+  progress={sequence:1,step:3,message:'将「输入框」填写为「明天开会」'};
+  await beat();
+  assert.match(dom.markup(),/正在写入输入框/);
+  await act(async()=>replies.get(1)!({answer:{suggestion:'已打开计算器',draft:'',tradeoff:''}}));
+  assert.match(dom.markup(),/已完成 · 已核对/);
+  assert.doesNotMatch(dom.markup(),/停止当前操作/);
+  await say();
+  progress={sequence:2,step:1,message:'正在查看窗口'};
+  await beat();
+  assert.match(dom.markup(),/正在查看窗口/);
+  assert.match(dom.markup(),/停止当前操作/);
+  await dom.click('停止当前操作');
+  assert.equal((capture as AbortSignal|undefined)?.aborted,true);
+  assert.deepEqual(actions.at(-1),{action:'stop',id:'run'});
+  assert.match(dom.markup(),/已停止，已发出的操作可能仍在进行，无法撤回/);
+  assert.doesNotMatch(dom.markup(),/停止当前操作|已完成 · 已核对/);
+  await act(async()=>replies.get(2)!({answer:{suggestion:'过时结果',draft:'',tradeoff:''}}));
+  assert.doesNotMatch(dom.markup(),/过时结果/);
  });
 });
 
@@ -343,7 +411,8 @@ test('看屏模型异常时清空旧答案与审批，继续收音到下一句�
   assert.match(dom.markup(),/新的回答/);assert.match(dom.markup(),/复制结果/);
   await dom.click('复制结果');assert.equal(calls.at(-1),'copy 新的回答');
   assert.match(dom.markup(),/已复制/);
-  assert.doesNotMatch(dom.markup(),/本轮未能取得结果|已核对/);
+  assert.match(dom.markup(),/已完成 · 已核对/);
+  assert.doesNotMatch(dom.markup(),/本轮未能取得结果|已核对 \d+ 步/);
   assert.equal(calls.filter(action=>action==='draft').length,7);
   assert.equal(calls.filter(action=>action==='accept').length,2);
   assert.equal(calls.filter(action=>action==='begin').length,1);
